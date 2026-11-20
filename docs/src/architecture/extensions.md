@@ -248,7 +248,9 @@ The auxiliary request does not replay native reasoning items or inherit the main
 Model reasoning configuration is preserved, so reasoning can consume the output budget and leave no usable name.
 A known undersized model window refuses the call instead of shortening context.
 Response metadata extras are removed; normalized usage remains available to the extension.
-The built-in `session_naming` demonstrates this API with a persisted one-attempt marker and a 128-token cap; see [its configuration and walkthrough](../user_guide/extensions.md#model-assisted-session-names).
+The built-in `session_naming` demonstrates this API with a persisted one-attempt marker and a 192-token cap; see [its configuration and walkthrough](../user_guide/extensions.md#model-assisted-session-names).
+Its on-demand path (`SessionCommand::GenerateMetadata`) runs on the executor outside any turn: `ExtensionHub::generate_session_metadata` builds the same context over a command-supplied transcript, resolves settings for the requesting agent, and holds the session's observation lock so it never overlaps an automatic attempt.
+Writes go through `SessionRegistry::apply_generated_metadata`, a per-field compare-and-set against the values read before inference.
 
 ## Hook kinds
 

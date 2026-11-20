@@ -6,7 +6,7 @@ use super::caps::CapFuture;
 use crate::backends::BackendManager;
 use crate::runtime::{LLMResponse, ResponseMetadata, RuntimeMessage};
 use crate::security::SecurityContext;
-use crate::session::{SessionRegistry, read_session_name_from_db};
+use crate::session::{GeneratedField, SessionRegistry, read_session_name_from_db};
 use crate::tool::ToolDefinition;
 use eidetica::Database;
 use serde_json::Value;
@@ -70,6 +70,16 @@ impl TurnCompleteTasks {
                 tracing::warn!("Turn-complete dispatch panicked; preserving user turn");
             }
         });
+    }
+
+    /// The lock ordering this session's observations, so an on-demand
+    /// generation never overlaps an automatic attempt.
+    pub fn serial(&mut self, id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        self.sessions
+            .entry(id.to_owned())
+            .or_default()
+            .serial
+            .clone()
     }
 
     pub fn start_session(&mut self, id: &str) {
@@ -140,6 +150,60 @@ impl TurnCompleteContext<'_> {
     /// Never replaces a name, even if the user renamed during inference.
     /// Names are single-line, nonempty, at most 80 characters, and leak-scanned.
     pub async fn set_name_if_unnamed(&self, name: &str) -> anyhow::Result<bool> {
+        let name = self.checked_name(name)?;
+        self.registry
+            .set_session_name_if_unnamed(&self.db.root_id().to_string(), name)
+            .await
+    }
+
+    /// The browse-only description, or `None` when unset. A failed read is an error.
+    pub async fn description(&self) -> anyhow::Result<Option<String>> {
+        Ok(crate::session::try_read_meta_from_db(self.db)
+            .await?
+            .description)
+    }
+
+    /// Store generated metadata where each field still equals its expected
+    /// value (`None` = absent), so an explicit edit during inference wins.
+    /// Both texts are validated and leak-scanned like explicit edits; an
+    /// invalid suggestion fails before either field is written.
+    pub async fn apply_generated(
+        &self,
+        name: Option<(Option<&str>, &str)>,
+        description: Option<(Option<&str>, &str)>,
+    ) -> anyhow::Result<(Option<GeneratedField>, Option<GeneratedField>)> {
+        let name = name
+            .map(|(expected, text)| Ok::<_, anyhow::Error>((expected, self.checked_name(text)?)))
+            .transpose()?;
+        let description = description
+            .map(|(expected, text)| {
+                let text = crate::session::validate_session_description(text)
+                    .map_err(anyhow::Error::msg)?;
+                Ok::<_, anyhow::Error>((expected, self.scanned(text, "description")?))
+            })
+            .transpose()?;
+        self.registry
+            .apply_generated_metadata(
+                &self.db.root_id().to_string(),
+                name.as_ref().map(|(e, t)| (*e, t.as_str())),
+                description.as_ref().map(|(e, t)| (*e, t.as_str())),
+            )
+            .await
+    }
+
+    /// Check a suggested name (`is_name`) or description without storing it.
+    pub(crate) fn checked_suggestion(&self, text: &str, is_name: bool) -> anyhow::Result<()> {
+        if is_name {
+            self.checked_name(text)?;
+        } else {
+            let text =
+                crate::session::validate_session_description(text).map_err(anyhow::Error::msg)?;
+            self.scanned(text, "description")?;
+        }
+        Ok(())
+    }
+
+    fn checked_name(&self, name: &str) -> anyhow::Result<String> {
         let name = name.trim();
         anyhow::ensure!(
             !name.is_empty()
@@ -149,15 +213,17 @@ impl TurnCompleteContext<'_> {
                     .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
             "session name must be 1–80 characters on one line"
         );
+        self.scanned(name.to_owned(), "name")
+    }
+
+    fn scanned(&self, text: String, field: &str) -> anyhow::Result<String> {
         let scanned = self
             .security
             .leak_detector
-            .scan(name)
+            .scan(&text)
             .map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(scanned == name, "session name contained a secret");
-        self.registry
-            .set_session_name_if_unnamed(&self.db.root_id().to_string(), scanned)
-            .await
+        anyhow::ensure!(scanned == text, "session {field} contained a secret");
+        Ok(text)
     }
 
     /// Current session fields, including private state, with absent declared
@@ -202,8 +268,12 @@ impl TurnCompleteContext<'_> {
         let model = model.or(self.model).or(default_model.as_deref());
         let mut messages = self.messages.to_vec();
         // Definitions are contextual data, not an executable tools parameter.
-        let tools = serde_json::to_string(self.tools)?;
-        messages.push(RuntimeMessage::User(format!("{instruction}\n\nTools available in the preceding conversation (reference only):\n{tools}")));
+        messages.push(RuntimeMessage::User(if self.tools.is_empty() {
+            instruction.to_owned()
+        } else {
+            let tools = serde_json::to_string(self.tools)?;
+            format!("{instruction}\n\nTools available in the preceding conversation (reference only):\n{tools}")
+        }));
         if let Some(window) = model.and_then(|m| self.backend.context_window(m)) {
             let cost = crate::context::estimate_request_tokens(&messages, &[]);
             anyhow::ensure!(

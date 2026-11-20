@@ -2166,12 +2166,16 @@ fn handle_settings_outcome(
         input::SettingsKey::DispatchCommand(cmd) => {
             let target = operations::Target::capture(app);
             let ctx = operation_context(server, backend, secrets, approval_tx, notify_tx);
-            operations::submit(
-                app,
-                !operations::command_is_read(&cmd),
-                None,
-                ctx.command(cmd, target, None),
-            );
+            let write = !operations::command_is_read(&cmd);
+            let generate = matches!(cmd, Command::GenerateSessionMetadata);
+            operations::submit(app, write, None, async move {
+                match ctx.command(cmd, target, None).await? {
+                    operations::Effect::Outcome(CommandOutcome::Text(text)) if generate => {
+                        Ok(operations::Effect::Settings(text.replace('\n', " · ")))
+                    }
+                    effect => Ok(effect),
+                }
+            });
         }
         input::SettingsKey::PromptSubmit {
             intent: SettingsPromptIntent::AddSessionAgent,

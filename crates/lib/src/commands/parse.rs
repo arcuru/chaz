@@ -74,6 +74,7 @@ pub fn parse(input: &str) -> Parsed {
         "/share" => return Parsed::Command(Command::Share),
         "/unshare" => return Parsed::Command(Command::SessionUnshare),
         "/compact" => return Parsed::Command(Command::Compact),
+        "/autoname" => return Parsed::Command(Command::GenerateSessionMetadata),
         "/info" => return Parsed::Command(Command::Info),
         "/costs" => return Parsed::Command(Command::ListCosts),
         "/interrupted" => return Parsed::Command(Command::Interrupted),
@@ -557,6 +558,7 @@ mod tests {
     #[test]
     fn simple_verbs() {
         assert!(matches!(cmd("/compact"), Command::Compact));
+        assert!(matches!(cmd("/autoname"), Command::GenerateSessionMetadata));
         assert!(matches!(cmd("/info"), Command::Info));
         assert!(matches!(cmd("/quit"), Command::Quit));
         assert!(matches!(cmd("/exit"), Command::Quit));

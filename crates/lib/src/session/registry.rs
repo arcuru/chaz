@@ -1197,6 +1197,67 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Store generated metadata only where each field still holds the value
+    /// observed before inference, so an explicit edit made meanwhile wins.
+    /// Each pair is `(expected current value, validated replacement)`; pass
+    /// `None` as the expectation to fill an absent field only.
+    pub async fn apply_generated_metadata(
+        &self,
+        session_db_id: &str,
+        name: Option<(Option<&str>, &str)>,
+        description: Option<(Option<&str>, &str)>,
+    ) -> anyhow::Result<(Option<GeneratedField>, Option<GeneratedField>)> {
+        let _guard = self.name_lock.lock().await;
+        let (_conv_id, db) = self.open_session(session_db_id).await?;
+        anyhow::ensure!(
+            db.current_permission().await?.can_write(),
+            "Session {session_db_id} is read-only"
+        );
+        let current = super::try_read_meta_from_db(&db).await?;
+        let description = match description {
+            None => None,
+            Some((expected, _)) if current.description.as_deref() != expected => {
+                Some(GeneratedField::Preserved)
+            }
+            Some((expected, text)) => {
+                // Recheck inside the write: description edits do not take
+                // `name_lock`, so one may land after the read above.
+                let mut applied = false;
+                update_meta_on_db(&db, |m| {
+                    if m.description.as_deref() == expected {
+                        m.description = Some(text.to_owned());
+                        applied = true;
+                    }
+                })
+                .await?;
+                Some(if applied {
+                    GeneratedField::Applied
+                } else {
+                    GeneratedField::Preserved
+                })
+            }
+        };
+        let name = match name {
+            None => None,
+            Some((expected, _)) if current.name.as_deref() != expected => {
+                Some(GeneratedField::Preserved)
+            }
+            Some((_, text)) if current.name.as_deref() == Some(text) => {
+                Some(GeneratedField::Applied)
+            }
+            Some((_, text)) => Some(
+                match self
+                    .write_session_name(session_db_id, &db, text.to_owned())
+                    .await
+                {
+                    Ok(()) => GeneratedField::Applied,
+                    Err(error) => GeneratedField::Rejected(error.to_string()),
+                },
+            ),
+        };
+        Ok((name, description))
+    }
+
     async fn write_session_name(
         &self,
         session_db_id: &str,
@@ -1984,4 +2045,14 @@ mod tests {
         assert_eq!(d.permission_bounds.max, Permission::Admin(0));
         assert_eq!(&d.tree.root, parent_db.root_id());
     }
+}
+
+/// How one generated metadata field was settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeneratedField {
+    Applied,
+    /// The field changed after generation started; the newer value stays.
+    Preserved,
+    /// The store refused the value, e.g. a name another session already uses.
+    Rejected(String),
 }

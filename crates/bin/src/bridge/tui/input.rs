@@ -56,6 +56,10 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("/share", "generate shareable ticket for current session"),
         ("/sync ", "sync a remote session via ticket"),
         ("/compact", "summarize and compact conversation history"),
+        (
+            "/autoname",
+            "generate (or regenerate) name and description now",
+        ),
         ("/print", "dump the transcript"),
         ("/stop", "stop the running turn (Esc while waiting)"),
         ("# Living Agents", ""),
@@ -1459,6 +1463,24 @@ pub(super) fn handle_settings_key(
         };
         app.field_sheet = Some(super::field_sheet::Sheet::picker(Vec::new()));
         return SettingsKey::Field(request);
+    }
+    // Session → Overview [g]: an explicit one-call action, separate from the
+    // automatic-naming preference; nothing runs on open, save or reset.
+    if matches!(scope, SettingsScope::Session)
+        && matches!(
+            super::SessionSettingsCategory::ALL.get(cur),
+            Some(super::SessionSettingsCategory::Overview)
+        )
+        && key.code == KeyCode::Char('g')
+        && key.modifiers.is_empty()
+    {
+        if !app.backend_ready() || !app.operations.has_capacity() {
+            app.operations.notice =
+                Some("Backend unavailable or action queue full — generation not submitted".into());
+            return SettingsKey::None;
+        }
+        app.settings_status = Some("Generating name and description…".into());
+        return SettingsKey::DispatchCommand(chaz_core::commands::Command::GenerateSessionMetadata);
     }
     if matches!(scope, SettingsScope::Peer)
         && matches!(

@@ -1798,6 +1798,69 @@ impl ExtensionHub {
             .spawn(id, cancel.cloned(), work);
     }
 
+    /// Run `session_naming`'s on-demand generation for `agent_name` in this
+    /// session, outside any turn. `messages` is the conversation to name.
+    /// It requires the extension to be registered and active for the session
+    /// and agent, but not `enabled`: automatic calls stay off. Settings
+    /// resolve exactly as for a turn (session pin, agent default, extension
+    /// default), and the session's observation lock orders it after any
+    /// automatic attempt already queued.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn generate_session_metadata(
+        &self,
+        agent_name: &str,
+        model: Option<&str>,
+        db: &Database,
+        messages: &[RuntimeMessage],
+        backend: &crate::backends::BackendManager,
+        security: &crate::security::SecurityContext,
+    ) -> anyhow::Result<crate::extensions::session_naming::Generated> {
+        const NAME: &str = "session_naming";
+        let registry = self
+            .session_registry
+            .as_ref()
+            .context("session registry is unavailable")?;
+        anyhow::ensure!(
+            self.extensions.iter().any(|e| e.name() == NAME),
+            "session_naming is not installed on the executing peer"
+        );
+        let active = self
+            .active_extensions_for_call(agent_name, Some(db), &HashSet::from([NAME.to_owned()]))
+            .await;
+        anyhow::ensure!(
+            active.contains(NAME),
+            "session_naming is not active for this session and agent"
+        );
+        let declaration = self.registered_setting_fields(NAME);
+        let agent = self
+            .peer_handles
+            .as_ref()
+            .and_then(|peer| peer.agent_index.find_by_name(agent_name));
+        let agent_settings = agent_layer(Some(registry), agent.as_ref(), NAME).await?;
+        let serial = self
+            .turn_complete_tasks
+            .lock()
+            .await
+            .serial(&db.root_id().to_string());
+        let _guard = serial.lock().await;
+        let ctx = turn::TurnCompleteContext {
+            agent_name,
+            model,
+            call_depth: 0,
+            messages,
+            tools: &[],
+            extension: NAME,
+            declaration,
+            agent_settings,
+            db,
+            registry,
+            backend,
+            security,
+            completion_used: std::sync::atomic::AtomicBool::new(false),
+        };
+        crate::extensions::session_naming::generate_now(&ctx).await
+    }
+
     pub(crate) async fn stop_session_turn_complete(&self, id: &str) {
         self.turn_complete_tasks.lock().await.stop_session(id).await;
     }
