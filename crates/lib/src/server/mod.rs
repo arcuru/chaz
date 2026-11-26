@@ -634,6 +634,9 @@ pub struct Server {
     agent_folder_statuses: std::sync::RwLock<HashMap<eidetica::entry::ID, (String, String)>>,
     agent_config_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     watched_agent_configs: Mutex<HashMap<eidetica::entry::ID, mpsc::Sender<()>>>,
+    /// Session reservations sharing one pending migration per Agent DB.
+    agent_migration_sessions:
+        Mutex<HashMap<eidetica::entry::ID, std::collections::HashSet<String>>>,
     /// Fail-closed ceiling on a pending tool approval, set once at startup
     /// from `Config.approvals` via [`Server::set_approval_timeout`]. Read by
     /// the per-session approval proxy each time an exposed session registers,
@@ -763,6 +766,7 @@ impl Server {
             agent_folder_statuses: std::sync::RwLock::new(HashMap::new()),
             agent_config_locks: Mutex::new(HashMap::new()),
             watched_agent_configs: Mutex::new(HashMap::new()),
+            agent_migration_sessions: Mutex::new(HashMap::new()),
             approval_timeout: std::sync::RwLock::new(
                 crate::bridge::ApprovalsConfig::default().timeout(),
             ),
@@ -824,7 +828,7 @@ impl Server {
                 .filter(|entry| self.agents.get(&entry.display_name).is_none())
                 .collect();
             Box::pin(self.load_hosted_agents(unregistered, &self.default_agents())).await;
-            Box::pin(self.initialize_agent_folders()).await;
+            self.queue_agent_folders().await;
         }
         Ok(())
     }
@@ -1067,7 +1071,7 @@ impl Server {
         session_db: &eidetica::Database,
     ) -> anyhow::Result<crate::hosted_index::TargetedBuildStats> {
         let (stats, _) = self.hydrate_session_entities(session_db).await?;
-        Box::pin(self.initialize_agent_folders()).await;
+        self.queue_agent_folders().await;
         Ok(stats)
     }
 
@@ -2752,8 +2756,9 @@ impl Server {
         // on this peer, rebuild its runtime snapshot from the DB's `config`
         // store so edits to the DB (local or synced from origin peer)
         // propagate to the next run without a restart.
-        let agent = match self.agent_for_execution(agent).await {
-            Ok(agent) => agent,
+        let agent = match self.session_agent_for_execution(agent, session_db_id).await {
+            Ok(Some(agent)) => agent,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 self.processing.lock().await.remove(session_db_id);
                 return Err(error);
@@ -3096,8 +3101,15 @@ impl Server {
                 return Ok(None);
             }
         };
-        let agent = match self.agent_for_execution(agent).await {
-            Ok(agent) => agent,
+        let prepared = if suspended {
+            // The existing suspended-wait task isn't the shared wake loop.
+            self.agent_for_execution(agent).await.map(Some)
+        } else {
+            self.session_agent_for_execution(agent, session_db_id).await
+        };
+        let agent = match prepared {
+            Ok(Some(agent)) => agent,
+            Ok(None) => return Ok(Some(None)),
             Err(error) => {
                 release().await;
                 return Err(error);

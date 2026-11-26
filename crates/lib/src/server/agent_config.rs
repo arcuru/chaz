@@ -1,14 +1,21 @@
 //! Operator-only configuration transactions and portable folder lifecycle.
 
-use super::Server;
+use super::{ProcessingCommand, Server};
+use crate::agent::Agent;
 use crate::agent_db::{AgentDb, AgentDbConfig};
 use crate::agent_folder::AgentFolders;
 use crate::hosted_index::DbEntry;
 use anyhow::{Context, ensure};
 use eidetica::entry::ID;
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
+
+/// How long a turn for an unmigrated agent waits on its migration before the
+/// hold is reported. A notice only: the wait itself continues.
+const MIGRATION_HOLD_NOTICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub struct AgentConfigOutcome {
@@ -101,40 +108,141 @@ impl Server {
                 ),
                 None => folders.status(name, &id),
             };
-            self.agent_folder_statuses
-                .write()
-                .expect("folder status lock")
-                .insert(entry.db_id.clone(), (entry.display_name.clone(), status));
+            self.set_folder_status(entry, status);
         }
     }
 
     /// A configured folder peer must not run a guessed legacy prompt when
     /// migration reported missing saved content. Legacy library callers with
     /// no folder root retain their existing hydration behavior.
-    pub(super) async fn agent_for_execution(
-        &self,
-        agent: crate::agent::Agent,
-    ) -> anyhow::Result<crate::agent::Agent> {
-        if self.agent_folders().is_none() {
+    pub(super) async fn agent_for_execution(&self, agent: Agent) -> anyhow::Result<Agent> {
+        let Some((entry, db, mut cfg)) = self.execution_config(&agent.name).await? else {
             return Ok(self.hydrate_agent_from_db(agent).await);
+        };
+        if cfg.prompt_sources.is_none() {
+            cfg = self.migrate_for_execution(&entry, &db).await?;
         }
-        // Runtime routing still uses its existing name mapping. Keep the
-        // migration diagnostic on the same DB that was opened.
+        Ok(self.install_execution_agent(&agent.name, &cfg))
+    }
+
+    async fn execution_config(
+        &self,
+        agent_name: &str,
+    ) -> anyhow::Result<Option<(DbEntry, AgentDb, AgentDbConfig)>> {
+        if self.agent_folders().is_none() {
+            return Ok(None);
+        }
         let entry = self
             .agent_index
-            .find_by_name(&agent.name)
+            .find_by_name(agent_name)
             .context("no hosted agent with that name")?;
         let db = self.config_db(&entry).await?;
+        let cfg = db.read_config().await?;
+        Ok(Some((entry, db, cfg)))
+    }
+
+    fn install_execution_agent(&self, name: &str, cfg: &AgentDbConfig) -> Agent {
+        let rebuilt = self.agents.build_from_db_config(name, cfg);
+        self.agents.upsert(rebuilt.clone());
+        rebuilt
+    }
+
+    /// The shared wake loop cannot wait on this agent's legacy folder. Keep
+    /// the session reservation, but no captured turn or durable attempt.
+    /// After migration a normal wake revalidates the request and its authority.
+    pub(super) async fn session_agent_for_execution(
+        self: &Arc<Self>,
+        agent: Agent,
+        sid: &str,
+    ) -> anyhow::Result<Option<Agent>> {
+        let Some((entry, db, cfg)) = self.execution_config(&agent.name).await? else {
+            return Ok(Some(self.hydrate_agent_from_db(agent).await));
+        };
+        if cfg.prompt_sources.is_some() {
+            return Ok(Some(self.install_execution_agent(&agent.name, &cfg)));
+        }
+        let mut pending = self.agent_migration_sessions.lock().await;
+        let sessions = pending.entry(entry.db_id.clone()).or_default();
+        let start = sessions.is_empty();
+        sessions.insert(sid.to_owned());
+        if start {
+            let server = self.clone();
+            self.track_task(tokio::spawn(async move {
+                let result = AssertUnwindSafe(server.migrate_for_execution(&entry, &db))
+                    .catch_unwind()
+                    .await;
+                let sessions = server.agent_migration_sessions.lock().await.remove(&entry.db_id).unwrap_or_default();
+                {
+                    let mut processing = server.processing.lock().await;
+                    for sid in &sessions {
+                        processing.remove(sid);
+                    }
+                }
+                match result {
+                    Ok(Ok(_)) => {
+                        for sid in sessions {
+                            let _ = server.notify_tx.send(ProcessingCommand::Wake(sid)).await;
+                        }
+                    }
+                    Ok(Err(error)) => tracing::warn!(agent = %entry.display_name, %error, "holding queued turns for unmigrated agent"),
+                    Err(_) => tracing::error!(agent = %entry.display_name, "configuration migration panicked; holding queued turns"),
+                }
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Wait for the existing serialized projector without timing out a write.
+    /// Re-read accepted state even if projection or the write reply failed.
+    async fn migrate_for_execution(
+        &self,
+        entry: &DbEntry,
+        db: &AgentDb,
+    ) -> anyhow::Result<AgentDbConfig> {
+        let migration = self.project_agent_config(&entry.db_id, false);
+        tokio::pin!(migration);
+        let result = match tokio::time::timeout(MIGRATION_HOLD_NOTICE, &mut migration).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(folders) = self.agent_folders() {
+                    let id = entry.db_id.to_string();
+                    let lock = folders.lock_path(&id);
+                    self.set_folder_status(
+                        entry,
+                        format!(
+                            "{} (migration waiting; folder lock: {}; this agent's turns are held until migration finishes)",
+                            folders.folder(&entry.display_name, &id).display(),
+                            lock.display()
+                        ),
+                    );
+                    tracing::warn!(
+                        agent = %entry.display_name,
+                        lock = %lock.display(),
+                        "agent turns held until configuration migration finishes; if another process is stuck holding this folder lock, restart that process (do not delete the lock file)"
+                    );
+                }
+                migration.await
+            }
+        };
+        if let Err(error) = result {
+            self.record_folder_status(entry, Some(&format!("{error:#}")));
+            tracing::warn!(agent = %entry.display_name, %error, "agent folder migration did not complete normally");
+        }
         let cfg = db.read_config().await?;
         ensure!(
             cfg.prompt_sources.is_some(),
             "agent '{}' configuration migration blocked: {}; recover saved prompt sources before execution",
-            agent.name,
+            entry.display_name,
             self.agent_folder_status(&entry.db_id)
         );
-        let rebuilt = self.agents.build_from_db_config(&agent.name, &cfg);
-        self.agents.upsert(rebuilt.clone());
-        Ok(rebuilt)
+        Ok(cfg)
+    }
+
+    fn set_folder_status(&self, entry: &DbEntry, status: String) {
+        self.agent_folder_statuses
+            .write()
+            .expect("folder status lock")
+            .insert(entry.db_id.clone(), (entry.display_name.clone(), status));
     }
 
     async fn config_lock(&self, id: &str) -> Arc<Mutex<()>> {
@@ -423,6 +531,18 @@ impl Server {
             }
         }));
         Ok(tx)
+    }
+
+    /// Subscribe before queuing the initial export; each watcher coalesces
+    /// work independently, including repeated session opens.
+    pub(super) async fn queue_agent_folders(&self) {
+        if self.agent_folders().is_some() {
+            for entry in self.agent_index.list() {
+                if let Err(error) = self.request_agent_folder_projection(&entry.db_id).await {
+                    tracing::warn!(agent = %entry.display_name, %error, "cannot queue agent folder projection");
+                }
+            }
+        }
     }
 
     pub async fn initialize_agent_folders(&self) {

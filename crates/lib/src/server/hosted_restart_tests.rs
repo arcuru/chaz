@@ -600,7 +600,19 @@ async fn legacy_saved_prompt_migration_preserves_identity_and_hash_across_restar
     std::fs::write(&disk.prompt_path, "EXTERNAL EDIT NOT APPROVED").unwrap();
     let config = disk.config("");
     let (built, service) = boot(&disk, config.clone(), false).await;
-    let (after_identity, migrated) = read_agent(&built, "alpha").await;
+    // Startup migrates in the background; turns wait for it per agent.
+    let (after_identity, migrated) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let agent = read_agent(&built, "alpha").await;
+                if agent.1.prompt_sources.is_some() {
+                    break agent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup did not migrate the legacy agent");
     assert_eq!(after_identity, identity);
     assert_eq!(migrated.model, legacy.model);
     assert_eq!(migrated.capabilities, legacy.capabilities);

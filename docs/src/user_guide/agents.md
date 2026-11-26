@@ -212,6 +212,12 @@ Peers sharing the **same Agent DB** synchronize settings together with the order
 
 For example, reload `prompts/system.md` on peer A. After agent sync reaches B, B's accepted settings and that file's contents project into B's folder and become its next-turn prompt input. A pending local edit to the same file on B may be overwritten. A memory write instead does not reproject configuration, and changing only a local draft on A sends nothing to B. Configuration sync does not elect an execution owner; the existing [home-peer rules](#execution-ownership-home-peer) still decide who runs a turn.
 
+### Busy agent folders do not block turns
+
+Chaz loads agents from accepted Agent DB configuration. Daemon, embedded TUI, and one-shot executors do not wait for folder exports before opening the turn gate. If another process holds a folder lock, for example during `/agent reload`, only that export waits. An unchanged accepted revision leaves local drafts alone; background export never imports them.
+
+An agent that still needs its one-time [migration](#migration-and-writer-compatibility) cannot run until it has migrated. Its turns wait before making a model or tool call. Other agents keep answering. After about a second the log names the agent and lock, and `/agent hosted` in that process shows `migration waiting`.
+
 ### Folder reference and omission defaults
 
 Reload replaces this complete editable scope, not the whole Agent DB. **Omitting restrictions resets them too**; defaults are not inferred from whether a value looks deliberate.
@@ -310,6 +316,7 @@ A `projected` status means the last outward write completed; it does not mean lo
 | Parse, source-read or key/commit error before acceptance                | Unchanged                                                                     | Fix input or access, then retry the intended update                             |
 | `Agent DB committed ... but folder projection failed`                   | New accepted config is effective                                              | Preserve any draft separately, fix the filesystem obstruction, then **project** |
 | `projection incomplete` or `folder is behind accepted DB configuration` | DB remains authoritative; reload refused                                      | Copy drafts elsewhere, then project before editing/reloading again              |
+| `migration waiting; folder lock: <lock>`                                | Only this agent's turns are held until migration finishes                     | Check the named lock if the wait persists; do not delete the file               |
 | `projection/migration blocked` due to unavailable saved prompt          | Original legacy data preserved; execution blocked on a folder-configured peer | Recover the saved source on a peer that has it; see migration below             |
 
 For a disposable failure/recovery example:
@@ -342,6 +349,22 @@ For a disposable failure/recovery example:
 Before committing a folder reload, Chaz records which referenced files belong to that candidate revision. If this recovery intent cannot be saved, reload fails without committing. After an interruption, projection adopts those files only when the accepted DB revision matches the recorded candidate; a refused or uncommitted reload does not make its draft files managed.
 
 Do not edit or delete `.projection.json` to clear an error. It binds the folder identity, last completed settings/source revision and pending work. Chaz refuses unrelated pre-existing directories and untracked files at a new projection target rather than overwriting them. Preserve those files outside the managed location and retry; only previously tracked obsolete sources are eligible for removal.
+
+### Walkthrough: answering while a folder is locked
+
+1. Another Chaz process on this machine stops responding while it holds the folder locks for `helper` and `legacy`. `helper` is migrated; `legacy` has never been migrated. Start `chaz daemon`. It logs `Startup gate released — message processing enabled` without waiting.
+
+2. Message `helper`. It answers from its accepted DB configuration. Its folder is not written while the lock is held, and a draft in it stays untouched.
+
+3. Message `legacy`. Its turn is held, not refused. About a second later the log shows:
+
+   ```text
+   WARN agent turns held until configuration migration finishes; if another process is stuck holding this folder lock, restart that process (do not delete the lock file) agent=legacy lock=/home/operator/.config/chaz/agents/.locks/<hash>
+   ```
+
+   `helper` keeps answering meanwhile.
+
+4. Recovery: use `lslocks` to check which process holds the lock. If that process is stuck, restart it. Deleting the lock file does not release an open lock and can let two processes write the folder at once. After release, `legacy` migrates and answers the queued message; no executor restart is needed. If the saved prompt is unavailable, Chaz reports `projection/migration blocked` and leaves the message queued rather than running an unmigrated agent.
 
 ### Migration and writer compatibility
 

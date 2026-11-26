@@ -996,7 +996,7 @@ pub async fn build(
 /// Errors are logged, not propagated: the gateway is already live, so a
 /// failure here degrades a feature rather than aborting the process.
 #[allow(clippy::too_many_arguments)]
-async fn run_deferred_startup(
+pub(super) async fn run_deferred_startup(
     server: Arc<Server>,
     registry: Arc<session::SessionRegistry>,
     config: Config,
@@ -1017,14 +1017,11 @@ async fn run_deferred_startup(
         "Deferred: warmed model windows"
     );
 
-    // Folder synchronization also belongs to trusted clients. It neither
-    // starts agent turns nor imports pending file edits.
-    Box::pin(server.initialize_agent_folders()).await;
-
     // Model-window metadata is also presentation data. Clients warm it in the
     // background, but never reconcile agents, materialize schedules or open an
     // executor readiness gate. Their command/observation surface is ready now.
     if config.execution == Some(crate::config::ExecutionRole::Client) {
+        server.queue_agent_folders().await;
         return;
     }
 
@@ -1051,6 +1048,10 @@ async fn run_deferred_startup(
         ready_after_ms = deferred_start.elapsed().as_millis() as u64,
         "Startup gate released — message processing enabled"
     );
+
+    // The per-agent watchers handle exports independently of startup and
+    // each other. They do not import pending edits.
+    server.queue_agent_folders().await;
 
     // 3a. Translate YAML `schedules:` into agent-owned Schedules. Each
     //     ScheduleConfig becomes one cron Schedule in the owning agent's
