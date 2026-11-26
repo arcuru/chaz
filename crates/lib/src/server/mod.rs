@@ -1586,9 +1586,10 @@ impl Server {
     /// `model_info_store` into the default backend's overlay, so window-aware
     /// budgeting works with zero config (no `context_window:` hand-edited into
     /// YAML). Idempotent and cheap — one DB read of the `chaz_peer`
-    /// `model_info` store. Call once at startup, before the bridge delivers
-    /// messages. A miss (no model used on this machine yet) is a no-op: the
-    /// runtime falls back to the static budget until a model is used or picked,
+    /// `model_info` store. [`watch_model_windows`](Self::watch_model_windows)
+    /// runs it at startup and after each peer write. A miss (no model used on
+    /// this machine yet) is a no-op: the runtime falls back to the static
+    /// budget until a model is used or picked,
     /// at which point [`ensure_model_window_cached`](Self::ensure_model_window_cached)
     /// populates the store for next time.
     ///
@@ -1602,8 +1603,38 @@ impl Server {
             self.default_backend.insert_model_info(info);
         }
         if n > 0 {
-            tracing::info!(models = n, "Warmed context-window overlay from model store");
+            tracing::debug!(models = n, "Warmed context-window overlay from model store");
         }
+    }
+
+    /// Keep the overlay current when another client or the executor on the
+    /// same peer service learns or replaces model metadata, so an open client
+    /// displays, and the executor applies, what a fresh client would load.
+    /// Subscribes before the initial read so a concurrent write is not missed;
+    /// write bursts coalesce into one re-read. Call once per server.
+    pub async fn watch_model_windows(&self) -> anyhow::Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let subscription = self
+            .registry
+            .chaz_peer()
+            .on_write(move |_, _| {
+                // Never block a database commit on this reader.
+                let _ = tx.try_send(());
+                Box::pin(async { Ok(()) })
+            })
+            .await?;
+        self.warm_model_windows().await;
+        let weak = self.self_ref.clone();
+        self.track_task(tokio::spawn(async move {
+            let _subscription = subscription;
+            while rx.recv().await.is_some() {
+                let Some(server) = weak.upgrade() else {
+                    break;
+                };
+                server.warm_model_windows().await;
+            }
+        }));
+        Ok(())
     }
 
     /// If `model`'s context window isn't known yet, fetch its info from the

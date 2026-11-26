@@ -226,6 +226,9 @@ impl TuiBridge {
                     Some(loaded) = jobs_rx.recv() => Action::JobsLoaded(loaded),
                     _ = activity_tick.tick() => {
                         needs_draw |= workers::age(&mut app);
+                        // Another client or the executor may have learned a
+                        // model window without writing this session.
+                        needs_draw |= refresh::update_context_budget(&mut app, server);
                         // Don't feed periodic read retries into an overdue
                         // probe or a socket that has just missed a deadline.
                         if app.backend_available && probe_task.is_none() && !missed_probe {

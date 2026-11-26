@@ -75,10 +75,15 @@ ever required in config.
 
 ## How the runtime uses it
 
-- At startup, `Server::warm_model_windows` reads `context_windows()` into the
-  default backend's overlay (`BackendManager::set_model_windows`). The overlay
-  lives behind a shared `Arc`, so it also reaches every per-session worker
-  backend cloned from the default.
+- At startup, `Server::watch_model_windows` subscribes to `chaz_peer` writes,
+  then `Server::warm_model_windows` loads the store into the default backend's
+  overlay (`BackendManager::insert_model_info`). Each later write re-reads the
+  store (bursts coalesce), so a window learned or replaced by another client or
+  the executor on the same peer service reaches already-open clients and the
+  executor's next request, not only processes started afterwards. Replacement
+  info without a window clears the learned one; YAML windows still win. The
+  overlay lives behind a shared `Arc`, so it also reaches every per-session
+  worker backend cloned from the default.
 - `BackendManager::context_window` resolves in two tiers: a YAML-declared
   `context_window:` (explicit operator intent — wins), then the overlay (the
   zero-config path). `None` only when neither knows the model, in which case the

@@ -466,16 +466,17 @@ pub(super) fn derive_tab(app: &mut App, server: &Server, backend: &BackendManage
     tab.roster = roster;
 }
 
-/// Preserve the existing redraw behavior for model windows learned by this
-/// runtime. The redraw uses the accepted Agent DB defaults, not an optimistic
-/// Config/operation result or a new peer metadata subscription.
-pub(super) fn update_context_budget(app: &mut App, server: &Server) {
+/// Re-resolve the active tab's budget against the runtime's window overlay,
+/// which follows model metadata learned anywhere on this peer service. Uses
+/// the accepted Agent DB defaults, not an optimistic Config/operation result.
+/// Returns whether the budget changed, so the idle tick can redraw.
+pub(super) fn update_context_budget(app: &mut App, server: &Server) -> bool {
     let Some(tab) = app
         .tabs
         .get_mut(app.active_tab)
         .filter(|tab| !tab.live.unbound)
     else {
-        return;
+        return false;
     };
     let (_, entry) = components::select_agent(server, &tab.live.meta, &tab.live.writer_keys);
     let (model, cap) = agent_defaults(
@@ -484,9 +485,10 @@ pub(super) fn update_context_budget(app: &mut App, server: &Server) {
         &tab.current_agent,
         entry.as_ref().map(|entry| &entry.db_id),
     );
-    tab.context_budget = server
+    let budget = server
         .context_budget(tab.model_pin.as_deref(), model.as_deref(), cap)
         .tokens;
+    std::mem::replace(&mut tab.context_budget, budget) != budget
 }
 
 pub(super) fn replace_status(tab: &mut Tab, status: Result<Vec<String>, String>) {

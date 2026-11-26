@@ -286,6 +286,41 @@ pub(crate) async fn telemetry_filtered_at_snapshot(
     .await
 }
 
+/// Input budgets the runtime actually applied to each recorded model call, in
+/// call order.
+#[cfg(test)]
+pub(crate) async fn recorded_request_budgets(
+    database: &eidetica::Database,
+) -> anyhow::Result<Vec<Option<usize>>> {
+    use eidetica::store::Table;
+    let snapshot = database.snapshot().await?;
+    let history = Session::history_at(database, &snapshot).await?;
+    let txn = database.new_transaction_at(history.snapshot()).await?;
+    let rows = txn
+        .get_store::<Table<CallEvidence>>(calls::STORE)
+        .await?
+        .search(|_| true)
+        .await?;
+    let mut calls: Vec<_> = rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .chain(history.conversation_accounting().await?)
+        .map(|row| {
+            (
+                (row.invocation, row.branch, row.call.model_sequence),
+                row.call,
+            )
+        })
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    calls.sort_by_key(|call| call.timestamp);
+    Ok(calls
+        .into_iter()
+        .map(|call| call.request_budget_tokens)
+        .collect())
+}
+
 async fn telemetry_for_history(
     database: &eidetica::Database,
     history: &super::HistoryRead<'_>,

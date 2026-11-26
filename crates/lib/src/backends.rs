@@ -500,9 +500,12 @@ impl BackendManager {
     }
 
     /// Refresh cached in-use prices and windows without a network request.
+    /// Info without a window clears the previously learned one.
     pub fn insert_model_info(&self, info: ModelInfo) {
         if let Some(window) = info.context_window {
             self.insert_model_window(info.id.clone(), window);
+        } else {
+            self.model_windows.write().unwrap().remove(&info.id);
         }
         self.model_info
             .write()
@@ -1058,6 +1061,16 @@ mod tests {
         assert_eq!(mgr.context_window("gpt-3.5"), Some(128_000));
         // Still None for a model neither source knows.
         assert_eq!(mgr.context_window("nope"), None);
+
+        // Replacement metadata without a window clears only the learned one.
+        for id in ["gpt-4", "gpt-3.5"] {
+            mgr.insert_model_info(ModelInfo {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(mgr.context_window("gpt-4"), Some(64_000));
+        assert_eq!(mgr.context_window("gpt-3.5"), None);
     }
 
     #[tokio::test]

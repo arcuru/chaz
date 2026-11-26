@@ -47,6 +47,18 @@ async fn context_extension_server(
     registry: Arc<crate::session::SessionRegistry>,
     executor: Option<crate::instance::ExecutorCapability>,
 ) -> Arc<Server> {
+    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
+    let backend = crate::backends::BackendManager::new(&None, secrets);
+    context_extension_server_with(registry, executor, backend).await
+}
+
+/// As [`context_extension_server`], with the default backend whose window
+/// overlay the server warms and its sessions share in production.
+async fn context_extension_server_with(
+    registry: Arc<crate::session::SessionRegistry>,
+    executor: Option<crate::instance::ExecutorCapability>,
+    default_backend: BackendManager,
+) -> Arc<Server> {
     let agents = registry.agents.clone();
     let slot = crate::instance::ServerSlot::default();
     let mut hub = crate::extension::ExtensionHub::new();
@@ -77,7 +89,6 @@ async fn context_extension_server(
         // Match production service/TUI clients: commands, no execution providers.
         hub.install_commands(extensions).await.unwrap();
     }
-    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
     let server = Server::new(
         registry.clone(),
         agents,
@@ -97,7 +108,7 @@ async fn context_extension_server(
         Default::default(),
         Arc::new(crate::tool_host::NativeToolHost::new()),
         Arc::new(hub),
-        crate::backends::BackendManager::new(&None, secrets),
+        default_backend,
         Arc::new(crate::mcp::McpRegistry::new()),
         executor,
     );
@@ -462,4 +473,177 @@ async fn autoname_command_makes_one_executor_call_with_automatic_naming_off() {
         meta.description.as_deref(),
         Some("Planning a week in Lisbon.")
     );
+}
+
+/// Clients and the executor on one peer service share its persisted in-use
+/// model metadata. When any of them learns or replaces a window, an
+/// already-open client must show — and the executor must apply to its next
+/// request — the same budget a freshly opened client shows.
+#[tokio::test]
+async fn learned_model_windows_converge_on_open_clients_and_the_next_request() {
+    use crate::backends::ModelInfo;
+    use crate::test_support::MockBackend;
+    const MODEL: &str = "test-model";
+    const CAP: usize = 16_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("windows.sock");
+    let (owner, _) = crate::test_support::fresh_eidetica().await;
+    let service = eidetica::service::ServiceServer::bind(owner, &socket)
+        .await
+        .unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(service.run(receiver));
+    let settings = crate::config::EideticaConfig {
+        connection: format!("unix://{}", socket.display()),
+        login: crate::config::EideticaLoginConfig {
+            username: "test".into(),
+            password: Some("test-password".into()),
+        },
+        sync: None,
+    };
+    async fn client(settings: &crate::config::EideticaConfig) -> Arc<Server> {
+        let connected =
+            crate::instance::connect_with(settings, crate::config::ExecutionRole::Client)
+                .await
+                .unwrap();
+        let registry = Arc::new(
+            crate::session::SessionRegistry::new(
+                connected.instance,
+                connected.user,
+                Arc::new(AgentRegistry::with_default_agent()),
+            )
+            .await
+            .unwrap(),
+        );
+        let server = context_extension_server(registry, None).await;
+        server.watch_model_windows().await.unwrap();
+        server
+    }
+    // The budget a client displays for an agent defaulting to MODEL.
+    fn shown(server: &Server, cap: Option<usize>) -> usize {
+        server.context_budget(None, Some(MODEL), cap).tokens
+    }
+
+    let connected =
+        crate::instance::connect_with(&settings, crate::config::ExecutionRole::Executor)
+            .await
+            .unwrap();
+    let capability = connected.capabilities.executor().unwrap();
+    let setup = crate::session::roots::RootSetup::for_connection(&connected.instance, true);
+    let registry = Arc::new(
+        crate::session::SessionRegistry::open(
+            connected.instance,
+            connected.user,
+            Arc::new(AgentRegistry::with_default_agent()),
+            setup,
+        )
+        .await
+        .unwrap(),
+    );
+    let mock = Arc::new(MockBackend::new());
+    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
+    // Sessions share the default backend's overlay, as in production.
+    let backend = BackendManager::with_mock(mock.clone(), secrets);
+    let executor =
+        context_extension_server_with(registry.clone(), Some(capability), backend.clone()).await;
+    executor.watch_model_windows().await.unwrap();
+    let (entry, _adb) = seed_agent(&executor, &registry, "alpha").await;
+    register_alpha_agent_runtime(&executor);
+    let (_conv, db) = registry.create_session(Some("windows")).await.unwrap();
+    let sid = db.root_id().to_string();
+    registry
+        .attach_agent_to_session(&sid, &entry)
+        .await
+        .unwrap();
+    executor
+        .register_session(&db, backend, Some("alpha".into()), None)
+        .await
+        .unwrap();
+    let existing = client(&settings).await;
+    existing.registry().open_session(&sid).await.unwrap();
+    let fallback = executor.context_config.max_context_tokens;
+    let reserved = executor.context_config.reserved_output_tokens;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Learner {
+        Executor,
+        OpenClient,
+        FreshClient,
+    }
+    // (who learns the metadata, its replacement window)
+    let steps = [
+        (None, None),
+        (Some(Learner::Executor), Some(1_050_000)),
+        (Some(Learner::OpenClient), Some(32_000)),
+        (Some(Learner::FreshClient), Some(400_000)),
+        (Some(Learner::OpenClient), None),
+    ];
+    let mut table = Vec::new();
+    let mut mismatches = Vec::new();
+    for (turn, (learner, window)) in steps.into_iter().enumerate() {
+        let info = ModelInfo {
+            id: MODEL.into(),
+            context_window: window,
+            ..Default::default()
+        };
+        match learner {
+            None => {}
+            Some(Learner::Executor) => executor.cache_model_info(&info).await,
+            Some(Learner::OpenClient) => existing.cache_model_info(&info).await,
+            Some(Learner::FreshClient) => {
+                let picker = client(&settings).await;
+                picker.cache_model_info(&info).await;
+                picker.shutdown().await;
+            }
+        }
+        let expected = window.map_or(fallback, |w| w as usize);
+        // Bounded wait for asynchronous propagation; record whatever is seen.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while shown(&existing, None) != expected || shown(&executor, None) != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let fresh = client(&settings).await;
+        fresh.registry().open_session(&sid).await.unwrap();
+        mock.push_text(format!("reply {turn}"));
+        write_user_message_with_content(&db, &sid, &format!("turn {turn}")).await;
+        await_call_count(&mock, turn + 1).await;
+        await_no_processing(&executor, &sid).await;
+        let applied = crate::session::usage::recorded_request_budgets(&db)
+            .await
+            .unwrap()
+            .last()
+            .copied()
+            .flatten()
+            .map(|budget| budget + reserved);
+        let row = (
+            learner,
+            window,
+            expected,
+            shown(&existing, None),
+            shown(&fresh, None),
+            applied,
+            shown(&existing, Some(CAP)),
+        );
+        if row.3 != expected
+            || row.4 != expected
+            || row.5 != Some(expected)
+            || row.6 != expected.min(CAP)
+        {
+            mismatches.push(row);
+        }
+        table.push(row);
+        fresh.shutdown().await;
+    }
+    assert!(
+        mismatches.is_empty(),
+        "(learner, window, expected, open client, fresh client, next request, \
+         open client capped) diverged: {mismatches:#?}\nall steps: {table:#?}"
+    );
+    existing.shutdown().await;
+    executor.shutdown().await;
+    drop(shutdown);
+    task.await.unwrap().unwrap();
 }

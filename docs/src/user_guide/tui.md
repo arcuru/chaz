@@ -413,8 +413,11 @@ The denominator is the runtime's effective **input** context budget, not the
 output-token cap. Configured model windows take precedence over discovered
 windows; an explicit agent cap can lower the budget. When the model window is
 unknown, the configured input-budget fallback still applies. A zero budget is
-shown as `unknown`. The bar uses learned windows already available to this
-runtime on redraw. Long session names are clipped to keep the pair visible.
+shown as `unknown`. Learned windows are shared by every client and the
+executor connected to the same peer service: when one of them learns or
+replaces a window, an already-open bar follows within its five-second idle
+refresh, and the executor applies it to the next request. Long session names
+are clipped to keep the pair visible.
 
 For example:
 
@@ -431,7 +434,13 @@ For example:
 4. While the request is pending, the numerator is locally estimated. If the
    provider omits usage, that estimate remains; a later report replaces it. An agent cap of 16,000 changes the denominator
    to `16k`, including after reopening the session.
-5. If a later call fails or you stop the turn, already reported usage remains
+5. Leave a second client open on the same session, then select a model with a
+   newly discovered window in the first. Both show the same denominator within
+   five seconds, subject to the same agent cap, and the next request uses it.
+   If updated metadata no longer includes a window, both fall back to the
+   configured input budget (or the cap), not the old learned window. Clients of
+   independent peers do not share learned windows.
+6. If a later call fails or you stop the turn, already reported usage remains
    recorded. Reopening or reconnecting reloads it from the session; during a
    failed background read the last-good display stays visible with
    `⚠ refresh failed` until a successful refresh.
