@@ -1,6 +1,7 @@
 //! Session membership pins. An Entry identifies a pin revision; native main
 //! ancestry says which updates supersede which. No last-writer-wins lookup.
 use super::{Ancestry, ConversationError as Error, ConversationRead, RecordRef, Result, atom};
+use crate::{agent_db::AgentDb, session::Session};
 use eidetica::{Database, Snapshot, Transaction, entry::ID, store::DocStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,9 +132,44 @@ pub(super) async fn read(
     Ok((pins, originals))
 }
 
-/// Fixture writer only. The caller opens at an accepted snapshot, checks a
-/// unique previous binding (or absence for join), and commits with live auth.
-#[cfg(test)]
+impl Session {
+    /// Update only an existing pin, using the caller's Session identity.
+    /// Returns the new pin Entry ID, or `None` if the revision is unchanged.
+    pub(crate) async fn update_agent_pin(
+        db: &Database,
+        agent: &AgentDb,
+    ) -> anyhow::Result<Option<ID>> {
+        let history = Box::pin(Self::history(db)).await?;
+        let (_, previous) = Box::pin(history.agent_pin(&agent.id()))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Agent is not pinned in this Session"))?;
+        let (_, config) = agent
+            .read_config_bound(&agent.database().snapshot().await?)
+            .await?;
+
+        // The transaction validates historical auth at its parents. Check the
+        // caller's live permission too, even when nothing needs to be written.
+        let txn = if previous == &config {
+            None
+        } else {
+            let txn = db.new_transaction_at(history.snapshot()).await?;
+            stage(&txn, config, true).await?;
+            Some(txn)
+        };
+        anyhow::ensure!(
+            db.current_permission().await?.can_write(),
+            "no current Session write permission"
+        );
+        // This is not a cross-peer CAS: siblings racing from the same prior
+        // pin remain a conflict for joined readers, not an implicit winner.
+        match txn {
+            Some(txn) => Ok(Some(txn.commit().await?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Stage one pin at the caller's validated join or update cut.
 pub(in crate::session) async fn stage(
     txn: &Transaction,
     config: RecordRef,

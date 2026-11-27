@@ -62,6 +62,10 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("/agents", "list agents attached to this session"),
         ("/agent add ", "attach an agent (display name or DB ID)"),
         ("/agent remove ", "detach an agent"),
+        (
+            "/agent update-pin ",
+            "update a pinned agent's session config",
+        ),
         ("/agent host ", "set (or clear) the session's host agent"),
         (
             "/agent room",

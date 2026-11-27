@@ -542,12 +542,13 @@ The same chain runs whether the agent turn was kicked off by a human message, an
 
 Every transport uses the same set of commands. TUI: `/agent <sub>`. Matrix: `!chaz agent <sub>`.
 
-Every ref is either an agent's display name or its eidetica DB ID; resolution tries display name first.
+An agent reference is its display name or its eidetica DB ID. Most commands try display name first; `update-pin` takes an exact DB ID or an unambiguous hosted name.
 
 | Command                      | What                                                                                                                                   |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `/agent add <ref>`           | Grant the agent Write permission on the session, append to `SessionMeta.agents`, log entry in the agent's history. Idempotent.         |
 | `/agent remove <ref>`        | Revoke the agent's session key and remove from `SessionMeta.agents`. History is append-only and is preserved.                          |
+| `/agent update-pin <ref>`    | Update an existing Agent config pin in this session to the current AgentDB revision. Requires Session Write permission.                |
 | `/agent list` (or `/agents`) | List agents attached to the current session. The _host_ agent is marked.                                                               |
 | `/agent host <ref>`          | Designate the session's host agent (see turn-taking). Agent must already be attached.                                                  |
 | `/agent host` (no arg)       | Clear the host agent.                                                                                                                  |
@@ -579,6 +580,16 @@ These aren't session-scoped; they act on the Living Agent itself.
 | `/agent rehost --agent <ref> [pubkey]`              | Reassign the agent-level home — the peer that runs `Fresh` schedule fires for this agent.                                                                                                          |
 | `/agent rehost [--agent] --clear <ref>`             | Clear the chosen home, restoring legacy "any keyholder runs" behavior. **WARNING:** re-introduces the multi-peer race.                                                                             |
 | `/agent home-status [ref]`                          | Print agent-level and per-session `home_pubkey` for one or all locally-hosted agents. This peer's keys are tagged `← (me)`.                                                                        |
+
+## Updating an Agent's session config pin
+
+A pin is a reference in the Session to one exact AgentDB config revision. Editing an Agent's config or reopening the Session leaves that reference alone. Only new inputs that see the update use the new revision. Inputs already accepted (including turns in progress) and other Agents keep their own bindings. When the pin already points to the current revision, nothing is written.
+
+**Availability:** Chaz does not yet create production sessions with `pinned-executions-v1`. The command does not enable this capability or create a first pin. To see the behavior in a session that has the capability and a pin for `coder`:
+
+1. Edit `coder`'s AgentDB config. Reopen the session if you like; requests still use the old revision.
+2. Run `/agent update-pin coder`. The command reports `Updated 'coder' pin in this Session`. New inputs that see the update use the new revision. Run the command again without changing the config and it reports `'coder' pin is already current`.
+3. If you ran it in a legacy session or selected an Agent without a pin, you get `Failed to update Agent pin: Agent is not pinned in this Session`. Switch to the intended pinned session and select an already pinned Agent; `/agent add` in a legacy session won't make this command available. If two peers update the same prior pin concurrently, neither update takes precedence; further updates refuse the conflict once it is visible.
 
 ## Execution ownership (home peer)
 

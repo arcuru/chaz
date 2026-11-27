@@ -130,13 +130,10 @@ impl TurnRecorder {
 
 #[cfg(test)]
 impl Session {
-    /// Creation/Agent join and explicit update are the only pin writes. The
-    /// fixture accepts one already authorized Agent handle, not a revision
-    /// chosen by the caller of a turn.
-    pub(in crate::session) async fn fixture_pin_agent(
+    /// Create the fixture's pinned Session or join another Agent to it.
+    pub(in crate::session) async fn fixture_join_agent(
         session: &Arc<Mutex<Self>>,
         agent: &AgentDb,
-        update: bool,
     ) -> anyhow::Result<ID> {
         let mut session = session.lock().await;
         session.refresh_writer().await?;
@@ -154,22 +151,17 @@ impl Session {
             .await?;
         if at == &root {
             ensure!(
-                !update && read.entries().await?.is_empty(),
+                read.entries().await?.is_empty(),
                 "expected fresh Session for first pin"
             );
             stage_pinned_descriptor(&txn, db, at).await?;
         } else {
-            let previous = read.agent_pin(&agent.id()).await?;
             ensure!(
-                update == previous.is_some(),
-                "pin join/update does not match membership"
+                read.agent_pin(&agent.id()).await?.is_none(),
+                "Agent already pinned in this Session"
             );
-            if let Some((id, current)) = previous.filter(|(_, prior)| *prior == &config) {
-                debug_assert_eq!(current, &config);
-                return Ok(id.clone());
-            }
         }
-        crate::session::conversation::pins::stage(&txn, config, update).await?;
+        crate::session::conversation::pins::stage(&txn, config, false).await?;
         Ok(txn.commit().await?)
     }
 

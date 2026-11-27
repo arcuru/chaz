@@ -82,6 +82,29 @@ pub(super) async fn agent_remove(agent_ref: &str, ctx: &CommandContext<'_>) -> C
     }
 }
 
+pub(super) async fn agent_update_pin(agent_ref: &str, ctx: &CommandContext<'_>) -> CommandOutcome {
+    let update = async {
+        // As with config edits, a display-name collision must not pick the
+        // routing winner for an explicit write.
+        let entry = ctx.server.resolve_agent_folder_ref(agent_ref)?;
+        let agent = ctx
+            .server
+            .registry()
+            .open_agent_db(&entry.db_id, Some(&entry.pubkey))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Agent DB is not accessible on this peer"))?;
+        let changed = Session::update_agent_pin(ctx.session_db, &agent)
+            .await?
+            .is_some();
+        Ok::<_, anyhow::Error>((entry.display_name, changed))
+    };
+    match update.await {
+        Ok((name, true)) => CommandOutcome::Text(format!("Updated '{name}' pin in this Session")),
+        Ok((name, false)) => CommandOutcome::Text(format!("'{name}' pin is already current")),
+        Err(e) => CommandOutcome::Error(format!("Failed to update Agent pin: {e}")),
+    }
+}
+
 pub(super) async fn agents_list(ctx: &CommandContext<'_>) -> CommandOutcome {
     let meta = match crate::session::try_read_meta_from_db(ctx.session_db).await {
         Ok(meta) => meta,
