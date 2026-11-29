@@ -43,6 +43,7 @@ mod bridge_impl;
 mod components;
 mod creation;
 mod field_sheet;
+mod forks;
 mod input;
 mod jobs;
 mod operations;
@@ -382,6 +383,9 @@ pub(super) enum ChatAction {
     OpenWorkers,
     OpenWorker(usize),
     OpenParent,
+    OpenFork,
+    PreviewFork(String),
+    ConfirmFork(Box<chaz_core::session::forks::Preview>),
     Dispatch(Command),
     OpenPicker,
     /// Open the model picker scoped to `scope`. From `/models` and
@@ -403,6 +407,7 @@ pub(super) enum ChatAction {
 }
 
 pub(super) enum Overlay {
+    Fork(Box<forks::Picker>),
     Help {
         scroll: u16,
     },
@@ -1863,6 +1868,7 @@ fn tab_from_snapshot(
             live.tool_activity = snapshot.tool_activity;
             live.tool_activity.age(&evidence, chrono::Utc::now());
             live.entry_ids = snapshot.entry_ids.into_iter().map(Some).collect();
+            live.fork_origin = snapshot.fork_origin;
             live.activity_evidence = Some(evidence);
             live.covered = snapshot.status.is_ok().then_some(snapshot.tips);
             live.steering = snapshot.steering;
@@ -1963,7 +1969,10 @@ fn handle_chat_action(
             }
         }
         ChatAction::OpenParent => {
-            if let Some(spawn) = app
+            if let Some(origin) = app.current().and_then(|t| t.live.fork_origin.clone()) {
+                let ctx = operation_context(server, backend, secrets, approval_tx, notify_tx);
+                operations::submit(app, false, None, ctx.open_fork_parent(origin));
+            } else if let Some(spawn) = app
                 .current()
                 .and_then(|t| t.live.workers.data.parent.clone())
             {
@@ -1976,6 +1985,23 @@ fn handle_chat_action(
                 );
             } else {
                 show_error(app, "Parent unavailable or legacy ancestry unknown".into());
+            }
+        }
+        ChatAction::OpenFork => {
+            if server.is_executor_authorized() {
+                forks::open(app);
+            } else {
+                show_error(
+                    app,
+                    "Fork needs an embedded TUI running the home Agent".into(),
+                );
+            }
+        }
+        ChatAction::PreviewFork(reply) => forks::load_preview(app, server, reply),
+        ChatAction::ConfirmFork(preview) => {
+            if operations::begin_creation(app) {
+                let ctx = operation_context(server, backend, secrets, approval_tx, notify_tx);
+                operations::submit(app, true, None, ctx.create_fork(*preview));
             }
         }
         ChatAction::OpenJobs => {
