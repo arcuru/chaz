@@ -337,6 +337,13 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
                 }
             }
         }
+        Overlay::SessionPreview(preview) => {
+            if key.code == KeyCode::Esc {
+                app.overlay = None;
+            } else {
+                scroll_help(&mut preview.scroll, key.code);
+            }
+        }
         Overlay::Help { scroll } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 app.overlay = None;
@@ -480,11 +487,15 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     match m.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let down = m.kind == MouseEventKind::ScrollDown;
-            if let Some(
-                Overlay::Help { scroll }
-                | Overlay::ContextHelp(super::HelpPage::Commands { scroll }),
-            ) = app.overlay.as_mut()
-            {
+            let overlay_scroll = match app.overlay.as_mut() {
+                Some(
+                    Overlay::Help { scroll }
+                    | Overlay::ContextHelp(super::HelpPage::Commands { scroll }),
+                ) => Some(scroll),
+                Some(Overlay::SessionPreview(preview)) => Some(&mut preview.scroll),
+                _ => None,
+            };
+            if let Some(scroll) = overlay_scroll {
                 *scroll = if down {
                     scroll.saturating_add(3)
                 } else {

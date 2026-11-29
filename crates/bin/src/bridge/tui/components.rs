@@ -102,17 +102,25 @@ impl Source {
         }
     }
 
+    async fn check_read(&self, db: &Database) -> anyhow::Result<()> {
+        // Embedded store reads do not enforce per-handle access the way service
+        // reads do. A retained frontier or previously valid key grants nothing.
+        if db.instance()?.remote_connection().is_none() {
+            db.current_permission().await?;
+        }
+        if matches!(self, Self::Row { worker: true, .. }) {
+            chaz_core::session::jobs::require_observer_write(db).await?;
+        }
+        Ok(())
+    }
+
     async fn read(
         &self,
         server: &Arc<Server>,
         db: Database,
         tips: Snapshot,
     ) -> anyhow::Result<Value> {
-        // Embedded store reads do not enforce per-handle access the way service
-        // reads do. A retained frontier or previously valid key grants nothing.
-        if db.instance()?.remote_connection().is_none() {
-            db.current_permission().await?;
-        }
+        self.check_read(&db).await?;
         match self {
             Source::Agent(_) => {
                 let config = AgentDb::from_database(db).read_config_at(&tips).await?;
@@ -135,16 +143,25 @@ impl Source {
                 };
                 Ok(Value::Group(rows, groups))
             }
-            Source::Row { worker, .. } => {
-                if *worker {
-                    chaz_core::session::jobs::require_observer_write(&db).await?;
-                }
-                Ok(Value::Row(RowFields::from(
-                    &chaz_core::session::try_read_meta_at(&db, &tips).await?,
-                )))
-            }
+            Source::Row { .. } => Ok(Value::Row(RowFields::from(
+                &chaz_core::session::try_read_meta_at(&db, &tips).await?,
+            ))),
         }
     }
+}
+
+pub(super) async fn inspect_row(
+    server: &Server,
+    index: SessionIndex,
+) -> anyhow::Result<SessionMeta> {
+    let worker = row_kind(&index).ok_or_else(|| anyhow::anyhow!("reference-only row"))?;
+    let source = Source::Row {
+        id: index.session_db_id,
+        worker,
+    };
+    let db = source.open(server).await?;
+    source.check_read(&db).await?;
+    chaz_core::session::try_read_meta_from_db(&db).await
 }
 
 impl Watch {

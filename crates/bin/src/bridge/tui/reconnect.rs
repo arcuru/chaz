@@ -226,6 +226,9 @@ pub(super) fn disconnect(app: &mut App, reason: &str) {
     app.jobs.error = Some("Retained snapshot is stale".into());
     peer_pages::suspend(app);
     session_pages::suspend(app);
+    if let Some(Overlay::SessionPreview(preview)) = app.overlay.as_mut() {
+        preview.finish(None);
+    }
     app.retire_picker();
     app.model_catalog_ticket += 1;
     app.model_catalog_task = None;

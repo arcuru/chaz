@@ -755,13 +755,14 @@ The session hub is the TUI's home: the list of this peer's sessions plus a pinne
 |   …3f9a1c0d [matrix] default • 1d ago                   |
 |                                                         |
 +---------------------------------------------------------+
- ↑↓ select · Enter open · n new · r rename · s peer settings · Ctrl+C quit
+ ↑↓ select · Enter open · i inspect · n new · r rename · s settings
 ```
 
 | Key / action     | In the hub                                                                                      |
 | ---------------- | ----------------------------------------------------------------------------------------------- |
 | `↑` / `↓`, wheel | Move the selection (the wheel moves three rows)                                                 |
 | `Enter`, click   | Open the selected session, or create one on **New session** (click selects, second click opens) |
+| `i`              | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
 | `n`              | Create a session and open it; repeated requests while creation is pending are not accepted      |
 | `r`              | Rename the selected session                                                                     |
 | `s` / `Ctrl+S`   | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
@@ -797,6 +798,27 @@ There is no automatic create retry after an uncertain result.
 A repeated `/new` while creation is pending keeps the command in the composer
 rather than submitting it again.
 Cancelling these presentation reads does not resolve backend-wide storage stalls.
+
+### Inspect before opening
+
+Press `i` on a saved session to read its purpose, recorded agents and session
+model pin. The heading identifies the inspected session, which can differ from
+the open conversation marked `*` in the hub. This is a local, read-only snapshot:
+it does not open a tab, load messages or resolve the effective model for each
+agent. A pin of `Not set` means there is no session-wide override. Use Session
+Settings after opening the session to see or change its model scopes.
+
+1. With two saved sessions, open `planning`. Type `Ship Friday`, put the cursor
+   before `Friday`, press `Ctrl+P`, and highlight the other session, `release`.
+2. Press `i`. The heading reads `Inspect session: release`. If the terminal is
+   short, use `↑` / `↓` to read any rows that do not fit.
+3. Press `Esc` to return to the hub with `release` still highlighted. Press
+   `Esc` again to return to `planning`. Typing `X` produces `Ship XFriday`, still
+   unsent.
+4. `New session` has no metadata to inspect. Pressing `i` there shows
+   `Select a saved session to inspect`. If the highlighted session's metadata
+   cannot be read, the panel says `Session metadata unavailable`. Press `Esc`
+   to stay in the hub; no tab was opened in either case.
 
 ### Walkthrough: from the hub and back
 

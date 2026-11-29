@@ -54,6 +54,7 @@ mod reconnect;
 mod refresh;
 mod selection;
 mod session_pages;
+mod session_preview;
 mod startup;
 mod supervised;
 mod theme;
@@ -82,6 +83,7 @@ enum Action {
     ModelsFetched(ModelCatalog),
     PeerPage(peer_pages::Loaded),
     SessionPage(session_pages::Loaded),
+    SessionPreview(Option<session_preview::Details>),
     JobsLoaded(jobs::Loaded),
     WorkersLoaded(workers::Loaded),
     Operation(operations::Completion),
@@ -405,6 +407,7 @@ pub(super) enum Overlay {
         scroll: u16,
     },
     ContextHelp(HelpPage),
+    SessionPreview(Box<session_preview::Preview>),
     /// Modal input for renaming a session. Submitting an empty string clears
     /// the alias (matches `/name` with no arg).
     RenamePrompt {
@@ -1685,6 +1688,9 @@ fn open_session_picker(app: &mut App) {
 }
 
 fn enter_session_picker(app: &mut App, filter: Option<String>) {
+    if matches!(app.overlay, Some(Overlay::SessionPreview(_))) {
+        app.overlay = None;
+    }
     app.retire_picker();
     app.workers_filter = filter;
     app.picker_index = 0;
