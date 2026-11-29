@@ -117,8 +117,6 @@ impl SessionRegistry {
         agent: &DbEntry,
     ) -> anyhow::Result<()> {
         let (_conv, session_db) = self.open_session(session_db_id).await?;
-        let agent_key_name = format!("agent:{}", agent.display_name);
-
         // Open the agent DB up front: its tips feed the delegation below, and
         // its handle records the registry listing afterward.
         let agent_db = {
@@ -136,6 +134,27 @@ impl SessionRegistry {
                 tips: agent_tips,
             },
         };
+        self.attach_agent_on_db(
+            &session_db,
+            agent,
+            AgentDb::from_database(agent_db),
+            delegation,
+        )
+        .await
+    }
+
+    /// Ordinary attachment for an indexed session or a prepared fork. The
+    /// fork supplies the exact delegation it already proved on the parent.
+    pub(super) async fn attach_agent_on_db(
+        &self,
+        session_db: &Database,
+        agent: &DbEntry,
+        agent_handle: AgentDb,
+        delegation: DelegatedTreeRef,
+    ) -> anyhow::Result<()> {
+        let session_db_id = session_db.root_id().to_string();
+        let session_db_id = session_db_id.as_str();
+        let agent_key_name = format!("agent:{}", agent.display_name);
 
         // 1. Session auth, in one commit. Two distinct things:
         //    - grant the agent's own pubkey Write — the authoritative membership
@@ -163,7 +182,6 @@ impl SessionRegistry {
         // 2. List the session in the agent's synced session registry so peers
         //    (notably the daemon's watch loop) discover it. Non-clobbering:
         //    preserves any bridge `exposed_on` already recorded.
-        let agent_handle = AgentDb::from_database(agent_db);
         if agent_handle
             .find_session_ref(session_db_id)
             .await?
@@ -212,7 +230,7 @@ impl SessionRegistry {
             display_name: agent.display_name.clone(),
             home_pubkey: Some(home_pubkey),
         };
-        update_meta_on_db(&session_db, |m| {
+        update_meta_on_db(session_db, |m| {
             if let Some(existing) = m.agents.iter_mut().find(|a| a.db_id == agent_ref.db_id) {
                 existing.display_name = agent_ref.display_name.clone();
                 // Intentionally NOT overwriting home_pubkey on re-attach.

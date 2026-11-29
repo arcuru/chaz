@@ -9,7 +9,7 @@ use std::fmt;
 
 use super::{ConversationError, Result};
 
-pub(super) fn decode_doc(bytes: &[u8]) -> Result<Doc> {
+pub(in crate::session) fn decode_doc(bytes: &[u8]) -> Result<Doc> {
     // Doc's map deserializer otherwise accepts repeated child keys. Validate
     // the exact signed envelope before the native codec can hide a duplicate.
     let _: UniqueValue = serde_json::from_slice(bytes)?;
@@ -81,7 +81,7 @@ pub(super) fn decode_v1<T: serde::de::DeserializeOwned>(text: &str) -> Result<T>
     Ok(serde_json::from_value(unique.0)?)
 }
 
-pub(super) fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+pub(in crate::session) fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     // Value's usual deserializer silently accepts duplicate object keys,
     // including keys hidden inside opaque provider observations.
     let unique: UniqueValue = serde_json::from_str(text)?;

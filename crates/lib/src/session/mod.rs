@@ -38,6 +38,7 @@ mod conversation;
 pub mod execution;
 #[cfg(unix)]
 pub mod fixed_call;
+pub mod forks;
 pub(crate) mod history;
 mod index_access;
 pub mod jobs;

@@ -270,7 +270,7 @@ impl Session {
     }
 }
 
-async fn accepted_frontier(database: &Database) -> anyhow::Result<Snapshot> {
+pub(super) async fn accepted_frontier(database: &Database) -> anyhow::Result<Snapshot> {
     if let Some(engine) = database.backend()?.local_engine() {
         // Don't invoke the opportunistic verification in Database::snapshot
         // on a local read, or honor a diagnostic allow_unverified flag.

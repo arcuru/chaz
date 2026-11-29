@@ -13,7 +13,7 @@ use super::theme;
 
 /// Reuse the peer-text quarantine, but keep transcript newlines and indentation.
 /// Sanitizing after decoding also neutralizes JSON-escaped terminal controls.
-pub(super) fn safe_line(text: &str) -> String {
+pub(in crate::bridge::tui) fn safe_line(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
