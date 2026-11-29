@@ -48,6 +48,85 @@ def evidence(name):
 
 
 class Interactions(unittest.TestCase):
+    def test_inspect_highlighted_session_without_opening_it(self):
+        out = evidence("hub-inspect")
+        with tempfile.TemporaryDirectory(prefix="chaz-inspect-pty-") as directory:
+            home = Path(directory)
+            env = environment(home)
+            config = home / "config.yaml"
+            config.write_text(f'''execution: executor
+state_dir: "{home}/state"
+unlock_password: fixture-only
+eidetica:
+  connection: "sqlite://{home}/fixture.db"
+  login:
+    username: pty-test
+    password: test-password
+backends: []
+''')
+            command = [BINARY, "--config", config]
+
+            def run(*args):
+                return subprocess.run(args, env=env, cwd=home, timeout=30,
+                                      check=True, capture_output=True, text=True).stdout
+
+            run(FIXTURE, home / "fixture.db")
+            run(*command, "cmd", "--session", "planning", "/description Planning context")
+            purpose = ("Check the signed manifest before the release window. Compare the checksums "
+                       "with the archive, then record any differences before handing off.")
+            run(*command, "cmd", "--session", "release", f"/description {purpose}")
+            process = PtyProcess([*command, "--session", "planning", "Ship Friday"], env, home)
+            out.mkdir(parents=True, exist_ok=True)
+
+            def capture(name):
+                (out / f"{name}.txt").write_text("\n".join(line.rstrip() for line in process.screen.display) + "\n")
+
+            try:
+                process.resize(80, 24)
+                process.expect_screen("ctx ", timeout=10)  # the loading composer also shows the draft
+                process.expect_screen("Ship Friday", timeout=5)
+                process.send("\x1b[D" * 6 + "\x10")  # cursor before Friday; Ctrl+P
+                process.expect_screen('"planning"', timeout=5)
+                process.expect_screen('"release"', timeout=5)
+                # The launch/creation order should not be part of this check.
+                session_rows = [line for line in process.screen.display
+                                if '"planning"' in line or '"release"' in line]
+                steps = next(i for i, line in enumerate(session_rows, 1) if '"release"' in line)
+                process.send("\x1b[B" * steps)
+                process.expect_screen('> "release"', timeout=5)
+                capture("highlighted-80x24")
+                process.send("i")
+                process.expect_screen("Inspect session: release", timeout=5)
+                process.expect_screen("Check the signed manifest", timeout=5)
+                process.expect_screen("Model pin", timeout=5)
+                capture("inspection-80x24")
+
+                process.send("n\r")  # Neither New nor Open reaches the hub.
+                process.resize(40, 8)
+                process.expect_screen("Esc back to sessions · ↑↓ read", timeout=5)
+                process.expect_screen("Inspect session: release", timeout=5)
+                process.send("\x1b[6~")  # Page Down brings the end of the metadata into view.
+                process.expect_screen("Model pin", timeout=5)
+                process.expect_screen("before handing off.", timeout=5)
+                capture("inspection-40x8")
+                process.send("\x1b")
+                process.expect_screen('> "release"', timeout=5)
+                capture("selection-restored-40x8")
+                process.send("\x1b")
+                process.expect_screen("Ship Friday", timeout=5)
+                process.send("X")
+                process.expect_screen("Ship XFriday", timeout=5)
+                capture("draft-restored-40x8")
+                process.send("\x10")
+                process.expect_screen("> + New session", timeout=5)
+                process.send("i")
+                process.expect_screen("Select a saved session to inspect", timeout=5)
+                process.send("\x03")
+                self.assertEqual(process.child.wait(timeout=5), 0)
+            finally:
+                process.capture(out)
+                process.close()
+
     def test_context_help_round_trip_keeps_draft_cursor_and_model_scope(self):
         calls = []
 

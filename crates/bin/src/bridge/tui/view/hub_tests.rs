@@ -306,6 +306,42 @@ async fn launch_creates_or_reopens_exactly_the_requested_session() {
 }
 
 #[tokio::test]
+async fn hub_inspection_reports_unavailable_for_reference_only_row() {
+    use super::super::{apply_session_catalog, session_preview};
+
+    let (_instance, server, backend, _) = fixture().await;
+    let mut indices = server.registry().list_sessions().await.unwrap();
+    let row = indices.first_mut().unwrap();
+    let id = row.session_db_id.clone();
+    row.source = Some("spawn:reference".into());
+    let mut app = App::hub(HashSet::new());
+    apply_session_catalog(&mut app, indices);
+    app.picker_index = app
+        .session_list
+        .iter()
+        .position(|row| row.session_db_id == id)
+        .unwrap()
+        + 1;
+    session_preview::open(&mut app, &server);
+    let details = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session_preview::receive(&mut app.overlay),
+    )
+    .await
+    .unwrap();
+    let Some(Overlay::SessionPreview(preview)) = &mut app.overlay else {
+        panic!("inspection must stay open on read failure");
+    };
+    preview.finish(details);
+    assert!(frame(&mut app, &server, &backend, 40, 8).contains("Session metadata unavailable"));
+    input::handle_overlay_key(&mut app, key(KeyCode::Esc));
+    assert!(app.overlay.is_none());
+    assert_eq!(app.mode, TuiMode::SessionPicker);
+    assert_eq!(app.picker_selection(), id);
+    assert!(app.tabs.is_empty());
+}
+
+#[tokio::test]
 async fn new_open_switch_and_close_preserve_sessions_drafts_and_scroll() {
     let (_instance, server, backend, _) = fixture().await;
     let existing = session_ids(&server).await;

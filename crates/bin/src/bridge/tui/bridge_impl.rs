@@ -221,6 +221,7 @@ impl TuiBridge {
                     Some(res) = models_rx.recv() => Action::ModelsFetched(res),
                     Some(loaded) = peer_pages_rx.recv() => Action::PeerPage(loaded),
                     Some(loaded) = session_pages_rx.recv() => Action::SessionPage(loaded),
+                    result = session_preview::receive(&mut app.overlay) => Action::SessionPreview(result),
                     Some(loaded) = workers_rx.recv() => Action::WorkersLoaded(loaded),
                     Some(loaded) = jobs_rx.recv() => Action::JobsLoaded(loaded),
                     _ = activity_tick.tick() => {
@@ -437,7 +438,10 @@ impl TuiBridge {
                                     }
                                 }
                                 TuiMode::SessionPicker => {
-                                    if let Some(selected) = input::handle_picker_key(&mut app, key)
+                                    if key.code == KeyCode::Char('i') && key.modifiers.is_empty() {
+                                        session_preview::open(&mut app, server);
+                                    } else if let Some(selected) =
+                                        input::handle_picker_key(&mut app, key)
                                     {
                                         dispatch_picker_selection(
                                             selected,
@@ -667,6 +671,11 @@ impl TuiBridge {
                     }
                     Action::PeerPage(loaded) => peer_pages::apply(&mut app, loaded),
                     Action::SessionPage(loaded) => session_pages::apply(&mut app, loaded),
+                    Action::SessionPreview(result) => {
+                        if let Some(Overlay::SessionPreview(preview)) = app.overlay.as_mut() {
+                            preview.finish(result);
+                        }
+                    }
                     Action::WorkersLoaded(loaded) => workers::apply(&mut app, loaded),
                     Action::JobsLoaded(loaded) => jobs::apply_loaded(&mut app, loaded),
                     Action::ModelsFetched(res) => {
@@ -686,9 +695,11 @@ impl TuiBridge {
                 );
                 if navigation_before != navigation_after {
                     app.navigation_generation += 1;
-                    // An asynchronous navigation can replace the caller while
-                    // Help is open. Never carry a highlighted action onto it.
-                    if matches!(app.overlay, Some(Overlay::ContextHelp(_))) {
+                    // A background operation can replace the overlay's caller.
+                    if matches!(
+                        app.overlay,
+                        Some(Overlay::ContextHelp(_) | Overlay::SessionPreview(_))
+                    ) {
                         app.overlay = None;
                     }
                 }

@@ -428,9 +428,93 @@ pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
             ui_help_overlay(f, app, scroll, false);
         }
         Some(Overlay::ContextHelp(page)) => render_context_help(f, app, page),
+        Some(Overlay::SessionPreview(_)) => {
+            app.click_regions.clear();
+            if let Some(Overlay::SessionPreview(preview)) = app.overlay.as_mut() {
+                ui_session_preview(f, preview);
+            }
+        }
         Some(Overlay::RenamePrompt { .. }) => ui_rename_overlay(f, app),
         None => {}
     }
+}
+
+fn ui_session_preview(f: &mut ratatui::Frame, preview: &mut super::session_preview::Preview) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    let width = area.width.min(76);
+    let area = Rect { width, ..area };
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let id = short_session_id(&preview.row.session_db_id);
+    let name = preview.row.name.as_deref().unwrap_or(&id);
+    let title = content::clipped(&format!("Inspect session: {name}"), width);
+    f.render_widget(
+        Paragraph::new(Line::styled(title, theme::accent_bold())),
+        parts[0],
+    );
+
+    let status = match preview.row.status {
+        chaz_core::session::SessionStatus::Active => "",
+        chaz_core::session::SessionStatus::Closed => " · Closed",
+    };
+    let mut lines = vec![Line::styled(
+        format!("{} · {}{status}", id, preview.row.bridge.as_str()),
+        theme::dim(),
+    )];
+    use super::session_preview::State;
+    match &preview.state {
+        State::Loading { .. } => lines.push(Line::from("Reading session metadata…")),
+        State::Ready(None) => {
+            lines.push(Line::styled("Session metadata unavailable", theme::error()))
+        }
+        State::Ready(Some(details)) => {
+            let agents = details.agents.join(", ");
+            let agents = if agents.is_empty() {
+                "None recorded"
+            } else {
+                &agents
+            };
+            for (label, value) in [
+                (
+                    "Purpose",
+                    details.description.as_deref().unwrap_or("Not set"),
+                ),
+                ("Agents", agents),
+                ("Model pin", details.model.as_deref().unwrap_or("Not set")),
+            ] {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{label:10} "), theme::dim()),
+                    Span::raw(
+                        chaz_core::security::approval_display::quarantine_capped(
+                            value,
+                            chaz_core::session::MAX_SESSION_DESCRIPTION_CHARS,
+                        )
+                        .text,
+                    ),
+                ]));
+            }
+        }
+    }
+    let panel = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let max_scroll = panel
+        .line_count(width)
+        .saturating_sub(parts[1].height as usize);
+    preview.scroll = preview.scroll.min(max_scroll.min(u16::MAX as usize) as u16);
+    f.render_widget(panel.scroll((preview.scroll, 0)), parts[1]);
+    widgets::status_strip(
+        f,
+        parts[2],
+        if max_scroll > 0 {
+            " Esc back to sessions · ↑↓ read"
+        } else {
+            " Esc back to sessions"
+        },
+    );
 }
 
 fn render_context_help(f: &mut ratatui::Frame, app: &App, page: &HelpPage) {
@@ -2240,18 +2324,24 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             " · Esc back"
         };
+        let inspect = if app.session_list.is_empty() {
+            ""
+        } else {
+            " · i inspect"
+        };
         let width = chunks[1].width as usize;
         let hint = [
             format!(
-                " ↑↓ select · Enter open · n new / Ctrl+T · r rename · s peer settings{back} · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new / Ctrl+T · r rename · s peer settings{back} · Ctrl+C quit"
             ),
-            format!(" ↑↓ select · Enter open · n new · r rename · s peer settings{back} · Ctrl+C quit"),
-            format!(" ↑↓ · Enter open · n new · r rename · s settings{back}"),
-            format!(" Enter open · n new · s settings{back}"),
+            format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
+            format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
+            format!(" Enter open{inspect} · n new · s settings{back}"),
+            format!(" Enter open{inspect} · n new{back}"),
         ]
         .into_iter()
         .find(|hint| hint.chars().count() <= width)
-        .unwrap_or_else(|| format!(" n new · s settings{back}"));
+        .unwrap_or_else(|| format!(" n new{inspect}{back}"));
         Paragraph::new(format!("{hint}{operation}")).style(bar)
     };
     f.render_widget(footer, chunks[1]);
