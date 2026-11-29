@@ -1,8 +1,22 @@
 # Two answers in one chat
 
-Suppose `outing` has two turns. In **A**, you ask how to reach the park; the Agent answers “Take the bus or walk.” In **B**, you ask when the bus leaves; the Agent looks up a timetable and answers “At ten.” You meant to ask about the walk instead. Should the walking directions live **in `outing`**, alongside the timetable, or in **a new chat** you can find separately in the session hub?
+**Proposal for review.** Keep two ways to continue after an earlier reply. Use `/tree` to ask a different question **in this chat**. Keep [#271’s proposed `/fork`](https://github.com/arcuru/chaz/pull/271) for **a new chat seeded with quoted dialogue**. Neither depends on the other. This chapter changes no command or stored history.
 
-Offer both destinations, and name the destination before the user sends anything. For the first, propose `/tree` — **Choose where to continue in this chat**. For the second, **reposition [the proposed `/fork`](https://github.com/arcuru/chaz/pull/271)** as **New chat from quoted dialogue through a reply**. Keep its completed-reply picker, preview and separate Session. They solve a useful copying problem; they do not solve the walking-directions problem for someone who wants both answers under `outing`. Neither operation needs to wait for the other. This is a design proposal, not a change to either command or a merge recommendation.
+In `outing`, you asked how to reach the park. The Agent said “Take the bus or walk” (A). You asked when the bus leaves; it checked the timetable and said “At ten” (B). Now you want walking directions. Where should the answer live?
+
+```mermaid
+flowchart TB
+    subgraph original["Original Session: outing"]
+        A["A · Take the bus or walk"] --> B["B · Bus leaves at ten"]
+        A -->|"/tree: reply after A"| C["C · Take the cedar trail"]
+    end
+    subgraph child["New Session: separate hub entry"]
+        Q["Quotation through A"] --> D["Ask about the walk here"]
+    end
+    A -.->|"/fork: quote through A"| Q
+```
+
+The solid lines connect turns within a chat. The dotted line copies visible dialogue, not the original turns or their tool results. With `/tree`, reopen `outing` for **either** route; with `/fork`, open the **child** for the walking directions. In both cases the original timetable stays put.
 
 ## Four trips from the keyboard
 
@@ -20,7 +34,18 @@ outing · choose a reply to continue after
   └─ B  At ten.                 ← viewing
 ```
 
-Select A: the transcript stops at “Take the bus or walk.” The composer says `Reply after A in outing`; B is still in the tree. Cancel or switch back to B and nothing has been submitted. Send the walking question at A. The answer “Take the cedar trail” is C, a sibling of B. Reopen `outing` after quitting: this client remembers C. Choose B to read the timetable and ask “Which stop?”; that turn extends B. Choose C to ask “How steep?”; that turn extends C. The picker shows both tips, but **the chat pane and its composer always refer to one path**. No additional `/branch`, `/checkout` or command to create an empty branch.
+Select A: the transcript stops at “Take the bus or walk.” The composer says `Reply after A in outing`; B is still in the tree. Cancel or switch back to B and nothing has been submitted. Send the walking question at A. The answer “Take the cedar trail” is C, a sibling of B. Reopen `outing` after quitting: this client remembers C. Before you send another question, the picker shows two tips:
+
+```text
+outing · choose a reply to continue after
+  A  Take the bus or walk.
+  ├─ B  At ten.
+  └─ C  Take the cedar trail.   ← viewing
+
+Transcript: A → C               Composer: Reply after C in outing
+```
+
+Ask “How steep?” here and the new turn extends C. Switch to B first and “Which stop?” extends B instead. There is no need for `/branch`, `/checkout` or a command to create an empty branch.
 
 **Fork: “Take this conversation somewhere else.”** In Pi at B, `/fork` → choose “When does the bus leave?” A new session ID opens with the history **before** the selected user message and that text unsent in the editor. Replace it with the walking question: the new file gets C and context from the copied path through A. Resume either file by ID or name. The source still has B.
 
@@ -36,7 +61,17 @@ In [Chaz today](https://github.com/arcuru/chaz/blob/c5cc2736c236cfcc3494e19ca3c5
 
 Eidetica's signed parents say **which writes the transaction observed**, not **which discussion the user meant to extend**. When C is submitted after B, the home executor should see B's settlement and today's permissions, yet C's conversational parent must be A. Write the new request and parent binding atomically at current authority; never rewind the DB to A. Read the chain for the chosen parent within a verified snapshot; reject a missing, cyclic, cross-Session or ambiguous link. The [ConversationStore fixtures](../architecture/sessions.md#conversationstore-v1-reads-and-fenced-writer-fixtures) already demonstrate exact frontier reads, fixed-parent writes and replacements of named representations. Their writer is test-only, and [joining concurrent facts](merged_context.md) intentionally includes both sides. Neither that join nor starting a new named subtree makes a user-selected path.
 
-**Where the guarantee belongs.** Bind the submitted parent to the request before the executor can claim it. All model calls during that attempt, including calls after tools return or a wait resumes, use A's chain plus C's own accepted input and attempt-local work. Build the authorized path **before** resolving compact coverage, joining historical transcripts, projecting provider continuations or budgeting. C's path has no B request key, so neither B's final row nor its native timetable exchange qualifies. A cached prompt, provider continuation, recall handle or history-reading tool must not bring back the excluded exchange.
+### What the model gets on each path
+
+| History available for the next question                  | At B: “Which stop?” | At C: “How steep?” |
+| -------------------------------------------------------- | ------------------- | ------------------ |
+| A: the original exchange about reaching the park         | Yes                 | Yes                |
+| B: the timetable tool call, its result and the bus reply | Yes                 | No                 |
+| C: the walking question and cedar trail reply            | No                  | Yes                |
+
+“Yes” means eligible for context, subject to the token budget. “No” means excluded even if the whole transcript fits. The picker can still show both tips.
+
+Bind the submitted parent to the request before the executor can claim it. All model calls during that attempt, including calls after tools return or a wait resumes, use A's chain plus C's own accepted input and attempt-local work. Build the authorized path **before** resolving compact coverage, joining historical transcripts, projecting provider continuations or budgeting. C's path has no B request key, so neither B's final row nor its native timetable exchange qualifies. A cached prompt, provider continuation, recall handle or history-reading tool must not bring back the excluded exchange.
 
 Check inputs other than transcript rows, too. A durable context contributor receives its saved strategy state, keyed by Session, Agent, scope and extension. Even with C's rows it could inject a timetable cached on B. Until both its saved state and its contributions can be selected by path, don't admit that contributor on a branched Session. Refuse an unsupported configuration rather than silently dropping required context.
 
@@ -62,4 +97,11 @@ Don't write novel parentless-looking `Message` rows into an old Session: an old 
 
 A simpler alternative is to give **every** alternative a separate Session. That fits the hub and today's executor: the quoted child is usable even without its parent. It also gives each option a new identity and loses the native context behind the quotation. Grouping those IDs under a common title would hide that difference, not give the original chat two continuations. Conversely a DB per alternative is the better boundary when the intent really is independent sharing.
 
-**Settled requirement:** preserve both continuations in one identifiable chat without sibling history in the next request, and keep “start a separate chat from here” available as a distinct intent. **Product choices:** start after settled replies, or also offer Pi's edit-an-earlier-question shortcut? Recommend replies first: the composer has a clear parent without implying an edit to B. Keep `/fork` with destination-explicit help, or choose a more literal copy command before release? Recommend the former unless users expect a full copy. A true clone needs its own answer about native history and audience; don't reserve a command until there's a use for that contract. These choices belong to the maintainer; none requires implementing this proposal or merging the separate-chat change.
+## Decisions for review
+
+The requirement is to keep both continuations in one identifiable chat without sending sibling history to the model. Starting a separate chat from here is a different intent. Two product choices remain:
+
+- **Where can I branch?** Start after a settled reply. Choosing A makes the new question a child of A without implying that the user edited B. Pi’s shortcut for editing an earlier question can wait.
+- **What should `/fork` promise?** Keep the name, but say **New chat from quoted dialogue through a reply** in the picker. If people expect a full copy, change the name rather than copying native tool history or authority. Leave `/clone` unclaimed until there is a use for that contract.
+
+Accepting this design does not require merging #271 or enabling a branch writer.
