@@ -12,9 +12,9 @@
 //! `value` key the rest of `meta` uses, so adding them doesn't
 //! force a schema change on `AgentMeta` / `MemoryBankMeta` / `SessionMeta`.
 
-use eidetica::Database;
 use eidetica::auth::crypto::PublicKey;
 use eidetica::store::DocStore;
+use eidetica::{Database, Snapshot, Transaction};
 
 pub const META_STORE: &str = "meta";
 pub const KIND_KEY: &str = "kind";
@@ -59,10 +59,22 @@ pub async fn write_marker(
 /// chaz_peer).
 pub async fn read_marker(database: &Database) -> Option<(String, String)> {
     let txn = database.new_transaction().await.ok()?;
-    let store = txn.get_store::<DocStore>(META_STORE).await.ok()?;
-    let kind = store.get_string(KIND_KEY).await.ok()?;
-    let display_name = store.get_string(DISPLAY_NAME_KEY).await.ok()?;
-    Some((kind, display_name))
+    marker_in(&txn).await.ok()
+}
+
+/// Read the marker at the same frontier as the other inspected metadata.
+pub async fn read_marker_at(
+    database: &Database,
+    at: &Snapshot,
+) -> eidetica::Result<(String, String)> {
+    marker_in(&database.new_transaction_at(at).await?).await
+}
+
+async fn marker_in(txn: &Transaction) -> eidetica::Result<(String, String)> {
+    let store = txn.get_store::<DocStore>(META_STORE).await?;
+    let kind = store.get_string(KIND_KEY).await?;
+    let display_name = store.get_string(DISPLAY_NAME_KEY).await?;
+    Ok((kind, display_name))
 }
 
 /// Write the agent-level `home_pubkey` into an agent DB's `meta` store.

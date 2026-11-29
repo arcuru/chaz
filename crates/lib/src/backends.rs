@@ -577,16 +577,33 @@ impl BackendManager {
     /// Select the backend based on a model name.
     /// Multi-backend setups use "backend_name:model" prefixed names.
     fn select_backend_for_model(&self, model: Option<&str>) -> &Backend {
-        if let Some(model) = model {
-            self.backends
-                .iter()
-                .find(|backend| {
-                    backend.name.as_deref() == Some(model.split(":").next().unwrap_or(""))
-                })
-                .unwrap_or(&self.backends[0])
+        Self::configured_backend(&self.backends, model).expect("no backends configured")
+    }
+
+    fn configured_backend<'a>(backends: &'a [Backend], model: Option<&str>) -> Option<&'a Backend> {
+        model
+            .and_then(|model| {
+                let prefix = model.split(':').next();
+                backends.iter().find(|b| b.name.as_deref() == prefix)
+            })
+            .or_else(|| backends.first())
+    }
+
+    /// Resolve a configured route without constructing a client or loading credentials.
+    /// Returns the selected backend and the model name that would be sent on the wire.
+    pub fn resolve_configured_model<'a>(
+        backends: &'a [Backend],
+        model: Option<&str>,
+    ) -> Option<(&'a Backend, String)> {
+        let backend = Self::configured_backend(backends, model)?;
+        let prefix = format!("{}:", backend.get_name());
+        let model = model.unwrap_or("").trim_start_matches(&prefix);
+        let resolved = if model.is_empty() {
+            backend.models.as_ref()?.first()?.name.clone()
         } else {
-            &self.backends[0]
-        }
+            model.to_owned()
+        };
+        Some((backend, resolved))
     }
 
     /// Select the backend based on the model name in a ChatContext.
@@ -648,17 +665,10 @@ impl BackendManager {
             }
             return String::new();
         }
-        let backend = self.select_backend_for_model(model);
-        let model_prefix = backend.name.clone().unwrap_or_else(|| "openai".to_string());
-        let mut resolved = model.unwrap_or("").to_string();
-        resolved = resolved
-            .trim_start_matches(&format!("{model_prefix}:"))
-            .to_string();
-        if resolved.is_empty() {
-            resolved = BackendClient::new(backend, &self.secrets)
-                .default_model()
-                .unwrap_or_default();
-        }
+        let Some((backend, resolved)) = Self::resolve_configured_model(&self.backends, model)
+        else {
+            return String::new();
+        };
         debug!(
             requested = ?model,
             resolved = %resolved,
