@@ -49,6 +49,44 @@ workers:
 
 Each agent is an Agent DB named `agent:<display_name>`. Edit live config with `/agent set <ref> <field> <value>`, which takes effect on the next message (no restart needed) via runtime hydration from the DB.
 
+## Compare an Agent's default with a session's model
+
+| CLI                                                | What it shows                                                                                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `chaz inspect-model --agent-db ID --session-db ID` | The selected Agent's default and its effective model in an existing session, with the source of each. Both arguments are full DB IDs. |
+
+The report reads the Agent's accepted DB config, not pending managed-folder edits. It compares that default with the ordinary turn's model for this Agent: per-Agent session override, session pin, Agent default, then the local backend default. A `backend:` prefix in the report distinguishes routes when several backends are configured. This is a snapshot of local settings, not a prediction of which Agent will answer, a record of an actual call, or a check of provider availability.
+
+The Agent must be unambiguously recorded in the session roster. The report doesn't infer a pairing from a name alone, or report a Worker's per-invocation model. Unlike `chaz cmd --session NAME`, inspection never creates a session. It uses the configured login's existing read access to both DBs; it doesn't fetch missing DBs, request access, load a transcript, or start an Agent.
+
+### Walkthrough: compare a model pin and find related work
+
+1. With your existing local config, list hosted Agents and sessions. For an embedded store, stop other Chaz processes using that store first.
+
+   ```sh
+   chaz --config config.yaml cmd '/agent hosted'
+   chaz --config config.yaml cmd '/sessions'
+   ```
+
+2. In a shell, paste the Agent DB ID and then the session DB ID when prompted. Use a session that already includes that Agent.
+
+   ```sh
+   printf 'Agent DB ID: '; read -r agent_db
+   printf 'Session DB ID: '; read -r session_db
+   chaz --config config.yaml inspect-model --agent-db "$agent_db" --session-db "$session_db"
+   ```
+
+   Below the two DB IDs, a session-wide pin on a different backend might produce:
+
+   ```text
+   Agent default model: stub:agent-default (Agent DB)
+   Effective session model: other:session-pin (session pin)
+   Jobs: in the TUI, open /jobs (Ctrl+G) and look for these DB IDs where visible.
+   ```
+
+3. If the command exits with `Error: Session unavailable to this login`, check the full ID and use a config whose login already holds the session locally. `Error: Session read denied` means the selected login's access was refused. Retry only after authorized access is restored; the command won't create a replacement or fall back to a different credential.
+4. To follow a job, open the existing [Jobs monitor](tui.md#jobs-observe-without-taking-over). Use the Agent and session DB IDs to match visible work; `d` or `F2` shows technical IDs. Jobs has its own access requirements. A successful model comparison doesn't imply that a job exists, is visible, or is still running.
+
 ## Startup and the first agent
 
 Startup builds the runtime agent list from the Agent DBs this peer hosts — the account's key/index machinery, not a YAML list.

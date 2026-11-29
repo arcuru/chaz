@@ -1,4 +1,5 @@
 mod bridge;
+mod inspect_model;
 
 use chaz_core::bridge::Bridge;
 use chaz_core::commands::{self, Parsed};
@@ -60,6 +61,10 @@ enum Subcommand {
     /// daemon stopped: it opens the same state directory, and two processes
     /// on one backend do not observe each other's writes.
     Cmd(CmdArgs),
+
+    /// Compare one Agent's default and its effective model in an existing session.
+    /// Reads local metadata only; does not create a session or run an Agent.
+    InspectModel(inspect_model::Args),
 
     /// Show or explicitly record this login's bookkeeping-root references.
     ///
@@ -195,7 +200,17 @@ async fn main() -> anyhow::Result<()> {
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
 
-    let mut config: Config = serde_yaml::from_str(&contents)?;
+    let parsed = serde_yaml::from_str::<Config>(&contents);
+    // Inspection needs neither a runtime nor managed paths. Withhold parser
+    // details here: they can quote values from the supplied config.
+    if let Some(Subcommand::InspectModel(inspect)) = &args.subcommand {
+        let config = parsed.map_err(|_| anyhow::anyhow!("Invalid Chaz configuration"))?;
+        config::reject_legacy_agents(&config).map_err(|_| {
+            anyhow::anyhow!("Invalid Chaz configuration: legacy agents are not supported")
+        })?;
+        return inspect_model::run(inspect, &config).await;
+    }
+    let mut config = parsed?;
     if config.agent_config_dir.is_none() {
         config.agent_config_dir = Some(
             dirs::config_dir()
@@ -262,6 +277,7 @@ async fn main() -> anyhow::Result<()> {
                 return run_roots_subcommand(roots_args, &config).await;
             }
             Subcommand::Cmd(a) => cmd_args = Some(a),
+            Subcommand::InspectModel(_) => unreachable!("handled before runtime startup"),
         }
     }
 
