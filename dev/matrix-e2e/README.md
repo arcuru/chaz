@@ -209,10 +209,11 @@ probe device, which drives every workspace command because the Lobby and chats
 are encrypted:
 
 - **Setup (W1):** `workspace setup` must create nothing; `confirm` creates a
-  Space (`m.space`) listing a Lobby. Both are invite-only with joined-only
+  Space (`m.space`) listing the Lobby and Notifications. All are invite-only with joined-only
   history, no guests, the workspace marker, the puppet at power 100, nobody but
-  the agent and puppet joined or invited, and no directory entry; only the Lobby
-  is encrypted.
+  the agent and puppet joined or invited, and no directory entry. The Lobby and
+  Notifications are encrypted. Repeating setup returns the same Notifications
+  room and session without creating another room.
 - **Command-only Lobby (W2):** plain text gets a notice and no stub turn, and
   the bridge binds no session to the Space or Lobby.
 - **New chat (W3):** `chat new` creates a private encrypted room listed in the

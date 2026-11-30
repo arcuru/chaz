@@ -11,8 +11,11 @@ what is deliberately deferred.
 
 - One private, bot-created Space and one real Lobby room. The Lobby carries
   management commands only: it has no session and never wakes a model.
-- Chats are created only by an explicit, authenticated `!chaz chat new <name>`.
-  Each gets a new session; nothing existing is enrolled, imported or moved.
+- Confirmed setup provisions the dedicated Notifications chat through the
+  same journaled path as an authenticated `!chaz chat new <name>`. Setup
+  records it under a fixed handle, not a search by room name, so repeating
+  setup checks the binding and reports the same room. Each chat gets a new
+  session on creation; nothing existing is enrolled, imported or moved.
 - A small message-command vocabulary (`!chaz workspace …`, `!chaz chat …`).
   Messages, not slash commands, because Matrix clients may intercept unknown
   slash commands. Management commands do not run a model. The agent can

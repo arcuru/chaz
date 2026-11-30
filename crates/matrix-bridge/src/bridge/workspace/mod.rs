@@ -2,8 +2,8 @@
 //! Lobby, and fresh named chat rooms that each own exactly one session.
 //!
 //! Everything here is management metadata. The Space and Lobby never get a
-//! session or a model turn; each chat's session is created by the explicit
-//! `!chaz chat new` operation, never by generic join bootstrap. Room names and
+//! session or a model turn; chat sessions are created by confirmed setup or
+//! `!chaz chat new`, never by generic join bootstrap. Room names and
 //! Space edges are labels, not identity: a chat is identified by its recorded
 //! room ID and session ID, and authorization is the exact configured manager
 //! MXID plus the existing allow list.
@@ -42,6 +42,8 @@ pub(crate) const MARKER_TYPE: &str = "dev.chaz.workspace";
 const SPACE_NAME: &str = "Chaz";
 const LOBBY_NAME: &str = "Lobby";
 const LOBBY_TOPIC: &str = "Create and find chats here; talk in a chat room.";
+const NOTIFICATIONS_HANDLE: &str = "notifications";
+const NOTIFICATIONS_NAME: &str = "Notifications";
 
 const SETUP_STEPS: [&str; 6] = [
     "space.create",
@@ -212,6 +214,12 @@ pub(crate) enum OpKind {
     Rename { handle: String, label: String },
 }
 
+impl OpKind {
+    fn is_notifications(&self) -> bool {
+        matches!(self, Self::NewChat { handle, .. } if handle == NOTIFICATIONS_HANDLE)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OpStatus {
@@ -245,6 +253,35 @@ pub(crate) struct Operation {
     pub steps: BTreeMap<String, Step>,
     #[serde(default)]
     pub last_error: Option<String>,
+    // A preview saved by an older bridge did not ask to create this chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_notifications: bool,
+}
+
+impl Operation {
+    fn new_chat(
+        id: String,
+        handle: String,
+        label: String,
+        requester: &str,
+        event_id: &str,
+        origin_room: &str,
+    ) -> Self {
+        Self {
+            id,
+            kind: OpKind::NewChat { handle, label },
+            requester: requester.into(),
+            event_id: event_id.into(),
+            origin_room: origin_room.into(),
+            status: OpStatus::Incomplete,
+            steps: CHAT_STEPS
+                .into_iter()
+                .map(|s| (s.into(), Step::Pending))
+                .collect(),
+            last_error: None,
+            with_notifications: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +326,15 @@ impl WorkspaceState {
         self.operations
             .iter()
             .any(|o| o.kind == OpKind::Setup && o.status == OpStatus::Done)
+    }
+    fn notifications_op(&self) -> Option<&Operation> {
+        self.operations.iter().find(|op| {
+            // A rollback to an older bridge could cancel an uncertain chat.
+            // Keep that creation attempt as the anchor rather than replacing it.
+            op.kind.is_notifications()
+                && (op.status != OpStatus::Cancelled
+                    || op.steps.get("room.create") == Some(&Step::Attempted))
+        })
     }
     fn alloc_op(&mut self) -> String {
         self.next_op += 1;
@@ -644,13 +690,14 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
                     .ok_or_else(|| anyhow::anyhow!("no setup is pending"))?;
                 let id = words.get(2).copied().unwrap_or("");
                 let op = state
-                    .operations
-                    .iter_mut()
-                    .find(|o| o.id == id && o.kind == OpKind::Setup)
+                    .op(id)
+                    .filter(|o| o.kind == OpKind::Setup || o.kind.is_notifications())
                     .ok_or_else(|| anyhow::anyhow!("no setup operation {id:?}"))?;
                 if op.status != OpStatus::Preview {
-                    return Ok(describe(state, state.op(id).unwrap()));
+                    return Ok(describe(state, op));
                 }
+                self.ensure_idle(state)?;
+                let op = state.operations.iter_mut().find(|o| o.id == id).unwrap();
                 op.status = OpStatus::Incomplete;
                 self.save(state).await?;
                 self.drive(state, id).await
@@ -695,21 +742,16 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
                 self.ensure_idle(state)?;
                 state.next_chat += 1;
                 let handle = format!("c{}", state.next_chat);
-                let id = state.alloc_op();
-                let mut steps = BTreeMap::new();
-                for step in CHAT_STEPS {
-                    steps.insert(step.to_string(), Step::Pending);
-                }
-                state.operations.push(Operation {
-                    id: id.clone(),
-                    kind: OpKind::NewChat { handle, label },
-                    requester: req.sender.to_string(),
-                    event_id: req.event_id.to_string(),
-                    origin_room: req.room_id.to_string(),
-                    status: OpStatus::Incomplete,
-                    steps,
-                    last_error: None,
-                });
+                let op = Operation::new_chat(
+                    state.alloc_op(),
+                    handle,
+                    label,
+                    req.sender,
+                    req.event_id,
+                    req.room_id,
+                );
+                let id = op.id.clone();
+                state.operations.push(op);
                 self.save(state).await?;
                 self.drive(state, &id).await
             }
@@ -806,6 +848,7 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
                 .map(|s| (s.to_owned(), Step::Pending))
                 .collect(),
             last_error: None,
+            with_notifications: false,
         });
         self.save(state).await?;
         self.drive(state, &id).await
@@ -830,9 +873,48 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
         req: &Request<'_>,
         manager: &str,
     ) -> anyhow::Result<String> {
-        if let Some(state) = guard.as_ref() {
+        if let Some(state) = guard.as_mut() {
             if state.setup_done() {
-                return Ok(format!("The workspace already exists.\n{}", summary(state)));
+                if let Some(op) = state.notifications_op() {
+                    if op.status != OpStatus::Done {
+                        return Ok(describe(state, op));
+                    }
+                    let chat = state
+                        .chat(NOTIFICATIONS_HANDLE)
+                        .filter(|chat| chat.ready)
+                        .ok_or_else(|| anyhow::anyhow!("Notifications chat is not ready"))?;
+                    let session = chat
+                        .session_db_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Notifications chat has no session"))?;
+                    self.sessions.check_binding(&chat.room_id, session).await?;
+                    return Ok(format!("The workspace already exists.\n{}", summary(state)));
+                }
+                self.ensure_idle(state)?;
+                let version = &state.room_version;
+                let rule = creator_rule(version).ok_or_else(|| {
+                    anyhow::anyhow!("workspace room version {version:?} is not recognized")
+                })?;
+                let mut op = Operation::new_chat(
+                    state.alloc_op(),
+                    NOTIFICATIONS_HANDLE.into(),
+                    NOTIFICATIONS_NAME.into(),
+                    req.sender,
+                    req.event_id,
+                    req.room_id,
+                );
+                op.status = OpStatus::Preview;
+                let id = op.id.clone();
+                state.operations.push(op);
+                self.save(state).await?;
+                return Ok(format!(
+                    "The workspace already exists. Proposed: an invite-only, encrypted \
+                     {NOTIFICATIONS_NAME} chat linked from the Space, with a new session for {}. \
+                     Only {manager} will be invited.\n\
+                     Room version {}: {rule}. {manager} gets power 100 and is not a creator.\n\
+                     Reply `!chaz workspace confirm {id}` to add it.",
+                    state.owning_agent, state.room_version,
+                ));
             }
             if let Some(op) = state
                 .operations
@@ -886,12 +968,14 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
             status: OpStatus::Preview,
             steps,
             last_error: None,
+            with_notifications: true,
         });
         self.save(state).await?;
         Ok(format!(
             "Proposed workspace (operation {id}):\n\
              - Bot {bot} on login {login}, owning agent {agent} ({agent_id}), manager {manager}.\n\
              - A private Space \u{201c}{SPACE_NAME}\u{201d} and a command-only \u{201c}{LOBBY_NAME}\u{201d} room.\n\
+             - A {NOTIFICATIONS_NAME} chat with its own session for {agent}, linked from the Space.\n\
              - Lobby and chats: invite-only, encrypted, history visible to joined members only, \
              no guests, not in the room directory. Only {manager} is invited.\n\
              - The Space is invite-only and unlisted; its names and links are room state, \
@@ -926,6 +1010,9 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
         {
             anyhow::bail!("{id} already created a chat room; retry it to finish provisioning");
         }
+        if op.kind.is_notifications() && op.steps.get("room.create") == Some(&Step::Attempted) {
+            anyhow::bail!("{id} may have created Notifications; retry to reconcile the same room");
+        }
         if matches!(op.kind, OpKind::Rename { .. })
             && matches!(
                 op.steps.get("matrix.name"),
@@ -947,6 +1034,31 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
 
     /// Run an operation's pending steps in order, persisting after each.
     async fn drive(&self, state: &mut WorkspaceState, id: &str) -> anyhow::Result<String> {
+        self.finish_operation(state, id).await;
+        let op = state.op(id).unwrap();
+        if op.kind == OpKind::Setup && op.status == OpStatus::Done && op.with_notifications {
+            // Save the next operation and the completed setup together. Even
+            // after interruption, only this chat operation can provision it.
+            let event = op.event_id.clone();
+            let requester = op.requester.clone();
+            let origin = op.origin_room.clone();
+            let chat_id = state.alloc_op();
+            state.operations.push(Operation::new_chat(
+                chat_id.clone(),
+                NOTIFICATIONS_HANDLE.into(),
+                NOTIFICATIONS_NAME.into(),
+                &requester,
+                &event,
+                &origin,
+            ));
+            self.save(state).await?;
+            self.finish_operation(state, &chat_id).await;
+        }
+        self.save(state).await?;
+        Ok(describe(state, state.op(id).unwrap()))
+    }
+
+    async fn finish_operation(&self, state: &mut WorkspaceState, id: &str) {
         let result = self.run_steps(state, id).await;
         let op = state.operations.iter_mut().find(|o| o.id == id).unwrap();
         match result {
@@ -963,8 +1075,6 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
                 op.last_error = Some(e);
             }
         }
-        self.save(state).await?;
-        Ok(describe(state, state.op(id).unwrap()))
     }
 
     async fn run_steps(&self, state: &mut WorkspaceState, id: &str) -> Result<(), StepFailure> {
@@ -1315,10 +1425,14 @@ fn describe(state: &WorkspaceState, op: &Operation) -> String {
         (OpKind::Setup, OpStatus::Done) => {
             if let (Some(space), Some(lobby)) = (&state.space, &state.lobby) {
                 text.push_str(&format!(
-                    "\nSpace: {}\nLobby: {}\nAccept both invitations; create chats from the Lobby.",
+                    "\nSpace: {}\nLobby: {}\nAccept the invitations; create other chats from the Lobby.",
                     link(space),
                     link(lobby)
                 ));
+            }
+            if let Some(notifications) = state.notifications_op() {
+                text.push('\n');
+                text.push_str(&describe(state, notifications));
             }
         }
         (OpKind::NewChat { handle, .. }, OpStatus::Done) => {
@@ -1356,11 +1470,16 @@ fn describe(state: &WorkspaceState, op: &Operation) -> String {
             op.id
         )),
         OpStatus::Uncertain => text.push_str(&format!(
-            "\n!chaz workspace retry {} checks again for the room. If you are sure no room was \
-             created, !chaz workspace cancel {} stops it.",
-            op.id, op.id
+            "\n!chaz workspace retry {} checks again for the room.",
+            op.id
         )),
         _ => {}
+    }
+    if op.status == OpStatus::Uncertain && !op.kind.is_notifications() {
+        text.push_str(&format!(
+            " If you are sure no room was created, !chaz workspace cancel {} stops it.",
+            op.id
+        ));
     }
     text
 }
@@ -1386,6 +1505,9 @@ fn summary(state: &WorkspaceState) -> String {
             .unwrap_or_else(|| "not created".into()),
         state.chats.len() - ready,
     );
+    if let Some(chat) = state.chat(NOTIFICATIONS_HANDLE).filter(|chat| chat.ready) {
+        text.push_str(&format!("\n{NOTIFICATIONS_NAME}: {}", link(&chat.room_id)));
+    }
     if let Some(op) = state.unfinished() {
         text.push_str(&format!(
             "\nUnfinished: {} ({}).",
