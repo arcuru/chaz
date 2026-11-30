@@ -321,6 +321,22 @@ class Workflows(unittest.TestCase):
         )
         self.assertIn("dev/matrix-e2e/run.sh --keep --verbose", steps["Matrix E2E"]["run"])
 
+    def test_static_iroh_uses_fixture_build_and_propagates_failure(self):
+        steps = {step["name"]: step for step in self.e2e["jobs"]["e2e"]["steps"]}
+        build = steps["Build binaries"]
+        self.assertEqual(build["id"], "build")
+        self.assertIn("--features chaz-core/e2e-iroh --example iroh_ticket_probe", build["run"])
+        run = steps["Matrix E2E (static Iroh)"]
+        self.assertEqual(run["if"], "${{ !cancelled() && steps.build.outcome == 'success' }}")
+        self.assertEqual(run["shell"], "bash")
+        self.assertEqual(run["timeout-minutes"], "20")
+        self.assertNotIn("continue-on-error", run)
+        result, calls = self.run_script(run["run"], exit_code=42)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["develop", ".#e2e", "--command", "env"])
+        self.assertEqual(calls[0][5:], ["dev/matrix-e2e/run.sh", "--keep", "--transport", "static-iroh"])
+
     def test_failed_matrix_run_retains_diagnostics_without_changing_limits(self):
         job = self.e2e["jobs"]["e2e"]
         steps = {step["name"]: step for step in job["steps"]}
@@ -344,7 +360,7 @@ class Workflows(unittest.TestCase):
         )
         base = "matrix-e2e/chaz-matrix-e2e-fixture/"
         wanted = {
-            "matrix-e2e/harness.log",
+            "matrix-e2e/harness.log", "matrix-e2e/static-iroh.log",
             *(base + name for name in (
                 "register-agent.log", "register-puppet.log", "register-stranger.log",
                 "daemon.log", "daemon-after-snapshot.log", "daemon-participation.log",

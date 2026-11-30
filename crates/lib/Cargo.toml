@@ -15,6 +15,8 @@ name = "chaz_core"
 [features]
 # Used only by the TUI crate's dev dependency to exercise the disposable writer.
 tui-path-fixture = []
+# Only the disposable Matrix harness builds with this feature.
+e2e-iroh = ["eidetica/testing"]
 
 [dependencies]
 anyhow.workspace = true

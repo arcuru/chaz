@@ -27,8 +27,7 @@ jobs:
     if: |
       github.repository_owner == 'arcuru' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    # The two steps below budget 30 minutes between them. The rest is headroom
-    # for the checkout, the nix installer, and pulling the Synapse closure.
+    # Keep the overall backstop, including setup, build and both transports.
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -59,8 +58,10 @@ jobs:
       # Debug binaries, matching what `just e2e` builds locally. Split from the
       # harness step so a slow cold compile does not eat the harness budget.
       - name: Build binaries
+        id: build
         run: |
-          nix develop .# --command cargo build --bin chaz --bin chaz-matrix --example e2ee_probe
+          nix develop .# --command cargo build --bin chaz --bin chaz-matrix --example e2ee_probe \
+            --features chaz-core/e2e-iroh --example iroh_ticket_probe
         timeout-minutes: 20
 
       # Keep the existing harness deadline as a backstop for setup or a component
@@ -83,6 +84,17 @@ jobs:
           exit "$rc"
         timeout-minutes: 10
 
+      # Reuse the built binaries and pinned provisioning CLI. Keep the full
+      # restart and threaded cases without streaming peer logs to the console.
+      - name: Matrix E2E (static Iroh)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/matrix-e2e"
+          nix develop .#e2e --command env TMPDIR="$RUNNER_TEMP/matrix-e2e" \
+            dev/matrix-e2e/run.sh --keep --transport static-iroh 2>&1 | tee "$RUNNER_TEMP/matrix-e2e/static-iroh.log"
+        timeout-minutes: 20
+
       # Only this run's fixture logs and Eidetica databases (including SQLite
       # sidecars). Never upload configs, Matrix sessions/crypto stores, Synapse
       # databases/keys, or share tickets. No production state enters this job.
@@ -94,6 +106,7 @@ jobs:
           retention-days: 7
           path: |
             ${{ runner.temp }}/matrix-e2e/harness.log
+            ${{ runner.temp }}/matrix-e2e/static-iroh.log
             ${{ runner.temp }}/matrix-e2e/chaz-matrix-e2e-*/*.log
             ${{ runner.temp }}/matrix-e2e/chaz-matrix-e2e-*/synapse/homeserver.log*
             ${{ runner.temp }}/matrix-e2e/chaz-matrix-e2e-*/state-daemon/eidetica.db

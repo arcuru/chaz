@@ -10,21 +10,17 @@ just e2e --keep                 # leave the workspace behind to poke at
 just e2e --verbose              # stream component logs while it runs
 just e2e --threaded-only        # iterate on the threaded phase with a fresh fixture
 just e2e --history-only         # test the opt-in direct-room history adapter
-just e2e -- --transport iroh    # exercise P2P transport path
+just e2e -- --transport static-iroh # exercise direct loopback UDP sync
+just e2e -- --transport iroh    # exercise public Iroh discovery
 ```
 
 Exit status is the result: `0` passed, `1` failed, `2` the harness could not
 start.
 
-CI runs the default `http` transport as the `Matrix E2E` job in
-`.github/workflows/ci.yml` on main pushes and manual runs of a selected branch,
-not on pull requests or merge-queue entries. It stays separate from the fast
-checks because it pulls Synapse into the closure, and needs no secrets.
-Main CI and its cache publisher share native workflow concurrency: the running
-pipeline finishes and GitHub keeps one replaceable pending pipeline. Publishing
-waits for both normal CI and Matrix E2E to succeed, then rebuilds that run's SHA
-from trusted source. It does not select a different historically green revision.
-Manual Publish remains independent; a main-only manual CI run includes publishing.
+The standalone `.github/workflows/matrix-e2e.yml` defines HTTP and static-Iroh
+runs on main pushes and manual runs, not on pull requests or merge-queue entries.
+It pulls Synapse into the closure, uses no secrets, and can be disabled without
+blocking ordinary CI or publishing.
 
 ## What it covers
 
@@ -57,7 +53,7 @@ between them moves through eidetica sync.
 ```
 @puppet ──Matrix──▶ Synapse ──▶ chaz-matrix ──┐
                                   (bridge)     │  eidetica sync
-                                  no agents    │  over loopback HTTP
+                                  no agents    │  over loopback
                                   no LLM       ▼
                                               chaz daemon
                                               runs the agent ──▶ stub LLM
@@ -243,26 +239,25 @@ particular desktop or mobile client's navigation UI.
 
 ## Transport
 
-The harness supports two transport modes for eidetica sync between the daemon
-and bridge peers.
+| Flag                      | Daemon-to-bridge sync                                                |
+| ------------------------- | -------------------------------------------------------------------- |
+| `--transport http`        | **Default.** Loopback HTTP only.                                     |
+| `--transport static-iroh` | Loopback UDP only, with no relay or address lookup.                  |
+| `--transport iroh`        | Production Iroh with n0 discovery and relays. Needs internet access. |
 
-| Flag               | Behavior                                                                                                                                                                                                                                                                                                                   |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--transport http` | **Default.** Both peers set `eidetica.sync.http_listen` to loopback. Neither registers an Iroh endpoint, so sync stays local.                                                                                                                                                                                              |
-| `--transport iroh` | Neither peer binds a sync port. They discover each other through iroh's DHT/relay mechanism instead. Expected to be slower and less reliable — that's the point, it exercises the production transport path that unit tests and the default http mode can't reach. If it doesn't reliably connect, that's actionable data. |
+`static-iroh` is built into the test binaries by `just e2e`, not into ordinary
+builds. Each peer reuses its chosen UDP port and saved endpoint identity for
+every restart, so the bridge can keep the original, unmodified share ticket.
+Nix may fetch dependencies during provisioning, but the fixture's sync traffic
+stays on loopback. This covers direct sync, not NAT traversal or n0 connectivity.
 
-`--transport iroh` is the one mode that is **not hermetic**: iroh discovery
-reaches n0's public relay and DHT infrastructure, so the run needs the internet
-and can fail for reasons outside this repository. Everything else — the
-homeserver, the accounts, the model — stays on loopback in both modes, and CI
-runs http only.
-
-Pass transport flags after `--` so `just` forwards them to the script rather
-than consuming them:
-
-```bash
-just e2e -- --transport iroh
-```
+1. Run `just e2e -- --transport static-iroh`. Look for
+   `static-Iroh ticket: direct UDP at 127.0.0.1:<port>, no relay or HTTP hint`,
+   followed later by `PASS — all restart cases passed (bridge + daemon)`.
+2. A ticket with an HTTP hint is refused with `unexpected HTTP hint in static-Iroh ticket`,
+   even if it also carries a valid Iroh address. The harness checks this on every run.
+   If an old binary refuses the fixture config, rebuild with `just e2e` and rerun
+   on fresh state; don't strip the hint or switch to public Iroh to work around it.
 
 ## What it stands up
 
@@ -280,9 +275,8 @@ the bridge must refuse. Passwords are generated per run. Everything lives in
 one `mktemp -d` workspace and is removed on exit, including after a failure or
 a Ctrl-C.
 
-In the default `http` transport nothing here reaches off the machine. Under
-`--transport iroh` the two peers find each other through public relay
-infrastructure, so that mode alone needs the internet.
+The homeserver and stub model always listen on loopback. Only the public
+`--transport iroh` mode needs an internet connection for peer sync.
 
 ## Bring-up without a human
 
@@ -312,7 +306,8 @@ sequence exists to protect.
   device in place. Creating a fresh device would pass the other cases and miss
   the path a real upgrade takes.
 - **HTTP mode registers only loopback transports.** It also strips any
-  `iroh:` ticket hints defensively; `--transport iroh` keeps them.
+  `iroh:` ticket hints defensively. Static Iroh instead checks the full native
+  ticket, and public Iroh keeps its existing discovery hints.
 - **`XDG_CONFIG_HOME` is redirected into the workspace**, because
   `/agent share` writes a copy of every ticket under the config directory.
 - **Ports are requested from the kernel**, not hardcoded, so a run does not
