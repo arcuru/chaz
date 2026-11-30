@@ -2909,6 +2909,87 @@ async fn watcher_registers_exposed_sessions_only() {
 }
 
 #[tokio::test]
+async fn exposed_session_pull_logs_connection_failure_not_denial() {
+    use eidetica::testing::{SimLoopback, SimNetwork, TestTransport};
+    use tracing::instrument::WithSubscriber;
+
+    let (daemon, server, registry) = server_fixture().await;
+    let (_, adb) = seed_agent(&server, &registry, "alpha").await;
+    let (bridge, bridge_registry) = crate::session::test_helpers::make_registry_with_sync().await;
+    let (_, remote_session) = bridge_registry
+        .create_session(Some("remote"))
+        .await
+        .unwrap();
+    let root = remote_session.root_id();
+    let session_id = root.to_string();
+    adb.expose_session_on(&session_id, "matrix").await.unwrap();
+    assert!(!daemon.has_entry(root).await);
+
+    daemon.enable_sync().await.unwrap();
+    let sync = daemon.sync().unwrap();
+    let bridge_sync = bridge.sync().unwrap();
+    let network = SimNetwork::new();
+    let transport = SimLoopback::new(network.clone());
+    let daemon_addr = transport.serve(&sync).await.unwrap();
+    let bridge_addr = transport.serve(&bridge_sync).await.unwrap();
+    let peer = bridge_sync.get_device_pubkey().unwrap();
+    sync.register_peer(&peer, None).await.unwrap();
+    sync.add_peer_address(&peer, bridge_addr.clone())
+        .await
+        .unwrap();
+    sync.add_tree_sync(&peer, adb.database().root_id())
+        .await
+        .unwrap();
+    // The only route returns ConnectionFailed rather than hanging or serving a rejection.
+    network.partition(&daemon_addr, &bridge_addr);
+
+    let mock = Arc::new(crate::test_support::MockBackend::new());
+    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
+    let backend = BackendManager::with_mock(mock.clone(), secrets);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("chaz_core::server::build=debug")
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    super::build::register_exposed_sessions(&server, &registry, &backend)
+        .with_subscriber(subscriber)
+        .await;
+
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    let session_field = format!("session_db_id={session_id:?}");
+    let peer_field = format!("peer={peer}");
+    let session_events = logs
+        .lines()
+        .filter(|line| line.split_whitespace().any(|f| f == session_field));
+    let mut peer_events = Vec::new();
+    for line in session_events {
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !lower.contains("denied") && !lower.contains("refus"),
+            "transport failure mislabeled as denial/refusal: {line}"
+        );
+        if line.split_whitespace().any(|f| f == peer_field) {
+            peer_events.push(line);
+        }
+    }
+    let [event] = peer_events.as_slice() else {
+        panic!("expected one acquisition event for {peer} and {session_id}, got:\n{logs}");
+    };
+    let failure = format!(
+        "Failed to connect to {}: sim link partitioned",
+        bridge_addr.address
+    );
+    assert!(
+        event.contains("Peer did not serve session tree:"),
+        "{event}"
+    );
+    assert!(event.contains(&failure), "{event}");
+    assert!(mock.recorded_calls().is_empty());
+}
+
+#[tokio::test]
 async fn exposed_session_uses_verified_sync_signer_during_partial_sync() {
     use eidetica::auth::types::{
         DelegatedTreeRef, DelegationStep, PermissionBounds, SigKey, TreeReference,
