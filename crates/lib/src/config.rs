@@ -871,6 +871,15 @@ pub struct ReasoningConfig {
     /// API is Chat Completions; native APIs use their own encoding.
     #[serde(default)]
     pub format: Option<ReasoningFormat>,
+    /// Opt in only for a Responses model whose endpoint supports summaries.
+    #[serde(default)]
+    pub summary: Option<ReasoningSummary>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningSummary {
+    Auto,
 }
 
 /// Reasoning effort levels Chaz can send. Unknown strings fail config
@@ -1821,6 +1830,7 @@ backends:
             Some(ReasoningConfig {
                 effort: ReasoningEffort::None,
                 format: None,
+                summary: None,
             })
         );
         // secret_key scopes to backend name

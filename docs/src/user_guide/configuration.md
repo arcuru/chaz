@@ -1024,16 +1024,17 @@ Chat Completions.
 Other models on the same connection keep their configured API or the backend
 family's default.
 
-| Setting or behavior                    | Responses transport                                                                                                                                                                   |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backends[].models[].api: responses`   | Select the native Responses client for this exact model ID.                                                                                                                           |
-| `backends[].models[].reasoning.effort` | Send `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; `max` is rejected before sending. Provider/model support may be narrower; an explicit `reasoning.format` refuses startup. |
-| `backends[].max_tokens`                | Send an optional `max_output_tokens` ceiling; omission leaves the provider default.                                                                                                   |
-| Conversation storage                   | Use stateless requests (`store: false`); replay opaque output only for the same API, requested raw model and connection origin.                                                       |
-| Cache identity                         | Send an opaque `prompt_cache_key` scoped to the caller, connection and persisted session.                                                                                             |
-| Cache accounting                       | Record the returned `usage.input_tokens_details.cached_tokens`; zero is a reported miss, absence or malformed data is unknown.                                                        |
-| Completed model switches               | Convert only retained visible text and complete real call/result pairs; unsupported history refuses before HTTP.                                                                      |
-| Pending waits                          | Changed or unknown origin refuses before wait observation, approval or further effects.                                                                                               |
+| Setting or behavior                     | Responses transport                                                                                                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backends[].models[].api: responses`    | Select the native Responses client for this exact model ID.                                                                                                                           |
+| `backends[].models[].reasoning.effort`  | Send `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; `max` is rejected before sending. Provider/model support may be narrower; an explicit `reasoning.format` refuses startup. |
+| `backends[].models[].reasoning.summary` | Optional `auto`. Request a readable summary only on this Responses model. Omit it for endpoints or models that do not support this field.                                             |
+| `backends[].max_tokens`                 | Send an optional `max_output_tokens` ceiling; omission leaves the provider default.                                                                                                   |
+| Conversation storage                    | Use stateless requests (`store: false`); replay opaque output only for the same API, requested raw model and connection origin.                                                       |
+| Cache identity                          | Send an opaque `prompt_cache_key` scoped to the caller, connection and persisted session.                                                                                             |
+| Cache accounting                        | Record the returned `usage.input_tokens_details.cached_tokens`; zero is a reported miss, absence or malformed data is unknown.                                                        |
+| Completed model switches                | Convert only retained visible text and complete real call/result pairs; unsupported history refuses before HTTP.                                                                      |
+| Pending waits                           | Changed or unknown origin refuses before wait observation, approval or further effects.                                                                                               |
 
 ### What survives a restart
 
@@ -1042,6 +1043,10 @@ terminal text output also travels with the final entry's metadata.
 On the same origin, Chaz replays those items in order, followed by each tool's
 `function_call_output` using the original `call_id`.
 Reasoning items are not flattened into text or reconstructed from a summary.
+To request a readable summary on a supported model, set `reasoning: { effort: low, summary: auto }`.
+Use an effort your model supports. Requests remain non-streaming, and opting in does not guarantee a summary.
+If the provider rejects `reasoning.summary`, remove `summary: auto` and resend; Chaz does not retry with a different request body.
+See [Thinking summaries](tui.md#thinking-summaries) for how replies display them.
 Existing context budgets and explicit compaction still determine which history
 is retained in a request.
 An interrupted tool batch stays held unless it meets the existing pending-wait

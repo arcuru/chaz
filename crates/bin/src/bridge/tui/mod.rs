@@ -483,6 +483,7 @@ pub(super) enum ClickTarget {
     /// given index. Inverts against the tab's `expand_all` default, so the
     /// click always produces the opposite of whatever's currently rendered.
     ToggleEntryExpanded(usize),
+    ToggleThinking(usize),
     ToggleToolRun(usize),
     ToggleToolItem(usize),
     OpenWorker(usize),
@@ -2570,6 +2571,12 @@ mod session_picker_tests {
             },
             decision_tx: tx,
         });
+        let new_session = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert!(input::handle_chat_key(&mut app, new_session).is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         let action =
             input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(action, Some(ChatAction::Dispatch(Command::Stop))));

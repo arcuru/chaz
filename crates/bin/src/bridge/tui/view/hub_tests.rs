@@ -796,13 +796,21 @@ async fn session_shortcuts_create_focus_and_retain_the_previous_conversation() {
     app.cursor = 4;
     app.active_mut().scroll_offset = 5;
     let before = session_ids(&server).await;
-    let new_key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let new_key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    app.overlay = Some(super::super::Overlay::Help { scroll: 0 });
+    assert!(matches!(
+        input::handle_overlay_key(&mut app, new_key),
+        input::OverlayKey::Consumed
+    ));
+    assert!(app.overlay.is_some());
+    assert_eq!(session_ids(&server).await, before);
+    app.overlay = None;
     let action = input::handle_chat_key(&mut app, new_key).unwrap();
     assert!(matches!(
         action,
         ChatAction::Dispatch(Command::NewSession(None))
     ));
-    assert!(!app.active().expand_all, "Ctrl+T still toggles expansion");
+    assert!(!app.active().expand_all && !app.active().live.expand_thinking);
     handle_chat_action(
         action, &mut app, &server, &backend, &secrets, &approval, &notify, &models,
     );
@@ -814,7 +822,7 @@ async fn session_shortcuts_create_focus_and_retain_the_previous_conversation() {
     assert!(app.input.is_empty());
     assert_eq!(session_ids(&server).await.len(), before.len() + 1);
     let screen = frame(&mut app, &server, &backend, 160, 30);
-    assert!(screen.contains("Ctrl+T new"), "{screen}");
+    assert!(screen.contains("Ctrl+N new"), "{screen}");
     assert!(!screen.contains("retained transcript"), "{screen}");
     super::super::cycle_tab(&mut app, -1);
     assert_eq!(app.active().session_db_id, original_id);
@@ -843,6 +851,8 @@ async fn session_shortcuts_create_focus_and_retain_the_previous_conversation() {
     assert_eq!((app.input.as_str(), app.cursor), ("unsent draft", 4));
 
     app.mode = TuiMode::SessionPicker;
+    let thinking_key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert!(input::handle_picker_key(&mut app, thinking_key).is_none());
     let selected = input::handle_picker_key(&mut app, new_key).unwrap();
     assert_eq!(selected, "__new__");
     dispatch_picker_selection(selected, &mut app, &server, &backend, &approval, &notify);
@@ -863,7 +873,7 @@ async fn expand_toggle_is_session_local() {
     let secrets = SecretStore::new(server.registry().chaz_peer().clone()).await;
 
     // A second session in its own tab.
-    let new_key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let new_key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
     let action = input::handle_chat_key(&mut app, new_key).unwrap();
     handle_chat_action(
         action, &mut app, &server, &backend, &secrets, &approval, &notify, &models,

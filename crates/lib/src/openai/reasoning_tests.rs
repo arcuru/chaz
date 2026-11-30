@@ -28,7 +28,11 @@ fn model(name: &str, api: Option<ModelApi>, reasoning: Option<ReasoningConfig>) 
 }
 
 fn effort(effort: ReasoningEffort, format: Option<ReasoningFormat>) -> Option<ReasoningConfig> {
-    Some(ReasoningConfig { effort, format })
+    Some(ReasoningConfig {
+        effort,
+        format,
+        summary: None,
+    })
 }
 
 fn backend(server: &MockServer, kind: BackendType, models: Vec<Model>) -> Backend {

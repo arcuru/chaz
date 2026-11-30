@@ -1244,6 +1244,7 @@ mod tests {
                 reasoning: Some(crate::config::ReasoningConfig {
                     effort: crate::config::ReasoningEffort::High,
                     format: None,
+                    summary: None,
                 }),
                 price_input: None,
                 price_output: None,

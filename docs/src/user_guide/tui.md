@@ -70,7 +70,7 @@ still controls agent processing.
 
 ## Compose while a new session opens
 
-`Ctrl+T`, the hub's **New session** row, and `/new [group]` open a loading
+`Ctrl+N`, the hub's **New session** row, and `/new [group]` open a loading
 composer immediately after the action is accepted.
 You can type while creation, agent loading, observation setup and the first
 transcript read run in the background.
@@ -83,7 +83,7 @@ This composer is local UI state, not an empty session database or a ready backen
 | `Loading session… (ID)`                  | Creation resolved; observation and session data are loading              |
 | Typing, arrows, `Alt+Enter`              | Edit the new draft without touching another conversation's draft         |
 | `Ctrl+P` or `Esc`                        | Return to the hub without cancelling creation                            |
-| `Ctrl+T` or **New session** from the hub | Return to the existing loading/failed composer; do not create again      |
+| `Ctrl+N` or **New session** from the hub | Return to the existing loading/failed composer; do not create again      |
 | `Session not ready: …`                   | Keep the editable draft and report the error; do not retry automatically |
 | `Ctrl+W` in a failed composer            | Discard that draft after the action settles and return to the hub        |
 
@@ -98,7 +98,7 @@ The usual pending-write warning and double-quit confirmation still apply.
 
 ### Walkthrough: create during a slow load
 
-1. From an existing chat, press `Ctrl+T` while storage is slow.
+1. From an existing chat, press `Ctrl+N` while storage is slow.
    The new view shows `New session · loading` and `Creating session…`.
    Type `Review these changes`; it appears immediately, while the old
    conversation's unsent input stays with that conversation.
@@ -169,7 +169,7 @@ It never sends a queued or uncertain write again for you.
 
 The TUI has four main pieces:
 
-1. **Tab bar** — one tab per open conversation view. `Ctrl+T` opens and focuses a new session tab without closing the current one. Click to switch, `×` to close, or use `Ctrl+H`/`Ctrl+L` for the previous/next tab. Closing a view never deletes, detaches, or stops its session; closing the last one returns to the [session hub](#session-hub). The right side lists the keys that fit.
+1. **Tab bar** — one tab per open conversation view. `Ctrl+N` opens and focuses a new session tab without closing the current one. Click to switch, `×` to close, or use `Ctrl+H`/`Ctrl+L` for the previous/next tab. Closing a view never deletes, detaches, or stops its session; closing the last one returns to the [session hub](#session-hub). The right side lists the keys that fit.
 2. **Messages area** — conversation history with all entry types
 3. **Status bar** — session name, context usage/budget, then the agent and model. A single-agent
    session shows `agent: <name> | model: <model>`; a multi-agent session lists
@@ -242,7 +242,7 @@ Closing and reopening the tab resets those choices, not the history.
 The outer toggle retains inner choices.
 Global expansion inverts the default at both levels, retaining individual
 opposite-of-default choices just like directives.
-`Ctrl+T` still creates a new session; it does not expand anything.
+`Ctrl+T` expands only [thinking summaries](#thinking-summaries), not tool runs.
 Each collapsible header is a full-row click target, including its label,
 right-hand space and wrapped continuation rows.
 Scrolling and resizing keep the target aligned with the displayed header;
@@ -446,7 +446,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | --------------------- | ------------------------------------------------------------------------------------------------- |
 | `/help`, `/?`         | Open the slash command catalog                                                                    |
 | `/sessions`, `/s`     | Open the session hub (also `Ctrl+P`)                                                              |
-| `/new`                | Create a new session and switch to it (also `Ctrl+T`)                                             |
+| `/new`                | Create a new session and switch to it (also `Ctrl+N`)                                             |
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
 | `/groups`             | List the configured agent groups                                                                  |
 | `/join <ref>`         | Switch to a session by name or eidetica DB ID                                                     |
@@ -606,7 +606,8 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Esc`                 | Dismiss overlay/completion first; otherwise stop busy turn, quit idle |
 | `F1`                  | Show contextual Help in a conversation or on the main Settings page   |
 | `Ctrl+P`              | Open the session hub (in the hub: back to the open conversation)      |
-| `Ctrl+T`              | Open and focus a new session tab (chat or session hub)                |
+| `Ctrl+N`              | Open and focus a new session tab (chat or session hub)                |
+| `Ctrl+T`              | Toggle thinking summaries (chat only)                                 |
 | `Ctrl+O`              | Toggle expanded tool calls/results and directives (chat only)         |
 | `Ctrl+D`              | Toggle debug mode                                                     |
 | `Ctrl+W`              | Close the active view; the last one returns to the hub                |
@@ -702,9 +703,9 @@ OSC 52.
 
 ## New sessions and transcript expansion
 
-`Ctrl+T` uses the same session-creation path as `/new` in chat or **New session**
+`Ctrl+N` uses the same session-creation path as `/new` in chat or **New session**
 in the hub. The existing conversation stays open, including its history and scroll
-position. Settings and the model picker do not create sessions on `Ctrl+T`; press
+position. Settings and the model picker do not create sessions on `Ctrl+N`; press
 `Esc` to return first. Help and rename overlays keep keyboard focus.
 
 `Ctrl+O` changes only the chat display, just like `/expand`. It expands or collapses
@@ -714,19 +715,31 @@ expansion setting, so toggling never disturbs another session's transcript. `Ctr
 renames a session in the hub and keeps its existing Settings actions.
 These bindings are built in; the TUI has no configurable keymap.
 
-1. From the session hub, press `Ctrl+T` to open a new conversation.
-2. Run `/name first`, then press `Ctrl+T` again. The new tab is focused and the
+1. From the session hub, press `Ctrl+N` to open a new conversation.
+2. Run `/name first`, then press `Ctrl+N` again. The new tab is focused and the
    `first` tab remains open. Press `Ctrl+H` to return to `first`.
 3. Press `Ctrl+O`. The status bar adds `EXP`; press it again to collapse the
    transcript. This does not create a tab and leaves the `first` tab's own
    expansion setting untouched.
-4. Open help with `F1` and press `Ctrl+T`. No session opens while help owns the
-   keyboard. Press `Esc`, then `Ctrl+T` to create the next session.
+4. Open help with `F1` and press `Ctrl+N`. No session opens while help owns the
+   keyboard. Press `Esc`, then `Ctrl+N` to create the next session.
 
 If the backend is unavailable or session creation is already pending, no second
 creation is accepted. The notice says `Backend unavailable or action queue full —
 creation not accepted` or `Session creation already pending — not accepted again`.
 Wait for the backend or the pending action before retrying.
+
+### Thinking summaries
+
+A completed Responses reply can carry a readable summary supplied by the provider.
+Chaz stores that summary separately from the answer, so reopening the session still shows it, collapsed by default.
+It is not appended to the answer or sent to a chat bridge.
+The original native Responses items still replay unchanged on the same connection.
+Encrypted reasoning is not displayed, and a reply without readable summary text has no header.
+
+1. On a Responses model whose endpoint supports summaries, [enable `summary: auto`](configuration.md#native-responses-conversations) and send a message.
+2. Look for `▸ Thinking summary` above the answer. Click that header to open just that summary, or press `Ctrl+T` to flip the default for the current tab. `Ctrl+O` and `/expand` still control only tools and directives.
+3. Close and reopen the tab. The header is collapsed again and the text is still available. If a reply has no header, its provider did not return readable summary text. Check the model and endpoint settings; the answer remains available either way.
 
 ## Debug Mode
 

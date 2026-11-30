@@ -831,6 +831,7 @@ mod tests {
                 },
                 turn_attempt_id: None,
                 context_tokens: None,
+                reasoning_summary: None,
                 extra: Default::default(),
             }),
             routing: None,

@@ -35,7 +35,7 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("/jobs", "open Jobs ancestry and wait monitor"),
         ("/workers", "inspect this session's linked Workers"),
         ("/parent", "return to the exact spawning call (Alt+P)"),
-        ("/new", "create a new session [agent group] (Ctrl+T)"),
+        ("/new", "create a new session [agent group] (Ctrl+N)"),
         ("/groups", "list configured agent groups"),
         ("/join ", "switch to session by name or DB ID"),
         ("/name ", "set (or clear) a session alias"),
@@ -660,6 +660,16 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 tab.touch_transcript();
             }
         }
+        ClickTarget::ToggleThinking(i) => {
+            if let Some(tab) = app.current_mut()
+                && let Some(Some(id)) = tab.live.entry_ids.get(i)
+            {
+                if !tab.live.expanded_thinking.remove(id) {
+                    tab.live.expanded_thinking.insert(id.clone());
+                }
+                tab.touch_transcript();
+            }
+        }
         ClickTarget::OpenWorkers => return Some(MouseOutcome::Chat(ChatAction::OpenWorkers)),
         ClickTarget::OpenParent => return Some(MouseOutcome::Chat(ChatAction::OpenParent)),
         ClickTarget::OpenWorker(i) => return Some(MouseOutcome::Chat(ChatAction::OpenWorker(i))),
@@ -795,7 +805,9 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
     }
     let decision = match key.code {
         KeyCode::Char('y') => ApprovalDecision::Approve,
-        KeyCode::Char('n') => ApprovalDecision::Deny,
+        KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            ApprovalDecision::Deny
+        }
         KeyCode::Char('a') => ApprovalDecision::ApproveAll,
         _ => {
             app.active_mut().pending_approval = Some(exchange);
@@ -817,6 +829,16 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     // Inspectors retain scrolling/expansion and global navigation, but never
     // admit editor, approval, stop or retry actions, even for an active child.
     if app.active().live.worker_observer {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('t') => {
+                    app.active_mut().live.expand_thinking ^= true;
+                    return None;
+                }
+                KeyCode::Char('n') => return None,
+                _ => {}
+            }
+        }
         if key.code == KeyCode::Char('/') || app.input.starts_with('/') {
             match key.code {
                 KeyCode::Char(c) if c.is_ascii_alphabetic() || c == '/' => {
@@ -892,10 +914,14 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
 
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('t') => {
+            KeyCode::Char('n') => {
                 return Some(ChatAction::Dispatch(
                     chaz_core::commands::Command::NewSession(None),
                 ));
+            }
+            KeyCode::Char('t') => {
+                app.active_mut().live.expand_thinking ^= true;
+                return None;
             }
             KeyCode::Char('o') => {
                 app.toggle_expand_all();
@@ -1256,7 +1282,7 @@ pub(super) fn handle_model_picker_key(app: &mut App, key: KeyEvent) -> ModelPick
             ModelPickerKey::None
         }
         // Typed character — append to search query. Skip control/alt
-        // modifiers so e.g. Ctrl+T doesn't smuggle a 't' into the query.
+        // modifiers so e.g. Ctrl+N doesn't smuggle an 'n' into the query.
         KeyCode::Char(c) if !ctrl && !alt => {
             app.model_search.push(c);
             app.recompute_model_filter();
@@ -1958,9 +1984,6 @@ pub(super) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<String> 
                 app.picker_index += 1;
             }
             None
-        }
-        KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            Some("__new__".to_string())
         }
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => None,
         KeyCode::Enter => Some(app.picker_selection()),

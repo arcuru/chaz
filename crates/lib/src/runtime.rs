@@ -373,6 +373,10 @@ pub struct ResponseMetadata {
     /// per-call metadata that hasn't been through the accumulator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
+    /// Provider-designated readable summary from the terminal Responses call.
+    /// Display only; never use as message content or replay input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<String>,
     /// Backend-specific fields preserved but not normalized (OpenRouter
     /// `cost_details`, `is_byok`, future provider extensions). Same escape
     /// hatch pattern as `provider_extra` on assistant messages.
@@ -416,6 +420,7 @@ struct MetadataAccumulator {
     last_model: String,
     last_provider: Option<String>,
     last_response_id: Option<String>,
+    last_reasoning_summary: Option<String>,
     last_extra: serde_json::Map<String, serde_json::Value>,
     usage: TokenUsage,
     /// Prompt tokens of the most recent call (overwritten, not summed) — the
@@ -429,6 +434,7 @@ impl MetadataAccumulator {
         self.last_model = m.model;
         self.last_provider = m.provider;
         self.last_response_id = m.response_id;
+        self.last_reasoning_summary = m.reasoning_summary;
         self.last_extra = m.extra;
         self.last_prompt_tokens = m.usage.prompt_tokens;
         self.usage.prompt_tokens = self
@@ -472,6 +478,7 @@ impl MetadataAccumulator {
             usage: self.usage,
             turn_attempt_id: None,
             context_tokens: Some(self.last_prompt_tokens),
+            reasoning_summary: self.last_reasoning_summary,
             extra: self.last_extra,
         })
     }
@@ -2964,6 +2971,7 @@ mod tests {
             },
             turn_attempt_id: None,
             context_tokens: None,
+            reasoning_summary: None,
             extra: Default::default(),
         });
         acc.record(ResponseMetadata {
@@ -2981,11 +2989,13 @@ mod tests {
             },
             turn_attempt_id: None,
             context_tokens: None,
+            reasoning_summary: Some("Final summary".into()),
             extra: Default::default(),
         });
         let m = acc.finalize().expect("two records → Some");
         assert_eq!(m.model, "second", "model tracks the last call");
         assert_eq!(m.response_id.as_deref(), Some("gen-2"));
+        assert_eq!(m.reasoning_summary.as_deref(), Some("Final summary"));
         assert_eq!(m.usage.prompt_tokens, 300);
         assert_eq!(m.usage.completion_tokens, 130);
         assert_eq!(m.usage.total_tokens, 430);

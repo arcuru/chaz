@@ -651,7 +651,7 @@ fn ui_help_overlay(f: &mut ratatui::Frame, app: &mut App, scroll: u16, insert: b
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(COLOR_ACCENT))
         .title(if insert {
-            " Help — Esc to close · ↑↓/PgUp/PgDn/wheel scroll · click a row to insert "
+            " Help — Esc close · ↑↓ scroll · Ctrl+T thinking · click a row to insert "
         } else {
             " Commands · Esc close · ↑↓ scroll "
         })
@@ -1220,7 +1220,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             Paragraph::new(if app.input.starts_with('/') {
                 app.input.clone()
             } else {
-                "Alt+P parent · Alt+W workers · Esc sessions · Ctrl+O expand · scroll / copy".into()
+                "Alt+P parent · Alt+W workers · Esc sessions · Ctrl+O tools · Ctrl+T thinking"
+                    .into()
             })
             .style(theme::dim()),
             chunks[6],
@@ -1456,6 +1457,7 @@ struct TranscriptKey {
     width: u16,
     debug_mode: bool,
     expand_all: bool,
+    expand_thinking: bool,
 }
 
 impl TranscriptCache {
@@ -1487,6 +1489,7 @@ fn refresh_transcript(
         width,
         debug_mode,
         expand_all,
+        expand_thinking: tab.live.expand_thinking,
     };
     if tab.live.render.key == Some(key) {
         return;
@@ -1604,6 +1607,29 @@ fn build_transcript(
                 };
                 let label = format!("{}{}{}{}:", debug_prefix, entry.sender, source, provenance);
 
+                if entry.entry_type == EntryType::Message
+                    && let Some(summary) = entry
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.reasoning_summary.as_deref())
+                        .filter(|text| !text.trim().is_empty())
+                {
+                    let id = tab.live.entry_ids.get(entry_idx).and_then(Option::as_ref);
+                    let expanded = tab.live.expand_thinking
+                        != id.is_some_and(|id| tab.live.expanded_thinking.contains(id));
+                    let icon = if expanded { "▾" } else { "▸" };
+                    if id.is_some() {
+                        pending_clicks.push((lines.len(), ClickTarget::ToggleThinking(entry_idx)));
+                    }
+                    lines.push(Line::styled(format!("  {icon} Thinking summary"), dim));
+                    if expanded {
+                        for text in summary.lines() {
+                            let safe = content::safe_line(text);
+                            sources.push((lines.len(), 4, content::copy_line(text, &safe)));
+                            lines.push(Line::styled(format!("    {safe}"), dim));
+                        }
+                    }
+                }
                 lines.push(Line::from(vec![Span::styled(label, sender_style)]));
 
                 for (line, body) in content::markdown(&entry.content, inner_width) {
@@ -1916,11 +1942,12 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let used = x.saturating_sub(area.x);
     let remaining = area.width.saturating_sub(used) as usize;
     if let Some(hint) = [
-        " Ctrl+T new · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+T thinking · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
         " Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+T new · Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
         " Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+T new · Ctrl+P sessions",
+        " Ctrl+N new · Ctrl+P sessions",
         " Ctrl+P sessions",
     ]
     .into_iter()
@@ -2332,7 +2359,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         let width = chunks[1].width as usize;
         let hint = [
             format!(
-                " ↑↓ select · Enter open{inspect} · n new / Ctrl+T · r rename · s peer settings{back} · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new / Ctrl+N · r rename · s peer settings{back} · Ctrl+C quit"
             ),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
@@ -2783,6 +2810,7 @@ mod chat_frame_tests {
                 },
                 turn_attempt_id: None,
                 context_tokens: Some(12_345),
+                reasoning_summary: None,
                 extra: Default::default(),
             }),
             routing: None,

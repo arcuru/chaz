@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     backends::{ChatContext, LLMBackend, MessageRole, ModelInfo},
-    config::{Backend, ModelApi, ReasoningControl, ReasoningEffort},
+    config::{Backend, ModelApi, ReasoningControl, ReasoningEffort, ReasoningSummary},
     error::LlmError,
     openai::OpenAI,
     runtime::{LLMResponse, ResponseMetadata, RuntimeMessage, TokenUsage, ToolCallRequest},
@@ -81,7 +81,7 @@ struct Request<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<EffortObject>,
+    reasoning: Option<ReasoningObject>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     store: bool,
@@ -91,10 +91,11 @@ struct Request<'a> {
     prompt_cache_key: Option<&'a str>,
 }
 
-/// Native Responses `reasoning: {"effort": …}`.
 #[derive(Serialize)]
-struct EffortObject {
+struct ReasoningObject {
     effort: ReasoningEffort,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<ReasoningSummary>,
 }
 
 #[derive(Deserialize)]
@@ -243,7 +244,17 @@ impl Responses {
                     })
                 })
                 .collect(),
-            reasoning: reasoning.map(|r| EffortObject { effort: r.effort() }),
+            reasoning: reasoning.map(|r| ReasoningObject {
+                effort: r.effort(),
+                summary: self
+                    .backend
+                    .models
+                    .iter()
+                    .flatten()
+                    .find(|m| m.name == model)
+                    .and_then(|m| m.reasoning.as_ref())
+                    .and_then(|r| r.summary),
+            }),
             max_output_tokens: self.backend.max_tokens,
             store: false,
             stream: false,
@@ -666,6 +677,11 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
             message: "Responses returned no text, refusal or function calls".into(),
         });
     }
+    let reasoning_summary = if calls.is_empty() {
+        readable_summary(&response.output)
+    } else {
+        None
+    };
     let mut provider_extra = Map::new();
     provider_extra.insert(OUTPUT_ITEMS.into(), Value::Array(response.output));
     let mut extra = response.extra;
@@ -683,6 +699,7 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
         model: response.model.unwrap_or_else(|| requested_model.into()),
         response_id: response.id,
         usage: parse_usage(response.usage.as_ref()),
+        reasoning_summary,
         extra,
         ..Default::default()
     });
@@ -700,6 +717,22 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
             metadata,
         })
     }
+}
+
+/// Only the terminal Responses summary parts are display text. Keep native
+/// items unchanged for replay, including fields that must never enter the UI.
+fn readable_summary(output: &[Value]) -> Option<String> {
+    let parts: Vec<_> = output
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        .filter_map(|item| item.get("summary").and_then(Value::as_array))
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("summary_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn usage_count(usage: Option<&Value>, field: &str) -> Option<u32> {
