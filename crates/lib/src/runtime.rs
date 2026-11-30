@@ -937,6 +937,68 @@ pub struct ModelCallScope {
     /// Provenance of `initial_messages`, index-aligned. A length mismatch
     /// is treated as no provenance.
     pub sources: Vec<ContextSource>,
+    /// Request-only feedback from this turn's addressed Matrix input.
+    pub matrix_feedback: Option<MatrixFeedbackProjection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatrixFeedbackProjection {
+    pub(crate) attachment: crate::session::TransportAttachment,
+    pub(crate) feedback: crate::session::MatrixReplyFeedback,
+}
+
+impl MatrixFeedbackProjection {
+    fn annotate(
+        &self,
+        messages: &[RuntimeMessage],
+        sources: &[ContextSource],
+        tools: &[ToolDefinition],
+        cache: &crate::cache::CacheOptions,
+        budget: Option<usize>,
+    ) -> Option<ProjectedRequest> {
+        if messages.len() != sources.len() {
+            return None;
+        }
+        let mut request = None;
+        for reply in self.feedback.replies() {
+            let mut selected = sources.iter().enumerate().filter(|(_, src)| {
+                matches!(src, ContextSource::PersistedSessionEntry { id } if id == reply.final_id.as_str())
+            });
+            let Some((index, _)) = selected.next() else {
+                continue;
+            };
+            // Native Responses history uses an intact provider item and a
+            // user-role provenance envelope. Neither can safely carry this
+            // assistant-role observation. Do not alter or add either item.
+            let RuntimeMessage::Assistant(body) = &messages[index] else {
+                continue;
+            };
+            let Ok(mut envelope) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(body)
+            else {
+                continue;
+            };
+            if selected.next().is_some()
+                || envelope.get("kind").and_then(|v| v.as_str()) != Some("matrix_reply")
+                || envelope.get("delivery").and_then(|v| v.as_str()) != Some("sent")
+                || envelope.contains_key("reaction_observation")
+            {
+                continue;
+            }
+            envelope.insert(
+                "reaction_observation".into(),
+                serde_json::to_value(&reply.counts).ok()?,
+            );
+            let request = request.get_or_insert_with(|| ProjectedRequest {
+                messages: messages.to_vec(),
+                tools: tools.to_vec(),
+                cache: cache.clone(),
+            });
+            request.messages[index] =
+                RuntimeMessage::Assistant(serde_json::Value::Object(envelope).to_string());
+        }
+        request.filter(|request| projection::check_budget(request, budget).is_ok())
+    }
 }
 
 impl Default for ModelCallScope {
@@ -948,6 +1010,7 @@ impl Default for ModelCallScope {
             attempt_id: None,
             request_budget_tokens: None,
             sources: Vec::new(),
+            matrix_feedback: None,
         }
     }
 }
@@ -1142,7 +1205,7 @@ impl<'a> RoundProjector<'a> {
         base_cache: &crate::cache::CacheOptions,
         tools: &[ToolDefinition],
         model_round: u64,
-    ) -> Result<Option<ProjectedRequest>, String> {
+    ) -> Result<Option<(ProjectedRequest, Option<Vec<ContextSource>>)>, String> {
         let Some(hub) = self.hub else {
             return Ok(None);
         };
@@ -1276,7 +1339,8 @@ impl<'a> RoundProjector<'a> {
                 *exchange_id = None;
             }
         }
-        Ok(Some(accepted))
+        let aligned = (self.scope.matrix_feedback.is_some() && chain.is_empty()).then_some(sources);
+        Ok(Some((accepted, aligned)))
     }
 
     /// Project logical model call `model_round` and send it. Transport
@@ -1324,7 +1388,7 @@ impl<'a> RoundProjector<'a> {
         let compaction = recorder
             .as_deref()
             .and_then(RuntimeRecorder::context_compaction);
-        let (projected, prepared_sources) = loop {
+        let (projected, prepared_sources, aligned_sources) = loop {
             // Always start from the original vector. Projector additions and
             // context tails are never fed back into the summarizer's source.
             let compacted = if let Some(scope) = compaction {
@@ -1347,7 +1411,7 @@ impl<'a> RoundProjector<'a> {
                 ),
                 None => (messages, sources.clone(), self.scope.cache.clone()),
             };
-            let mut projected = self
+            let (mut projected, aligned_sources) = match self
                 .project(
                     view_messages,
                     view_sources.clone(),
@@ -1355,7 +1419,17 @@ impl<'a> RoundProjector<'a> {
                     tools,
                     model_round,
                 )
-                .await?;
+                .await?
+            {
+                Some((request, aligned)) => (Some(request), aligned),
+                None => (
+                    None,
+                    self.scope
+                        .matrix_feedback
+                        .as_ref()
+                        .map(|_| view_sources.clone()),
+                ),
+            };
             let signed_sources = if projected.is_some()
                 || (compaction.is_none() && compacted.as_ref().is_some_and(|view| view.compacted))
             {
@@ -1386,7 +1460,7 @@ impl<'a> RoundProjector<'a> {
             };
             self.record_autocompact_status().await;
             if !wait? {
-                break (projected, signed_sources);
+                break (projected, signed_sources, aligned_sources);
             }
         };
         // Final, complete-envelope gate is never waived for compaction.
@@ -1398,6 +1472,35 @@ impl<'a> RoundProjector<'a> {
             Some(request) => (request.messages.as_slice(), request.tools.as_slice()),
             None => (messages, tools),
         };
+        let cache = projected.as_ref().map_or(&self.scope.cache, |r| &r.cache);
+        // Fenced requests use signed representation/CallInput coordinates.
+        // This legacy observation never changes those bytes or the baseline
+        // used by compaction, checkpointing or post-turn hooks.
+        let feedback_request = if !self.scope.prompt_only
+            && refreshed.is_none()
+            && compaction.is_none()
+            && let (Some(feedback), Some(sources)) =
+                (&self.scope.matrix_feedback, aligned_sources.as_deref())
+        {
+            let db = self.tool_ctx.session.lock().await.database().clone();
+            if matches!(crate::session::session_attachment(&db).await, Ok(Some(current)) if current == feedback.attachment)
+            {
+                feedback.annotate(
+                    messages,
+                    sources,
+                    tools,
+                    cache,
+                    self.scope.request_budget_tokens,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let messages = feedback_request
+            .as_ref()
+            .map_or(messages, |r| r.messages.as_slice());
         let input_tokens = crate::context::estimate_request_tokens(messages, tools);
         if self.scope.prompt_only
             && let Some(budget) = self.scope.request_budget_tokens
@@ -1413,7 +1516,6 @@ impl<'a> RoundProjector<'a> {
         backend
             .validate_request_replay(model, self.resolved_model, messages)
             .map_err(|error| error.to_string())?;
-        let cache = projected.as_ref().map_or(&self.scope.cache, |r| &r.cache);
         let mut observation = crate::session::usage::CallObservation {
             model_sequence: model_round,
             timestamp: chrono::Utc::now(),
@@ -3332,6 +3434,77 @@ mod tool_failure_tests;
 mod tests {
     use super::*;
     use crate::error::LlmError;
+
+    #[test]
+    fn matrix_feedback_never_resurrects_a_pruned_final_or_edit_native_items() {
+        use crate::session::{
+            MatrixEmoji, MatrixReplyFeedback, MatrixReplyReactions, TurnRequestId,
+        };
+        let feedback = MatrixFeedbackProjection {
+            attachment: crate::session::TransportAttachment {
+                transport: "matrix".into(),
+                login_id: "login".into(),
+                channel: "room".into(),
+                conversational_replies: true,
+            },
+            feedback: MatrixReplyFeedback::new(vec![MatrixReplyReactions {
+                final_id: TurnRequestId::parse("selected-final"),
+                counts: [(MatrixEmoji::ThumbsUp, 2)].into(),
+            }])
+            .unwrap(),
+        };
+        let envelope =
+            serde_json::json!({"kind":"matrix_reply", "body":"same body", "delivery":"sent"})
+                .to_string();
+        let baseline = vec![RuntimeMessage::Assistant(envelope.clone()); 2];
+        let source = |id: &str| ContextSource::PersistedSessionEntry { id: id.into() };
+        let sources = [source("selected-final"), source("same-text-different-row")];
+        let cache = crate::cache::CacheOptions::default();
+        let projected = feedback
+            .annotate(&baseline, &sources, &[], &cache, None)
+            .unwrap();
+        let RuntimeMessage::Assistant(decorated) = &projected.messages[0] else {
+            panic!("assistant role changed");
+        };
+        let decorated: serde_json::Value = serde_json::from_str(decorated).unwrap();
+        assert_eq!(
+            decorated["reaction_observation"],
+            serde_json::json!({"👍":2})
+        );
+        assert_eq!(decorated["body"], "same body");
+        assert_eq!(projected.messages[1], baseline[1]);
+        assert_eq!(baseline[0], baseline[1], "durable baseline mutated");
+        assert!(
+            feedback
+                .annotate(&baseline[1..], &sources[1..], &[], &cache, None)
+                .is_none()
+        );
+        let original_size = crate::context::estimate_request_tokens(&baseline, &[]);
+        assert!(
+            feedback
+                .annotate(&baseline, &sources, &[], &cache, Some(original_size))
+                .is_none()
+        );
+        let native = RuntimeMessage::AssistantWithExtra {
+            content: Some(envelope.clone()),
+            exchange_id: None,
+            provider_extra: serde_json::Map::from_iter([
+                (
+                    crate::responses::OUTPUT_ITEMS.into(),
+                    serde_json::json!([{"id":"msg_native","type":"message"}]),
+                ),
+                (
+                    crate::responses::ENTRY_PROVENANCE.into(),
+                    serde_json::json!(envelope),
+                ),
+            ]),
+        };
+        assert!(
+            feedback
+                .annotate(&[native], &sources[..1], &[], &cache, None)
+                .is_none()
+        );
+    }
 
     #[test]
     fn test_backoff_delay_exponential() {
