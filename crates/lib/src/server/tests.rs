@@ -8,6 +8,8 @@ mod job_monitor_tests;
 
 #[path = "job_authority_tests.rs"]
 mod job_authority_tests;
+#[path = "scoped_schedule_example.rs"]
+mod scoped_schedule_example;
 
 #[path = "native_steering_tests.rs"]
 mod native_steering_tests;

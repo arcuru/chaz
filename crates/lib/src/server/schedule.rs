@@ -190,6 +190,16 @@ impl Server {
         // never run.
         let target: ScheduleTarget = serde_json::from_value(payload.target.clone())
             .map_err(|e| anyhow::anyhow!("invalid schedule target in payload: {e}"))?;
+        let job_scope = match &target {
+            ScheduleTarget::ScopedPinned { scope, .. } => {
+                scope.validate()?;
+                Some(scope)
+            }
+            _ => None,
+        };
+        if !Self::schedule_scope_is_current(&adb, &payload, &target).await? {
+            return Ok(());
+        }
 
         let agent_name = agent_entry.display_name.clone();
 
@@ -206,7 +216,8 @@ impl Server {
                     return Ok(());
                 }
             }
-            ScheduleTarget::Pinned { session_db_id } => {
+            ScheduleTarget::Pinned { session_db_id }
+            | ScheduleTarget::ScopedPinned { session_db_id, .. } => {
                 if !self.is_session_open(session_db_id).await {
                     if let Err(e) = self.disable_schedule(&adb, &payload.schedule_id).await {
                         tracing::error!(
@@ -222,6 +233,14 @@ impl Server {
                         "Pinned target session closed; retiring schedule"
                     );
                     return Ok(());
+                }
+                if job_scope.is_some() {
+                    anyhow::ensure!(
+                        self.registry
+                            .local_resident_row_is_active(session_db_id)
+                            .await?,
+                        "scoped schedule needs a regular active session, not a delegated job or Worker"
+                    );
                 }
                 if !self.peer_is_home_for(session_db_id, &agent_name).await {
                     tracing::debug!(
@@ -323,7 +342,8 @@ impl Server {
 
                 (db, true, sid)
             }
-            ScheduleTarget::Pinned { session_db_id } => {
+            ScheduleTarget::Pinned { session_db_id }
+            | ScheduleTarget::ScopedPinned { session_db_id, .. } => {
                 let (_conv, db) = match self.registry.open_session(session_db_id).await {
                     Ok(session) => session,
                     Err(error) => {
@@ -407,7 +427,8 @@ impl Server {
         // edit, which now bumps the generation) may have landed between the
         // pre-check above and turn start. Fail closed — release the lock
         // and skip before any LLM work or cost attribution.
-        if !self.schedule_generation_is_live(&payload).await {
+        let current_scope = Self::schedule_scope_is_current(&adb, &payload, &target).await;
+        if !matches!(current_scope, Ok(true)) || !self.schedule_generation_is_live(&payload).await {
             tracing::debug!(
                 agent = %agent_name,
                 schedule = %payload.schedule_id,
@@ -436,17 +457,18 @@ impl Server {
                 self.refund_schedule_fire_admission(&adb, &payload.schedule_id, Utc::now())
                     .await?;
             }
-            return Ok(());
+            return current_scope.map(|_| ());
         }
 
         // 4. Load the agent + build context + run the turn.
         let outcome = self
             .run_schedule_turn(
-                &agent_name,
+                &agent_entry,
                 &session_db,
                 &session_db_id,
                 &payload.prompt,
                 &payload.schedule_id,
+                job_scope,
             )
             .await;
 
@@ -515,6 +537,28 @@ impl Server {
 
         // Surface any runtime error
         outcome.map(|_| ())
+    }
+
+    // A synchronized edit might not have been reloaded by the engine yet.
+    // In particular, a queued legacy payload must not run a now-scoped job.
+    async fn schedule_scope_is_current(
+        adb: &crate::agent_db::AgentDb,
+        payload: &crate::routine::AgentSchedulePayload,
+        target: &crate::agent_db::ScheduleTarget,
+    ) -> anyhow::Result<bool> {
+        use crate::agent_db::ScheduleTarget::ScopedPinned;
+        Ok(match adb.find_schedule(&payload.schedule_id).await? {
+            Some(row)
+                if matches!(target, ScopedPinned { .. })
+                    || matches!(row.target, ScopedPinned { .. }) =>
+            {
+                row.target == *target
+                    && row.prompt == payload.prompt
+                    && row.trigger.is_recurring() != payload.one_shot
+            }
+            Some(_) => true,
+            None => false,
+        })
     }
 
     /// Open a hosted agent's Living Agent DB by display name. `None` if
@@ -709,29 +753,27 @@ impl Server {
     /// extract usage metadata for cost attribution.
     async fn run_schedule_turn(
         &self,
-        agent_name: &str,
+        agent_entry: &crate::hosted_index::DbEntry,
         session_db: &eidetica::Database,
         session_db_id: &str,
         wake_prompt: &str,
         schedule_id: &str,
+        job_scope: Option<&crate::grants::JobScope>,
     ) -> anyhow::Result<crate::runtime::RuntimeOutcome> {
         if !self.executor_authorized {
             anyhow::bail!("client server cannot execute scheduled model or tool turns");
         }
-        // Load the agent: check the in-memory registry first; build from
-        // DB config if not present (agent was never attached to a session
-        // this boot).
-        let mut agent = match self.agents.get(agent_name) {
-            Some(a) => a,
-            None => {
-                // Build a minimal agent from the DB config.
-                // hydrate_agent_from_db below will fill in the rest.
+        let agent_name = agent_entry.display_name.as_str();
+        let agent = if job_scope.is_some() {
+            // A failed read must not fall back to a broader authority.
+            self.read_job_authority(agent_entry).await?
+        } else {
+            let agent = self.agents.get(agent_name).unwrap_or_else(|| {
                 self.agents
                     .build_from_db_config(agent_name, &crate::agent_db::AgentDbConfig::default())
-            }
+            });
+            self.agent_for_execution(agent).await?
         };
-        // Hydrate from the Living Agent DB (live refresh).
-        agent = self.agent_for_execution(agent).await?;
 
         let default_model = agent.default_model.clone();
         let allowed_tools = agent.allowed_tools.clone();
@@ -751,6 +793,10 @@ impl Server {
             .await;
         let scoped_tools = ScopedTools::new(self.tools.clone(), allowed_tools)
             .with_active_extensions(Some(active_extensions.clone()));
+        let scoped_tools = match job_scope {
+            Some(scope) => scoped_tools.narrow(Some(&scope.tools)),
+            None => scoped_tools,
+        };
 
         // The pinned target can already contain a newer delegated floor from
         // an interactive turn. Anchor its actual signer before this invocation.
@@ -767,13 +813,23 @@ impl Server {
         let session = Session::new(conversation_id, current_db.clone())
             .await
             .with_signing_key(signing_key.clone());
-        let session_capabilities = session.read_meta().await.capabilities;
+        let meta = match job_scope {
+            Some(_) => crate::session::try_read_meta_from_db(session.database()).await?,
+            None => session.read_meta().await,
+        };
+        let session_capabilities = meta
+            .capabilities
+            .attenuate(job_scope.map(|scope| &scope.capabilities));
         let session = Arc::new(tokio::sync::Mutex::new(session));
-        let attachment = crate::session::session_attachment(session_db).await?;
+        let attachment = if job_scope.is_none() {
+            crate::session::session_attachment(session_db).await?
+        } else {
+            None
+        };
 
         let tool_ctx = ToolContext {
             agent_name: agent_name.to_string(),
-            agent_identity: self.agent_index.find_by_name(agent_name),
+            agent_identity: Some(agent_entry.clone()),
             turn_request_id: None,
             tool_call_key: None,
             turn_attempt: None,
@@ -800,36 +856,40 @@ impl Server {
             call_cancel: None,
         };
 
-        let tool_defs = tool_ctx.definitions();
-        let view = {
+        let session_model = meta.resolve_model_for_agent(agent_name).map(str::to_string);
+        let budget_model = budget_model_id(
+            &self.default_backend,
+            session_model.as_deref(),
+            default_model.as_deref(),
+        );
+        if let Some(m) = budget_model.as_deref() {
+            self.ensure_model_window_cached(&self.default_backend, m);
+        }
+        let max_tokens_override = resolve_context_max_tokens(
+            &self.default_backend,
+            budget_model.as_deref(),
+            max_context_tokens,
+        );
+        let wake = crate::runtime::RuntimeMessage::System(wake_prompt.to_string());
+        let (messages, model_scope) = if job_scope.is_some() {
+            // The wake prompt is the only initial model-visible input. Do not
+            // assemble session history, agent prompts or ambient context.
+            (
+                vec![wake],
+                crate::runtime::ModelCallScope::prompt_only(
+                    max_tokens_override
+                        .unwrap_or(self.context_config.max_context_tokens)
+                        .saturating_sub(self.context_config.reserved_output_tokens),
+                ),
+            )
+        } else {
+            let tool_defs = tool_ctx.definitions();
             let s = session.lock().await;
-            self.extensions
+            let view = self
+                .extensions
                 .prepare_durable_context(&s, agent_name, None, &active_extensions)
-                .await?
-        };
-        let (session_model, mut assembled) = {
-            let s = session.lock().await;
-            let meta = s.read_meta().await;
+                .await?;
             let roster: Vec<String> = meta.agents.iter().map(|a| a.display_name.clone()).collect();
-            // Per-agent override > session pin > backend default. The backend-
-            // default fallback mirrors the actual call, so an agent that pins no
-            // model still budgets against its real window.
-            let session_model = meta.resolve_model_for_agent(agent_name).map(str::to_string);
-            let budget_model = budget_model_id(
-                &self.default_backend,
-                session_model.as_deref(),
-                default_model.as_deref(),
-            );
-            // First use of a model we don't have a window for yet: learn it in
-            // the background so the next turn budgets window-aware.
-            if let Some(m) = budget_model.as_deref() {
-                self.ensure_model_window_cached(&self.default_backend, m);
-            }
-            let max_tokens_override = resolve_context_max_tokens(
-                &self.default_backend,
-                budget_model.as_deref(),
-                max_context_tokens,
-            );
             let mut builder = ContextBuilder::from_history(
                 &view,
                 agent_name,
@@ -839,7 +899,7 @@ impl Server {
             if let Some(attachment) = &attachment {
                 builder = builder.with_attachment(attachment);
             }
-            let assembled = builder
+            let mut assembled = builder
                 .with_tools(&tool_defs)
                 .with_max_tokens_override(max_tokens_override)
                 .with_room_participants(&roster)
@@ -850,7 +910,35 @@ impl Server {
                 .with_invocation(&active_extensions, None)
                 .try_build()
                 .await?;
-            (session_model, assembled)
+            // The private wake prompt does not become a session entry.
+            for anchor in &mut assembled.cache.anchors {
+                if let crate::cache::CacheAnchor::Message(index) = anchor {
+                    *index += 1;
+                }
+            }
+            assembled.messages.insert(0, wake);
+            assembled
+                .sources
+                .insert(0, crate::extension::projection::ContextSource::Instructions);
+            if assembled.truncated {
+                tracing::info!(
+                    agent = %agent_name,
+                    schedule = %schedule_id,
+                    "Context truncated: {} entries, ~{} tokens",
+                    assembled.entries_included,
+                    assembled.estimated_tokens
+                );
+            }
+            (
+                assembled.messages,
+                crate::runtime::ModelCallScope {
+                    cache: assembled.cache,
+                    context_strategy: assembled.strategy,
+                    request_budget_tokens: Some(assembled.request_budget_tokens),
+                    sources: assembled.sources,
+                    ..Default::default()
+                },
+            )
         };
         // Effective model resolution: per-agent override (new) > session pin
         // (`/model X`, `SessionMeta.model`) > agent's configured default.
@@ -858,31 +946,6 @@ impl Server {
         // to strip the backend prefix and fall back to the backend default
         // when all three are None.
         let effective_model = session_model.or(default_model);
-
-        // Prepend the wake-prompt as a private System message. This is
-        // invocation-scoped — it never appears as a session entry.
-        for anchor in &mut assembled.cache.anchors {
-            if let crate::cache::CacheAnchor::Message(index) = anchor {
-                *index += 1;
-            }
-        }
-        assembled.messages.insert(
-            0,
-            crate::runtime::RuntimeMessage::System(wake_prompt.to_string()),
-        );
-        assembled
-            .sources
-            .insert(0, crate::extension::projection::ContextSource::Instructions);
-
-        if assembled.truncated {
-            tracing::info!(
-                agent = %agent_name,
-                schedule = %schedule_id,
-                "Context truncated: {} entries, ~{} tokens",
-                assembled.entries_included,
-                assembled.estimated_tokens
-            );
-        }
 
         let request_security = SecurityContext {
             leak_detector: self.security.leak_detector.clone(),
@@ -905,7 +968,7 @@ impl Server {
         });
         let result = crate::runtime::execute_with_recorder(
             effective_model.as_deref(),
-            assembled.messages,
+            messages,
             &self.default_backend,
             &request_security,
             &tool_ctx,
@@ -913,13 +976,7 @@ impl Server {
             Some(recorder),
             Some(self.extensions.as_ref()),
             None,
-            crate::runtime::ModelCallScope {
-                cache: assembled.cache,
-                context_strategy: assembled.strategy,
-                attempt_id: None,
-                request_budget_tokens: Some(assembled.request_budget_tokens),
-                sources: assembled.sources,
-            },
+            model_scope,
         )
         .await;
 
@@ -1042,7 +1099,7 @@ mod telemetry_tests {
             )
             .await;
             server.tools.register(crate::tools::Calculate);
-            let (_agent, _adb) = super::super::tests::seed_agent(&server, &registry, "host").await;
+            let (agent, _adb) = super::super::tests::seed_agent(&server, &registry, "host").await;
             let (_id, db) = registry.create_session(Some("matrix")).await.unwrap();
             let sid = db.root_id().to_string();
             server.extensions.record_active(&db).await.unwrap();
@@ -1095,11 +1152,12 @@ mod telemetry_tests {
             let mut task = tokio::spawn(async move {
                 run_server
                     .run_schedule_turn(
-                        "host",
+                        &agent,
                         &run_db,
                         &run_sid,
                         "PRIVATE SCHEDULE PROMPT",
                         "fixture",
+                        None,
                     )
                     .await
             });

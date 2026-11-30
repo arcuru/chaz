@@ -398,6 +398,11 @@ impl Tool for ScheduleModify {
                 schedule.prompt = t.to_string();
             }
             if let Some(t) = new_target {
+                if matches!(schedule.target, ScheduleTarget::ScopedPinned { .. }) {
+                    return Err(
+                        "Cannot replace a scoped schedule's target with schedule_modify".into(),
+                    );
+                }
                 let session_db_id = {
                     let s = ctx.session.lock().await;
                     s.database().root_id().to_string()
@@ -602,6 +607,7 @@ impl Tool for ScheduleList {
                 };
                 let target_label = match &t.target {
                     ScheduleTarget::Pinned { .. } => "pinned".to_string(),
+                    ScheduleTarget::ScopedPinned { .. } => "scoped_pinned".to_string(),
                     ScheduleTarget::Fresh => "fresh".to_string(),
                 };
                 let bounds = fmt_bounds(&t.expires_at, &t.max_fires);
