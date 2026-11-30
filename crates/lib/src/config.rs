@@ -206,6 +206,8 @@ pub struct EideticaSyncConfig {
     /// Register the persisted native Iroh transport.
     #[serde(default)]
     pub iroh: bool,
+    /// Matrix E2E only: replace public discovery with a fixed IPv4 loopback UDP port.
+    pub iroh_loopback_test_port: Option<std::num::NonZeroU16>,
     /// Register an HTTP transport listening on this address.
     pub http_listen: Option<String>,
     /// Native Eidetica database tickets to reconcile at startup.

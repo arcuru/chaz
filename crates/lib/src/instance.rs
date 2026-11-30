@@ -536,8 +536,27 @@ async fn configure_sync(
         ConnectError::Config("direct Eidetica instance did not expose its sync handle".into())
     })?;
 
-    if config.iroh {
-        sync.register_transport("iroh", IrohTransport::builder())
+    let test_port = config.iroh_loopback_test_port;
+    #[cfg(not(feature = "e2e-iroh"))]
+    if test_port.is_some() {
+        return Err(ConnectError::Config(
+            "`eidetica.sync.iroh_loopback_test_port` requires an e2e-iroh build".into(),
+        ));
+    }
+    #[cfg(feature = "e2e-iroh")]
+    if test_port.is_some() && (config.iroh || config.http_listen.is_some()) {
+        return Err(ConnectError::Config(
+            "`eidetica.sync.iroh_loopback_test_port` must be the only listener".into(),
+        ));
+    }
+    if config.iroh || test_port.is_some() {
+        let builder = IrohTransport::builder();
+        #[cfg(feature = "e2e-iroh")]
+        let builder = match test_port {
+            Some(port) => builder.loopback_for_tests(port.get()),
+            None => builder,
+        };
+        sync.register_transport("iroh", builder)
             .await
             .map_err(ConnectError::Sync)?;
     }
@@ -546,7 +565,7 @@ async fn configure_sync(
             .await
             .map_err(ConnectError::Sync)?;
     }
-    if config.iroh || config.http_listen.is_some() {
+    if config.iroh || test_port.is_some() || config.http_listen.is_some() {
         sync.accept_connections()
             .await
             .map_err(ConnectError::Sync)?;

@@ -55,7 +55,7 @@ tui-pty:
 
 # Matrix bridge end-to-end test against a throwaway homeserver
 e2e *args='':
-    cargo build --quiet --bin chaz --bin chaz-matrix --example e2ee_probe --example matrix_history_fixture
+    cargo build --quiet --features chaz-core/e2e-iroh --bin chaz --bin chaz-matrix --example e2ee_probe --example matrix_history_fixture --example iroh_ticket_probe
     nix develop .#e2e --command dev/matrix-e2e/run.sh {{ args }}
 
 # Matrix key-maintenance CLI acceptance against disposable Synapse (no models)

@@ -2,10 +2,9 @@
 #
 # End-to-end test for the Matrix bridge.
 #
-# In the default `--transport http` mode nothing outside this machine is
-# involved. `--transport iroh` is the exception: iroh discovery reaches n0's
-# public relay and DHT infrastructure, so that mode needs the internet and can
-# fail for reasons that have nothing to do with chaz. CI runs http only.
+# Runtime sync stays on loopback with `--transport http` (default) or
+# `--transport static-iroh`. `--transport iroh` uses n0's public discovery and
+# relays, so it needs internet access and can fail independently of Chaz.
 #
 # The test stands up a throwaway Synapse, registers two accounts on it, brings
 # up a chaz daemon and a chaz-matrix bridge against a stub LLM, then sends a
@@ -20,7 +19,7 @@
 #
 # Usage:
 #   dev/matrix-e2e/run.sh [--keep] [--timeout SECONDS] [--verbose]
-#                         [--transport http|iroh] [--real-model | --threaded-only | --history-only]
+#                         [--transport http|static-iroh|iroh] [--real-model | --threaded-only | --history-only]
 #
 #   --real-model run the opt-in capped smoke instead of the stub suite (see README)
 #   --threaded-only
@@ -73,12 +72,12 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--transport)
 		[[ $# -ge 2 ]] || {
-			echo "--transport requires a value (http or iroh)" >&2
+			echo "--transport requires a value (http, static-iroh, or iroh)" >&2
 			exit 2
 		}
 		TRANSPORT="$2"
-		if [[ $TRANSPORT != "http" && $TRANSPORT != "iroh" ]]; then
-			echo "invalid transport: $TRANSPORT (must be http or iroh)" >&2
+		if [[ $TRANSPORT != "http" && $TRANSPORT != "static-iroh" && $TRANSPORT != "iroh" ]]; then
+			echo "invalid transport: $TRANSPORT (must be http, static-iroh, or iroh)" >&2
 			exit 2
 		fi
 		shift
@@ -114,12 +113,14 @@ CHAZ_MATRIX_BIN="${CHAZ_MATRIX_BIN:-$REPO_ROOT/target/debug/chaz-matrix}"
 E2EE_PROBE_BIN="${E2EE_PROBE_BIN:-$REPO_ROOT/target/debug/examples/e2ee_probe}"
 HISTORY_FIXTURE_BIN="${HISTORY_FIXTURE_BIN:-$REPO_ROOT/target/debug/examples/matrix_history_fixture}"
 
+IROH_TICKET_PROBE_BIN="$REPO_ROOT/target/debug/examples/iroh_ticket_probe"
 BINS=("$CHAZ_BIN" "$CHAZ_MATRIX_BIN")
+[[ $TRANSPORT != static-iroh ]] || BINS+=("$IROH_TICKET_PROBE_BIN")
 [[ $REAL_MODEL -eq 1 ]] || BINS+=("$E2EE_PROBE_BIN")
 [[ $HISTORY -eq 0 ]] || BINS+=("$HISTORY_FIXTURE_BIN")
 for bin in "${BINS[@]}"; do
 	if [[ ! -x $bin ]]; then
-		echo "missing binary: $bin (run 'just e2e', or set CHAZ_BIN / CHAZ_MATRIX_BIN / E2EE_PROBE_BIN)" >&2
+		echo "missing binary: $bin (build the harness binaries with 'just e2e')" >&2
 		exit 2
 	fi
 done
@@ -285,8 +286,19 @@ PROXY_PORT="$(free_port)"
 # Seconds the daemon waits for a tool-approval decision before timing it out.
 APPROVAL_TIMEOUT=90
 STUB_PORT="$(free_port)"
-DAEMON_SYNC_PORT="$(free_port)"
-BRIDGE_SYNC_PORT="$(free_port)"
+if [[ $TRANSPORT == static-iroh ]]; then
+	# Keep both UDP sockets open while picking ports so they cannot coincide.
+	# Release before Chaz binds; Eidetica fails rather than moving a busy bind.
+	SYNC_PORTS="$(python3 -c 'import socket as s
+with s.socket(s.AF_INET, s.SOCK_DGRAM) as daemon, s.socket(s.AF_INET, s.SOCK_DGRAM) as bridge:
+    for sock in (daemon, bridge):
+        sock.bind(("127.0.0.1", 0))
+    print(daemon.getsockname()[1], bridge.getsockname()[1])')"
+	read -r DAEMON_SYNC_PORT BRIDGE_SYNC_PORT <<<"$SYNC_PORTS"
+else
+	DAEMON_SYNC_PORT="$(free_port)"
+	BRIDGE_SYNC_PORT="$(free_port)"
+fi
 HOMESERVER="http://127.0.0.1:$SYNAPSE_PORT"
 MARKER="e2e-reply-$$-$(date +%s)"
 PROMPT="ping from the puppet"
@@ -306,12 +318,15 @@ log "workspace: $WORKSPACE"
 log "synapse :$SYNAPSE_PORT  stub-llm :$STUB_PORT  daemon-sync :$DAEMON_SYNC_PORT  bridge-sync :$BRIDGE_SYNC_PORT"
 log "transport: $TRANSPORT"
 
-# Both peers are direct Eidetica owners with explicit connector settings. In
-# http mode the bridge binds only loopback HTTP, so the run stays hermetic; in
-# iroh mode both peers register the P2P transport and nothing else.
+# Both peers are direct Eidetica owners. Stable loopback ports and persisted
+# Iroh identities keep native tickets valid across short-lived admin commands
+# and all the peer restarts below, without discovery or ticket rewriting.
 if [[ $TRANSPORT == "http" ]]; then
 	EIDETICA_SYNC_DAEMON="  sync:\n    http_listen: \"127.0.0.1:$DAEMON_SYNC_PORT\""
 	EIDETICA_SYNC_BRIDGE="  sync:\n    http_listen: \"127.0.0.1:$BRIDGE_SYNC_PORT\""
+elif [[ $TRANSPORT == static-iroh ]]; then
+	EIDETICA_SYNC_DAEMON="  sync:\n    iroh_loopback_test_port: $DAEMON_SYNC_PORT"
+	EIDETICA_SYNC_BRIDGE="  sync:\n    iroh_loopback_test_port: $BRIDGE_SYNC_PORT"
 else
 	EIDETICA_SYNC_DAEMON="  sync:\n    iroh: true"
 	EIDETICA_SYNC_BRIDGE="  sync:\n    iroh: true"
@@ -562,6 +577,17 @@ if [[ $TRANSPORT == "http" ]]; then
 	*"pr=http:"*) ;;
 	*) fail "ticket carries no loopback address hint: $TICKET" ;;
 	esac
+elif [[ $TRANSPORT == static-iroh ]]; then
+	# Validate the exact ticket passed to the bridge, without stripping hints.
+	EXPECTED_SOCKET="127.0.0.1:$DAEMON_SYNC_PORT"
+	"$IROH_TICKET_PROBE_BIN" "$TICKET" "$EXPECTED_SOCKET" || fail "invalid static-Iroh bootstrap ticket"
+	# The same valid ticket must fail for the right reason with an HTTP fallback.
+	if PROBE_ERROR="$("$IROH_TICKET_PROBE_BIN" "$TICKET&pr=http:127.0.0.1:1" "$EXPECTED_SOCKET" 2>&1)"; then
+		fail "static-Iroh ticket check accepted an HTTP hint"
+	fi
+	[[ $PROBE_ERROR == 'Error: unexpected HTTP hint in static-Iroh ticket' ]] ||
+		fail "HTTP-hint control failed for the wrong reason: $PROBE_ERROR"
+	log "static-Iroh ticket check rejected HTTP fallback"
 else
 	# Assert the run is actually on the P2P path. The daemon only binds an
 	# http sync listener when `eidetica.sync.http_listen` is set, which this
@@ -2444,4 +2470,7 @@ if [[ $THREADS -eq 0 ]]; then
 	[[ $KEEP -eq 0 ]] || options+=(--keep)
 	[[ $VERBOSE -eq 0 ]] || options+=(--verbose)
 	"$HERE/run.sh" "${options[@]}"
+	if [[ $TRANSPORT == static-iroh ]]; then
+		printf '\033[1;32mPASS\033[0m — full static-Iroh Matrix suite (main and threaded phases)\n' >&2
+	fi
 fi

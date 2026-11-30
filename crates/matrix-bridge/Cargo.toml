@@ -38,6 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+iroh-tickets = "1.0"
 reqwest = "0.13"
 ruma = { version = "0.16", default-features = false, features = ["client-api-c"] }
 wiremock = "0.6"
