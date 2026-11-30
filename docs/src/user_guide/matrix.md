@@ -110,6 +110,16 @@ turn. On rejoin it imports only messages from the time the bot was away.
 attaching a room to an existing session does not replay history as live input.
 A new addressed message is handled once.
 
+### When one room is still starting
+
+After a restart, a room whose history is slow or unavailable does not keep the
+bridge offline for other rooms. The bridge continues to sync, but does not route
+messages from that room or restore its saved deliveries until its join history
+has been checked. A later allowed message can trigger another check after a
+failure. That message is not submitted as a turn; resend it once the room is
+available again. The bridge does not shorten the history import or reset the
+room's session to get it online.
+
 ### Scripted bring-up
 
 The approval round-trip in step 5 exists because the bridge's key is unknown

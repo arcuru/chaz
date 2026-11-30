@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod attachment_tests;
+mod bootstrap;
 pub(crate) mod client;
 mod commands;
 mod history;
@@ -30,7 +31,6 @@ use chaz_core::session::{
 
 use crate::credentials::MatrixCredentials;
 
-use matrix_sdk::ruma::api::client::state::get_state_events::v3::Request as RoomStateRequest;
 use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{
     Request as TypingRequest, Typing, TypingInfo,
 };
@@ -52,10 +52,10 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use bootstrap::{JoinHistory, STARTUP_GRACE, StartupRooms};
 use client::is_allowed;
 pub(crate) use client::{Login, MatrixClient};
 use commands::{get_backend, rate_limit};
-use history::read_room_history;
 use threads::{
     RoomMode, RoomTarget, continued_thread_root, opened_thread_root, parse_thread_channel,
     read_room_mode, thread_channel, write_room_mode,
@@ -162,148 +162,6 @@ async fn is_managed_thread(
         .find_channel_session(&agent_entry, login_id, "matrix", login_id, &channel)
         .await?
         .is_some())
-}
-
-struct BackfilledRoom {
-    join_id: String,
-    prejoin_ids: HashSet<String>,
-}
-
-/// Bootstrap a joined room before any live event is written. The per-room lock
-/// serializes join handling with concurrent inbound sync events. Retry after a
-/// failed fetch; never mark a partial import complete.
-#[allow(clippy::too_many_arguments)]
-async fn backfill_joined_room(
-    room: &Room,
-    server: &Server,
-    bridge_db: &BridgeDb,
-    login_id: &str,
-    owning_agent: &str,
-    backfilled: &Mutex<HashMap<String, BackfilledRoom>>,
-    workspace_rooms: &workspace::RoomIndex,
-    import: bool,
-) -> anyhow::Result<HashSet<String>> {
-    if room.state() != RoomState::Joined {
-        return Ok(HashSet::new());
-    }
-    // Workspace rooms never get a bootstrapped session: the Space and Lobby
-    // have none, and each chat's session is provisioned by its operation.
-    if workspace_rooms.get(room.room_id().as_str()).is_some() {
-        return Ok(HashSet::new());
-    }
-    let room_id = room.room_id().to_string();
-    let mut done = backfilled.lock().await;
-    let agent = owning_agent_entry(server, owning_agent)
-        .ok_or_else(|| anyhow::anyhow!("owning agent {owning_agent} not hosted"))?;
-    let client = room.client();
-    let user_id = client
-        .user_id()
-        .ok_or_else(|| anyhow::anyhow!("not logged in"))?;
-    // The SDK's local state cache can lack our own member event after a
-    // restored login. Read current state from the homeserver instead.
-    let state = client
-        .send(RoomStateRequest::new(room.room_id().to_owned()))
-        .await?;
-    // A room created by a workspace operation the record does not list (an
-    // uncertain or cancelled create) is excluded too, by its marker state.
-    let state_events = state
-        .room_state
-        .iter()
-        .map(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()))
-        .collect::<Result<Vec<_>, _>>()?;
-    if state_events.iter().any(workspace::live::is_workspace_state) {
-        return Ok(HashSet::new());
-    }
-    let join_id = state
-        .room_state
-        .iter()
-        .find(|raw| {
-            raw.get_field::<String>("state_key")
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(user_id.as_str())
-                && raw.get_field::<String>("type").ok().flatten().as_deref()
-                    == Some("m.room.member")
-        })
-        .ok_or_else(|| anyhow::anyhow!("own membership state missing"))?;
-    anyhow::ensure!(
-        join_id
-            .get_field::<serde_json::Value>("content")?
-            .and_then(|content| content.get("membership")?.as_str().map(str::to_owned))
-            .as_deref()
-            == Some("join"),
-        "own membership state is not a joined event"
-    );
-    let join_id = join_id
-        .get_field::<String>("event_id")?
-        .ok_or_else(|| anyhow::anyhow!("join event has no ID"))?;
-    if let Some(value) = done.get(&room_id).filter(|value| value.join_id == join_id) {
-        return Ok(value.prejoin_ids.clone());
-    }
-    // Binding recovery must remain reachable when ordinary routing is
-    // ambiguous, without creating a session just to run attach/detach. Still
-    // apply the join cutoff so delayed historical commands cannot mutate it.
-    if !import {
-        return Ok(
-            read_room_history(room, &join_id, None, user_id.as_str(), login_id)
-                .await?
-                .1,
-        );
-    }
-    // A `threaded-sessions` room deliberately has no room-wide session: each
-    // thread's session starts from its own root. Keep the join cutoff (delayed
-    // pre-join events must not open threads or run commands), but do not
-    // create or import into a room-wide session the mode detached.
-    if read_room_mode(bridge_db, login_id, &room_id).await? == RoomMode::ThreadedSessions {
-        let (_history, prejoin_ids) =
-            read_room_history(room, &join_id, None, user_id.as_str(), login_id).await?;
-        done.insert(
-            room_id,
-            BackfilledRoom {
-                join_id,
-                prejoin_ids: prejoin_ids.clone(),
-            },
-        );
-        return Ok(prejoin_ids);
-    }
-    // The session is published with no newly imported entries. A transaction
-    // below makes the history, consumed baseline and join checkpoint visible
-    // together, even if this is a rejoin after a previous run.
-    let (conv, db) = server
-        .registry()
-        .get_or_create_conversational_channel_session(
-            &agent, login_id, "matrix", login_id, &room_id,
-        )
-        .await?;
-    let mut session = Session::new(conv, db).await;
-    let previous = session.last_backfilled_join(&room_id).await?;
-    // Reconstruct the cutoff even after restart: the checkpoint alone cannot
-    // distinguish a delayed pre-join command or a message before !chaz clear.
-    let already_imported = previous.as_deref() == Some(join_id.as_str());
-    let (history, prejoin_ids) = read_room_history(
-        room,
-        &join_id,
-        if already_imported {
-            None
-        } else {
-            previous.as_deref()
-        },
-        user_id.as_str(),
-        login_id,
-    )
-    .await?;
-    if !already_imported {
-        session.backfill(history, (&room_id, &join_id)).await?;
-    }
-    done.insert(
-        room_id,
-        BackfilledRoom {
-            join_id,
-            prejoin_ids: prejoin_ids.clone(),
-        },
-    );
-    Ok(prejoin_ids)
 }
 
 /// Every outbound effect revalidates the exact room/session identity. The
@@ -1078,6 +936,7 @@ async fn handle_detach(
     attached: AttachedChannels,
     pending: PendingApprovals,
     workspace_rooms: workspace::RoomIndex,
+    startup_rooms: StartupRooms,
 ) {
     let room_id = room.room_id().to_string();
     let result: anyhow::Result<&str> = async {
@@ -1103,6 +962,8 @@ async fn handle_detach(
                 owning_agent,
                 pending.clone(),
                 &workspace_rooms,
+                &startup_rooms,
+                false,
             )
             .await;
             Ok("Room detached. Future messages will create a fresh session.")
@@ -1158,6 +1019,8 @@ impl Bridge for MatrixBridge {
         let config = Arc::new(self.config);
         let bridge_db = self.bridge_db;
         let shutdown = self.shutdown;
+        let stopping = shutdown.notified();
+        tokio::pin!(stopping);
 
         let allow_list = creds
             .allow_list
@@ -1227,61 +1090,62 @@ impl Bridge for MatrixBridge {
         );
         let workspace_rooms = workspace.index();
 
-        let backfilled_rooms: Arc<Mutex<HashMap<String, BackfilledRoom>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        for room in mc.client().joined_rooms() {
-            if let Err(e) = backfill_joined_room(
-                &room,
-                &server,
-                &bridge_db,
-                &login_id,
-                &owning_agent,
-                &backfilled_rooms,
-                &workspace_rooms,
-                true,
-            )
-            .await
-            {
-                error!(room_id = %room.room_id(), "Join history backfill failed: {e}");
+        let history = Arc::new(JoinHistory::new(
+            server.clone(),
+            bridge_db.clone(),
+            config.clone(),
+            login_id.clone(),
+            owning_agent.clone(),
+            workspace_rooms.clone(),
+        ));
+        let mut startup = JoinSet::new();
+        let startup_rooms: StartupRooms = Arc::new(
+            mc.client()
+                .joined_rooms()
+                .into_iter()
+                .map(|room| {
+                    let room_id = room.room_id().to_string();
+                    let gate = Arc::new(bootstrap::StartupRoom::default());
+                    gate.start(&mut startup, history.clone(), room);
+                    (room_id, gate)
+                })
+                .collect(),
+        );
+        // Don't move healthy input ahead of its join import on a normal
+        // restart. A slow room keeps working, but doesn't own readiness.
+        let _ = tokio::time::timeout(STARTUP_GRACE, async {
+            while let Some(result) = startup.join_next().await {
+                if let Err(error) = result {
+                    error!(%error, "Matrix startup history worker failed");
+                }
             }
-        }
+        })
+        .await;
+        let history_retries = Arc::new(std::sync::Mutex::new(JoinSet::new()));
 
-        // Subsequent joins (including invite auto-joins) bootstrap at join,
-        // not when the room first addresses the agent.
+        // Subsequent joins (including invite auto-joins) bootstrap at join.
+        // A quarantined startup room retries without joining the sync future.
         {
-            let server = server.clone();
-            let login_id = login_id.clone();
-            let owning_agent = owning_agent.clone();
-            let backfilled_rooms = backfilled_rooms.clone();
-            let workspace_rooms = workspace_rooms.clone();
-            let bridge_db = bridge_db.clone();
+            let history = history.clone();
+            let startup_rooms = startup_rooms.clone();
+            let retries = Arc::downgrade(&history_retries);
             mc.client()
                 .add_event_handler(move |event: OriginalSyncRoomMemberEvent, room: Room| {
-                    let server = server.clone();
-                    let login_id = login_id.clone();
-                    let owning_agent = owning_agent.clone();
-                    let backfilled_rooms = backfilled_rooms.clone();
-                    let workspace_rooms = workspace_rooms.clone();
-                    let bridge_db = bridge_db.clone();
+                    let history = history.clone();
+                    let startup_rooms = startup_rooms.clone();
+                    let retries = retries.clone();
                     async move {
                         if room.client().user_id() != Some(event.state_key.as_ref())
                             || event.content.membership != MembershipState::Join
                         {
                             return;
                         }
-                        if let Err(e) = backfill_joined_room(
-                            &room,
-                            &server,
-                            &bridge_db,
-                            &login_id,
-                            &owning_agent,
-                            &backfilled_rooms,
-                            &workspace_rooms,
-                            true,
-                        )
-                        .await
-                        {
-                            error!(room_id = %room.room_id(), "Join history backfill failed: {e}");
+                        if let Some(gate) = startup_rooms.get(room.room_id().as_str()).filter(|gate| !gate.ready()) {
+                            if let Some(jobs) = retries.upgrade() {
+                                gate.start(&mut jobs.lock().unwrap(), history, room);
+                            }
+                        } else if let Err(error) = history.backfill(&room, true).await {
+                            error!(room_id = %room.room_id(), "Join history backfill failed: {error:#}");
                         }
                     }
                 });
@@ -1330,7 +1194,6 @@ impl Bridge for MatrixBridge {
 
         info!("The client is ready! Listening to new messages…");
 
-        let mut startup = JoinSet::new();
         // --- Startup: install response callbacks for every room this login
         //     already has a session bound to. This is what makes the daemon's
         //     replies (including scheduler fires) deliver when no user has
@@ -1345,6 +1208,7 @@ impl Bridge for MatrixBridge {
             let owning_agent = owning_agent.clone();
             let pending_approvals = pending_approvals.clone();
             let workspace_rooms = workspace_rooms.clone();
+            let startup_rooms = startup_rooms.clone();
             startup.spawn(async move {
                 attach_registered_channels(
                     &server,
@@ -1354,6 +1218,8 @@ impl Bridge for MatrixBridge {
                     &owning_agent,
                     pending_approvals,
                     &workspace_rooms,
+                    &startup_rooms,
+                    true,
                 )
                 .await;
             });
@@ -1377,6 +1243,9 @@ impl Bridge for MatrixBridge {
             let owning_agent = owning_agent.clone();
             let allow_list = allow_list.clone();
             let attached_channels = Arc::downgrade(&attached_channels);
+            let startup_rooms = startup_rooms.clone();
+            let history = history.clone();
+            let retries = Arc::downgrade(&history_retries);
             let message_counts: Arc<Mutex<HashMap<String, u64>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let seen_events: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -1404,7 +1273,9 @@ impl Bridge for MatrixBridge {
                     let allow_list = allow_list.clone();
                     let attached_channels = attached_channels.upgrade();
                     let message_counts = message_counts.clone();
-                    let backfilled_rooms = backfilled_rooms.clone();
+                    let startup_rooms = startup_rooms.clone();
+                    let history = history.clone();
+                    let retries = retries.clone();
                     let seen_events = seen_events.clone();
                     let participation_counts = participation_counts.clone();
                     let participation_command_lock = participation_command_lock.clone();
@@ -1485,10 +1356,19 @@ impl Bridge for MatrixBridge {
                         let binding_command = command_inner.as_deref().is_some_and(|inner| {
                             matches!(inner.split_whitespace().next(), Some("attach" | "detach"))
                         });
-                        let prejoin_ids = match backfill_joined_room(
-                            &room, &server, &bridge_db, &login_id, &owning_agent, &backfilled_rooms,
-                            &workspace_rooms, !binding_command,
-                        ).await {
+                        if let Some(gate) = startup_rooms.get(&room_id).filter(|gate| !gate.ready()) {
+                            // Explicit binding repair can resolve legacy ambiguity.
+                            // Don't bypass an actual transcript failure, wait on the
+                            // startup job, or route the event that triggers its retry.
+                            if !binding_command || !gate.can_repair_binding() {
+                                if let Some(jobs) = retries.upgrade() {
+                                    gate.start(&mut jobs.lock().unwrap(), history, room);
+                                }
+                                debug!(room_id, "Matrix event ignored while join history is unavailable");
+                                return;
+                            }
+                        }
+                        let prejoin_ids = match history.backfill(&room, !binding_command).await {
                             Ok(ids) => ids,
                             Err(e) => {
                                 error!(room_id, "Join history backfill failed: {e}");
@@ -1733,6 +1613,7 @@ impl Bridge for MatrixBridge {
                                         attached_channels.clone(),
                                         pending_approvals.clone(),
                                         workspace_rooms.clone(),
+                                        startup_rooms.clone(),
                                     )
                                     .await;
                                     return;
@@ -2023,6 +1904,7 @@ impl Bridge for MatrixBridge {
             let pending_approvals = pending_approvals.clone();
             let allow_list = allow_list.clone();
             let workspace_rooms = workspace_rooms.clone();
+            let startup_rooms = startup_rooms.clone();
             let server = server.clone();
             let login_id = login_id.clone();
             let owning_agent = owning_agent.clone();
@@ -2031,6 +1913,7 @@ impl Bridge for MatrixBridge {
                     let pending_approvals = pending_approvals.clone();
                     let allow_list = allow_list.clone();
                     let workspace_rooms = workspace_rooms.clone();
+                    let startup_rooms = startup_rooms.clone();
                     let server = server.clone();
                     let login_id = login_id.clone();
                     let owning_agent = owning_agent.clone();
@@ -2071,6 +1954,12 @@ impl Bridge for MatrixBridge {
                             None if workspace::live::has_marker(&room).await => return,
                             None => {}
                         }
+                        if startup_rooms
+                            .get(room.room_id().as_str())
+                            .is_some_and(|gate| !gate.ready())
+                        {
+                            return;
+                        }
                         if let Some((scope, text)) = handle_approval_reaction(
                             event,
                             pending_approvals,
@@ -2090,7 +1979,7 @@ impl Bridge for MatrixBridge {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.notified() => {
+                _ = &mut stopping => {
                     info!("Matrix bridge received shutdown signal");
                     break;
                 }
@@ -2099,7 +1988,7 @@ impl Bridge for MatrixBridge {
                     Err(e) => {
                         error!("Matrix sync error (retrying in 5s): {e}");
                         tokio::select! {
-                            _ = shutdown.notified() => {
+                            _ = &mut stopping => {
                                 info!("Matrix bridge received shutdown signal during backoff");
                                 break;
                             }
@@ -2111,6 +2000,8 @@ impl Bridge for MatrixBridge {
         }
         typing_lifetime.stop.send_replace(true);
         startup.shutdown().await;
+        let mut history_retries = std::mem::take(&mut *history_retries.lock().unwrap());
+        history_retries.shutdown().await;
         mc.shutdown().await;
         // Close admission before draining: late event handlers cannot install
         // observers onto a retired generation.
@@ -2290,6 +2181,7 @@ async fn attach_once(
 }
 
 /// Install the currently unambiguous routes after startup or explicit detach.
+#[allow(clippy::too_many_arguments)]
 async fn attach_registered_channels(
     server: &Arc<Server>,
     client: &matrix_sdk::Client,
@@ -2298,7 +2190,11 @@ async fn attach_registered_channels(
     owning_agent: &str,
     pending_approvals: PendingApprovals,
     workspace_rooms: &workspace::RoomIndex,
+    startup_rooms: &StartupRooms,
+    await_history: bool,
 ) {
+    use futures::{StreamExt, stream::FuturesUnordered};
+
     let Some(agent_entry) = owning_agent_entry(server, owning_agent) else {
         info!("Owning agent not hosted yet; skipping channel observer setup");
         return;
@@ -2315,6 +2211,7 @@ async fn attach_registered_channels(
         }
     };
     let refs = agent_db.list_session_refs().await.unwrap_or_default();
+    let mut attachments = FuturesUnordered::new();
     for r in refs {
         if !r.exposed_on.iter().any(|b| b == login_id) {
             continue;
@@ -2360,27 +2257,41 @@ async fn attach_registered_channels(
             } else if workspace::live::has_marker(&room).await {
                 continue;
             }
+            let gate = startup_rooms.get(room_id);
+            if !await_history && gate.is_some_and(|gate| !gate.ready()) {
+                continue;
+            }
             // Decode the durable channel, independent of the current mode.
             // Existing threads stay reachable even after reverting to normal.
             let target = match thread {
                 Some((_, root)) => RoomTarget::thread(room, root),
                 None => RoomTarget::timeline(room),
             };
-            if let Err(e) = attach_once(
-                attached_channels,
-                &db,
-                target,
-                server,
-                login_id,
-                owning_agent,
-                pending_approvals.clone(),
-            )
-            .await
-            {
-                error!(channel, "Failed to attach persisted channel: {e}");
-            }
+            let (db, pending) = (db.clone(), pending_approvals.clone());
+            attachments.push(async move {
+                if let Some(gate) = gate {
+                    gate.wait_ready().await;
+                }
+                if target.room().state() != RoomState::Joined {
+                    return;
+                }
+                if let Err(e) = attach_once(
+                    attached_channels,
+                    &db,
+                    target,
+                    server,
+                    login_id,
+                    owning_agent,
+                    pending,
+                )
+                .await
+                {
+                    error!(channel, "Failed to attach persisted channel: {e}");
+                }
+            });
         }
     }
+    while attachments.next().await.is_some() {}
 }
 
 // ---------------------------------------------------------------------------

@@ -136,6 +136,75 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
+    let fx = Fixture::new().await;
+    let (_http, room) = mock_room().await;
+    let stalled = fx.bound().await;
+    let (_, healthy) = fx
+        .registry
+        .get_or_create_conversational_channel_session(&fx.agent, LOGIN, "matrix", LOGIN, OTHER_ROOM)
+        .await
+        .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(Channels {
+        bindings: Mutex::new(Some(HashMap::new())),
+        stopped,
+        observer_tasks: Default::default(),
+    });
+    let startup = Arc::new(HashMap::from([(
+        ROOM.into(),
+        Arc::new(bootstrap::StartupRoom::default()),
+    )]));
+    let mut owner = JoinSet::new();
+    let bindings = attached.clone();
+    let server = fx.server().await;
+    owner.spawn(async move {
+        attach_registered_channels(
+            &server,
+            &room.client(),
+            &bindings,
+            LOGIN,
+            "default",
+            Arc::new(ApprovalRelay {
+                slots: Mutex::default(),
+            }),
+            &workspace::RoomIndex::default(),
+            &startup,
+            true,
+        )
+        .await;
+    });
+    let healthy_key = (OTHER_ROOM.into(), healthy.root_id().to_string());
+    let stalled_key = (ROOM.into(), stalled.root_id().to_string());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let installed = {
+                let bindings = attached.bindings.lock().await;
+                let bindings = bindings.as_ref().unwrap();
+                assert!(!bindings.contains_key(&stalled_key));
+                bindings.contains_key(&healthy_key)
+            };
+            if installed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a healthy room's existing binding should attach without any incoming event");
+    assert!(
+        owner.try_join_next().is_none(),
+        "the other room is still pending"
+    );
+    owner.shutdown().await;
+    stop.send_replace(true);
+    let bindings = attached.bindings.lock().await.take().unwrap();
+    for binding in bindings.into_values() {
+        binding.finish().await;
+    }
+}
+
 async fn mock_room() -> (MockServer, Room) {
     mock_room_with_state(Vec::new()).await
 }
@@ -594,6 +663,8 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
             "default",
             pending.clone(),
             &workspace::RoomIndex::default(),
+            &StartupRooms::default(),
+            false,
         )
         .await;
         outbound(&original, ROOM, "pending-before-recovery").await;
@@ -610,6 +681,7 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
             attached.clone(),
             pending,
             workspace::RoomIndex::default(),
+            StartupRooms::default(),
         )
         .await;
         let recovered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -745,6 +817,7 @@ async fn reattach_waits_for_the_old_observers_to_finish() {
         attached.clone(),
         pending.clone(),
         workspace::RoomIndex::default(),
+        StartupRooms::default(),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while chaz_core::session::is_bound(&db, "matrix", LOGIN, ROOM)

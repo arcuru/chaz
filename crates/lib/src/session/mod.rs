@@ -2110,10 +2110,17 @@ impl Session {
     pub async fn last_backfilled_join(&self, room_id: &str) -> anyhow::Result<Option<String>> {
         let txn = self.database.new_transaction().await?;
         let meta = txn.get_store::<DocStore>(META_STORE).await?;
-        Ok(meta
-            .get_string(&format!("matrix_join:{room_id}"))
-            .await
-            .ok())
+        let marker = format!("matrix_join:{room_id}");
+        match meta.get_string(&marker).await {
+            Ok(join) => Ok(Some(join)),
+            Err(eidetica::Error::Store(error))
+                if matches!(error.as_ref(), eidetica::store::StoreError::KeyNotFound { store, key }
+                    if store == META_STORE && key == &marker) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Merge historical context and its consumed-turn baseline in one commit.
@@ -3189,6 +3196,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_matrix_join_checkpoint_is_not_treated_as_missing() {
+        let (_instance, _user, db) = test_session_db().await;
+        let session = Session::new(ConversationId("matrix".into()), db.clone()).await;
+        assert_eq!(session.last_backfilled_join("!room").await.unwrap(), None);
+
+        let txn = db.new_transaction().await.unwrap();
+        let meta = txn.get_store::<DocStore>(META_STORE).await.unwrap();
+        meta.set("matrix_join:!room", eidetica::crdt::doc::Value::Int(1))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        assert!(session.last_backfilled_join("!room").await.is_err());
     }
 
     #[tokio::test]
