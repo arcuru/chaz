@@ -78,6 +78,12 @@ fn binding_replies(value: &Value, transport: &str) -> anyhow::Result<bool> {
 /// Discord binding remains on its unchanged delivery path.
 pub async fn session_attachment(db: &Database) -> anyhow::Result<Option<TransportAttachment>> {
     let txn = db.new_transaction().await?;
+    session_attachment_in(&txn).await
+}
+
+pub(super) async fn session_attachment_in(
+    txn: &eidetica::Transaction,
+) -> anyhow::Result<Option<TransportAttachment>> {
     let store = txn.get_store::<DocStore>(STORE_TRANSPORT_BINDINGS).await?;
     let doc = store.get_all().await?;
     let bindings = binding_keys(&doc);

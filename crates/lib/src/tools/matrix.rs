@@ -77,6 +77,40 @@ pub(crate) fn addressed_send_entry(
         id,
     )
 }
+/// An offer in the model schema only. Room I/O happens via the recorder's
+/// authorized, awaited fixed call, never via local ToolHost execution.
+pub(crate) struct MatrixHistory;
+
+impl Tool for MatrixHistory {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: crate::session::fixed_call::MATRIX_HISTORY_TOOL.into(),
+            description: "Read an older page in this session's bound Matrix room. Optional query finds literal case-sensitive matches within each examined page and returns their nearby messages. Use the returned cursor for another page; omit query with the same page position to read without a filter. Returns complete, truncated with a cursor, or unavailable. Place this call last in the batch.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Events examined, default 8"},
+                    "cursor": {"type": "string", "description": "Opaque cursor from a truncated page"},
+                    "query": {"type": "string", "maxLength": 256, "description": "Case-sensitive literal text to find"}
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _arguments: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(ToolError::Execution(
+                "Matrix history has no local execution route".into(),
+            ))
+        })
+    }
+}
+
 /// Enqueue a send to the single Matrix room attached to this session.
 /// The separate Matrix peer performs the actual transport operation.
 pub struct MatrixSend {

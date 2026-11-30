@@ -205,7 +205,7 @@ async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
     }
 }
 
-async fn mock_room() -> (MockServer, Room) {
+pub(super) async fn mock_room() -> (MockServer, Room) {
     mock_room_with_state(Vec::new()).await
 }
 

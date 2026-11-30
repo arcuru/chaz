@@ -3,7 +3,8 @@
 //! selected history format without choosing when to run them.
 use super::{
     EntryType, Session, SessionEntry, TurnAttempt, TurnCallIdentity, TurnRequestId,
-    TurnTranscriptMessage, TurnTranscriptRecord, execution, jobs, steering, usage, wait_resume,
+    TurnTranscriptMessage, TurnTranscriptRecord, execution, fixed_call, jobs, steering, usage,
+    wait_resume,
 };
 use crate::runtime;
 use chrono::Utc;
@@ -30,6 +31,7 @@ pub(crate) struct TurnRecorder {
     /// it a wait cannot be reconstructed, so none is checkpointed.
     context_snapshot: Option<Snapshot>,
     can_suspend: bool,
+    matrix_history: Option<fixed_call::FixedCall>,
     #[cfg(test)]
     fail_after: Option<Arc<std::sync::Mutex<Option<usize>>>>,
     fenced: Option<Mutex<fenced::FencedTurn>>,
@@ -43,6 +45,7 @@ pub(crate) struct TurnRecorderOptions {
     pub explicit_bridge_send: bool,
     pub context_snapshot: Option<Snapshot>,
     pub can_suspend: bool,
+    pub matrix_history: Option<fixed_call::FixedCall>,
     #[cfg(test)]
     pub fail_after: Option<Arc<std::sync::Mutex<Option<usize>>>>,
 }
@@ -63,6 +66,7 @@ impl Session {
             explicit_bridge_send: AtomicBool::new(options.explicit_bridge_send),
             context_snapshot: options.context_snapshot,
             can_suspend: options.can_suspend,
+            matrix_history: options.matrix_history,
             #[cfg(test)]
             fail_after: options.fail_after,
             fenced: None,
@@ -73,6 +77,121 @@ impl Session {
 }
 
 impl TurnRecorder {
+    async fn issue_matrix_history(
+        &self,
+        endpoint: &fixed_call::FixedCall,
+        intent: runtime::MatrixHistoryIntent<'_>,
+    ) -> anyhow::Result<runtime::MatrixObservation> {
+        if intent.issue.is_some() && intent.cancel.is_some_and(runtime::TurnCancel::is_cancelled) {
+            return Ok(runtime::MatrixObservation::Cancelled);
+        }
+        anyhow::ensure!(
+            self.fenced.is_none()
+                && self.identity.execution_id.is_none()
+                && intent.site.execution_id.is_none()
+                && intent.site.attempt_id == self.attempt.attempt_id
+                && intent.site.request_id == self.attempt.request_id
+                && intent.site.agent == self.identity.agent,
+            "fixed history call does not belong to this recorder"
+        );
+        let mut endpoint = endpoint.clone();
+        if let Some((arguments, timeout)) = intent.issue {
+            let Some(context) = self.context_snapshot.clone() else {
+                return Ok(runtime::MatrixObservation::NotConfigured);
+            };
+            let deadline = Utc::now() + chrono::TimeDelta::from_std(timeout)?;
+            endpoint
+                .issue(
+                    intent.site.clone(),
+                    arguments.to_string(),
+                    context,
+                    deadline,
+                )
+                .await?;
+        }
+        // No retry on an ambiguous issue; a later run may only observe the
+        // original signed request if it actually committed.
+        self.observe_issued_matrix_history(
+            &mut endpoint,
+            intent.site,
+            intent.cancel,
+            intent.leak_detector,
+        )
+        .await
+    }
+
+    async fn observe_issued_matrix_history(
+        &self,
+        endpoint: &mut fixed_call::FixedCall,
+        site: &super::worker_links::WorkerCallSite,
+        cancel: Option<&runtime::TurnCancel>,
+        leak_detector: &crate::security::LeakDetector,
+    ) -> anyhow::Result<runtime::MatrixObservation> {
+        loop {
+            if cancel.is_some_and(runtime::TurnCancel::is_cancelled) {
+                endpoint.cancel(site).await?;
+            }
+            let (wait, record) = endpoint
+                .resume_checked(site, |output| {
+                    leak_detector
+                        .scan(output)
+                        .is_ok_and(|scanned| scanned == output)
+                })
+                .await?;
+            if let fixed_call::Wait::Pending { deadline } = wait {
+                // Hints are not authority. This opt-in bounded wait can
+                // independently observe a missed hint or its own deadline.
+                let next = (deadline - Utc::now())
+                    .to_std()
+                    .unwrap_or_default()
+                    .min(std::time::Duration::from_millis(200));
+                if let Some(cancel) = cancel {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = tokio::time::sleep(next) => {},
+                    }
+                } else {
+                    tokio::time::sleep(next).await;
+                }
+                continue;
+            }
+            let record =
+                record.ok_or_else(|| anyhow::anyhow!("history wait was already paired"))?;
+            self.accept_matrix_result(&record)?;
+            if matches!(wait, fixed_call::Wait::Cancelled)
+                || cancel.is_some_and(runtime::TurnCancel::is_cancelled)
+            {
+                return Ok(runtime::MatrixObservation::Cancelled);
+            }
+            let proof = endpoint
+                .paired_matrix_wait(&site.request_id, &site.attempt_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("exact history pair is no longer available"))?;
+            anyhow::ensure!(
+                record == proof.record,
+                "fixed history result changed after pairing"
+            );
+            return Ok(runtime::MatrixObservation::Paired(Box::new(proof)));
+        }
+    }
+
+    fn accept_matrix_result(&self, record: &TurnTranscriptRecord) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            record.request_id == self.attempt.request_id
+                && record.attempt_id == self.attempt.attempt_id
+                && record.identity.as_ref() == Some(&self.identity),
+            "paired history result does not belong to this recorder"
+        );
+        let sequence = u32::try_from(record.sequence)?;
+        let next = sequence
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("history transcript sequence overflow"))?;
+        self.sequence
+            .compare_exchange(sequence, next, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| anyhow::anyhow!("history result is not the next recorder sequence"))?;
+        Ok(())
+    }
+
     pub(crate) fn has_explicit_bridge_send(&self) -> bool {
         self.explicit_bridge_send.load(Ordering::Acquire)
     }
@@ -139,6 +258,20 @@ impl TurnRecorder {
 }
 
 impl runtime::RuntimeRecorder for TurnRecorder {
+    fn observe_matrix_history<'a>(
+        &'a self,
+        intent: runtime::MatrixHistoryIntent<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<runtime::MatrixObservation, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(endpoint) = &self.matrix_history else {
+                return Ok(runtime::MatrixObservation::NotConfigured);
+            };
+            self.issue_matrix_history(endpoint, intent)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+
     fn context_compaction(&self) -> Option<&dyn crate::session::ContextCompaction> {
         self.fenced_compaction.then_some(self)
     }

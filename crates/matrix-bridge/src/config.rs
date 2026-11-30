@@ -43,6 +43,15 @@ pub struct MatrixBridgeConfig {
     /// non-empty and distinct; loading refuses otherwise.
     #[serde(default, deserialize_with = "validated_logins")]
     pub logins: Vec<MatrixLoginConfig>,
+    /// One explicitly provisioned fixed room on a direct bridge peer.
+    pub matrix_history_serving: Option<MatrixHistoryServing>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixHistoryServing {
+    pub binding: chaz_core::session::fixed_call::Binding,
+    pub journal: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for MatrixBridgeConfig {

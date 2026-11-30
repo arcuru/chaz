@@ -2,12 +2,13 @@
 //! republishes saved bytes; it is never a new invocation. Locking only covers
 //! users of this journal on this machine, not replicated provider elections.
 
-use super::{Answer, Binding, ID, MAX_RECORD_BYTES};
+use super::{Answer, Binding, ID, MAX_RECORD_BYTES, MatrixWindow};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -16,13 +17,19 @@ use std::{
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
     Start(ID),
-    Save { request: ID, answer: Answer },
+    Save {
+        request: ID,
+        answer: Answer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<MatrixWindow>,
+    },
 }
 
+#[derive(Clone)]
 pub(super) enum State {
     Empty,
     Started,
-    Saved(Answer),
+    Saved(Answer, Option<MatrixWindow>),
 }
 
 pub(super) fn provision(path: &Path, binding: &Binding) -> Result<()> {
@@ -43,7 +50,7 @@ pub(super) fn provision(path: &Path, binding: &Binding) -> Result<()> {
 
 pub(super) struct Journal {
     file: File,
-    events: Vec<Event>,
+    last: Option<(ID, State)>,
 }
 
 impl Journal {
@@ -58,33 +65,52 @@ impl Journal {
         ensure!(file.metadata()?.is_file(), "fixed journal is not a file");
         file.try_lock()
             .context("cannot exclusively observe fixed journal")?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(MAX_RECORD_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let mut reader = BufReader::new(&mut file);
+        let mut line = Vec::new();
         ensure!(
-            bytes.len() <= MAX_RECORD_BYTES && bytes.ends_with(b"\n"),
-            "incomplete fixed journal; cannot prove prior state"
+            read_line(&mut reader, &mut line)?,
+            "missing fixed journal binding"
         );
-        let mut lines = std::str::from_utf8(&bytes)?.lines();
-        let recorded: Binding =
-            serde_json::from_str(lines.next().context("missing fixed journal binding")?)?;
+        let recorded: Binding = serde_json::from_slice(&line)?;
         ensure!(&recorded == binding, "wrong fixed journal binding");
-        let events = lines.map(serde_json::from_str).collect::<Result<_, _>>()?;
-        Ok(Self { file, events })
+        let mut last = None;
+        let mut started = HashSet::new();
+        while read_line(&mut reader, &mut line)? {
+            match serde_json::from_slice::<Event>(&line)? {
+                Event::Start(id) => {
+                    ensure!(
+                        (binding.permits_sequence() || last.is_none())
+                            && started.insert(id.clone()),
+                        "repeated fixed journal start"
+                    );
+                    last = Some((id, State::Started));
+                }
+                Event::Save {
+                    request,
+                    answer,
+                    window,
+                } => {
+                    ensure!(
+                        matches!(&last, Some((id, State::Started)) if *id == request),
+                        "fixed journal completion is not for the latest start"
+                    );
+                    answer.validate()?;
+                    last = Some((request, State::Saved(answer, window)));
+                }
+            }
+        }
+        Ok(Self { file, last })
     }
 
-    pub(super) fn state(&self, id: &ID) -> Result<State> {
-        match self.events.as_slice() {
-            [] => Ok(State::Empty),
-            [Event::Start(request)] if request == id => Ok(State::Started),
-            [Event::Start(start), Event::Save { request, answer }]
-                if start == id && request == id =>
-            {
-                answer.validate()?;
-                Ok(State::Saved(answer.clone()))
-            }
-            _ => anyhow::bail!("fixed journal does not describe this exact call"),
+    pub(super) fn state(&self, id: &ID, retired: &HashSet<ID>) -> Result<State> {
+        match &self.last {
+            None => Ok(State::Empty),
+            Some((last, state)) if last == id => Ok(state.clone()),
+            // A verified successor may start only if the latest local start
+            // is on its retired prefix. A stale replica cannot rewind that
+            // fence, even if the historical request remains visible.
+            Some((last, _)) if retired.contains(last) => Ok(State::Empty),
+            _ => anyhow::bail!("fixed journal is not at or behind this invocation"),
         }
     }
 
@@ -92,15 +118,42 @@ impl Journal {
         append(&mut self.file, &Event::Start(id.clone()))
     }
 
+    #[cfg(test)]
     pub(super) fn save(&mut self, id: &ID, answer: &Answer) -> Result<()> {
+        self.save_with_window(id, answer, None)
+    }
+
+    pub(super) fn save_with_window(
+        &mut self,
+        id: &ID,
+        answer: &Answer,
+        window: Option<&MatrixWindow>,
+    ) -> Result<()> {
         append(
             &mut self.file,
             &Event::Save {
                 request: id.clone(),
                 answer: answer.clone(),
+                window: window.cloned(),
             },
         )
     }
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
+    line.clear();
+    if reader
+        .take(MAX_RECORD_BYTES as u64 + 1)
+        .read_until(b'\n', line)?
+        == 0
+    {
+        return Ok(false);
+    }
+    ensure!(
+        line.len() <= MAX_RECORD_BYTES && line.ends_with(b"\n"),
+        "incomplete fixed journal; cannot prove prior state"
+    );
+    Ok(true)
 }
 
 fn append(file: &mut File, value: &impl Serialize) -> Result<()> {

@@ -9,6 +9,7 @@ just e2e                        # from inside `nix develop`
 just e2e --keep                 # leave the workspace behind to poke at
 just e2e --verbose              # stream component logs while it runs
 just e2e --threaded-only        # iterate on the threaded phase with a fresh fixture
+just e2e --history-only         # test the opt-in direct-room history adapter
 just e2e -- --transport iroh    # exercise P2P transport path
 ```
 
@@ -38,6 +39,13 @@ for explicit-send cases (with a later local-only final), calls terminal
 `no_reply({})` on ambient chatter, and produces an ordinary final for a
 separate ambient reply case. A transport pass checks exact outbound counts,
 not merely whether final text was generated.
+
+`--history-only` provisions a separate direct-key root before either bridge or
+daemon starts. It searches a later page and reads around the match, then checks
+clear, an unknown cursor, cancellation while a homeserver request is held, and
+the original deadline after reopening the daemon. The stub and room timeline
+count turns and sends separately. This mode uses loopback HTTP only and never
+uses the optional real model.
 
 ### The split it exercises
 
