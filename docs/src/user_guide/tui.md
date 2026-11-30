@@ -737,7 +737,7 @@ It is not appended to the answer or sent to a chat bridge.
 The original native Responses items still replay unchanged on the same connection.
 Encrypted reasoning is not displayed, and a reply without readable summary text has no header.
 
-1. On a Responses model whose endpoint supports summaries, [enable `summary: auto`](configuration.md#native-responses-conversations) and send a message.
+1. Send a message on a Responses model whose endpoint supports summaries. Chaz requests them by default. If the endpoint rejects the summary setting, [set `summary: none` for that model](configuration.md#native-responses-conversations) and resend.
 2. Look for `▸ Thinking summary` above the answer. Click that header to open just that summary, or press `Ctrl+T` to flip the default for the current tab. `Ctrl+O` and `/expand` still control only tools and directives.
 3. Close and reopen the tab. The header is collapsed again and the text is still available. If a reply has no header, its provider did not return readable summary text. Check the model and endpoint settings; the answer remains available either way.
 

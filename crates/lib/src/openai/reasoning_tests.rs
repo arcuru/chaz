@@ -29,7 +29,7 @@ fn model(name: &str, api: Option<ModelApi>, reasoning: Option<ReasoningConfig>) 
 
 fn effort(effort: ReasoningEffort, format: Option<ReasoningFormat>) -> Option<ReasoningConfig> {
     Some(ReasoningConfig {
-        effort,
+        effort: Some(effort),
         format,
         summary: None,
     })
@@ -115,7 +115,7 @@ async fn legacy_chat_request_bytes_are_unchanged() {
             r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"high"},"usage":{"include":true}}"#,
         ),
         (
-            effort(ReasoningEffort::High, Some(ReasoningFormat::OpenRouter)),
+            Some(serde_yaml::from_str("effort: high\nformat: openrouter\nsummary: auto").unwrap()),
             r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}],"reasoning":{"effort":"high"},"usage":{"include":true}}"#,
         ),
         (
@@ -267,7 +267,10 @@ async fn native_responses_sends_effort_and_refuses_explicit_chat_format() {
     let sent = bodies(&server).await;
     assert_eq!(sent.len(), 2);
     for body in &sent {
-        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
         assert!(body.get("reasoning_effort").is_none());
     }
     for name in ["native-openai", "native-router"] {
@@ -311,7 +314,11 @@ async fn anthropic_effort_is_not_sent_and_explicit_format_is_refused() {
         BackendType::Anthropic,
         vec![
             model("plain", None, None),
-            model("omitted", None, effort(ReasoningEffort::Low, None)),
+            model(
+                "omitted",
+                None,
+                Some(serde_yaml::from_str("effort: low\nsummary: auto").unwrap()),
+            ),
             model(
                 "explicit",
                 None,
@@ -327,8 +334,8 @@ async fn anthropic_effort_is_not_sent_and_explicit_format_is_refused() {
     }
     let mut sent = bodies(&server).await;
     assert_eq!(sent.len(), 2);
-    // The configured effort changes nothing on the wire (and is not claimed as
-    // supported): the two bodies differ only by model id.
+    // Configured effort and summary change nothing on the wire:
+    // the two bodies differ only by model id.
     sent[1]["model"] = json!("plain");
     assert_eq!(sent[0], sent[1]);
     assert!(!sent[1].to_string().contains("effort"));

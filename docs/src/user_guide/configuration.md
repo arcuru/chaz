@@ -1028,7 +1028,7 @@ family's default.
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backends[].models[].api: responses`    | Select the native Responses client for this exact model ID.                                                                                                                           |
 | `backends[].models[].reasoning.effort`  | Send `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; `max` is rejected before sending. Provider/model support may be narrower; an explicit `reasoning.format` refuses startup. |
-| `backends[].models[].reasoning.summary` | Optional `auto`. Request a readable summary only on this Responses model. Omit it for endpoints or models that do not support this field.                                             |
+| `backends[].models[].reasoning.summary` | Defaults to `auto` even without `effort`. Set `none` to omit the summary field for this Responses model.                                                                              |
 | `backends[].max_tokens`                 | Send an optional `max_output_tokens` ceiling; omission leaves the provider default.                                                                                                   |
 | Conversation storage                    | Use stateless requests (`store: false`); replay opaque output only for the same API, requested raw model and connection origin.                                                       |
 | Cache identity                          | Send an opaque `prompt_cache_key` scoped to the caller, connection and persisted session.                                                                                             |
@@ -1043,9 +1043,12 @@ terminal text output also travels with the final entry's metadata.
 On the same origin, Chaz replays those items in order, followed by each tool's
 `function_call_output` using the original `call_id`.
 Reasoning items are not flattened into text or reconstructed from a summary.
-To request a readable summary on a supported model, set `reasoning: { effort: low, summary: auto }`.
-Use an effort your model supports. Requests remain non-streaming, and opting in does not guarantee a summary.
-If the provider rejects `reasoning.summary`, remove `summary: auto` and resend; Chaz does not retry with a different request body.
+Chaz requests a readable summary (`reasoning.summary: auto`) by default on Responses, without setting `effort` unless you configure it.
+Requests remain non-streaming, and requesting a summary does not guarantee the provider returns one.
+If the endpoint rejects `reasoning.summary`, set `reasoning: { summary: none }` on that model and resend.
+If you already set an effort, keep it alongside `summary: none`; Chaz omits only the summary field.
+Chaz does not automatically retry with a different request body.
+The summary setting does not change Chat Completions or Anthropic Messages requests.
 See [Thinking summaries](tui.md#thinking-summaries) for how replies display them.
 Existing context budgets and explicit compaction still determine which history
 is retained in a request.

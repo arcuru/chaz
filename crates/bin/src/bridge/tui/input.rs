@@ -291,7 +291,7 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
         return OverlayKey::NotConsumed;
     };
     if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('t' | 'r' | 'o'))
+        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o'))
     {
         return OverlayKey::Consumed;
     }
@@ -1357,7 +1357,7 @@ pub(super) fn handle_settings_key(
     }
     // Session shortcuts must not become text or plain-r settings actions.
     if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('t' | 'r' | 'o'))
+        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o'))
     {
         return SettingsKey::None;
     }

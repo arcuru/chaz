@@ -913,6 +913,7 @@ async fn session_shortcuts_respect_modes_and_modals() {
 
     let (_instance, server, backend, mut app) = fixture().await;
     let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let tab_count = app.tabs.len();
     for overlay in [
         Overlay::Help { scroll: 0 },
         Overlay::RenamePrompt {
@@ -923,7 +924,7 @@ async fn session_shortcuts_respect_modes_and_modals() {
         },
     ] {
         app.overlay = Some(overlay);
-        for c in ['t', 'r', 'o'] {
+        for c in ['n', 't', 'r', 'o'] {
             assert!(matches!(
                 input::handle_overlay_key(&mut app, ctrl(c)),
                 input::OverlayKey::Consumed
@@ -979,13 +980,14 @@ async fn session_shortcuts_respect_modes_and_modals() {
         cursor: 5,
         intent: SettingsPromptIntent::AddPeerDefault,
     });
-    for c in ['t', 'r', 'o'] {
+    for c in ['n', 't', 'r', 'o'] {
         assert!(matches!(
             input::handle_settings_key(&mut app, ctrl(c), SettingsScope::Peer),
             input::SettingsKey::None
         ));
     }
     assert_eq!(app.settings_prompt.as_ref().unwrap().input, "draft");
+    assert_eq!(app.tabs.len(), tab_count);
     input::handle_settings_key(&mut app, key(KeyCode::Char('r')), SettingsScope::Peer);
     assert_eq!(app.settings_prompt.as_ref().unwrap().input, "draftr");
     app.settings_prompt = None;

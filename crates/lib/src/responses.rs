@@ -93,9 +93,10 @@ struct Request<'a> {
 
 #[derive(Serialize)]
 struct ReasoningObject {
-    effort: ReasoningEffort,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<ReasoningSummary>,
+    effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -176,10 +177,22 @@ impl Responses {
         prompt_cache_key: Option<&'a str>,
         origin: &ReplayOrigin,
     ) -> Result<Request<'a>, LlmError> {
-        let reasoning = self.reasoning_control(model)?;
+        let effort = self.reasoning_control(model)?.map(ReasoningControl::effort);
+        let summary = match self
+            .backend
+            .models
+            .iter()
+            .flatten()
+            .find(|m| m.name == model)
+            .and_then(|m| m.reasoning.as_ref())
+            .and_then(|r| r.summary)
+        {
+            Some(ReasoningSummary::None) => None,
+            Some(ReasoningSummary::Auto) | None => Some("auto"),
+        };
         // `max` is an OpenRouter extension, not a Responses effort value. Never
         // silently lower it or send an unsupported control to another API.
-        if reasoning.is_some_and(|r| r.effort() == ReasoningEffort::Max) {
+        if effort == Some(ReasoningEffort::Max) {
             return Err(LlmError::Configuration {
                 message: "Responses reasoning effort 'max' is unsupported; configure a supported effort such as 'xhigh'".into(),
             });
@@ -244,17 +257,8 @@ impl Responses {
                     })
                 })
                 .collect(),
-            reasoning: reasoning.map(|r| ReasoningObject {
-                effort: r.effort(),
-                summary: self
-                    .backend
-                    .models
-                    .iter()
-                    .flatten()
-                    .find(|m| m.name == model)
-                    .and_then(|m| m.reasoning.as_ref())
-                    .and_then(|r| r.summary),
-            }),
+            reasoning: (effort.is_some() || summary.is_some())
+                .then_some(ReasoningObject { effort, summary }),
             max_output_tokens: self.backend.max_tokens,
             store: false,
             stream: false,
@@ -341,7 +345,8 @@ impl Responses {
         let control = request
             .reasoning
             .as_ref()
-            .map(|r| ReasoningControl::Object(r.effort));
+            .and_then(|r| r.effort)
+            .map(ReasoningControl::Object);
         let rejected = |error: LlmError| {
             ReasoningControl::annotate(control, &self.backend.get_name(), model, error)
                 .redact_secret(&api_key)

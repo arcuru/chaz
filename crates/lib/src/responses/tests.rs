@@ -211,11 +211,9 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
 }
 
 #[tokio::test]
-async fn summaries_are_opt_in_and_never_fabricated_from_other_fields() {
+async fn summaries_are_requested_by_default_but_never_fabricated_from_other_fields() {
     let server = MockServer::start().await;
-    let mut config = backend(&server.uri());
-    config.models.as_mut().unwrap()[0].reasoning =
-        Some(serde_yaml::from_str("effort: low").unwrap());
+    let config = backend(&server.uri());
     let client = Responses::new(&config, &empty_secrets().await);
     let mut body = response(vec![
         json!({"type":"reasoning", "encrypted_content":"opaque"}),
@@ -246,8 +244,37 @@ async fn summaries_are_opt_in_and_never_fabricated_from_other_fields() {
     assert!(metadata.unwrap().reasoning_summary.is_none());
     let requests = server.received_requests().await.unwrap();
     let request: Value = requests[0].body_json().unwrap();
-    assert_eq!(request["reasoning"], json!({"effort":"low"}));
+    assert_eq!(request["reasoning"], json!({"summary":"auto"}));
     assert_eq!(request["stream"], false);
+}
+
+#[tokio::test]
+async fn summary_opt_out_omits_only_summary() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(final_output())))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut config = backend(&server.uri());
+    let secrets = empty_secrets().await;
+    for reasoning in ["effort: low\nsummary: none", "summary: none"] {
+        config.models.as_mut().unwrap()[0].reasoning =
+            Some(serde_yaml::from_str(reasoning).unwrap());
+        Responses::new(&config, &secrets)
+            .chat_with_tools(&[], &[], "test-model", None)
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let with_effort: Value = requests[0].body_json().unwrap();
+    let without_effort: Value = requests[1].body_json().unwrap();
+    assert_eq!(with_effort["reasoning"], json!({"effort":"low"}));
+    assert!(
+        without_effort.get("reasoning").is_none(),
+        "{without_effort}"
+    );
 }
 
 #[test]
@@ -500,7 +527,7 @@ async fn unsupported_reasoning_and_corrupt_replay_fail_before_http() {
     let server = MockServer::start().await;
     let mut config = backend(&server.uri());
     config.models.as_mut().unwrap()[0].reasoning = Some(ReasoningConfig {
-        effort: ReasoningEffort::Max,
+        effort: Some(ReasoningEffort::Max),
         format: None,
         summary: None,
     });

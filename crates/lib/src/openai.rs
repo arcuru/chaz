@@ -1309,7 +1309,7 @@ mod tests {
             name: "test-model".into(),
             api: None,
             reasoning: reasoning.map(|effort| crate::config::ReasoningConfig {
-                effort,
+                effort: Some(effort),
                 format: None,
                 summary: None,
             }),
