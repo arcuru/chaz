@@ -119,6 +119,7 @@ impl Fixture {
             session_db_id: db.root_id().to_string(),
             active: Mutex::new(true),
             stop,
+            feedback: Default::default(),
         })
     }
     async fn legacy_bind(&self, db: &Database, room: &str) {
@@ -151,6 +152,7 @@ async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
         bindings: Mutex::new(Some(HashMap::new())),
         stopped,
         observer_tasks: Default::default(),
+        feedback: Default::default(),
     });
     let startup = Arc::new(HashMap::from([(
         ROOM.into(),
@@ -495,6 +497,99 @@ async fn approval_observation_never_blocks_the_committing_writer_on_its_route_ga
 }
 
 #[tokio::test]
+async fn feedback_removal_freezes_at_acceptance_and_reset_rejects_late_acknowledgements() {
+    use chaz_core::{
+        bridge::delivery::MatrixReplyChunk,
+        session::{MatrixEmoji, SessionEntry, TurnRequestId},
+    };
+    use matrix_sdk::ruma::{event_id, room_id, user_id};
+
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let route = fx.route(&db);
+    let room = room_id!("!one:example.com");
+    let mut session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+    let mut cache = feedback::Feedback::default();
+    let mut chunk = MatrixReplyChunk {
+        request_id: TurnRequestId::parse("request"),
+        final_id: TurnRequestId::parse("final"),
+        outbound_id: "outbound".into(),
+        index: 0,
+        total: 2,
+    };
+    cache.accept_input(chunk.request_id.clone(), room, &route);
+    assert!(cache.reserve(&chunk, &route));
+    let first = event_id!("$first");
+    let second = event_id!("$second");
+    cache.acknowledge(&chunk, &route, first.to_owned());
+    chunk.index = 1;
+    assert!(cache.reserve(&chunk, &route));
+    cache.acknowledge(&chunk, &route, second.to_owned());
+
+    let react = |cache: &mut feedback::Feedback,
+                 target: &matrix_sdk::ruma::EventId,
+                 id: &matrix_sdk::ruma::EventId| {
+        cache.react(
+            room,
+            &route,
+            target,
+            id.to_owned(),
+            user_id!("@reactor:example.com").to_owned(),
+            MatrixEmoji::ThumbsUp,
+        );
+    };
+    let deleted = event_id!("$deleted-before-add");
+    cache.invalidate_event(room, deleted);
+    react(&mut cache, first, deleted);
+    assert!(cache.sample(&route, &session, "default").is_empty());
+    session
+        .add_entry(SessionEntry::new_bridge_event(
+            "default",
+            BridgeEventRole::Receipt,
+            "",
+            Some(EntryRouting {
+                reply_to: Some(chunk.outbound_id.clone()),
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        cache.sample(&route, &session, "default").is_empty(),
+        "replay added a removed event"
+    );
+
+    let a = event_id!("$reaction-on-first-chunk");
+    let b = event_id!("$reaction-on-second-chunk");
+    react(&mut cache, first, a);
+    react(&mut cache, first, a);
+    react(&mut cache, second, b);
+    cache.invalidate_event(room, a);
+    let sample = cache.sample(&route, &session, "default");
+    let frozen = serde_json::to_value(feedback::Feedback::snapshot(&sample).unwrap()).unwrap();
+    cache.consume(&route, sample);
+    cache.invalidate_event(room, b);
+    react(&mut cache, first, a);
+    assert_eq!(frozen, json!([{"final_id":"final", "counts":{"👍":1}}]));
+    let removed = cache.sample(&route, &session, "default");
+    assert_eq!(
+        removed.len(),
+        1,
+        "zero is a change against the accepted one"
+    );
+    assert!(feedback::Feedback::snapshot(&removed).is_none());
+
+    cache.reset_channel(&route.channel);
+    chunk.index = 0;
+    assert!(
+        !cache.reserve(&chunk, &route),
+        "a retry after clear needs a new input reservation"
+    );
+    cache.acknowledge(&chunk, &route, first.to_owned());
+    assert!(cache.route_for(room, first).is_none());
+}
+
+#[tokio::test]
 async fn detach_stops_delivery_and_approval_observers_without_history_replay() {
     let fx = Fixture::new().await;
     let db = fx.bound().await;
@@ -651,6 +746,7 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
             bindings: Mutex::new(Some(HashMap::new())),
             stopped,
             observer_tasks: Default::default(),
+            feedback: Default::default(),
         });
         let pending = Arc::new(ApprovalRelay {
             slots: Mutex::new(HashMap::new()),
@@ -781,6 +877,7 @@ async fn reattach_waits_for_the_old_observers_to_finish() {
         bindings: Mutex::new(Some(HashMap::new())),
         stopped,
         observer_tasks: Default::default(),
+        feedback: Default::default(),
     });
     let pending = Arc::new(ApprovalRelay {
         slots: Mutex::new(HashMap::new()),
@@ -978,6 +1075,7 @@ async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
             bindings: Mutex::new(Some(HashMap::new())),
             stopped,
             observer_tasks: Default::default(),
+            feedback: Default::default(),
         });
         attach_once(
             &attached,

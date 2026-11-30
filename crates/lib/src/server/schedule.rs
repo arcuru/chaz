@@ -919,6 +919,7 @@ impl Server {
                 attempt_id: None,
                 request_budget_tokens: Some(assembled.request_budget_tokens),
                 sources: assembled.sources,
+                matrix_feedback: None,
             },
         )
         .await;
