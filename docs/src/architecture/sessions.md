@@ -860,9 +860,9 @@ Pairing advances the native recorder without a second write. On restart the
 executor rebuilds the pinned input and exact pending or paired tail instead of
 invoking the tool again. A paired tail cannot resume if the next logical model
 round was already admitted, even without a response. Immediately before
-dispatch the recorder path requires the current signed window, matching
-attachment and authority; a stale pair is retained without releasing its
-text. Live notices are not authorization, and neither the request nor pairing
+dispatch the recorder path requires the current signed window, original
+model connection, matching attachment and authority; a stale pair is
+retained without releasing its text. Live notices are not authorization, and neither the request nor pairing
 is a Message or a bridge delivery event.
 
 ### Shared active-turn steering

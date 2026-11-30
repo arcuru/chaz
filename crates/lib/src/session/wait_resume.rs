@@ -170,6 +170,16 @@ impl Session {
             return Ok(Err("checkpoint belongs to another request"));
         }
         let records = self.turn_transcript(&checkpoint.attempt_id).await?;
+        if records.iter().any(|row| {
+            matches!(&row.message,
+            TurnTranscriptMessage::ToolResult { name, outcome: ToolResultOutcome::Success, .. }
+                if name == super::fixed_call::MATRIX_HISTORY_TOOL)
+        }) && super::fixed_call::has_matrix_binding(self.database()).await?
+        {
+            return Ok(Err(
+                "a job wait cannot restore Matrix history without its signed window",
+            ));
+        }
         Ok(
             plan_job_wait_resume(&checkpoint, &records).map(|(runtime, next_sequence)| {
                 ResumableWait {

@@ -126,8 +126,9 @@ room's session to get it online.
 root session. It is not enabled by `!chaz attach`, and it is not available in
 threads, worker sessions, or service-connected peers. On such a root the
 operator pins the same Admin-installed binding as `matrix_history` on the
-daemon and as `matrix_history_serving.binding` on the bridge.
-`matrix_history_serving.journal` points to the original private journal on the
+daemon and as `matrix_history_serving.binding` on the bridge. For this pilot,
+use the authenticated account's full Matrix user ID as the login ID, not an
+alias. `matrix_history_serving.journal` points to the original private journal on the
 bridge. Both peers must understand the signed Matrix window and sequential
 fixed-call format before enabling this configuration. The disposable setup in
 [`dev/matrix-e2e`](https://github.com/arcuru/chaz/tree/main/dev/matrix-e2e) shows
@@ -155,6 +156,11 @@ can be visible via history even if its sender is not in the live `allow_list`.
 Only enable this in a room whose history the selected agent, backend, and
 session readers may see. The first version needs a restorable turn: no
 interactive approval, turn-local hooks, context projection or autocompaction.
+A turn that retrieved history does not send that context to turn-complete
+observers or checkpoint a separate `job_wait`. If the room is detached during
+a history wait, reattaching does not restore that wait. Stop using that
+binding and provision a fresh disposable root and journal; do not reuse the
+old root or reset its journal.
 
 For example, ask the agent to find an earlier use of `release owner`, and read
 the messages around it:

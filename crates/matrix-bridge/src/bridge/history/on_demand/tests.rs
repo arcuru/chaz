@@ -155,6 +155,7 @@ async fn matrix_history_search_and_around_cross_the_native_fixed_carrier() -> Re
 
     let (http, room) = mock_room().await;
     let reader = Mutex::new(Reader::for_room(room.clone()));
+    let window = LocalMutex::default();
     let login = room.own_user_id().to_string();
     let channel = room.room_id().to_string();
     let tool = "matrix__history";
@@ -281,15 +282,8 @@ async fn matrix_history_search_and_around_cross_the_native_fixed_carrier() -> Re
             .expect("issue exact Matrix request");
         drop(executor);
         let bridge = FixedCall::open(&account, binding.clone(), &fulfiller).await?;
-        if n == 0 {
-            assert!(
-                Reader::reconcile(&reader, &bridge, &journal_path, "other-login")
-                    .await
-                    .is_err()
-            );
-        }
         assert!(matches!(
-            Reader::reconcile(&reader, &bridge, &journal_path, &login).await?,
+            Reader::reconcile(&reader, &bridge, &journal_path, &window).await?,
             Some(Answer::Reply(_))
         ));
         let mut executor = FixedCall::open(&account, binding.clone(), &requester).await?;
@@ -339,6 +333,7 @@ async fn matrix_history_new_clear_closes_a_saved_cursor_without_fetching_it() ->
     let position = &reader.cursors.front().expect("cursor position").1;
     let window = Window {
         join: position.join.clone(),
+        cut: position.cut,
         anchor: Some(position.head.clone()),
     };
     http.verify().await;
@@ -370,6 +365,40 @@ async fn matrix_history_new_clear_closes_a_saved_cursor_without_fetching_it() ->
     assert_eq!(http.received_requests().await.unwrap().len(), 2);
     http.verify().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn matrix_history_local_close_invalidates_cursor_without_a_visible_marker() {
+    let (http, room) = mock_room().await;
+    let mut reader = Reader::for_room(room);
+    let cursor = first_page(&http, &mut reader, 1).await;
+    http.verify().await;
+    http.reset().await;
+
+    let mut window = LocalWindow::default();
+    window.observed += 1;
+    assert_eq!(window.current(), None, "pending close cannot publish");
+    window.signed = window.observed;
+    let (page, _) = reader
+        .fetch(
+            Query {
+                limit: None,
+                cursor: Some(cursor),
+                query: None,
+            },
+            window.current().unwrap(),
+        )
+        .await;
+    assert!(matches!(page, Page::Unavailable { .. }));
+    assert!(
+        !http
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path().ends_with("/messages")),
+        "a bridge-observed close must reject the old cursor before pagination"
+    );
 }
 
 #[tokio::test]

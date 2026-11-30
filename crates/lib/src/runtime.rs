@@ -176,7 +176,7 @@ pub trait RuntimeRecorder: Send + Sync {
 #[doc(hidden)]
 pub struct MatrixHistoryIntent<'a> {
     pub(crate) site: &'a crate::session::worker_links::WorkerCallSite,
-    pub(crate) issue: Option<(&'a serde_json::Value, Duration)>,
+    pub(crate) issue: Option<(&'a serde_json::Value, Duration, String)>,
     pub(crate) cancel: Option<&'a TurnCancel>,
     pub(crate) leak_detector: &'a crate::security::LeakDetector,
 }
@@ -784,24 +784,26 @@ async fn finalize_outcome(
     hub: Option<&ExtensionHub>,
     (ctx, owner): (Option<&HookContext>, Option<&crate::hosted_index::DbEntry>),
     outcome: RuntimeOutcome,
-    request: (&[RuntimeMessage], &[ToolDefinition]),
+    request: Option<(&[RuntimeMessage], &[ToolDefinition])>,
     backend: &BackendManager,
     security: &SecurityContext,
     cancel: Option<&TurnCancel>,
 ) -> RuntimeOutcome {
     if let (Some(hub), Some(ctx)) = (hub, ctx) {
-        until_cancelled(
-            cancel,
-            hub.fire_turn_complete_for(
-                (ctx, owner),
-                || crate::extension::turn::public_messages(request.0, &outcome.body),
-                request.1,
-                backend,
-                security,
+        if let Some((messages, tools)) = request {
+            until_cancelled(
                 cancel,
-            ),
-        )
-        .await;
+                hub.fire_turn_complete_for(
+                    (ctx, owner),
+                    || crate::extension::turn::public_messages(messages, &outcome.body),
+                    tools,
+                    backend,
+                    security,
+                    cancel,
+                ),
+            )
+            .await;
+        }
         hub.fire_agent_end(ctx).await;
     }
     outcome
@@ -1414,6 +1416,7 @@ impl<'a> RoundProjector<'a> {
                 .require_current()
                 .await
                 .map_err(|err| TurnError::ContinuationHeld(err.to_string()))?;
+            require_matrix_origin(backend, model, release.model_origin.as_deref())?;
         }
         let started = std::time::Instant::now();
         let response = llm_call_with_retry(
@@ -1445,6 +1448,18 @@ impl<'a> RoundProjector<'a> {
         }
         self.last_request = projected;
         Ok(response)
+    }
+
+    fn turn_complete_request<'b>(
+        &'b self,
+        messages: &'b [RuntimeMessage],
+        tools: &'b [ToolDefinition],
+    ) -> Option<(&'b [RuntimeMessage], &'b [ToolDefinition])> {
+        // A turn-complete observer can choose a separate model. It has no
+        // authorization to replay this turn's history page.
+        self.matrix_release
+            .is_none()
+            .then(|| self.last_request(messages, tools))
     }
 
     fn last_request<'b>(
@@ -1627,6 +1642,7 @@ pub(crate) async fn resume_paired_matrix_with_recorder(
             "history recorder identity changed".into(),
         ));
     }
+    require_matrix_origin(backend, model, proof.release.model_origin.as_deref())?;
     let result = paired_matrix_message(&record, security)?;
     Box::pin(run_turn(
         model,
@@ -1664,9 +1680,11 @@ pub(crate) async fn resume_matrix_with_recorder(
     plan: crate::session::fixed_call::MatrixWaitPlan,
     scope: ModelCallScope,
 ) -> Result<RuntimeOutcome, TurnError> {
-    let admitted = tool_ctx.tools.get(MATRIX_HISTORY_TOOL).is_some_and(|tool| {
-        !security.needs_approval(MATRIX_HISTORY_TOOL, &policies.resolve(&*tool).approval)
-    });
+    require_matrix_origin(backend, model, plan.model_origin.as_deref())?;
+    let admitted = tool_ctx.tools.permits_matrix_history()
+        && tool_ctx.tools.get(MATRIX_HISTORY_TOOL).is_some_and(|tool| {
+            !security.needs_approval(MATRIX_HISTORY_TOOL, &policies.resolve(&*tool).approval)
+        });
     if !admitted
         || tool_ctx.call_depth != 0
         || scope.attempt_id.as_deref() != Some(&plan.site.attempt_id)
@@ -1713,6 +1731,19 @@ pub(crate) async fn resume_matrix_with_recorder(
         scope,
     ))
     .await
+}
+
+fn require_matrix_origin(
+    backend: &BackendManager,
+    model: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), TurnError> {
+    if origin.is_none() || backend.matrix_history_origin(model).as_deref() != origin {
+        return Err(TurnError::ContinuationHeld(
+            "Matrix history model connection changed or is unknown".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn paired_matrix_message(
@@ -1957,7 +1988,7 @@ async fn run_prepared_turn(
                             body: content,
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &[]),
+                        Some(projector.last_request(&messages, &[])),
                         backend,
                         security,
                         cancel,
@@ -2238,7 +2269,7 @@ async fn run_prepared_turn(
                         body: content,
                         metadata: acc.finalize(),
                     },
-                    projector.last_request(&messages, &tool_defs),
+                    projector.turn_complete_request(&messages, &tool_defs),
                     backend,
                     security,
                     cancel,
@@ -2275,6 +2306,11 @@ async fn run_prepared_turn(
                     model_sequence += 1;
                     continue;
                 }
+                if projector.matrix_release.is_some() {
+                    return Err(TurnError::ContinuationHeld(
+                        "empty model reply after Matrix history; raw tool output is not a room reply".into(),
+                    ));
+                }
                 if let Some(RuntimeMessage::ToolResult { content, .. }) = messages.last() {
                     return Ok(finalize_outcome(
                         hub,
@@ -2283,7 +2319,7 @@ async fn run_prepared_turn(
                             body: content.clone(),
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &tool_defs),
+                        projector.turn_complete_request(&messages, &tool_defs),
                         backend,
                         security,
                         cancel,
@@ -2379,7 +2415,7 @@ async fn run_prepared_turn(
                             body: String::new(),
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &tool_defs),
+                        projector.turn_complete_request(&messages, &tool_defs),
                         backend,
                         security,
                         cancel,
@@ -2425,6 +2461,8 @@ async fn run_prepared_turn(
                     let result = match tools.get(&call.name) {
                         Some(tool) => {
                             let tool: &dyn crate::tool::Tool = &*tool;
+                            let native_history =
+                                tools.permits_matrix_history() && call.name == MATRIX_HISTORY_TOOL;
                             let policy = policies.resolve(tool);
                             let mut args: serde_json::Value =
                                 serde_json::from_str(&call.arguments).unwrap_or_default();
@@ -2452,7 +2490,9 @@ async fn run_prepared_turn(
                             }
 
                             // --- Security: approval gate ---
-                            if !approve_all && security.needs_approval(&call.name, &policy.approval)
+                            if !native_history
+                                && !approve_all
+                                && security.needs_approval(&call.name, &policy.approval)
                             {
                                 let sensitive_refs: Vec<&str> =
                                     policy.sensitive_params.iter().map(|s| s.as_str()).collect();
@@ -2612,7 +2652,7 @@ async fn run_prepared_turn(
                                     .and_then(|r| r.standalone_worker_invocation()),
                             );
                             call_ctx.grants = call_grants;
-                            if call.name == MATRIX_HISTORY_TOOL {
+                            if native_history {
                                 if call_index + 1 == tool_calls.len()
                                     && !approve_all
                                     && !security
@@ -2625,7 +2665,8 @@ async fn run_prepared_turn(
                                     && let Some(matrix_recorder) = &recorder
                                     && timeout.is_none_or(|t| !t.is_zero())
                                     && args.is_object()
-                                    && Box::pin(matrix_history_restorable(hub, &call_ctx)).await
+                                    && let Some(model_origin) = backend.matrix_history_origin(model)
+                                    && Box::pin(matrix_history_restorable(hub, tool_ctx)).await
                                 {
                                     let observation = matrix_recorder
                                         .observe_matrix_history(MatrixHistoryIntent {
@@ -2635,6 +2676,7 @@ async fn run_prepared_turn(
                                                 timeout
                                                     .unwrap_or(Duration::from_secs(30))
                                                     .min(Duration::from_secs(30)),
+                                                model_origin,
                                             )),
                                             cancel,
                                             leak_detector: &security.leak_detector,
@@ -2699,6 +2741,7 @@ async fn run_prepared_turn(
                                 // whose state the loader fully restores, is
                                 // resumable. Anything else stays held.
                                 if call_index + 1 == tool_calls.len()
+                                    && projector.matrix_release.is_none()
                                     && !approve_all
                                     && !hooks_injected
                                     && let Some(timeout) = timeout

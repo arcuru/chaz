@@ -678,6 +678,26 @@ impl BackendManager {
         resolved
     }
 
+    /// Pin the Matrix wait to the receiving connection, API and requested
+    /// model, even when a Chat Completions response has no opaque replay items.
+    pub(crate) fn matrix_history_origin(&self, model: Option<&str>) -> Option<String> {
+        if self.mock.is_some() {
+            return Some("mock".into());
+        }
+        let (backend, resolved) = Self::resolve_configured_model(&self.backends, model)?;
+        let origin = crate::responses::ReplayOrigin::new(
+            backend,
+            &self.secrets,
+            &resolved,
+            backend.api_for_model(&resolved),
+        );
+        Some(
+            blake3::hash(&serde_json::to_vec(&origin).ok()?)
+                .to_hex()
+                .to_string(),
+        )
+    }
+
     /// Native pending continuations are not completed history: never reinterpret
     /// their in-progress exchange, even when visible conversion would be possible.
     pub(crate) fn validate_pending_replay(
@@ -1131,6 +1151,34 @@ mod tests {
             "claude-3"
         );
         assert_eq!(mgr.resolve_model_name(Some("openai:gpt-4")), "gpt-4");
+    }
+
+    #[tokio::test]
+    async fn matrix_history_origin_distinguishes_same_model_at_different_endpoints() {
+        let secrets = empty_secrets().await;
+        let mut original = backend("openai", &["same-model"]);
+        original.api_base = Some("http://127.0.0.1:1234/v1".into());
+        let mut changed = original.clone();
+        changed.api_base = Some("http://127.0.0.1:1235/v1".into());
+        let original = BackendManager::new(&Some(vec![original]), secrets.clone());
+        let changed = BackendManager::new(&Some(vec![changed]), secrets);
+        assert_eq!(
+            original.resolve_model_name(None),
+            changed.resolve_model_name(None)
+        );
+        let pin = original
+            .matrix_history_origin(None)
+            .expect("connection pin");
+        assert_eq!(
+            original
+                .matrix_history_origin(Some("same-model"))
+                .as_deref(),
+            Some(pin.as_str())
+        );
+        assert_ne!(
+            changed.matrix_history_origin(None).as_deref(),
+            Some(pin.as_str())
+        );
     }
 
     #[tokio::test]

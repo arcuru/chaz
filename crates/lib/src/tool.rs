@@ -999,7 +999,7 @@ impl ScopedTools {
         self
     }
 
-    fn permits_matrix_history(&self) -> bool {
+    pub(crate) fn permits_matrix_history(&self) -> bool {
         self.matrix_history
             && self.allowed.as_ref().is_none_or(|allowed| {
                 is_allowed_by(allowed, crate::session::fixed_call::MATRIX_HISTORY_TOOL)
@@ -1117,10 +1117,7 @@ impl ScopedTools {
                     None => true,
                     Some(allowed) => is_allowed_by(allowed, &e.tool.descriptor().name),
                 })
-                .filter(|e| self.passes_extension_filter(e.owner))
-                .all(|e| {
-                    e.tool.descriptor().name == crate::session::fixed_call::MATRIX_HISTORY_TOOL
-                })
+                .all(|e| !self.passes_extension_filter(e.owner))
     }
 
     pub fn definitions(&self, profile: &ToolProfile) -> Vec<ToolDefinition> {
@@ -1135,7 +1132,10 @@ impl ScopedTools {
             })
             .filter(|e| self.passes_extension_filter(e.owner))
             .map(|e| (e.tool.descriptor(), e.tool.strict_schema()))
-            .filter(|(desc, _)| desc.name != crate::session::fixed_call::MATRIX_HISTORY_TOOL)
+            .filter(|(desc, _)| {
+                !self.permits_matrix_history()
+                    || desc.name != crate::session::fixed_call::MATRIX_HISTORY_TOOL
+            })
             .chain(self.permits_matrix_history().then(|| {
                 let tool = crate::tools::MatrixHistory;
                 (tool.descriptor(), tool.strict_schema())
@@ -1153,10 +1153,9 @@ impl ScopedTools {
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        if name == crate::session::fixed_call::MATRIX_HISTORY_TOOL {
-            return self
-                .permits_matrix_history()
-                .then(|| Arc::new(crate::tools::MatrixHistory) as Arc<dyn Tool>);
+        if self.permits_matrix_history() && name == crate::session::fixed_call::MATRIX_HISTORY_TOOL
+        {
+            return Some(Arc::new(crate::tools::MatrixHistory));
         }
         if let Some(allowed) = &self.allowed
             && !is_allowed_by(allowed, name)
@@ -1171,6 +1170,10 @@ impl ScopedTools {
 
     /// Extension owning this tool, for live revocation checks at execution.
     pub(crate) fn owner_of(&self, name: &str) -> Option<&'static str> {
+        if self.permits_matrix_history() && name == crate::session::fixed_call::MATRIX_HISTORY_TOOL
+        {
+            return None;
+        }
         self.registry.owner_of(name)
     }
 
@@ -1187,6 +1190,22 @@ impl ScopedTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_history_opt_in_does_not_hide_same_named_registry_tool() {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(crate::tools::MatrixHistory);
+        let name = crate::session::fixed_call::MATRIX_HISTORY_TOOL;
+        let registered = registry.get(name).unwrap();
+        let ordinary = ScopedTools::new(registry, None);
+        assert!(!ordinary.is_empty());
+        assert!(Arc::ptr_eq(&ordinary.get(name).unwrap(), &registered));
+        assert_eq!(ordinary.definitions(&ToolProfile::default()).len(), 1);
+
+        let opted_in = ordinary.with_matrix_history(true);
+        assert!(!Arc::ptr_eq(&opted_in.get(name).unwrap(), &registered));
+        assert_eq!(opted_in.definitions(&ToolProfile::default()).len(), 1);
+    }
 
     #[test]
     fn test_profile_resolve_exact_match() {
