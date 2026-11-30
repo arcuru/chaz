@@ -150,7 +150,7 @@ where
 {
     if endpoint.binding.permits_sequence() {
         endpoint
-            .fulfill_matrix_history(journal, |_, args| effect(args), |_| async { true })
+            .fulfill_matrix_history(journal, |_, args| effect(args), |_| async { true }, || true)
             .await
     } else {
         endpoint.fulfill(journal, effect).await
@@ -355,7 +355,7 @@ impl runtime::RuntimeRecorder for ClearAfterAdmission {
 }
 
 async fn exercise_matrix_history_recorder() -> Result<()> {
-    for stop in ["no", "cancel", "timeout", "clear"] {
+    for stop in ["no", "cancel", "timeout", "clear", "empty"] {
         let dir = tempfile::tempdir()?;
         let (_instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
@@ -400,7 +400,7 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
             r#"{"query":"needle"}"#.into(),
         )]);
         if stop != "cancel" {
-            mock.push_text("final reply");
+            mock.push_text(if stop == "empty" { "" } else { "final reply" });
         }
         let backend = BackendManager::with_mock(mock.clone(), empty_secrets().await);
         let recorder = Arc::new(Session::turn_recorder(
@@ -483,6 +483,12 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         if stop == "cancel" {
             assert!(matches!(result, Err(runtime::TurnError::Cancelled { .. })));
             assert_eq!(calls.len(), 1);
+        } else if stop == "empty" {
+            assert!(
+                matches!(result, Err(runtime::TurnError::ContinuationHeld(reason))
+                if reason.contains("raw tool output is not a room reply"))
+            );
+            assert_eq!(calls.len(), 2);
         } else if stop == "clear" {
             assert!(
                 matches!(result, Err(runtime::TurnError::ContinuationHeld(reason))
@@ -654,6 +660,7 @@ async fn round_trip() -> Result<()> {
     let wrong_target = Request {
         binding: wrong,
         after: None,
+        model_origin: None,
         call: call.clone(),
         arguments: "{}".into(),
         context: context.clone(),
@@ -672,8 +679,15 @@ async fn round_trip() -> Result<()> {
         .await?,
         None
     );
+    let model_origin = fx.binding.permits_sequence().then(|| "mock".to_owned());
     let id = a
-        .issue(call.clone(), "{}".into(), context.clone(), deadline)
+        .issue_with_model_origin(
+            call.clone(),
+            "{}".into(),
+            context.clone(),
+            deadline,
+            model_origin,
+        )
         .await?;
     assert!(
         a.issue(call.clone(), "{}".into(), context.clone(), deadline)
@@ -994,6 +1008,48 @@ async fn round_trip() -> Result<()> {
 }
 
 #[tokio::test]
+async fn fixed_matrix_detach_holds_pending_read_even_after_reattach() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_instance, mut user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("test", PASSWORD),
+    )
+    .await?;
+    let fx = Fixture::with_operation(dir.path(), &mut user, "matrix", MATRIX_HISTORY_TOOL).await?;
+    install(&fx.admin, &fx.binding).await?;
+    let (call, context) = fx.pending().await?;
+    let mut requester = FixedCall::open_bound(fx.requester(), fx.binding.clone()).await?;
+    let bridge = FixedCall::open_bound(fx.fulfiller(), fx.binding.clone()).await?;
+    let deadline = Utc::now() + TimeDelta::seconds(30);
+    requester
+        .issue(call.clone(), "{}".into(), context, deadline)
+        .await?;
+    assert_eq!(requester.resume(&call).await?, Wait::Pending { deadline });
+    let resource = &fx.binding.resource;
+    assert!(unbind_transport(&fx.admin, "matrix", &resource.login, &resource.channel).await?);
+    bind_conversational_transport(&fx.admin, "matrix", &resource.login, &resource.channel).await?;
+    assert!(
+        requester
+            .resume(&call)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("attachment changed")
+    );
+    assert!(
+        fulfill_fixture(&bridge, &fx.journal, |_| async {
+            panic!("revoked read must not start")
+        })
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("attachment changed")
+    );
+    assert!(requester.observe().await?.settled.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn fixed_matrix_saved_reply_requires_freshness_without_fetching_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (_instance, mut user) = Instance::create_backend(
@@ -1030,11 +1086,24 @@ async fn fixed_matrix_saved_reply_requires_freshness_without_fetching_again() ->
         bridge
             .fulfill_matrix_history(
                 &fx.journal,
+                |_, _| async { panic!("a held publication must not refetch") },
+                |_| async { true },
+                || false,
+            )
+            .await?,
+        None
+    );
+    assert!(requester.observe().await?.answer.is_none());
+    assert_eq!(
+        bridge
+            .fulfill_matrix_history(
+                &fx.journal,
                 |_, _| async { panic!("saved reply must not refetch") },
                 |request| async move {
                     assert_eq!(request, id);
                     false
                 },
+                || true,
             )
             .await?,
         Some(Answer::Unavailable)

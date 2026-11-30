@@ -3250,7 +3250,8 @@ impl Server {
                         Some(current)
                             if current.site == plan.site
                                 && current.identity == plan.identity
-                                && current.context == plan.context =>
+                                && current.context == plan.context
+                                && current.model_origin == plan.model_origin =>
                         {
                             Ok(Ok(ServerWait::Matrix(Box::new(current))))
                         }

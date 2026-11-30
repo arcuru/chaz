@@ -95,17 +95,18 @@ impl TurnRecorder {
             "fixed history call does not belong to this recorder"
         );
         let mut endpoint = endpoint.clone();
-        if let Some((arguments, timeout)) = intent.issue {
+        if let Some((arguments, timeout, model_origin)) = intent.issue {
             let Some(context) = self.context_snapshot.clone() else {
                 return Ok(runtime::MatrixObservation::NotConfigured);
             };
             let deadline = Utc::now() + chrono::TimeDelta::from_std(timeout)?;
             endpoint
-                .issue(
+                .issue_with_model_origin(
                     intent.site.clone(),
                     arguments.to_string(),
                     context,
                     deadline,
+                    Some(model_origin),
                 )
                 .await?;
         }

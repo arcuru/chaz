@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    sync::Mutex as LocalMutex,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const DEFAULT_LIMIT: u32 = 8;
 const MAX_LIMIT: u32 = 12;
@@ -69,10 +70,12 @@ struct Position {
     token: String,
     head: String,
     join: String,
+    cut: u64,
 }
 
 struct Window {
     join: String,
+    cut: u64,
     /// No history or cursor was released when an intervening clear closed the window.
     anchor: Option<String>,
 }
@@ -88,13 +91,27 @@ struct Reader {
     candidate: Option<(ID, Window)>,
 }
 
+#[derive(Default)]
+struct LocalWindow {
+    observed: u64,
+    signed: u64,
+    failed: bool,
+}
+
+impl LocalWindow {
+    fn current(&self) -> Option<u64> {
+        (!self.failed && self.observed == self.signed).then_some(self.signed)
+    }
+}
+
 pub(crate) struct Service {
     endpoint: FixedCall,
     journal: PathBuf,
-    login: String,
+    login: matrix_sdk::ruma::OwnedUserId,
     room: matrix_sdk::ruma::OwnedRoomId,
     invalidate_lock: Mutex<()>,
-    closed: std::sync::atomic::AtomicBool,
+    window: LocalMutex<LocalWindow>,
+    window_changed: Notify,
 }
 
 impl Service {
@@ -107,32 +124,54 @@ impl Service {
             "history needs the pinned login and absolute original journal path"
         );
         let room = matrix_sdk::ruma::RoomId::parse(&resource.channel)?;
+        let login = matrix_sdk::ruma::UserId::parse(login)?;
         Ok(Self {
             endpoint,
             journal,
-            login: login.into(),
+            login,
             room,
             invalidate_lock: Mutex::new(()),
-            closed: false.into(),
+            window: LocalMutex::default(),
+            window_changed: Notify::new(),
         })
     }
 
     pub(crate) fn matches(&self, room: &Room) -> bool {
-        room.room_id() == self.room
+        room.room_id() == self.room && room.own_user_id() == self.login
     }
 
     /// Keep the close independent of reader/network completion. A concurrent
     /// page prepared at the old cut can never be adopted at the new cut.
     pub(crate) async fn invalidate(&self) {
+        // Observe the close before waiting on Eidetica. A failed or pending
+        // signed close must not leave a bridge-local cursor usable.
+        self.window.lock().unwrap().observed += 1;
         let _guard = self.invalidate_lock.lock().await;
-        if let Err(error) = self.endpoint.invalidate_matrix_history_window().await {
-            self.closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            tracing::warn!(%error, "Matrix history unavailable: cannot publish window close");
+        let observed = {
+            let window = self.window.lock().unwrap();
+            if window.failed || window.current().is_some() {
+                return;
+            }
+            window.observed
+        };
+        match self.endpoint.invalidate_matrix_history_window().await {
+            Ok(()) => self.window.lock().unwrap().signed = observed,
+            Err(error) => {
+                self.window.lock().unwrap().failed = true;
+                tracing::warn!(%error, "Matrix history unavailable: cannot publish window close");
+            }
         }
+        // The native on-write callback can run before `signed` is updated.
+        self.window_changed.notify_one();
     }
 
     pub(crate) async fn run(&self, client: matrix_sdk::Client) {
+        if client.user_id() != Some(self.login.as_ref()) {
+            tracing::warn!(
+                "Matrix history unavailable: authenticated account does not match the binding"
+            );
+            return;
+        }
         // A process restart loses cursor and membership witnesses. No
         // saved reply from the previous bridge generation is still fresh.
         self.invalidate().await;
@@ -144,12 +183,12 @@ impl Service {
             }
         };
         let mut reader = None;
-        while !self.closed.load(std::sync::atomic::Ordering::Acquire) {
+        while !self.window.lock().unwrap().failed {
             wake.borrow_and_update();
             if let Some(room) = client.get_room(&self.room) {
                 let reader = reader.get_or_insert_with(|| Mutex::new(Reader::for_room(room)));
                 let result =
-                    Reader::reconcile(reader, &self.endpoint, &self.journal, &self.login).await;
+                    Reader::reconcile(reader, &self.endpoint, &self.journal, &self.window).await;
                 if let Err(error) = result {
                     // No fallback to another account or journal generation.
                     // The requester owns its timeout.
@@ -157,8 +196,9 @@ impl Service {
                     break;
                 }
             }
-            if wake.changed().await.is_err() {
-                break;
+            tokio::select! {
+                changed = wake.changed() => if changed.is_err() { break; },
+                _ = self.window_changed.notified() => {},
             }
         }
     }
@@ -175,34 +215,44 @@ impl Reader {
 
     #[cfg(test)]
     async fn query(&mut self, query: Query) -> Page {
-        self.fetch(query).await.0
+        self.fetch(query, 0).await.0
     }
 
     async fn reconcile(
         reader: &Mutex<Self>,
         endpoint: &FixedCall,
         journal: &Path,
-        login: &str,
+        local: &LocalMutex<LocalWindow>,
     ) -> Result<Option<Answer>> {
         let resource = endpoint
             .matrix_history_resource()
             .context("not a Matrix history binding")?;
-        ensure!(
-            resource.login == login
-                && resource.channel == reader.lock().await.room.room_id().as_str(),
-            "Matrix history reader does not own the pinned login and room"
-        );
+        {
+            let reader = reader.lock().await;
+            ensure!(
+                resource.login == reader.room.own_user_id().as_str()
+                    && resource.channel == reader.room.room_id().as_str(),
+                "Matrix history reader does not own the pinned login and room"
+            );
+        }
+        let Some(cut) = local.lock().unwrap().current() else {
+            return Ok(None);
+        };
+        let current = || local.lock().unwrap().current() == Some(cut);
         endpoint
             .fulfill_matrix_history(
                 journal,
                 |id, args| async move {
                     let mut reader = reader.lock().await;
                     reader.candidate = None;
+                    if !current() {
+                        return Answer::Unavailable;
+                    }
                     let Ok(query) = serde_json::from_str(&args) else {
                         tracing::warn!("Matrix history unavailable: invalid query");
                         return Answer::Unavailable;
                     };
-                    let (page, window) = reader.fetch(query).await;
+                    let (page, window) = reader.fetch(query, cut).await;
                     let (Some(window), Ok(output)) = (window, serde_json::to_string(&page)) else {
                         return Answer::Unavailable;
                     };
@@ -214,8 +264,12 @@ impl Reader {
                     let Some((candidate, window)) = &reader.candidate else {
                         return false;
                     };
-                    *candidate == id && reader.check_window(window).await.unwrap_or(false)
+                    *candidate == id
+                        && window.cut == cut
+                        && current()
+                        && reader.check_window(window).await.unwrap_or(false)
                 },
+                current,
             )
             .await
     }
@@ -235,8 +289,8 @@ impl Reader {
         Ok(current_join(&self.room).await? == window.join)
     }
 
-    async fn fetch(&mut self, query: Query) -> (Page, Option<Window>) {
-        match tokio::time::timeout(Duration::from_secs(20), self.read(query)).await {
+    async fn fetch(&mut self, query: Query, cut: u64) -> (Page, Option<Window>) {
+        match tokio::time::timeout(Duration::from_secs(20), self.read(query, cut)).await {
             Ok(Ok((page, window))) => (page, Some(window)),
             failure => {
                 let reason = if failure.is_err() {
@@ -251,7 +305,7 @@ impl Reader {
         }
     }
 
-    async fn read(&mut self, query: Query) -> Result<(Page, Window)> {
+    async fn read(&mut self, query: Query, cut: u64) -> Result<(Page, Window)> {
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
         ensure!((1..=MAX_LIMIT).contains(&limit), "bad event limit");
         ensure!(
@@ -267,7 +321,7 @@ impl Reader {
             .map(|raw| {
                 self.cursors
                     .iter()
-                    .find(|(id, _)| id == raw)
+                    .find(|(id, pos)| id == raw && pos.cut == cut)
                     .map(|(_, pos)| pos.clone())
                     .context("unknown cursor")
             })
@@ -283,7 +337,11 @@ impl Reader {
                     Page::Complete {
                         messages: Vec::new(),
                     },
-                    Window { join, anchor: None },
+                    Window {
+                        join,
+                        cut,
+                        anchor: None,
+                    },
                 ));
             }
             Some(pos.token.as_str())
@@ -327,7 +385,11 @@ impl Reader {
                 Page::Complete {
                     messages: Vec::new(),
                 },
-                Window { join, anchor: None },
+                Window {
+                    join,
+                    cut,
+                    anchor: None,
+                },
             ));
         };
         messages.reverse();
@@ -368,6 +430,7 @@ impl Reader {
                     token: end,
                     head: latest.clone(),
                     join: join.clone(),
+                    cut,
                 },
             ));
             page
@@ -376,6 +439,7 @@ impl Reader {
             page,
             Window {
                 join,
+                cut,
                 anchor: Some(latest),
             },
         ))

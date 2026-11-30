@@ -132,6 +132,9 @@ impl Binding {
 /// setting a mutable `kind`/parent flag. The marker must be in genesis.
 pub async fn allocate_root(user: &mut AccountSession, admin: &PublicKey) -> Result<Database> {
     let mut settings = Doc::new();
+    // Marked-session provisioning (including Matrix clear) must be able to
+    // read this root's name and rule it out as the replacement session.
+    settings.set("name", "Fixed call root");
     settings.set(ROOT_MARKER, true);
     let db = user.create_database(settings, admin).await?;
     Session::initialize_turn_schema(&db).await?;
@@ -201,6 +204,8 @@ struct Request {
     /// history read. Absent on the original request and all one-shot calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<ID>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_origin: Option<String>,
     call: WorkerCallSite,
     arguments: String,
     context: Snapshot,
@@ -320,6 +325,7 @@ pub(crate) struct MatrixWaitPlan {
     pub(crate) site: WorkerCallSite,
     pub(crate) context: Snapshot,
     pub(crate) identity: TurnCallIdentity,
+    pub(crate) model_origin: Option<String>,
     pub(crate) next_sequence: u64,
     pub(crate) runtime: RuntimeResume,
     pub(crate) paired: Option<PairedMatrixWait>,
@@ -346,6 +352,7 @@ pub(crate) struct MatrixRelease {
     window: MatrixWindow,
     contains_text: bool,
     record: TurnTranscriptRecord,
+    pub(crate) model_origin: Option<String>,
 }
 
 impl MatrixRelease {
@@ -497,6 +504,18 @@ impl FixedCall {
         context: Snapshot,
         deadline: DateTime<Utc>,
     ) -> Result<ID> {
+        self.issue_with_model_origin(call, arguments, context, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn issue_with_model_origin(
+        &self,
+        call: WorkerCallSite,
+        arguments: String,
+        context: Snapshot,
+        deadline: DateTime<Utc>,
+        model_origin: Option<String>,
+    ) -> Result<ID> {
         self.require_role(Role::Requester)?;
         let observation = self.observe().await?;
         ensure!(
@@ -514,6 +533,7 @@ impl FixedCall {
         let mut request = Request {
             binding: self.binding.clone(),
             after: observation.settled,
+            model_origin,
             call,
             arguments,
             context,
@@ -547,8 +567,13 @@ impl FixedCall {
             !self.binding.permits_sequence(),
             "Matrix history requires a publication freshness check"
         );
-        self.fulfill_checked(journal_path, |_, args| effect(args), |_| async { true })
-            .await
+        self.fulfill_checked(
+            journal_path,
+            |_, args| effect(args),
+            |_| async { true },
+            || true,
+        )
+        .await
     }
 
     /// Serve Matrix only with an independent resource-local freshness check
@@ -559,6 +584,7 @@ impl FixedCall {
         journal_path: &Path,
         effect: F,
         still_current: C,
+        can_publish: impl FnOnce() -> bool + Send,
     ) -> Result<Option<Answer>>
     where
         F: FnOnce(ID, String) -> Fut,
@@ -570,7 +596,7 @@ impl FixedCall {
             self.binding.permits_sequence(),
             "not a Matrix history binding"
         );
-        self.fulfill_checked(journal_path, effect, still_current)
+        self.fulfill_checked(journal_path, effect, still_current, can_publish)
             .await
     }
 
@@ -599,6 +625,7 @@ impl FixedCall {
         journal_path: &Path,
         effect: F,
         still_current: C,
+        can_publish: impl FnOnce() -> bool + Send,
     ) -> Result<Option<Answer>>
     where
         F: FnOnce(ID, String) -> Fut,
@@ -717,6 +744,12 @@ impl FixedCall {
             }
         };
         write_record(&fresh.txn, &record).await?;
+        // The adapter's local cut may have closed during the awaited reads
+        // or transaction preparation. No publication starts on a closed cut.
+        if !can_publish() {
+            tracing::warn!("Fixed Matrix history result is unavailable: local window closed");
+            return Ok(None);
+        }
         fresh.txn.commit().await?;
         Ok(Some(answer))
     }
@@ -816,6 +849,7 @@ impl FixedCall {
             site: site.clone(),
             context: request.context.clone(),
             identity,
+            model_origin: request.model_origin.clone(),
             next_sequence,
             runtime,
             paired,
@@ -928,7 +962,8 @@ impl FixedCall {
                 .get(&(attempt_id.to_owned(), *model_sequence, *call_index))
                 .context("prior history has no exact signed settlement")?;
             ensure!(
-                earlier.call.call_id == *call_id
+                earlier.model_origin == request.model_origin
+                    && earlier.call.call_id == *call_id
                     && earlier.call.request_id == *request_id
                     && earlier.context == request.context
                     && Utc::now() < earlier.deadline
@@ -952,6 +987,7 @@ impl FixedCall {
                 window: observation.matrix_window,
                 contains_text,
                 record: record.clone(),
+                model_origin: request.model_origin.clone(),
             }),
             record,
         }))
@@ -1453,6 +1489,13 @@ async fn require_root(db: &Database, binding: &Binding) -> Result<()> {
         "not a provisioned fixed-call root"
     );
     Ok(())
+}
+
+pub(super) async fn has_matrix_binding(db: &Database) -> Result<bool> {
+    let txn = db.new_transaction().await?;
+    Ok(read_binding(&txn.get_settings()?)
+        .await?
+        .is_some_and(|b| b.permits_sequence()))
 }
 
 async fn read_binding(settings: &SettingsStore) -> Result<Option<Binding>> {

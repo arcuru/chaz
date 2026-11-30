@@ -42,8 +42,9 @@ not merely whether final text was generated.
 
 `--history-only` provisions a separate direct-key root before either bridge or
 daemon starts. It searches a later page and reads around the match, then checks
-clear, an unknown cursor, cancellation while a homeserver request is held, and
-the original deadline after reopening the daemon. The stub and room timeline
+clear markers, an unknown cursor, cancellation while a homeserver request is held,
+and the original deadline after reopening the daemon. An authorized clear then
+replaces the session without transferring the tool. The stub and room timeline
 count turns and sends separately. This mode uses loopback HTTP only and never
 uses the optional real model.
 
