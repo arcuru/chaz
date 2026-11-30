@@ -354,12 +354,13 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn setup_previews_then_creates_a_private_space_and_lobby() {
+async fn setup_previews_then_creates_and_reuses_notifications() {
     let h = harness("12").await;
     let preview = h.send(Origin::Direct, "workspace setup").await;
     for expected in [
         "Bot @chaz:example.org on login @chaz:example.org, owning agent chaz (agent-id), manager @patrick:example.org",
         "Room version 12",
+        "A Notifications chat with its own session for chaz",
         "permanent, unlimited power",
         "not end-to-end encrypt",
         "No existing sessions or rooms are listed",
@@ -376,18 +377,37 @@ async fn setup_previews_then_creates_a_private_space_and_lobby() {
 
     let state = h.setup().await;
     let (space, lobby) = (state.space.clone().unwrap(), state.lobby.clone().unwrap());
+    let chat = state
+        .chat(NOTIFICATIONS_HANDLE)
+        .expect("setup did not create Notifications");
+    let session = chat.session_db_id.as_deref().unwrap();
+    assert!(chat.ready);
     {
         let hs = h.hs.0.lock().unwrap();
         let roles: Vec<Role> = hs.rooms.iter().map(|(_, s)| s.role).collect();
-        assert_eq!(roles, vec![Role::Space, Role::Lobby]);
+        assert_eq!(roles, vec![Role::Space, Role::Lobby, Role::Chat]);
+        assert_eq!(hs.rooms[2].1.name, "Notifications");
         assert!(hs.rooms.iter().all(|(_, s)| s.room_version == "12"));
-        assert_eq!(hs.children, vec![(space.clone(), lobby.clone())]);
-        assert_eq!(hs.parents, vec![(lobby.clone(), space.clone())]);
+        assert_eq!(
+            hs.children,
+            vec![
+                (space.clone(), lobby.clone()),
+                (space.clone(), chat.room_id.clone())
+            ]
+        );
+        assert_eq!(
+            hs.parents,
+            vec![
+                (lobby.clone(), space.clone()),
+                (chat.room_id.clone(), space.clone())
+            ]
+        );
         assert_eq!(
             hs.invites,
             vec![
                 (space.clone(), MANAGER.into()),
-                (lobby.clone(), MANAGER.into())
+                (lobby.clone(), MANAGER.into()),
+                (chat.room_id.clone(), MANAGER.into())
             ],
             "only the manager is invited"
         );
@@ -396,11 +416,70 @@ async fn setup_previews_then_creates_a_private_space_and_lobby() {
     assert_eq!(h.ws.index().get(&lobby), Some(Place::Lobby));
     assert_eq!(
         h.reg.0.lock().unwrap().creates,
-        0,
+        1,
         "no session for Space or Lobby"
     );
+    h.reg.check_binding(&chat.room_id, session).await.unwrap();
     let again = h.send(Origin::Direct, "workspace setup").await;
-    assert!(again.contains("already exists"), "{again}");
+    assert!(
+        again.contains(&format!("Notifications: {}", link(&chat.room_id))),
+        "{again}"
+    );
+    assert_eq!(h.state().await, state);
+    assert_eq!(h.posts(), 3);
+    assert_eq!(h.reg.0.lock().unwrap().creates, 1);
+}
+
+#[tokio::test]
+async fn existing_workspace_adds_notifications_only_after_confirmation_and_reconciles_loss() {
+    let h = harness("12").await;
+    h.send(Origin::Direct, "workspace setup").await;
+    // A legacy preview did not ask for Notifications and did not store the field.
+    {
+        let mut state = h.ws.state.lock().await;
+        let state = state.as_mut().unwrap();
+        state.operations[0].with_notifications = false;
+        h.store.save(state).await.unwrap();
+    }
+    assert!(!h.state().await.op("op-1").unwrap().with_notifications);
+    let reply = h.send(Origin::Direct, "workspace confirm op-1").await;
+    assert!(reply.contains("workspace setup — done"), "{reply}");
+    assert_eq!(h.posts(), 2);
+    // A user-created namesake cannot stand in for the setup-owned destination.
+    h.lobby("chat new Notifications").await;
+    let original = h.state().await;
+    let preview = h.send(Origin::Direct, "workspace setup").await;
+    assert!(preview.contains("workspace confirm op-3"), "{preview}");
+    assert!(preview.contains("Room version 12"), "{preview}");
+    assert_eq!(h.posts(), 3);
+
+    h.hs.0
+        .lock()
+        .unwrap()
+        .script
+        .push_back(Create::LostResponse);
+    let uncertain = h.send(Origin::Direct, "workspace confirm op-3").await;
+    assert!(uncertain.contains("uncertain"), "{uncertain}");
+    assert_eq!(h.send(Origin::Direct, "workspace setup").await, uncertain);
+    let cancel = h.lobby("workspace cancel op-3").await;
+    assert!(
+        cancel.contains("retry to reconcile the same room"),
+        "{cancel}"
+    );
+    let done = h.lobby("workspace retry op-3").await;
+    assert!(done.contains("done"), "{done}");
+    let after = h.state().await;
+    assert_eq!(after.space, original.space);
+    assert_eq!(after.lobby, original.lobby);
+    assert_eq!(after.chat("c1"), original.chat("c1"));
+    let chat = after.chat(NOTIFICATIONS_HANDLE).unwrap();
+    assert_ne!(chat.room_id, original.chat("c1").unwrap().room_id);
+    assert_ne!(
+        chat.session_db_id,
+        original.chat("c1").unwrap().session_db_id
+    );
+    assert_eq!(h.posts(), 4);
+    assert_eq!(h.reg.0.lock().unwrap().creates, 2);
 }
 
 #[tokio::test]
@@ -544,7 +623,7 @@ async fn each_new_chat_gets_its_own_room_and_session() {
     let space = state.space.unwrap();
     let a = h.lobby("chat new Bike repair").await;
     assert!(
-        a.contains("op-2: new chat \u{201c}Bike repair\u{201d} (c1) \u{2014} done"),
+        a.contains("op-3: new chat \u{201c}Bike repair\u{201d} (c1) \u{2014} done"),
         "{a}"
     );
     assert!(a.contains("Open chat: https://matrix.to/#/"), "{a}");
@@ -552,14 +631,14 @@ async fn each_new_chat_gets_its_own_room_and_session() {
     assert!(b.contains("(c2) \u{2014} done"), "{b}");
 
     let state = h.state().await;
-    assert_eq!(state.chats.len(), 2);
-    let (c1, c2) = (&state.chats[0], &state.chats[1]);
+    assert_eq!(state.chats.len(), 3);
+    let (c1, c2) = (state.chat("c1").unwrap(), state.chat("c2").unwrap());
     assert_ne!(c1.room_id, c2.room_id);
     assert_ne!(c1.session_db_id, c2.session_db_id);
     assert!(c1.ready && c2.ready);
     {
         let reg = h.reg.0.lock().unwrap();
-        assert_eq!(reg.creates, 2);
+        assert_eq!(reg.creates, 3);
         assert_eq!(
             reg.bindings[&c1.room_id],
             *c1.session_db_id.as_ref().unwrap()
@@ -595,7 +674,7 @@ async fn each_new_chat_gets_its_own_room_and_session() {
         list.contains("c1 \u{201c}Bike repair\u{201d}") && list.contains("c2"),
         "{list}"
     );
-    assert_eq!(list.lines().count(), 3, "{list}");
+    assert_eq!(list.lines().count(), 4, "{list}");
 }
 
 #[tokio::test]
@@ -612,9 +691,9 @@ async fn repeated_and_concurrent_delivery_of_one_request_creates_one_chat() {
         .send_event(MANAGER, origin, "chat new Once", "$same")
         .await;
     assert_eq!(a, c);
-    assert_eq!(h.state().await.chats.len(), 1);
-    assert_eq!(h.posts(), 3, "Space, Lobby, one chat");
-    assert_eq!(h.reg.0.lock().unwrap().creates, 1);
+    assert_eq!(h.state().await.chats.len(), 2);
+    assert_eq!(h.posts(), 4, "Space, Lobby, Notifications, one user chat");
+    assert_eq!(h.reg.0.lock().unwrap().creates, 2);
     let restarted = open(&h.store, &h.hs, &h.reg, AGENT, Some(MANAGER))
         .await
         .unwrap();
@@ -629,7 +708,7 @@ async fn repeated_and_concurrent_delivery_of_one_request_creates_one_chat() {
         .await
         .unwrap();
     assert_eq!(receipt, a);
-    assert_eq!(h.posts(), 3);
+    assert_eq!(h.posts(), 4);
 }
 
 #[tokio::test]
@@ -657,19 +736,19 @@ async fn a_lost_create_response_is_reconciled_never_reposted() {
         "{reply}"
     );
     let state = h.state().await;
-    assert!(state.chats.is_empty(), "no room ID is known yet");
+    assert!(state.chat("c1").is_none(), "no room ID is known yet");
     assert_eq!(
-        state.op("op-2").unwrap().steps["room.create"],
+        state.op("op-3").unwrap().steps["room.create"],
         Step::Attempted
     );
     // Other management waits for the uncertain operation.
     let busy = h.lobby("chat new Other").await;
-    assert!(busy.contains("op-2 is unfinished"), "{busy}");
+    assert!(busy.contains("op-3 is unfinished"), "{busy}");
 
     h.hs.0.lock().unwrap().fail_once.insert("lookup");
-    let held = h.lobby("workspace retry op-2").await;
+    let held = h.lobby("workspace retry op-3").await;
     assert!(held.contains("cannot check rooms"), "{held}");
-    assert_eq!(h.posts(), 3, "a lookup failure never repeats createRoom");
+    assert_eq!(h.posts(), 4, "a lookup failure never repeats createRoom");
 
     // Verify the writer, not just its reader: nested records/lists and a
     // native counter must be visible through the pinned DocStore codec.
@@ -680,7 +759,7 @@ async fn a_lost_create_response_is_reconciled_never_reposted() {
         .await
         .expect("native workspace Doc");
     assert!(native.is_atomic());
-    assert_eq!(native.get("state.next_op"), Some(&Value::Int(2)));
+    assert_eq!(native.get("state.next_op"), Some(&Value::Int(3)));
     assert!(native.get("state.operations").unwrap().as_list().is_some());
     // The pre-upgrade reader is not a supported rollback reader.
     assert!(records.get_string(&h.store.key).await.is_err());
@@ -726,7 +805,7 @@ async fn a_lost_create_response_is_reconciled_never_reposted() {
             event_id: "$retry",
             room_id: "!lobby",
             origin: Origin::Managed(Place::Lobby),
-            command: "workspace retry op-2",
+            command: "workspace retry op-3",
         })
         .await
         .unwrap();
@@ -736,11 +815,11 @@ async fn a_lost_create_response_is_reconciled_never_reposted() {
         posts,
         "the create was not sent again"
     );
-    assert_eq!(reg.0.lock().unwrap().creates, 1);
+    assert_eq!(reg.0.lock().unwrap().creates, 2);
     let mut state = store.load().await.unwrap().unwrap();
-    assert_eq!(state.chats.len(), 1);
-    assert!(state.chats[0].ready);
-    assert_eq!(state.op("op-2").unwrap().last_error, None);
+    assert_eq!(state.chats.len(), 2);
+    assert!(state.chat("c1").unwrap().ready);
+    assert_eq!(state.op("op-3").unwrap().last_error, None);
 
     // A full replacement cannot retain a previous list tail, and a counter
     // past i64::MAX still round-trips (without an unchecked signed cast).
@@ -772,7 +851,7 @@ async fn an_invisible_or_ambiguous_create_stays_held_until_cancelled() {
     h.lobby("chat new Bike").await;
     let posts = h.posts();
     for _ in 0..2 {
-        let reply = h.lobby("workspace retry op-2").await;
+        let reply = h.lobby("workspace retry op-3").await;
         assert!(
             reply.contains("no room with its marker is visible"),
             "{reply}"
@@ -783,7 +862,7 @@ async fn an_invisible_or_ambiguous_create_stays_held_until_cancelled() {
     // Two rooms with this operation's marker: refuse to choose.
     let marker = Marker {
         workspace: h.state().await.workspace_id,
-        operation: "op-2".into(),
+        operation: "op-3".into(),
         role: Role::Chat,
     };
     {
@@ -791,17 +870,17 @@ async fn an_invisible_or_ambiguous_create_stays_held_until_cancelled() {
         hs.foreign.push(("!a:example.org".into(), marker.clone()));
         hs.foreign.push(("!b:example.org".into(), marker));
     }
-    let reply = h.lobby("workspace retry op-2").await;
+    let reply = h.lobby("workspace retry op-3").await;
     assert!(
         reply.contains("2 rooms carry this operation's marker"),
         "{reply}"
     );
-    assert!(h.state().await.chats.is_empty());
+    assert!(h.state().await.chat("c1").is_none());
 
-    let reply = h.lobby("workspace cancel op-2").await;
+    let reply = h.lobby("workspace cancel op-3").await;
     assert!(reply.contains("Nothing was deleted"), "{reply}");
     let reply = h.lobby("chat new Bike").await;
-    assert!(reply.contains("op-3") && reply.contains("done"), "{reply}");
+    assert!(reply.contains("op-4") && reply.contains("done"), "{reply}");
     assert_eq!(h.posts(), posts + 1);
 }
 
@@ -815,9 +894,9 @@ async fn a_rejected_create_can_be_retried_explicitly() {
         reply.contains("incomplete") && reply.contains("refused"),
         "{reply}"
     );
-    let reply = h.lobby("workspace retry op-2").await;
+    let reply = h.lobby("workspace retry op-3").await;
     assert!(reply.contains("done"), "{reply}");
-    assert_eq!(h.state().await.chats.len(), 1);
+    assert_eq!(h.state().await.chats.len(), 2);
 }
 
 #[tokio::test]
@@ -830,7 +909,7 @@ async fn partial_provisioning_reports_state_and_resumes_only_pending_steps() {
     assert!(reply.contains("Done: room created."), "{reply}");
     assert!(reply.contains("it is not ready for chat"), "{reply}");
     let state = h.state().await;
-    let room = state.chats[0].room_id.clone();
+    let room = state.chat("c1").unwrap().room_id.clone();
     assert_eq!(
         h.ws.index().get(&room),
         Some(Place::Chat {
@@ -851,16 +930,16 @@ async fn partial_provisioning_reports_state_and_resumes_only_pending_steps() {
     );
 
     h.hs.0.lock().unwrap().fail_once.insert("invite");
-    let reply = h.lobby("workspace retry op-2").await;
+    let reply = h.lobby("workspace retry op-3").await;
     assert!(reply.contains("its session is ready"), "{reply}");
     assert!(reply.contains("Pending: invitation sent."), "{reply}");
     let posts = h.posts();
-    let cancel = h.lobby("workspace cancel op-2").await;
+    let cancel = h.lobby("workspace cancel op-3").await;
     assert!(cancel.contains("retry it to finish"), "{cancel}");
-    let reply = h.lobby("workspace retry op-2").await;
+    let reply = h.lobby("workspace retry op-3").await;
     assert!(reply.contains("done"), "{reply}");
     assert_eq!(h.posts(), posts);
-    assert_eq!(h.reg.0.lock().unwrap().creates, 1);
+    assert_eq!(h.reg.0.lock().unwrap().creates, 2);
     let hs = h.hs.0.lock().unwrap();
     assert_eq!(hs.children.iter().filter(|(_, c)| c == &room).count(), 1);
 }
@@ -879,7 +958,7 @@ async fn setup_with_a_failed_link_finishes_on_retry_and_cannot_be_cancelled() {
     assert!(reply.contains("retry it to finish"), "{reply}");
     let reply = h.send(Origin::Direct, "workspace retry op-1").await;
     assert!(reply.contains("done"), "{reply}");
-    assert_eq!(h.posts(), 2);
+    assert_eq!(h.posts(), 3);
 }
 
 #[tokio::test]
@@ -897,24 +976,25 @@ async fn rename_is_literal_and_reports_partial_success() {
     assert!(reply.contains("Done: room name changed."), "{reply}");
     assert!(reply.contains("Pending: session label set."), "{reply}");
     let state = h.state().await;
-    let room = state.chats[0].room_id.clone();
+    let room = state.chat("c1").unwrap().room_id.clone();
     assert_eq!(
-        state.chats[0].label, "Bike repair",
+        state.chat("c1").unwrap().label,
+        "Bike repair",
         "record waits for completion"
     );
     assert_eq!(h.hs.0.lock().unwrap().names[&room], "Winter bike");
 
-    let cancel = h.lobby("workspace cancel op-3").await;
+    let cancel = h.lobby("workspace cancel op-4").await;
     assert!(cancel.contains("finish the session label"), "{cancel}");
-    let reply = h.lobby("workspace retry op-3").await;
+    let reply = h.lobby("workspace retry op-4").await;
     assert!(
         reply.contains("Done: room name changed, session label changed."),
         "{reply}"
     );
     let state = h.state().await;
-    assert_eq!(state.chats[0].label, "Winter bike");
-    assert_eq!(state.chats[0].room_id, room);
-    let sid = state.chats[0].session_db_id.clone().unwrap();
+    assert_eq!(state.chat("c1").unwrap().label, "Winter bike");
+    assert_eq!(state.chat("c1").unwrap().room_id, room);
+    let sid = state.chat("c1").unwrap().session_db_id.clone().unwrap();
     assert_eq!(h.reg.0.lock().unwrap().labels[&sid], "Winter bike");
     let already = h.lobby("chat rename c1 Winter bike").await;
     assert!(
@@ -927,7 +1007,7 @@ async fn rename_is_literal_and_reports_partial_success() {
     assert!(reply.contains("done"), "{reply}");
     let reply = h.lobby("chat rename c9 Nope").await;
     assert!(reply.contains("no workspace chat"), "{reply}");
-    assert_eq!(h.state().await.chats[0].label, "Spring bike");
+    assert_eq!(h.state().await.chat("c1").unwrap().label, "Spring bike");
 }
 
 #[tokio::test]
@@ -936,7 +1016,7 @@ async fn rename_refuses_a_changed_binding_before_either_label_write() {
     h.setup().await;
     h.lobby("chat new Bike repair").await;
     let before = h.state().await;
-    let chat = &before.chats[0];
+    let chat = before.chat("c1").unwrap();
     h.reg
         .0
         .lock()
@@ -957,7 +1037,7 @@ async fn rename_refuses_a_changed_binding_before_either_label_write() {
         .unwrap()
         .bindings
         .insert(chat.room_id.clone(), chat.session_db_id.clone().unwrap());
-    let reply = h.lobby("workspace retry op-3").await;
+    let reply = h.lobby("workspace retry op-4").await;
     assert!(reply.contains("done"), "{reply}");
 }
 
@@ -970,7 +1050,7 @@ async fn lost_rename_response_cannot_abandon_inconsistent_labels() {
     let reply = h.lobby("chat rename c1 Winter bike").await;
     assert!(reply.contains("incomplete"), "{reply}");
     let before = h.state().await;
-    let chat = &before.chats[0];
+    let chat = before.chat("c1").unwrap();
     assert_eq!(h.hs.0.lock().unwrap().names[&chat.room_id], "Winter bike");
     assert_eq!(
         h.reg.0.lock().unwrap().labels[chat.session_db_id.as_ref().unwrap()],
@@ -988,7 +1068,7 @@ async fn lost_rename_response_cannot_abandon_inconsistent_labels() {
             event_id: "$cancel",
             room_id: "!lobby",
             origin: Origin::Managed(Place::Lobby),
-            command: "workspace cancel op-3",
+            command: "workspace cancel op-4",
         })
         .await
         .unwrap();
@@ -999,7 +1079,7 @@ async fn lost_rename_response_cannot_abandon_inconsistent_labels() {
             event_id: "$retry",
             room_id: "!lobby",
             origin: Origin::Managed(Place::Lobby),
-            command: "workspace retry op-3",
+            command: "workspace retry op-4",
         })
         .await
         .unwrap();
@@ -1009,13 +1089,13 @@ async fn lost_rename_response_cannot_abandon_inconsistent_labels() {
         reply.contains("room name verified after an unconfirmed write"),
         "{reply}"
     );
-    assert_eq!(after.chats[0].label, "Winter bike");
+    assert_eq!(after.chat("c1").unwrap().label, "Winter bike");
     assert_eq!(
         h.reg.0.lock().unwrap().labels[chat.session_db_id.as_ref().unwrap()],
         "Winter bike"
     );
-    assert_eq!(after.chats[0].room_id, chat.room_id);
-    assert_eq!(after.chats[0].session_db_id, chat.session_db_id);
+    assert_eq!(after.chat("c1").unwrap().room_id, chat.room_id);
+    assert_eq!(after.chat("c1").unwrap().session_db_id, chat.session_db_id);
 }
 
 #[tokio::test]
@@ -1025,8 +1105,8 @@ async fn confirmed_rename_requires_the_manager_exact_title_and_live_request_once
     h.lobby("chat new Bike repair").await;
     h.lobby("chat new Sibling").await;
     let before = h.state().await;
-    let chat = &before.chats[0];
-    let sibling = &before.chats[1];
+    let chat = before.chat("c1").unwrap();
+    let sibling = before.chat("c2").unwrap();
     let sid = chat.session_db_id.as_deref().unwrap();
     h.reg.0.lock().unwrap().proposals.insert(
         (sid.into(), "proposal".into()),
@@ -1088,14 +1168,17 @@ async fn confirmed_rename_requires_the_manager_exact_title_and_live_request_once
 
     // Retry a confirmed operation, not the proposal. Only its literal title
     // can be applied; replay must not create another operation.
-    let reply = h.lobby("workspace retry op-4").await;
+    let reply = h.lobby("workspace retry op-5").await;
     assert!(
         reply.contains("room name changed, session label changed"),
         "{reply}"
     );
     let after = h.state().await;
-    assert_eq!(after.chats[0].room_id, chat.room_id);
-    assert_eq!(after.chats[0].session_db_id.as_deref(), Some(sid));
+    assert_eq!(after.chat("c1").unwrap().room_id, chat.room_id);
+    assert_eq!(
+        after.chat("c1").unwrap().session_db_id.as_deref(),
+        Some(sid)
+    );
     assert_eq!(h.hs.0.lock().unwrap().names[&chat.room_id], "Winter bike");
     assert_eq!(h.reg.0.lock().unwrap().labels[sid], "Winter bike");
     assert!(

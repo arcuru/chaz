@@ -383,8 +383,8 @@ Only the login's configured `workspace_manager` may run these; see
 | Command                                              | Where                            | Description                                                              |
 | ---------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------ |
 | `!chaz workspace help`                               | anywhere                         | Show the workspace vocabulary                                            |
-| `!chaz workspace setup`                              | direct chat with the bot         | Preview the Space and Lobby, with room version and creator powers        |
-| `!chaz workspace confirm <op>`                       | direct chat with the bot         | Create the previewed Space and Lobby                                     |
+| `!chaz workspace setup`                              | direct chat with the bot         | Preview setup or show the existing Notifications destination             |
+| `!chaz workspace confirm <op>`                       | direct chat with the bot         | Create the previewed workspace rooms and Notifications session           |
 | `!chaz workspace status [<op>]`                      | Lobby or direct chat             | Workspace summary, or the exact progress of one operation                |
 | `!chaz workspace retry <op>`                         | Lobby or direct chat             | Continue an incomplete operation, or re-check an uncertain room creation |
 | `!chaz workspace cancel <op>`                        | Lobby or direct chat             | Stop an unfinished operation; deletes nothing                            |
@@ -844,6 +844,12 @@ What is automatic and what you do:
   session. Existing rooms, sessions, internal sessions and the agent catalog
   are never listed, imported or moved, and `chat list` shows only this
   workspace's chats. An old workspace chat is resumed by opening its link.
+- **Notifications is a dedicated chat.** Confirmed setup creates it with a
+  session bound to that room and the login's owning agent. In an existing
+  workspace without it, `setup` previews just this addition. Once ready,
+  repeating `setup` returns the same room link and checks its session binding.
+  The room is not matched by its name, and setup does not send notifications,
+  create schedules or broaden where the agent can post.
 - **Privacy is explicit.** The bot creates every room invite-only, with
   history visible to joined members only, no guest access and no room
   directory entry. The Lobby and chats are encrypted from creation. Only you
@@ -882,7 +888,8 @@ is an operation (`op-N`) with saved step progress:
   again. `workspace retry` looks for a room the bot created with that
   operation's marker and continues with it; if none, or more than one, is
   visible it stays uncertain. Use `workspace cancel` only if you are sure no
-  room was created.
+  room was created. For Notifications, cancel is refused after an uncertain
+  creation attempt: retry the same operation so setup cannot create a duplicate.
 - If a later step fails (session setup, a Space link, an invitation), the
   operation is **incomplete** and its report names what is done and pending.
   `workspace retry` runs only the pending steps. A chat whose session is not
@@ -984,6 +991,7 @@ unreadable binding.
    Proposed workspace (operation op-1):
    - Bot @chaz:example on login @chaz:example, owning agent chaz (<agent DB ID>), manager @you:example.
    - A private Space “Chaz” and a command-only “Lobby” room.
+   - A Notifications chat with its own session for chaz, linked from the Space.
    - Lobby and chats: invite-only, encrypted, history visible to joined members only, no guests, not in the room directory. Only @you:example is invited.
    - The Space is invite-only and unlisted; its names and links are room state, which Matrix does not end-to-end encrypt.
    - Room version 12: the bot is the room creator with permanent, unlimited power that no one can revoke. @you:example gets power 100 in every room and is not a creator.
@@ -991,7 +999,7 @@ unreadable binding.
    Reply `!chaz workspace confirm op-1` to create these rooms.
    ```
 
-2. Confirm it, then accept both invitations in your client:
+2. Confirm it, then accept the invitations in your client:
 
    ```text
    > !chaz workspace confirm op-1
@@ -999,14 +1007,23 @@ unreadable binding.
    Done: Space created, Lobby created, listed in the Space, linked back to the Space, invited to the Space, invited to the Lobby.
    Space: https://matrix.to/#/!space:example
    Lobby: https://matrix.to/#/!lobby:example
-   Accept both invitations; create chats from the Lobby.
+   Accept the invitations; create other chats from the Lobby.
+   op-2: new chat “Notifications” (notifications) — done.
+   Done: room created, session created and bound, session label set, reply delivery installed, listed in the Space, linked back to the Space, invitation sent.
+   Open chat: https://matrix.to/#/!notifications:example
+   A new session is ready; no other chat history was copied.
    ```
+
+   Ask `!chaz workspace setup` again in the direct chat. The summary includes
+   `Notifications: https://matrix.to/#/!notifications:example`; no new
+   invitation or session is created. If Notifications is incomplete, retry
+   the operation shown (for example, `!chaz workspace retry op-2`).
 
 3. In the Lobby, start a chat. Accept its invitation and talk there:
 
    ```text
    > !chaz chat new Bike repair
-   op-2: new chat “Bike repair” (c1) — done.
+   op-3: new chat “Bike repair” (c1) — done.
    Done: room created, session created and bound, session label set, reply delivery installed, listed in the Space, linked back to the Space, invitation sent.
    Open chat: https://matrix.to/#/!bike:example
    A new session is ready; no other chat history was copied.
@@ -1017,29 +1034,29 @@ unreadable binding.
 
    ```text
    > !chaz chat new Trip plans
-   op-3: new chat “Trip plans” (c2) — uncertain.
+   op-4: new chat “Trip plans” (c2) — uncertain.
    Pending: room creation (outcome unknown), session created and bound, session label set, reply delivery installed, listed in the Space, linked back to the Space, invitation sent.
    Last error: room.create: outcome unknown (connection reset); it will not be sent again
-   !chaz workspace retry op-3 checks again for the room. If you are sure no room was created, !chaz workspace cancel op-3 stops it.
+   !chaz workspace retry op-4 checks again for the room. If you are sure no room was created, !chaz workspace cancel op-4 stops it.
 
    > !chaz chat new Taxes
-   !chaz Error: op-3 is unfinished (uncertain); use !chaz workspace retry op-3 or cancel op-3 first
+   !chaz Error: op-4 is unfinished (uncertain); use !chaz workspace retry op-4 or cancel op-4 first
 
-   > !chaz workspace retry op-3
-   op-3: new chat “Trip plans” (c2) — incomplete.
+   > !chaz workspace retry op-4
+   op-4: new chat “Trip plans” (c2) — incomplete.
    Done: room created.
    Pending: session created and bound, session label set, reply delivery installed, listed in the Space, linked back to the Space, invitation sent.
    Last error: session.provision: injected failure after DB creation
    Room !trip:example exists; it is not ready for chat. No second room will be created.
-   Continue with !chaz workspace retry op-3 (only pending steps run).
+   Continue with !chaz workspace retry op-4 (only pending steps run).
    ```
 
    The retry found the room the lost request had created instead of creating
    another. After storage access is restored, retry again; only the pending steps run:
 
    ```text
-   > !chaz workspace retry op-3
-   op-3: new chat “Trip plans” (c2) — done.
+   > !chaz workspace retry op-4
+   op-4: new chat “Trip plans” (c2) — done.
    Done: room created, session created and bound, session label set, reply delivery installed, listed in the Space, linked back to the Space, invitation sent.
    Open chat: https://matrix.to/#/!trip:example
    A new session is ready; no other chat history was copied.
@@ -1050,11 +1067,12 @@ unreadable binding.
    ```text
    > !chaz chat list
    Chats in this workspace:
+   notifications “Notifications” — https://matrix.to/#/!notifications:example
    c1 “Bike repair” — https://matrix.to/#/!bike:example
    c2 “Trip plans” — https://matrix.to/#/!trip:example
 
    > !chaz chat rename c1 Winter bike
-   op-4: rename c1 to “Winter bike” — done.
+   op-5: rename c1 to “Winter bike” — done.
    Done: room name changed, session label changed.
    Same room, session and history.
    ```

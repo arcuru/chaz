@@ -1985,7 +1985,8 @@ printf '\033[1;32mPASS\033[0m — true reset: nonmutating preview, invite reject
 # left the bridge stopped with no rooms; start it again and open a fresh
 # encrypted control DM.
 #
-# Case W1 — setup previews, then creates a Space and Lobby with private state
+# Case W1 — setup previews, creates a private Space, Lobby and Notifications
+#           chat, then repeat setup resolves to the same room and session
 # Case W2 — the Lobby is command-only: plain text reaches no model
 # Case W3 — a new chat is private, linked, and answers in its own room only
 # Case W4 — after bridge and daemon restarts the chat still answers, and no
@@ -2046,19 +2047,37 @@ log "Case W1: workspace setup preview and confirm"
 ws_say "$CONTROL_ROOM" "!chaz workspace setup"
 ws_expect "$CONTROL_ROOM" "workspace confirm op-1"
 [[ -z "$(ws_invited Lobby || true)" ]] || fail "the preview created rooms"
+[[ -z "$(ws_invited Notifications || true)" ]] || fail "the preview created Notifications"
 ws_say "$CONTROL_ROOM" "!chaz workspace confirm op-1"
-ws_expect "$CONTROL_ROOM" "workspace setup — done"
+ws_expect "$CONTROL_ROOM" 'new chat “Notifications” (notifications) — done'
 SPACE_ID="$(ws_invited Chaz)" || fail "no Space invitation"
 LOBBY_ID="$(ws_invited Lobby)" || fail "no Lobby invitation"
+NOTIFICATIONS_ID="$(ws_invited Notifications)" || fail "no Notifications invitation"
 ws_join "$SPACE_ID"
 ws_join "$LOBBY_ID"
-ws_state "$SPACE_ID" | jq -e --arg l "$LOBBY_ID" '
+ws_join "$NOTIFICATIONS_ID"
+ws_state "$SPACE_ID" | jq -e --arg l "$LOBBY_ID" --arg n "$NOTIFICATIONS_ID" '
 	(map(select(.type == "m.room.create"))[0].content.type == "m.space")
-	and (map(select(.type == "m.space.child" and .state_key == $l)) | length == 1)' >/dev/null ||
-	fail "the Space is not a Space that lists the Lobby"
+	and ([.[] | select(.type == "m.space.child") | .state_key] | sort == ([$l, $n] | sort))' >/dev/null ||
+	fail "the Space does not list exactly the Lobby and Notifications"
 ws_assert_private "$SPACE_ID" false
 ws_assert_private "$LOBBY_ID" true
-printf '\033[1;32mPASS\033[0m — workspace setup: preview created nothing; private Space lists an encrypted invite-only Lobby\n' >&2
+ws_assert_private "$NOTIFICATIONS_ID" true
+NOTIFICATIONS_SESSION="$(sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$BRIDGE_LOG" |
+    awk -v room="$NOTIFICATIONS_ID" '/Matrix outbound delivery installed/ && $NF == "room_id=" room {
+        for (i=1; i<NF; i++) if ($i ~ /^session_db_id=/) print substr($i, 15)
+    }')"
+[[ $NOTIFICATIONS_SESSION =~ ^[a-z0-9]+$ ]] || fail "expected one session for Notifications"
+ws_say "$NOTIFICATIONS_ID" '!chaz info'
+ws_expect "$NOTIFICATIONS_ID" "Session: $NOTIFICATIONS_SESSION"$'\n'"Description: Notifications"
+BOT_ROOMS_BEFORE="$(mx GET /_matrix/client/v3/joined_rooms "$AGENT_TOKEN" | jq -ce '.joined_rooms | sort')"
+ws_say "$CONTROL_ROOM" '!chaz workspace setup'
+ws_expect "$CONTROL_ROOM" "Notifications: https://matrix.to/#/$NOTIFICATIONS_ID"
+BOT_ROOMS_AFTER="$(mx GET /_matrix/client/v3/joined_rooms "$AGENT_TOKEN" | jq -ce '.joined_rooms | sort')"
+[[ $BOT_ROOMS_AFTER == "$BOT_ROOMS_BEFORE" ]] || fail "repeat setup changed the bot's rooms"
+ws_say "$NOTIFICATIONS_ID" '!chaz info'
+ws_expect "$NOTIFICATIONS_ID" "Session: $NOTIFICATIONS_SESSION"$'\n'"Description: Notifications"
+printf '\033[1;32mPASS\033[0m — workspace setup: preview created nothing; encrypted invite-only Notifications reused the same room and owning-agent session on repeat setup\n' >&2
 
 log "Case W2: the Lobby is command-only"
 TURNS_BEFORE="$(stub_requests)"
