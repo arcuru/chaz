@@ -1,17 +1,40 @@
 #!/usr/bin/env python3
-"""Loopback-only Synapse proxy: duplicate timeline events in bridge /sync replies."""
+"""Loopback-only Synapse proxy for duplicate sync or a held history fetch."""
 
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-PORT, UPSTREAM_PORT = map(int, sys.argv[1:])
+PORT, UPSTREAM_PORT = map(int, sys.argv[1:3])
+HOLD_HISTORY = Path(sys.argv[3]) if len(sys.argv) == 4 else None
+
+
+def history_hold():
+    if HOLD_HISTORY is not None:
+        try:
+            return HOLD_HISTORY.read_text().strip() or None
+        except FileNotFoundError:
+            pass
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
     def forward(self):
+        hold = history_hold()
+        if (hold and self.command == "GET"
+                and self.path.split("?", 1)[0].endswith("/messages")):
+            print("history request held: " + hold, flush=True)
+            deadline = time.monotonic() + 40
+            while history_hold() == hold and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if history_hold() == hold:
+                self.send_error(503)
+                return
+            print("history request released: " + hold, flush=True)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         headers = {
             key: value
@@ -30,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
             response = error
         with response:
             payload = response.read()
-            if response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
+            if HOLD_HISTORY is None and response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
                 data = json.loads(payload)
                 for room in data.get("rooms", {}).get("join", {}).values():
                     events = room.get("timeline", {}).get("events", [])

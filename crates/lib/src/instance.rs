@@ -499,7 +499,7 @@ fn validate(config: &EideticaConfig) -> Result<(), ConnectError> {
     Ok(())
 }
 
-fn is_service_connection(connection: &str) -> bool {
+pub(crate) fn is_service_connection(connection: &str) -> bool {
     connection
         .trim()
         .split_once("://")

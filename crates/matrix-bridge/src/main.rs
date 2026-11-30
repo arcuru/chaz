@@ -152,6 +152,7 @@ struct ReadyLogin {
     creds: MatrixCredentials,
     /// This login's resolved per-login Matrix state directory.
     state_dir: PathBuf,
+    history: Option<chaz_matrix_bridge::MatrixHistoryServing>,
 }
 
 #[tokio::main]
@@ -342,6 +343,12 @@ async fn main() -> anyhow::Result<()> {
                     .expect("resolved state directory")
                     .to_path_buf();
                 ready.push(ReadyLogin {
+                    history: bridge_cfg.matrix_history_serving.clone().filter(|history| {
+                        history
+                            .binding
+                            .matrix_resource()
+                            .is_some_and(|r| r.login == spec.login_id)
+                    }),
                     spec,
                     creds,
                     state_dir,
@@ -349,6 +356,13 @@ async fn main() -> anyhow::Result<()> {
             }
             LoginOutcome::Pending(_) => {}
         }
+    }
+    if bridge_cfg.matrix_history_serving.is_some() {
+        anyhow::ensure!(
+            connected.capabilities.ownership() == InstanceOwnership::Direct
+                && ready.iter().filter(|login| login.history.is_some()).count() == 1,
+            "Matrix history serving requires one exact ready login on a direct peer"
+        );
     }
 
     if ready.is_empty() {
@@ -474,7 +488,7 @@ async fn build_generation(
 
     for login in ready {
         let login_state_dir = login.state_dir.to_string_lossy().into_owned();
-        let bridge = MatrixBridge::new(
+        let mut bridge = MatrixBridge::new(
             login.creds.clone(),
             login.spec.login_id.clone(),
             login.spec.agent.clone(),
@@ -484,6 +498,16 @@ async fn build_generation(
             bridge_db.clone(),
             shutdown.clone(),
         )?;
+        if let Some(history) = &login.history {
+            let user = server.registry().user_lock().await;
+            let endpoint = chaz_core::session::fixed_call::FixedCall::open_matrix_fulfiller(
+                &user,
+                history.binding.clone(),
+                bridge_key,
+            )
+            .await?;
+            bridge = bridge.with_history(endpoint, history.journal.clone())?;
+        }
         let server = server.clone();
         info!(login = %login.spec.login_id, agent = %login.spec.agent, "Matrix login spawned");
         generation.spawn(async move { bridge.run(server).await });
