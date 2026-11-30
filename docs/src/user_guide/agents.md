@@ -370,6 +370,12 @@ Files are concatenated in list order, with trailing file whitespace trimmed and 
 
 External source paths are imported copies, not live links. Subsequent external edits have no effect until explicitly imported again. A missing source fails an explicit import/reload rather than being silently skipped. ContextBuilder injects the effective prompt as the first model message, with any `PromptAugmentation` contributions from extensions added during context assembly; see [Skills](skills.md).
 
+### File-backed prompts without a managed folder (deprecated)
+
+Editing a legacy file-backed prompt without a managed folder is deprecated. Chaz still accepts these edits without requiring a managed folder, but the saved prompt is local to that installation. Syncing the Agent DB alone does not carry the saved text to a fresh installation.
+
+For an existing legacy prompt, [migrate on a peer that has the saved prompt](#migration-and-writer-compatibility). Then use `/agent hosted` to find the managed folder, edit the referenced prompt files there, and apply the changes with [`/agent reload <ref>`](#walkthrough-edit-a-prompt-and-a-worker).
+
 ### Legacy `roles:` (deprecated)
 
 Older configs used a top-level `roles:` block and an `agent.role:` reference. The `/role` slash command and `role:` config field have been removed from the live edit path; `/role` now prints a deprecation message pointing to `/agent set <name> system_prompt <text>`. Move any remaining `role:` text into the owning agent's `system_prompt:` field.
