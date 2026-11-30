@@ -179,7 +179,7 @@ impl Tool for MatrixSend {
 
 /// Routing for the exact input of this turn, not earlier Matrix messages in
 /// context. This is a scoping hint, never proof of the Matrix sender.
-fn current_matrix_origin<'a>(
+pub(crate) fn current_matrix_origin<'a>(
     session: &'a Session,
     request: Option<&TurnRequestId>,
     attachment: &TransportAttachment,

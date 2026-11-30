@@ -43,6 +43,7 @@ pub(crate) mod history;
 mod index_access;
 pub mod jobs;
 mod keys;
+mod matrix_feedback;
 pub mod provider_bootstrap;
 mod registry;
 pub mod roots;
@@ -67,6 +68,9 @@ use wire::session_wire_enum;
 
 pub use bridge_event::{BridgeEvent, BridgeEventRole};
 pub use keys::BootstrapOutcome;
+pub use matrix_feedback::{
+    MatrixEmoji, MatrixReactionCounts, MatrixReplyFeedback, MatrixReplyReactions,
+};
 #[cfg(test)]
 pub(crate) mod compatibility_tests;
 #[cfg(test)]
@@ -396,6 +400,13 @@ pub struct EntryRouting {
     /// current room record or permission to query Matrix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix_room: Option<MatrixRoomObservation>,
+    /// Frozen, aggregate-only feedback for this addressed Matrix input.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "matrix_feedback::deserialize"
+    )]
+    pub matrix_reply_feedback: Option<MatrixReplyFeedback>,
     /// Adapter-supplied ambient candidate; the core verifies current policy.
     #[serde(
         default,
@@ -403,7 +414,8 @@ pub struct EntryRouting {
         skip_serializing_if = "is_false"
     )]
     pub ambient_candidate: bool,
-    /// Default-reply pointer for legacy transports and correlated receipts.
+    /// Reply pointer: the input row for a Matrix final, or the outbound ID
+    /// for a receipt. Legacy transports may use their own default pointer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     /// The paired durable outbound request committed with an external-origin
@@ -1123,6 +1135,18 @@ impl Session {
         let allowed = wake_requested
             && (!entry.routing.as_ref().is_some_and(|r| r.ambient_candidate)
                 || ambient_participation_for_entry(&self.database, &entry).await);
+        let accepts_matrix_feedback = allowed
+            && source.transport == "matrix"
+            && attachment.conversational_replies
+            && entry
+                .routing
+                .as_ref()
+                .and_then(|r| r.matrix_room.as_ref())
+                .and_then(|room| room.encrypted)
+                == Some(false);
+        if !accepts_matrix_feedback && let Some(routing) = &mut entry.routing {
+            routing.matrix_reply_feedback = None;
+        }
         if !allowed {
             let timestamp = entry.timestamp;
             if let Some(routing) = &mut entry.routing {

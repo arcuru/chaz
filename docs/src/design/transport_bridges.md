@@ -251,33 +251,29 @@ long-dead process, or a transport that cannot deduplicate — the repeat is
 visible. Delivery is at-least-once; nothing here claims exactly-once external
 delivery. The only transport-specific part is the `send` closure.
 
-## Matrix feedback on a delivered reply (design)
+## Matrix feedback on a delivered reply
 
 If two people react 👍 to a reply in a thread, the next addressed message in
 that thread is an opportunity to show `👍: 2` alongside that reply. The
 reaction itself requests no turn. If context selection drops the reply, the
 model should see neither the count nor a reminder that there was a reply.
 
-**Where the link is missing today.** `bridge_reply_for_turn` checks the turn's
+**Bind at send, observe in the bridge.** `bridge_reply_for_turn` checks the turn's
 source, attachment and login owner. The daemon commits the final `Message`
-with `routing.outbound_id` and an `Outbound` event whose destination has that
-same Chaz-generated ID. `DeliveryReconciler` sends chunks under stable Matrix
-transaction IDs. `RoomTarget::send_with_transaction_id` gets the actual event
-ID back, but `send_response_chunk` discards it. The receipt's
-`routing.reply_to` confirms the **Chaz** ID after the final chunk; it cannot identify
-what someone reacted to. `handle_approval_reaction` knows Matrix event IDs for
-approval prompts only.
-
-**Bind at send, observe in the bridge.** Carry the outbound identity into the
-Matrix send callback. Keep the acknowledged native event IDs on the current
-route, paired with the unique owning agent's final row via `outbound_id`.
-Require the complete delivery and its receipt before using feedback. Repeated
+and the `Outbound` event together. The final's `routing.outbound_id` matches
+the outbox destination ID, and its Matrix `routing.reply_to` names the input
+row. `DeliveryReconciler` passes these coordinates and the unique final's row
+ID to the Matrix adapter alongside each chunk. `send_response_chunk` records
+the actual event ID returned by `RoomTarget::send_with_transaction_id`, not
+the transaction ID used to deduplicate sends. The receipt's `routing.reply_to`
+still confirms the **Chaz** outbox ID after the final chunk; it contains no
+Matrix event IDs. Sampling requires all chunk IDs and the shared receipt. Repeated
 acknowledgements for the same chunk and event ID are idempotent; conflicting
 IDs invalidate the binding. Chunks of one reply share one target. Neither
-text, timestamps, transaction IDs nor “the last bot message” identify a target. An explicit tool send without a
-paired final, a prompt, a notice, an old reply with no native binding, or a
-partial/ambiguous send is ineligible. Failure to track feedback must never
-retry an otherwise successful send.
+text, timestamps nor “the last bot message” identify a target. The bridge only
+reserves a binding for an input it committed on that live route. A tool send,
+prompt, notice, old reply without a binding, or partial or ambiguous send is
+ineligible. Missing feedback does not change delivery or retry behavior.
 
 Keep this index and its live contributions in memory. A reaction must be an
 original `m.annotation` to a tracked event, in the joined room of that login.
@@ -298,14 +294,17 @@ removes just its contribution, even if two chunks received the same emoji
 from the same sender. Honor room-version redaction targets, including removal
 by a moderator; a redacted target becomes ineligible. Remember removed IDs
 for the lifetime of the binding, including a removal delivered before its
-add. Bound these tombstones too: on overflow forget the bindings that would
-need the discarded IDs to distinguish replay. Keep up to 32 recent replies
-per login for one hour from send, with at most 16 chunks and 64 contributions per reply. Drop an expired, evicted or
-overflowing reply as a unit rather than presenting partial totals. Discard
-uncertain state on a sync gap, leave/rejoin, detach/rebind, session change,
-`!chaz clear` or bridge restart. The clear marker is also a feedback cutoff;
-it needn't delete the Chaz transcript. A late send or retry from before the
-cutoff cannot re-register an old target. No reconstruction from history.
+add. If the login's 256 deletion markers fill up, the bridge drops its
+feedback bindings rather than risk reviving a redacted event. It keeps at most
+32 pending input references and 32 tracked replies per login. A reply becomes
+ineligible an hour after its first send attempt, or if it exceeds 16 chunks or
+64 reaction events. Eviction drops the whole reply, never part of its total.
+Limited timelines, sync errors, leave/rejoin, detach/rebind, session change,
+and bridge restart also discard affected state. A successful `!chaz clear`
+replaces only the room-wide session: its old route loses live feedback, its
+transcript is kept, and existing managed threads keep their own routes. An
+old input or delayed send cannot establish a binding on the new route. The
+bridge does not reconstruct feedback from history.
 
 **Freeze with the next addressed input.** Use the normal message handler,
 after command, duplicate, rate, workspace and channel checks. A DM, mention
@@ -315,14 +314,12 @@ route generation and session DB. In particular, an unmanaged thread message
 can route as room-wide text today; it must not collect main-timeline feedback.
 Put only changed nonempty counts and their final-row references in optional
 routing metadata on this `Message`, not in its body or a separate session row.
-`Session::add_bridge_input` must discard the metadata if it downgrades the
-input to an observation. Default missing metadata to no feedback; validate the
-bounded shape before use and never interpret free-form reaction text.
-Serialize sampling with observed additions/removals; consume changes only on
-successful addressed input commit. A removal observed
-before this cut reduces the count; removing the last contribution means no
-annotation. A later removal affects future samples, not this input, even if
-the daemon hasn't made its call yet. A failed write does not consume changes.
+`Session::add_bridge_input` drops the metadata if it downgrades the input to an
+observation. A missing or malformed field means no feedback. The bridge samples
+additions and removals under the same lock and consumes changes only after
+the addressed input commits. A prior removal reduces the count; removing the
+last contribution produces no annotation. A later removal affects future
+samples, not this input, even if the daemon hasn't called the model yet.
 
 The snapshot goes through the **existing session DB**, the channel between
 the bridge and daemon. Anyone who can read that DB, including a later share
@@ -338,14 +335,15 @@ strategy selects items, and the runtime derives a request for each model call.
 Use only that request ID's snapshot for its owning agent on the same current
 attachment. Decorate the request copy of the selected `matrix_reply` envelope
 with a typed count map, e.g. `"reaction_observation":{"👍":2}`. Keep its
-`body`, role, native provider output and the user's input text unchanged. Join by the selected
-final's row ID, not the outbox copy or a body match. A summary, pruned item
-or unproven projection gets no decoration. Use the row IDs in the aligned
-`ContextSource` list after compaction. Skip decoration if a rewriting
-projector is in the chain: it need not preserve those coordinates. Keep the
-existing complete-request budget check; omit optional feedback rather than
-dropping history to fit it. Retries of a call use its frozen request. A later
-turn doesn't re-render the old input's snapshot. No `/print` badge, separate
+`body`, role, native provider output and the user's input text unchanged.
+The runtime joins the final's row ID in the aligned `ContextSource` list
+after compaction. A pruned or summarized final, an ambiguous row, or an active
+rewriting projector means no annotation. Native Responses replay puts its
+unchanged host provenance in a user-role envelope; Chaz omits reaction data
+there rather than changing a native item or making it part of a user message.
+The complete request must still fit the budget. Chaz omits the optional label
+rather than evict context to fit it. Retries send the same prepared request.
+A later turn does not reuse the earlier input's snapshot. No new TUI display,
 user utterance, tool, prompt instruction or wake decision.
 
 This uses the shipped legacy session-entry path. An absent field means no

@@ -253,7 +253,11 @@ impl MatrixClient {
 
     /// Run the continuous sync loop, persisting the sync token after each
     /// response. Returns on the first sync error (the caller retries).
-    pub async fn run_sync_loop(&self) -> anyhow::Result<()> {
+    pub async fn run_sync_loop<F, Fut>(&self, after_batch: F) -> anyhow::Result<()>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let filter = FilterDefinition::with_lazy_loading();
         let mut settings = SyncSettings::default().filter(filter.into());
         if let Some(token) = &self.sync_token {
@@ -263,8 +267,10 @@ impl MatrixClient {
         self.client
             .sync_with_result_callback(settings, |sync_result| {
                 let session_file = session_file.clone();
+                let after_batch = after_batch();
                 async move {
                     let response = sync_result?;
+                    after_batch.await;
                     persist_sync_token(&session_file, response.next_batch)
                         .await
                         .map_err(|e| Error::UnknownError(e.into()))?;

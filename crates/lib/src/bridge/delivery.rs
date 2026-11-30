@@ -183,12 +183,76 @@ pub struct OutboundChunk {
     pub body: String,
     /// See [`DeliveryBinding::idempotency_key`].
     pub idempotency_key: String,
+    /// Optional correlation with the uniquely paired Matrix final. It does
+    /// not affect delivery, idempotency or generic receipt identity.
+    pub matrix_reply: Option<MatrixReplyChunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixReplyChunk {
+    pub final_id: TurnRequestId,
+    pub outbound_id: String,
+    pub request_id: TurnRequestId,
+    pub index: usize,
+    pub total: usize,
 }
 
 type SendFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>;
 type SendFn = dyn Fn(OutboundChunk) -> SendFuture + Send + Sync;
 type ChunkFn = dyn Fn(&str) -> Vec<String> + Send + Sync;
 type BackoffFn = dyn Fn(u32) -> Duration + Send + Sync;
+
+fn paired_matrix_final<'a>(
+    outbound: &'a SessionEntry,
+    rows: &'a [(TurnRequestId, SessionEntry)],
+) -> Option<(&'a TurnRequestId, &'a str, &'a str)> {
+    if outbound.bridge_role() != Some(BridgeEventRole::Outbound) {
+        return None;
+    }
+    let outbound_id = outbound
+        .routing
+        .as_ref()?
+        .destinations
+        .first()?
+        .message_id
+        .as_deref()?;
+    let mut finals = rows.iter().filter(|(_, row)| {
+        row.entry_type == EntryType::Message
+            && row
+                .routing
+                .as_ref()
+                .is_some_and(|r| r.outbound_id.as_deref() == Some(outbound_id))
+    });
+    let (id, final_row) = finals.next()?;
+    if finals.next().is_some()
+        || final_row.sender != outbound.sender
+        || final_row.content != outbound.bridge_body()?
+        || final_row.routing.as_ref()?.source.is_some()
+        || rows
+            .iter()
+            .filter(|(_, row)| {
+                row.bridge_role() == Some(BridgeEventRole::Outbound)
+                    && row.routing.as_ref().is_some_and(|r| {
+                        r.destinations
+                            .iter()
+                            .any(|d| d.message_id.as_deref() == Some(outbound_id))
+                    })
+            })
+            .count()
+            != 1
+        || rows.iter().any(|(_, row)| {
+            row.bridge_role() == Some(BridgeEventRole::Receipt)
+                && row.routing.as_ref().and_then(|r| r.reply_to.as_deref()) == Some(outbound_id)
+        })
+    {
+        return None;
+    }
+    Some((
+        id,
+        outbound_id,
+        final_row.routing.as_ref()?.reply_to.as_deref()?,
+    ))
+}
 
 /// Exponential durable-retry delay, bounded so a transport returning after a
 /// long outage is noticed promptly. `attempt` is zero-based.
@@ -509,6 +573,9 @@ impl DeliveryReconciler {
                 _ => 0,
             };
             let total = chunks.len();
+            let matrix_reply = (self.binding.transport == "matrix")
+                .then(|| paired_matrix_final(entry, &rows))
+                .flatten();
             for (index, body) in chunks.into_iter().enumerate().skip(start) {
                 if *self.stop.borrow() {
                     return Ok(true);
@@ -516,6 +583,15 @@ impl DeliveryReconciler {
                 let chunk = OutboundChunk {
                     body,
                     idempotency_key: self.binding.idempotency_key(id.as_str(), index),
+                    matrix_reply: matrix_reply.map(|(final_id, outbound_id, request_id)| {
+                        MatrixReplyChunk {
+                            final_id: final_id.clone(),
+                            outbound_id: outbound_id.to_owned(),
+                            request_id: TurnRequestId::parse(request_id),
+                            index,
+                            total,
+                        }
+                    }),
                 };
                 debug!(entry_id = %id, transport = %self.binding.transport,
                     outbound_id = ?entry.routing.as_ref().and_then(|r| r.destinations.first())
