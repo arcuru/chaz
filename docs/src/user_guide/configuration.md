@@ -549,14 +549,14 @@ Format is per model because one gateway can front providers that speak different
 It is separate from `api`: the native Responses API always uses its own `reasoning.effort`, so any explicit `format` on a Responses or Anthropic Messages model refuses to start, even though the OpenRouter object looks similar.
 
 **Native Anthropic does not send effort.** Chaz has no mapping to Anthropic's `output_config.effort` yet.
-A model on `type: anthropic` with `reasoning` configured starts with a warning and keeps the provider default; its requests are unchanged.
+A model on `type: anthropic` with a configured `reasoning.effort` starts with a warning and keeps the provider default; its requests are unchanged.
 
 **Proxies can override you.** When Chaz talks to a gateway, Chaz's explicit value replaces a gateway _default_ that applies only to requests without one.
 A gateway that _forces_ a field overwrites whatever Chaz sent, and Chaz cannot see that.
 Chaz reports what it sent, not what reached the model.
 
-**What you see.** At startup the executor logs one line per configured model: `sends <field>=<value>` at info, the Anthropic warning, or the refusal.
-When a provider rejects a request that carried a control, the error keeps the provider's message and adds the field and value sent, without claiming that field was the cause.
+**What you see.** For a configured effort, the executor logs the field and value it sends, or a warning for Anthropic. It refuses an explicit Chat format on a native API.
+When a provider rejects a request that carried an effort, the error keeps the provider's message and adds the effort field and value, without claiming that field was the cause.
 A provider body that is not OpenAI-shaped (for example a bare 422) is kept as a single-line excerpt of at most 500 characters, with the backend's credential redacted, rather than replaced by a parser error.
 Rejections stay non-retryable.
 Reasoning token counts appear in usage only when the provider reports them; a missing count is unknown, not zero.
@@ -605,10 +605,10 @@ These settings live in the executor's YAML and take effect after restart.
 4. Move `example/openai-model` to `api: responses` but leave `format: openai`. The executor refuses to start:
 
    ```text
-   Error: invalid reasoning config: backend 'proxy' model 'example/openai-model': reasoning.format 'openai' selects a Chat Completions field, but the model's API is 'responses'. Remove reasoning.format; Responses always sends reasoning.effort
+   Error: invalid reasoning config: backend 'proxy' model 'example/openai-model': reasoning.format 'openai' selects a Chat Completions field, but the model's API is 'responses'. Remove reasoning.format; Responses uses reasoning.effort
    ```
 
-   Delete the `format` line. Responses then sends `reasoning: {"effort": "low"}` natively.
+   Delete the `format` line. Responses then sends `reasoning: {"effort": "low", "summary": "auto"}` natively.
 
 ## Choosing an API without renaming models
 
