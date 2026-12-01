@@ -245,7 +245,7 @@ its descriptor prevents legacy reads and execution.
 
 As with linear history, the caller's current Session DB access applies. Paths
 select history, not permissions. Reading a path doesn't write a cursor or
-admit an executor.
+admit an executor. The [TUI](../user_guide/tui.md#choose-a-reply-with-branch) holds a local, per-profile bookmark and renders the Session API's resolved display rows through that exact reply. It observes path Sessions without registering them with the linear executor. Changing the bookmark needs neither a Session transaction nor a model call.
 
 The local executor fixture submits a stable ID with the displayed Store,
 reply and snapshot. It checks the current writer and rejects a stale view.
