@@ -240,10 +240,32 @@ the child, even if another Store branches from C. A missing settlement or an
 origin that points elsewhere fails the read; it never falls back to the root
 or switches to the newest reply.
 
-There is no production writer or command for this format yet. The fixtures
-use disposable data. As with linear history, the caller's current Session DB
-access applies. Paths select history, not permissions. These reads don't
-admit an executor, change a cursor or grant access to a parent.
+As with linear history, the caller's current Session DB access applies. Paths
+select history, not permissions. Reading a path doesn't write a cursor or
+admit an executor.
+
+The local executor fixture submits a stable ID with the displayed Store,
+reply and snapshot. It checks the current writer and rejects a stale view.
+Sending at an idle tip extends that Store; sending at an earlier reply writes
+the child origin, accepted input and Started attempt together. If a Store has
+an interrupted turn after the selected reply, a new turn forks from the reply
+instead of adopting the interrupted turn. Submitting the same ID again returns
+the original request identity without dispatching. A live turn holds the
+Session's local execution slot; a pending wait blocks rather than transferring
+that slot to a new request.
+
+Each request starts with the resolved path. The attempt-bound recorder checks
+the selected representations and native tool exchange members before each
+Chat Completions call. The fixture refuses compaction, unscoped durable context
+and restart continuation. Its allowlisted in-process tool cannot read other
+paths. Legacy catch-up refuses the descriptor, and path inputs are never
+written to the legacy `entries` queue.
+
+This writer is test-only. There is no production or bridge activation and no
+reopen-to-execute path. A binary that predates the legacy format guard can
+still write new flat work if given write access to the DB. The descriptor
+does not stop it, so keep the writer off until incompatible ingress and
+rollback writers are excluded. Existing Sessions remain linear.
 
 ### Assistant `ResponseMetadata`
 

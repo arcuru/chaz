@@ -4,6 +4,7 @@
 use super::*;
 
 mod compaction;
+mod paths;
 mod pinned;
 use crate::{
     backends::BackendManager,
@@ -250,7 +251,9 @@ impl Fixture {
             attempt_id: recorder.attempt.attempt_id.clone(),
             execution_id: recorder.identity.execution_id.clone(),
         });
-        context.active_extensions.insert("fenced-hook".into());
+        if recorder.path.is_none() {
+            context.active_extensions.insert("fenced-hook".into());
+        }
         let policies = ToolPolicyRegistry::new(
             [TOOL, "compact"]
                 .map(|name| {
@@ -316,7 +319,9 @@ impl Fixture {
             attempt_id: recorder.attempt.attempt_id.clone(),
             execution_id: recorder.identity.execution_id.clone(),
         });
-        context.active_extensions.insert("fenced-hook".into());
+        if recorder.path.is_none() {
+            context.active_extensions.insert("fenced-hook".into());
+        }
         self.run_ctx(recorder, at, cancel, &context).await
     }
 
@@ -327,12 +332,18 @@ impl Fixture {
         cancel: Option<&TurnCancel>,
         tool_context: &ToolContext,
     ) -> Result<RuntimeOutcome, String> {
-        let view = Session::history_at(&self.db, at)
-            .await
-            .unwrap()
-            .context()
-            .await
-            .unwrap();
+        let view = if recorder.path.is_some() {
+            Box::pin(recorder.path_context())
+                .await
+                .map_err(|err| err.to_string())?
+        } else {
+            Session::history_at(&self.db, at)
+                .await
+                .unwrap()
+                .context()
+                .await
+                .unwrap()
+        };
         let config = ContextConfig::default();
         let context = ContextBuilder::from_history(&view, AGENT, "Fixture instructions", &config)
             .build()

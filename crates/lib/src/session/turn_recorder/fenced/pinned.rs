@@ -240,6 +240,7 @@ impl Session {
             exchanges: Default::default(),
             terminal: None,
             fail: None,
+            path_permit: None,
         }));
         Ok((entry, attempt, recorder))
     }
