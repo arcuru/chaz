@@ -182,7 +182,7 @@ pub(crate) async fn read_in(
 
 /// Shared staging path: dropping or failing this transaction publishes neither
 /// the state, text nor the dedup receipt.
-async fn stage_contribution(
+pub(crate) async fn stage_contribution(
     txn: &eidetica::transaction::Transaction,
     row: CommittedContribution,
 ) -> anyhow::Result<()> {

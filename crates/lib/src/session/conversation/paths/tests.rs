@@ -6,7 +6,6 @@ use crate::session::conversation::{
         CallId, Fact, MessageRole, NativeResponse, ObservedBinding, OperationKind, Payload,
         Representation, ToolCallId, ToolExecutionId, View,
     },
-    staging::{atom_in, stage_contract},
     turn::{AcceptedInput, Completion},
 };
 use crate::{
@@ -18,44 +17,11 @@ use crate::{
 };
 use eidetica::{Instance, NewAccount, backend::database::Sqlite, crdt::Doc, store::Table};
 
-impl From<Operation> for Record {
-    fn from(operation: Operation) -> Self {
-        Self::Operation {
-            operation: Box::new(operation),
-        }
-    }
-}
-
-impl From<Observation> for Record {
-    fn from(observation: Observation) -> Self {
-        Self::Evidence {
-            observation: Box::new(observation),
-        }
-    }
-}
-
-async fn stage(txn: &Transaction, store: &str, record: impl Into<Record>) {
-    let store = txn.get_store::<ConversationStore>(store).await.unwrap();
-    atom_in(
-        &store,
-        &Atom {
-            version: 1,
-            record: record.into(),
-        },
-    )
-    .await
-    .unwrap();
-}
-
 async fn activate(db: &Database) {
     let at = db.snapshot().await.unwrap();
-    let txn = db.new_transaction_at(&at).await.unwrap();
-    stage_contract(&txn, db, &at, contract::FROZEN_PATHS)
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
+    stage_descriptor(db, &at).await.unwrap();
     let txn = db.new_transaction().await.unwrap();
-    stage(&txn, ROOT, Record::Genesis { origin: None }).await;
+    stage_genesis(&txn, ROOT, None).await.unwrap();
     txn.commit().await.unwrap();
 }
 
@@ -71,11 +37,7 @@ fn path_id(db: &Database, store: &str) -> ConversationPathId {
 }
 
 fn origin(point: &ConversationPoint) -> Origin {
-    Origin {
-        database: point.path.database.clone(),
-        store: point.path.store.clone(),
-        snapshot: point.snapshot.clone(),
-    }
+    Origin::from(point)
 }
 
 struct Turn<'a> {
@@ -142,7 +104,8 @@ impl<'a> Turn<'a> {
                     origin: Some(origin),
                 },
             )
-            .await;
+            .await
+            .unwrap();
         }
         turn.stage(&txn, operation).await;
         turn.stage(
@@ -194,7 +157,7 @@ impl<'a> Turn<'a> {
     }
 
     async fn stage(&self, txn: &Transaction, record: impl Into<Record>) {
-        stage(txn, self.store, record).await;
+        stage(txn, self.store, record).await.unwrap();
     }
 
     async fn stage_attempt(&self, txn: &Transaction) {
@@ -702,6 +665,41 @@ async fn frozen_paths_refuse_invalid_origins_without_borrowing_history() {
             .conversation_path(&path_id(&foreign, ROOT))
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn frozen_path_refuses_unproven_summary_coverage() {
+    let (_instance, _user, db) = test_session_db().await;
+    activate(&db).await;
+    let mut a = Turn::start(&db, ROOT, None, "A", 0).await;
+    let settled = a.finish(0).await;
+    let mut b = Turn::start(&db, ROOT, None, "B", a.seq).await;
+    let at = db.snapshot().await.unwrap();
+    let txn = db.new_transaction_at(&at).await.unwrap();
+    let summary = b.op(
+        at,
+        Payload::TransformationOutput {
+            text: "unscoped summary".into(),
+        },
+        View::Summary,
+    );
+    b.stage(&txn, summary).await;
+    txn.commit().await.unwrap();
+    let read = Session::history(&db).await.unwrap();
+    let error = read
+        .conversation_path(&settled.path)
+        .await
+        .err()
+        .expect("unsupported coverage");
+    assert!(
+        error
+            .to_string()
+            .contains("compaction on a conversation path")
+    );
+    assert_eq!(
+        visible(&read.conversation_path_at(&settled).await.unwrap()),
+        ["question-A", "answer-A"]
     );
 }
 

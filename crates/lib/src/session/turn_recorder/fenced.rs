@@ -3,6 +3,8 @@
 //! can grant one. All commits are owned here, outside the Store.
 use super::*;
 mod compaction;
+#[cfg(test)]
+pub(in crate::session) mod paths;
 mod pinned;
 #[cfg(test)]
 use crate::session::{
@@ -31,13 +33,14 @@ pub(in crate::session) enum FailCommit {
     Completion,
 }
 
-struct LegacyLineage {
+struct FixedLineage {
     frontier: Snapshot,
     source: Snapshot,
+    require_current: bool,
 }
 
 pub(super) struct FencedTurn {
-    legacy: Option<LegacyLineage>,
+    legacy: Option<FixedLineage>,
     pinned: Option<pinned::PinnedTurn>,
     compaction: Option<Box<compaction::State>>,
     cancel: Option<TurnCancel>,
@@ -53,6 +56,8 @@ pub(super) struct FencedTurn {
     terminal: Option<FactId>,
     #[cfg(test)]
     fail: Option<FailCommit>,
+    #[cfg(test)]
+    path_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[cfg(test)]
@@ -201,9 +206,10 @@ impl Session {
         let mut recorder = Self::turn_recorder(session, &attempt, identity, Default::default());
         recorder.fenced_compaction = compaction;
         recorder.fenced = Some(Mutex::new(FencedTurn {
-            legacy: Some(LegacyLineage {
+            legacy: Some(FixedLineage {
                 source: frontier.clone(),
                 frontier,
+                require_current: false,
             }),
             pinned: None,
             compaction: compaction.then(Box::default),
@@ -217,6 +223,7 @@ impl Session {
             exchanges: Default::default(),
             terminal: None,
             fail,
+            path_permit: None,
         }));
         recorder
     }
@@ -285,6 +292,28 @@ async fn stage_attempt(txn: &Transaction, attempt: &TurnAttempt) -> anyhow::Resu
 }
 
 impl TurnRecorder {
+    async fn staging<'a>(
+        &'a self,
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+        branch: &'a str,
+    ) -> anyhow::Result<Staging<'a>> {
+        match &self.path {
+            Some(path) => Box::pin(Staging::on_path(db, at, txn, branch, &path.id)).await,
+            None => Ok(Box::pin(Staging::at(db, at, txn, branch)).await?),
+        }
+    }
+
+    pub(super) async fn begin_path_tool(&self, fenced: &Mutex<FencedTurn>) -> anyhow::Result<()> {
+        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+        fenced
+            .lock()
+            .await
+            .require_active(&session, &self.attempt)
+            .await
+    }
+
     fn call_id(&self, model_sequence: u64) -> CallId {
         CallId {
             request: self.attempt.request_id.as_str().into(),
@@ -337,7 +366,7 @@ impl TurnRecorder {
             }
         };
         let txn = &exec.txn;
-        let staged = Staging::at(db, &exec.at, txn, &id.branch).await?;
+        let staged = self.staging(db, &exec.at, txn, &id.branch).await?;
         // Check each slot against the rendering this Agent actually received.
         let groups = match &state.pinned {
             Some(pin) => staged.context_for(&pin.agent.id().to_string())?,
@@ -488,17 +517,16 @@ impl TurnRecorder {
             pinned.model = Some(exec);
             pinned.selection = Some(input);
         } else {
-            stage_observation(
-                txn,
-                Observation::Prepared {
+            staged
+                .observe(Observation::Prepared {
                     input: Box::new(input),
-                },
-            )
-            .await?;
+                })
+                .await?;
             Box::pin(state.commit(&session, &self.attempt, exec.txn)).await?;
             let intent = state.transaction(db).await?;
-            stage_observation(
+            Staging::observe_in(
                 &intent,
+                self.path.as_ref().map(|path| path.id.store.as_str()),
                 Observation::DispatchIntent {
                     call: id,
                     attempt: self.attempt.attempt_id.clone(),
@@ -587,7 +615,7 @@ impl TurnRecorder {
             .execution_id
             .as_deref()
             .context("missing fenced branch")?;
-        let staged = Staging::at(db, &exec.at, &txn, branch).await?;
+        let staged = self.staging(db, &exec.at, &txn, branch).await?;
         match message {
             RuntimeRecord::ModelResponse {
                 model_sequence,
@@ -597,6 +625,14 @@ impl TurnRecorder {
                 metadata,
                 terminal,
             } => {
+                if let Some(path) = &self.path {
+                    ensure!(
+                        tool_calls
+                            .iter()
+                            .all(|call| Some(&call.name) == path.tool.as_ref()),
+                        "tool call is not admitted on this path"
+                    );
+                }
                 let call = self.call_id(model_sequence);
                 let observed = state
                     .pending
@@ -659,7 +695,7 @@ impl TurnRecorder {
                         accounting: Some(accounting),
                     }
                 };
-                stage_observation(&txn, observation).await?;
+                staged.observe(observation).await?;
                 #[cfg(test)]
                 ensure!(
                     state.fail != Some(FailCommit::Response),
@@ -770,29 +806,28 @@ impl TurnRecorder {
         } else {
             (state.frontier().clone(), state.transaction(db).await?)
         };
-        let staged = Staging::at(
-            db,
-            &at,
-            &txn,
-            self.identity
-                .execution_id
-                .as_deref()
-                .context("missing fenced branch")?,
-        )
-        .await?;
+        let staged = self
+            .staging(
+                db,
+                &at,
+                &txn,
+                self.identity
+                    .execution_id
+                    .as_deref()
+                    .context("missing fenced branch")?,
+            )
+            .await?;
         let publication = staged.publish(&response, &final_entry.content).await?;
-        stage_observation(
-            &txn,
-            Observation::TurnCompleted {
+        staged
+            .observe(Observation::TurnCompleted {
                 completion: Completion {
                     response,
                     publication,
                     attempt: self.attempt.attempt_id.clone(),
                     sender,
                 },
-            },
-        )
-        .await?;
+            })
+            .await?;
         stage_attempt(
             &txn,
             &TurnAttempt {
@@ -808,6 +843,8 @@ impl TurnRecorder {
             "injected refusal after staging completion"
         );
         Box::pin(state.commit(session, &self.attempt, txn)).await?;
+        #[cfg(test)]
+        state.path_permit.take();
         Ok(())
     }
 }
@@ -839,6 +876,14 @@ impl FencedTurn {
     }
 
     async fn require_active(&self, session: &Session, attempt: &TurnAttempt) -> anyhow::Result<()> {
+        if let Some(lineage) = &self.legacy
+            && lineage.require_current
+        {
+            ensure!(
+                session.database().snapshot().await? == lineage.frontier,
+                "Session changed during path execution"
+            );
+        }
         if let Some(cancel) = &self.cancel {
             // Eidetica signs against the transaction's historical parents. Check
             // live authority separately; the synthetic writer does not provide a

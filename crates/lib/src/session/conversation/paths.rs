@@ -4,7 +4,7 @@ use super::{
     Ancestry, ConversationError as Error, ConversationRead, ConversationStore, Originals, Result,
     atom, contract,
     provenance::{self, Observation},
-    record::{Operation, RepresentationId},
+    record::{Operation, OperationKind, RepresentationId, View},
 };
 use crate::session::{SessionContextView, history::DisplayRow};
 use eidetica::{
@@ -14,8 +14,8 @@ use eidetica::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const PREFIX: &str = "conversation_path_v1_";
-const ROOT: &str = "conversation_path_v1_root";
+pub(in crate::session) const PREFIX: &str = "conversation_path_v1_";
+pub(in crate::session) const ROOT: &str = "conversation_path_v1_root";
 
 /// A conversation Store in one Session, not a read or execution grant.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,8 +42,10 @@ pub struct ConversationPath {
 
 /// An authorized, resolved path, with inherited identities unchanged.
 pub struct ConversationPathHistory {
-    read: ConversationRead,
+    pub(super) read: ConversationRead,
     turns: Vec<ConversationPoint>,
+    #[cfg(test)]
+    pub(in crate::session) unsettled: bool,
 }
 
 impl ConversationPathHistory {
@@ -81,6 +83,81 @@ enum Record {
     Genesis { origin: Option<Origin> },
     Operation { operation: Box<Operation> },
     Evidence { observation: Box<Observation> },
+}
+
+impl From<Operation> for Record {
+    fn from(operation: Operation) -> Self {
+        Self::Operation {
+            operation: Box::new(operation),
+        }
+    }
+}
+
+impl From<Observation> for Record {
+    fn from(observation: Observation) -> Self {
+        Self::Evidence {
+            observation: Box::new(observation),
+        }
+    }
+}
+
+async fn stage(txn: &Transaction, store: &str, record: impl Into<Record>) -> Result<()> {
+    let store = txn.get_store::<ConversationStore>(store).await?;
+    super::staging::atom_in(
+        &store,
+        &Atom {
+            version: 1,
+            record: record.into(),
+        },
+    )
+    .await
+}
+
+pub(super) async fn stage_operation(txn: &Transaction, store: &str, op: Operation) -> Result<()> {
+    stage(txn, store, op).await
+}
+
+pub(super) async fn stage_evidence(
+    txn: &Transaction,
+    store: &str,
+    observation: Observation,
+) -> Result<()> {
+    stage(txn, store, observation).await
+}
+
+#[cfg(test)]
+impl From<&ConversationPoint> for Origin {
+    fn from(point: &ConversationPoint) -> Self {
+        Self {
+            database: point.path.database.clone(),
+            store: point.path.store.clone(),
+            snapshot: point.snapshot.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::session) async fn stage_genesis(
+    txn: &Transaction,
+    store: &str,
+    point: Option<&ConversationPoint>,
+) -> Result<()> {
+    stage(
+        txn,
+        store,
+        Record::Genesis {
+            origin: point.map(Origin::from),
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(in crate::session) async fn stage_descriptor(db: &Database, at: &Snapshot) -> Result<()> {
+    let txn = db.new_transaction_at(at).await?;
+    super::staging::stage_contract(&txn, db, at, contract::FROZEN_PATHS).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 pub(super) fn is_store(name: &str) -> bool {
@@ -249,6 +326,8 @@ impl Paths {
         Ok(ConversationPathHistory {
             read: selected.read,
             turns: selected.turns,
+            #[cfg(test)]
+            unsettled: selected.unsettled,
         })
     }
 
@@ -365,6 +444,8 @@ struct Selection<'a> {
     operations: Vec<(&'a Entry, String)>,
     evidence: Vec<provenance::LocatedRecord<'a>>,
     turns: Vec<ConversationPoint>,
+    #[cfg(test)]
+    unsettled: bool,
 }
 
 impl<'a> Segment<'a> {
@@ -421,6 +502,18 @@ impl<'a> Segment<'a> {
                                 "operation outside its path turn".into(),
                             ));
                         }
+                        // A frozen path supports only terminal publication as
+                        // a replacement. Summary coverage has no path contract.
+                        if op.outputs.iter().any(|output| output.view == View::Summary)
+                            || (op.kind == OperationKind::Replace
+                                && completion
+                                    .as_ref()
+                                    .is_none_or(|end| end.publication != op.op_id))
+                        {
+                            return Err(Error::Unsupported(
+                                "compaction on a conversation path".into(),
+                            ));
+                        }
                         let id = op.op_id.clone();
                         if selected.read.operations.contains_key(&id) {
                             return Err(Error::IdentityConflict(id));
@@ -475,6 +568,10 @@ impl<'a> Segment<'a> {
             return Err(Error::InvalidScope(
                 "frozen path cut does not end in a settled reply".into(),
             ));
+        }
+        #[cfg(test)]
+        {
+            selected.unsettled = active.is_some();
         }
         Ok(())
     }
