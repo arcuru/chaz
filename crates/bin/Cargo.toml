@@ -33,6 +33,8 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
@@ -43,8 +45,8 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+chaz-core = { path = "../lib", features = ["tui-path-fixture"] }
 async-trait.workspace = true
 # Native Remote verification notifications in isolated TUI tests.
 eidetica = { workspace = true, features = ["testing"] }
-tempfile.workspace = true
 wiremock = "0.6"

@@ -1,6 +1,6 @@
 //! Staging for the synthetic writer. The session host supplies and commits
 //! each transaction; the Store never executes a turn or an effect.
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 use super::contract;
 use super::{
     ConversationError, ConversationRead, ConversationStore, ReadAtoms, Result, STORE, atom, open,
@@ -18,7 +18,7 @@ use serde::Serialize;
 use super::record::{
     Fact, FactId, ObservedBinding, Operation, OperationKind, Representation, RepresentationId,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 pub(in crate::session) use super::turn::AcceptedInput;
 pub(in crate::session) use super::{
     compaction::{Intent as CompactionIntent, Settlement as CompactionSettlement},
@@ -62,7 +62,7 @@ pub(in crate::session) async fn stage_pinned_descriptor(
     stage_contract(txn, db, at, contract::PINNED_EXECUTIONS).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 pub(super) async fn stage_contract(
     txn: &Transaction,
     db: &Database,
@@ -179,7 +179,7 @@ impl<'a> Staging<'a> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "tui-path-fixture"))]
     pub fn for_path_input(
         db: &Database,
         at: &Snapshot,
@@ -191,7 +191,7 @@ impl<'a> Staging<'a> {
         Self::new(db, at, txn, branch, Some(path), history.read)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "tui-path-fixture"))]
     pub async fn accept_path_input(
         &self,
         id: uuid::Uuid,

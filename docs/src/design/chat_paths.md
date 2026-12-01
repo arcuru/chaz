@@ -1,6 +1,6 @@
 # Two answers in one chat
 
-**Design for the implementation stack.** Keep two ways to continue after an earlier reply. Use `/branch` to ask a different question **in this chat**. Keep [#271’s proposed `/fork`](https://github.com/arcuru/chaz/pull/271) for **a new chat seeded with quoted dialogue**. Neither depends on the other. This chapter changes no command or stored history.
+**Design for the implementation stack.** Keep two ways to continue after an earlier reply. Use `/branch` to ask a different question **in this chat**. Keep [#271’s proposed `/fork`](https://github.com/arcuru/chaz/pull/271) for **a new chat seeded with quoted dialogue**. Neither depends on the other. The [TUI picker](../user_guide/tui.md#choose-a-reply-with-branch) can inspect existing path-format data; the send flow below is exercised only with a disposable writer.
 
 In `outing`, you asked how to reach the park. The Agent said “Take the bus or walk” (A). You asked when the bus leaves; it checked the timetable and said “At ten” (B). Now you want walking directions. Where should the answer live?
 

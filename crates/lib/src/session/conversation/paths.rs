@@ -18,7 +18,8 @@ pub(in crate::session) const PREFIX: &str = "conversation_path_v1_";
 pub(in crate::session) const ROOT: &str = "conversation_path_v1_root";
 
 /// A conversation Store in one Session, not a read or execution grant.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConversationPathId {
     pub database: ID,
     pub store: String,
@@ -26,7 +27,8 @@ pub struct ConversationPathId {
 
 /// A successful turn's native publication and exact settlement frontier.
 /// The Store may be an ancestor of the path on which the reply is displayed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConversationPoint {
     pub path: ConversationPathId,
     pub snapshot: Snapshot,
@@ -44,7 +46,7 @@ pub struct ConversationPath {
 pub struct ConversationPathHistory {
     pub(super) read: ConversationRead,
     turns: Vec<ConversationPoint>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "tui-path-fixture"))]
     pub(in crate::session) unsettled: bool,
 }
 
@@ -125,7 +127,7 @@ pub(super) async fn stage_evidence(
     stage(txn, store, observation).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 impl From<&ConversationPoint> for Origin {
     fn from(point: &ConversationPoint) -> Self {
         Self {
@@ -136,7 +138,7 @@ impl From<&ConversationPoint> for Origin {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 pub(in crate::session) async fn stage_genesis(
     txn: &Transaction,
     store: &str,
@@ -152,7 +154,7 @@ pub(in crate::session) async fn stage_genesis(
     .await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 pub(in crate::session) async fn stage_descriptor(db: &Database, at: &Snapshot) -> Result<()> {
     let txn = db.new_transaction_at(at).await?;
     super::staging::stage_contract(&txn, db, at, contract::FROZEN_PATHS).await?;
@@ -326,7 +328,7 @@ impl Paths {
         Ok(ConversationPathHistory {
             read: selected.read,
             turns: selected.turns,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "tui-path-fixture"))]
             unsettled: selected.unsettled,
         })
     }
@@ -444,7 +446,7 @@ struct Selection<'a> {
     operations: Vec<(&'a Entry, String)>,
     evidence: Vec<provenance::LocatedRecord<'a>>,
     turns: Vec<ConversationPoint>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "tui-path-fixture"))]
     unsettled: bool,
 }
 
@@ -569,7 +571,7 @@ impl<'a> Segment<'a> {
                 "frozen path cut does not end in a settled reply".into(),
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "tui-path-fixture"))]
         {
             selected.unsettled = active.is_some();
         }

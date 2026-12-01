@@ -8,7 +8,7 @@ fn steering_backend(port: u16) -> Vec<chaz_core::config::Backend> {
     serde_yaml::from_str(&format!("- type: openaicompatible\n  api_base: http://127.0.0.1:{port}/v1\n  api_key: offline-fixture\n  models: [{{name: stub}}]\n  max_retries: 0\n  request_timeout: 15\n")).unwrap()
 }
 
-async fn runtime(dir: &std::path::Path) -> BuiltServer {
+pub(super) async fn runtime(dir: &std::path::Path) -> BuiltServer {
     runtime_with_stub(dir, None).await
 }
 

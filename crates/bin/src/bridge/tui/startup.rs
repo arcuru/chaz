@@ -41,7 +41,8 @@ impl TuiBridge {
         );
 
         let (approval_tx, approval_rx) = mpsc::channel::<TaggedApproval>(8);
-        let (notify_tx, notify_rx) = presentation::channel();
+        let bookmarks = branches::Bookmarks::for_profile(crate::resolve_state_dir(&config), &path);
+        let (notify_tx, notify_rx) = presentation::channel_with_bookmarks(bookmarks);
         let (stage_tx, mut stage_rx) = watch::channel("Connecting…");
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let worker_path = path.clone();
