@@ -35,6 +35,13 @@ pub(crate) struct TurnRecorder {
     fenced: Option<Mutex<fenced::FencedTurn>>,
     fenced_admitted: AtomicBool,
     fenced_compaction: bool,
+    path: Option<PathExecution>,
+}
+
+struct PathExecution {
+    id: super::ConversationPathId,
+    /// Fixtures admit a known, in-process tool, not a configured tool surface.
+    tool: Option<String>,
 }
 
 #[derive(Default)]
@@ -68,6 +75,7 @@ impl Session {
             fenced: None,
             fenced_admitted: AtomicBool::new(false),
             fenced_compaction: false,
+            path: None,
         }
     }
 }
@@ -151,6 +159,55 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         Ok(())
     }
 
+    fn validate_turn_scope(
+        &self,
+        ctx: &crate::tool::ToolContext,
+        hub: Option<&crate::extension::ExtensionHub>,
+        scope: &runtime::ModelCallScope,
+    ) -> Result<(), String> {
+        use crate::extension::projection::ContextSource;
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if hub.is_some_and(crate::extension::ExtensionHub::has_durable_context)
+            || scope
+                .sources
+                .iter()
+                .any(|source| matches!(source, ContextSource::DurableContribution { .. }))
+        {
+            return Err("durable context is not scoped to a conversation path".into());
+        }
+        if scope.context_strategy.is_some()
+            || hub.is_some_and(crate::extension::ExtensionHub::has_context_projection)
+            || ctx
+                .active_extensions
+                .contains(crate::extensions::autocompact::NAME)
+        {
+            return Err(
+                "context projection and compaction are not supported on conversation paths".into(),
+            );
+        }
+        if !Arc::ptr_eq(&ctx.session, &self.session)
+            || ctx.agent_name != self.identity.agent
+            || ctx.turn_request_id.as_ref() != Some(&self.attempt.request_id)
+            || ctx.allow_no_reply
+            || !ctx.active_extensions.is_empty()
+        {
+            return Err(
+                "path execution requires its local Session, Agent and request without extensions"
+                    .into(),
+            );
+        }
+        if ctx
+            .definitions()
+            .iter()
+            .any(|tool| Some(&tool.name) != path.tool.as_ref())
+        {
+            return Err("tool is not admitted for the conversation path fixture".into());
+        }
+        Ok(())
+    }
+
     fn prepare_call<'a>(
         &'a self,
         call: runtime::CallPreparation<'a>,
@@ -196,6 +253,12 @@ impl runtime::RuntimeRecorder for TurnRecorder {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(fenced) = &self.fenced {
+                if self.path.is_some() {
+                    return self
+                        .begin_path_tool(fenced)
+                        .await
+                        .map_err(|err| err.to_string());
+                }
                 Box::pin(self.begin_pinned_tool(fenced, model_sequence, call_index, name, args))
                     .await
                     .map_err(|err| err.to_string())?;

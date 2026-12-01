@@ -50,6 +50,17 @@ pub trait RuntimeRecorder: Send + Sync {
         None
     }
 
+    /// Refuse runtime context mechanisms that the recorder cannot bind to
+    /// its selected history, before any hooks or auxiliary model calls.
+    fn validate_turn_scope(
+        &self,
+        _tool_ctx: &ToolContext,
+        _hub: Option<&ExtensionHub>,
+        _scope: &ModelCallScope,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Check recorder admission before runtime hooks or effects.
     fn begin_turn(&self, _resuming: bool) -> Result<(), String> {
         Ok(())
@@ -1577,6 +1588,7 @@ async fn run_turn(
             .map_err(|error| error.to_string())?;
     }
     if let Some(recorder) = &recorder {
+        recorder.validate_turn_scope(tool_ctx, hub, &scope)?;
         recorder.begin_turn(resume.is_some())?;
     }
     let resolved_model = backend.resolve_model_name(model);
