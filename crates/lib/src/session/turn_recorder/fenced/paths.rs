@@ -10,6 +10,11 @@ use crate::session::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+#[cfg(feature = "tui-path-fixture")]
+mod tui_fixture;
+#[cfg(feature = "tui-path-fixture")]
+pub use tui_fixture::PathFixture;
+
 const SUBMISSIONS_STORE: &str = "path_fixture_submissions_v1";
 
 /// Bind a send to the Store, exact point, and view the caller actually showed.
@@ -231,7 +236,6 @@ impl PathWriter {
             self.agent.clone(),
             false,
             Some(cancel),
-            None,
         );
         let state = recorder.fenced.as_mut().expect("fenced recorder").get_mut();
         state
