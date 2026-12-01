@@ -239,7 +239,7 @@ pub(super) async fn validate_input(
             "input attempt differs from its receipt".into(),
         ));
     }
-    if read.pinned_executions {
+    if read.pinned_executions || read.frozen_paths {
         let before = db
             .new_transaction_at(&Snapshot::from(entry.parents()?))
             .await?;

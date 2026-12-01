@@ -3,7 +3,7 @@ use super::{
     Ancestry, ConversationError as Error, Result, atom, compaction, record::*, turn, view,
 };
 use crate::session::usage::{CallEvidence, CallObservation};
-use eidetica::{Database, Snapshot, Transaction};
+use eidetica::{Database, Snapshot, Transaction, entry::Entry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -235,7 +235,7 @@ pub(super) struct Record {
 }
 
 impl Observation {
-    fn call_key(&self) -> Option<(&CallId, &str, u8)> {
+    pub(super) fn call_key(&self) -> Option<(&CallId, &str, u8)> {
         Some(match self {
             Self::InputAccepted { .. }
             | Self::TurnCompleted { .. }
@@ -263,6 +263,8 @@ pub(super) struct Evidence {
     pub senders: BTreeMap<String, String>,
 }
 
+pub(super) type LocatedRecord<'a> = (&'a Entry, String, Record);
+
 pub(super) async fn read(
     db: &Database,
     frontier: &Snapshot,
@@ -272,84 +274,12 @@ pub(super) async fn read(
 ) -> Result<(super::Originals, Evidence)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = super::Originals::default();
-    let mut records = BTreeMap::new();
-    let mut inputs = BTreeMap::new();
-    let mut completions = BTreeMap::new();
-    let mut intents = BTreeMap::new();
-    let mut settlements = BTreeMap::new();
+    let mut authored = Vec::new();
     for entry in &entries {
         for (hash, text) in originals.delta(entry, STORE)? {
-            let record = match atom::decode_v1::<Record>(&text) {
-                Ok(record) => record,
-                Err(error) => {
-                    originals.issues.push(error);
-                    continue;
-                }
-            };
-            let observations = match record.observation {
-                Observation::ModelExecuted { result } if conversation.pinned_executions => {
-                    match result.read(entry, conversation) {
-                        Ok(pair) => pair.into_iter().collect(),
-                        Err(error) => {
-                            originals.issues.push(error);
-                            continue;
-                        }
-                    }
-                }
-                Observation::ModelExecuted { .. } => {
-                    originals.issues.push(Error::Unsupported(
-                        "atomic model result without pinned executions".into(),
-                    ));
-                    continue;
-                }
-                ref prior if conversation.pinned_executions && prior.call_key().is_some() => {
-                    originals.issues.push(Error::Integrity(
-                        "split provenance on pinned execution".into(),
-                    ));
-                    continue;
-                }
-                other => vec![other],
-            };
-            for observation in observations {
-                let Some((call, attempt, kind)) = observation.call_key() else {
-                    let conflict = match observation {
-                        Observation::CompactionIntent { intent } => {
-                            intents.insert(intent.id.clone(), (entry, intent)).is_some()
-                        }
-                        Observation::CompactionSettled { id, status } => {
-                            settlements.insert(id, (entry, status)).is_some()
-                        }
-                        Observation::InputAccepted { input } => {
-                            inputs.insert(input.request(), (entry, input)).is_some()
-                        }
-                        Observation::TurnCompleted { completion } => completions
-                            .insert(completion.attempt.clone(), (entry, completion))
-                            .is_some(),
-                        _ => unreachable!(),
-                    };
-                    if conflict {
-                        originals
-                            .issues
-                            .push(Error::IdentityConflict("turn receipt".into()));
-                    }
-                    continue;
-                };
-                let key = (call.clone(), attempt.to_owned(), kind);
-                let record = Record {
-                    version: 1,
-                    observation,
-                };
-                let (prior_hash, locations, _) = records
-                    .entry(key)
-                    .or_insert_with(|| (hash.clone(), Vec::new(), record.clone()));
-                if prior_hash != &hash || (conversation.pinned_executions && !locations.is_empty())
-                {
-                    originals
-                        .issues
-                        .push(Error::IdentityConflict("call provenance".into()));
-                } else {
-                    locations.push(entry);
-                }
+            match atom::decode_v1(&text) {
+                Ok(record) => authored.push((entry, hash, record)),
+                Err(error) => originals.issues.push(error),
             }
         }
     }
@@ -359,21 +289,102 @@ pub(super) async fn read(
     {
         originals.issues.push(error);
     }
+    let evidence = validate(db, conversation, ancestry, authored, &mut originals.issues).await?;
+    Ok((originals, evidence))
+}
+
+pub(super) async fn validate(
+    db: &Database,
+    conversation: &super::ConversationRead,
+    ancestry: &Ancestry,
+    authored: Vec<LocatedRecord<'_>>,
+    issues: &mut Vec<Error>,
+) -> Result<Evidence> {
+    let mut records = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    let mut completions = BTreeMap::new();
+    let mut intents = BTreeMap::new();
+    let mut settlements = BTreeMap::new();
+    for (entry, hash, record) in authored {
+        let observations = match record.observation {
+            Observation::ModelExecuted { result } if conversation.pinned_executions => {
+                match result.read(entry, conversation) {
+                    Ok(pair) => pair.into_iter().collect(),
+                    Err(error) => {
+                        issues.push(error);
+                        continue;
+                    }
+                }
+            }
+            Observation::ModelExecuted { .. } => {
+                issues.push(Error::Unsupported(
+                    "atomic model result without pinned executions".into(),
+                ));
+                continue;
+            }
+            ref prior if conversation.pinned_executions && prior.call_key().is_some() => {
+                issues.push(Error::Integrity(
+                    "split provenance on pinned execution".into(),
+                ));
+                continue;
+            }
+            other => vec![other],
+        };
+        for observation in observations {
+            let Some((call, attempt, kind)) = observation.call_key() else {
+                let conflict = match observation {
+                    Observation::CompactionIntent { intent } => {
+                        intents.insert(intent.id.clone(), (entry, intent)).is_some()
+                    }
+                    Observation::CompactionSettled { id, status } => {
+                        settlements.insert(id, (entry, status)).is_some()
+                    }
+                    Observation::InputAccepted { input } => {
+                        inputs.insert(input.request(), (entry, input)).is_some()
+                    }
+                    Observation::TurnCompleted { completion } => completions
+                        .insert(completion.attempt.clone(), (entry, completion))
+                        .is_some(),
+                    _ => unreachable!(),
+                };
+                if conflict {
+                    issues.push(Error::IdentityConflict("turn receipt".into()));
+                }
+                continue;
+            };
+            let key = (call.clone(), attempt.to_owned(), kind);
+            let record = Record {
+                version: 1,
+                observation,
+            };
+            let (prior_hash, locations, _) = records
+                .entry(key)
+                .or_insert_with(|| (hash.clone(), Vec::new(), record.clone()));
+            if prior_hash != &hash || (conversation.pinned_executions && !locations.is_empty()) {
+                issues.push(Error::IdentityConflict("call provenance".into()));
+            } else {
+                locations.push(entry);
+            }
+        }
+    }
     let mut evidence = Evidence::default();
-    if !originals.issues.is_empty() || !conversation.inspection.issues.is_empty() {
-        return Ok((originals, evidence));
+    if !issues.is_empty() || !conversation.inspection.issues.is_empty() {
+        return Ok(evidence);
     }
     let fenced = conversation.fenced_turn;
     if (fenced
-        && (!conversation.fenced_compaction && !conversation.pinned_executions && inputs.len() > 1
+        && (!conversation.fenced_compaction
+            && !conversation.pinned_executions
+            && !conversation.frozen_paths
+            && inputs.len() > 1
             || !conversation.pinned_executions
                 && inputs.is_empty() != conversation.operations.is_empty()))
         || (!fenced && (!inputs.is_empty() || !completions.is_empty()))
     {
-        originals.issues.push(Error::Integrity(
+        issues.push(Error::Integrity(
             "fenced turn and accepted input differ from descriptor".into(),
         ));
-        return Ok((originals, evidence));
+        return Ok(evidence);
     }
     let mut responses = BTreeSet::new();
     let mut accounted = BTreeSet::new();
@@ -389,7 +400,7 @@ pub(super) async fn read(
         ))
         .await
         {
-            originals.issues.push(error);
+            issues.push(error);
         } else {
             evidence
                 .inputs
@@ -540,7 +551,7 @@ pub(super) async fn read(
                 }
             };
             if let Err(error) = check {
-                originals.issues.push(error);
+                issues.push(error);
             }
         }
         if let Observation::Prepared { input } = &record.observation {
@@ -550,7 +561,7 @@ pub(super) async fn read(
                     .insert(locations[0].id(), (call.clone(), attempt.clone()))
                     .is_some()
             {
-                originals.issues.push(Error::IdentityConflict(
+                issues.push(Error::IdentityConflict(
                     "multiple model results in one Entry".into(),
                 ));
             }
@@ -587,7 +598,7 @@ pub(super) async fn read(
         }
         .await;
         match check {
-            Err(error) => originals.issues.push(error),
+            Err(error) => issues.push(error),
             Ok((at, trigger)) => {
                 publications.insert(completion.publication.as_str());
                 completed.insert(completion.attempt.as_str(), *entry);
@@ -616,7 +627,7 @@ pub(super) async fn read(
             publications.extend(applied.iter().copied());
             evidence.applied_compactions = applied.into_iter().map(str::to_owned).collect();
         }
-        Err(error) => originals.issues.push(error),
+        Err(error) => issues.push(error),
     }
     evidence.compactions = intents.values().map(|(_, intent)| intent.clone()).collect();
     if let Err(error) = turn::validate_operations(
@@ -626,9 +637,9 @@ pub(super) async fn read(
         &publications,
         &accepted_values,
     ) {
-        originals.issues.push(error);
+        issues.push(error);
     }
-    Ok((originals, evidence))
+    Ok(evidence)
 }
 
 fn validate_input(
@@ -738,9 +749,9 @@ fn validate_input(
             let Payload::ControlObservation { value } = &accepted(id)?.payload else {
                 return Err(Error::Integrity("invalid accepted request value".into()));
             };
-            // Each pinned grouping key is bound to one accepted attempt.
+            // Pinned and path-scoped grouping keys bind one accepted attempt.
             // Visibility at the observed tips alone does not establish ownership.
-            if conversation.pinned_executions
+            if (conversation.pinned_executions || conversation.frozen_paths)
                 && conversation.operations[&id.operation].branch_id != input.call.branch
             {
                 return Err(Error::InvalidScope(

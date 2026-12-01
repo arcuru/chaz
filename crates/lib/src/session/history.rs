@@ -7,6 +7,9 @@ use super::{
     TurnTranscriptRecord, index_attempt_states, is_turn_request, read_turn_baseline_from,
 };
 use crate::extension::durable_context::{self, CommittedContribution};
+use conversation::paths::{
+    ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint, Paths,
+};
 use eidetica::backend::Reachability;
 use eidetica::store::{DocStore, Table};
 use eidetica::{Database, Snapshot, Transaction, entry::ID};
@@ -24,6 +27,7 @@ pub struct HistoryRead<'a> {
     snapshot: Snapshot,
     txn: Transaction,
     format: Format,
+    paths: Box<OnceCell<Option<Paths>>>,
 }
 
 pub(crate) struct FoldedMessage {
@@ -173,10 +177,12 @@ impl SessionContextView {
     }
 }
 
-pub(crate) struct DisplayRow {
+pub struct DisplayRow {
     pub sender: String,
     pub content: String,
     pub kind: EntryType,
+    /// Native ConversationStore identity; legacy display rows have none.
+    pub representation_id: Option<RepresentationId>,
     /// Short preview of the user input this assistant reply actually answered,
     /// bound to the validated turn receipt. Present only when positional reading alone
     /// could mislead: another visible user input sits between that input and
@@ -190,6 +196,7 @@ impl From<SessionEntry> for DisplayRow {
             sender: entry.sender,
             content: entry.content,
             kind: entry.entry_type,
+            representation_id: None,
             reply_to: None,
         }
     }
@@ -269,7 +276,7 @@ async fn accepted_frontier(database: &Database) -> anyhow::Result<Snapshot> {
         // on a local read, or honor a diagnostic allow_unverified flag.
         Ok(engine.verified_snapshot(database.root_id()).await?)
     } else {
-        // The service answers using Verified scope and checks the handle's key.
+        // The ordinary service handle checks the caller's per-DB key.
         Ok(database.snapshot().await?)
     }
 }
@@ -316,6 +323,7 @@ impl HistoryRead<'_> {
             snapshot,
             txn,
             format,
+            paths: Box::default(),
         })
     }
 
@@ -329,6 +337,86 @@ impl HistoryRead<'_> {
                 .await?,
             )),
         }
+    }
+
+    async fn paths(&self) -> anyhow::Result<Option<&Paths>> {
+        // Explicit path reads also detect registered Stores missing their
+        // descriptor, without adding a registry listing to linear reads.
+        if matches!(self.format, Format::Legacy)
+            && conversation::paths::registered_stores(&self.txn)
+                .await?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        // The service checks current membership on each remote read. The
+        // local backend does not, and a cached frontier is not a read grant.
+        if self.database.backend()?.local_engine().is_some() {
+            self.database.current_permission().await?;
+        } else {
+            // A diagnostics handle may have selected an unverified snapshot.
+            // Check the verified frontier with this same per-DB identity.
+            let verified = self
+                .database
+                .transaction_context(&[], eidetica::service::protocol::ReadScope::Verified)
+                .await?;
+            let verified = Snapshot::from(
+                verified
+                    .main_parents
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+            );
+            anyhow::ensure!(
+                self.snapshot == verified
+                    || remote_reaches(self.database, &verified, &self.snapshot).await?,
+                "path snapshot is not in the verified Session history"
+            );
+        }
+        Ok(self
+            .paths
+            .get_or_try_init(|| Paths::open(self.database, &self.snapshot, &self.txn))
+            .await?
+            .as_ref())
+    }
+
+    /// Enumerate the opt-in Stores and their latest successful replies. A
+    /// linear Session has no path Stores; an invalid one cannot look empty.
+    pub async fn conversation_paths(&self) -> anyhow::Result<Vec<ConversationPath>> {
+        let Some(paths) = self.paths().await? else {
+            return Ok(Vec::new());
+        };
+        Ok(paths.list(self.database, &self.snapshot).await?)
+    }
+
+    /// Read a selected Store through this handle's accepted frontier. Neither
+    /// the cursor nor the authority of the parent writer is used for the read.
+    pub async fn conversation_path(
+        &self,
+        path: &ConversationPathId,
+    ) -> anyhow::Result<ConversationPathHistory> {
+        let paths = self
+            .paths()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Session has no conversation paths"))?;
+        Ok(paths
+            .resolve(self.database, &self.snapshot, path, None)
+            .await?)
+    }
+
+    /// Resolve exactly a successful settlement exposed by a path read, not
+    /// an arbitrary snapshot, an equal-looking reply, or a moving tip.
+    pub async fn conversation_path_at(
+        &self,
+        point: &ConversationPoint,
+    ) -> anyhow::Result<ConversationPathHistory> {
+        let paths = self
+            .paths()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Session has no conversation paths"))?;
+        Ok(paths
+            .resolve(self.database, &self.snapshot, &point.path, Some(point))
+            .await?)
     }
 
     pub(super) fn require_legacy(&self) -> anyhow::Result<()> {

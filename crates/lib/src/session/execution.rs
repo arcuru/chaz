@@ -85,11 +85,8 @@ pub(crate) async fn store_entries_at(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let entry = db
-            .get_entries([&id])
-            .await?
-            .pop()
-            .ok_or_else(|| anyhow::anyhow!("missing snapshot entry"))?;
+        // The per-DB handle may have a different reader key from the login.
+        let entry = db.get_entry(&id).await?;
         if entry.in_subtree(store) {
             tips.push(id);
         } else {

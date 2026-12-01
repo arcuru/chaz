@@ -4,6 +4,7 @@ mod atom;
 mod compaction;
 pub(super) mod contract;
 mod legacy;
+pub(super) mod paths;
 pub(super) mod pins;
 mod provenance;
 mod record;
@@ -172,6 +173,7 @@ impl Originals {
     }
 }
 
+#[derive(Default)]
 pub(super) struct ConversationRead {
     inspection: ConversationInspection,
     legacy: legacy::LegacyView,
@@ -179,6 +181,7 @@ pub(super) struct ConversationRead {
     fenced_compaction: bool,
     fenced_input_appends: bool,
     pinned_executions: bool,
+    frozen_paths: bool,
     pins: pins::Pins,
     legacy_frontier: Option<Snapshot>,
     descriptor_entries: BTreeSet<ID>,
@@ -347,6 +350,54 @@ impl ConversationRead {
             .map(|id| (id.clone(), self.operations[id].clone()))
             .collect()
     }
+
+    fn insert_operation(&mut self, entry: &Entry, hash: String, op: Operation) -> bool {
+        let id = op.op_id.clone();
+        let conflict = self.op_atoms.get(&id).is_some_and(|prior| prior != &hash);
+        self.op_atoms.insert(id.clone(), hash);
+        self.operations.insert(id.clone(), op);
+        self.locations.entry(entry.id()).or_default().insert(id);
+        conflict
+    }
+
+    fn validate_operation(
+        &self,
+        entry: &Entry,
+        id: &str,
+        db: &Database,
+        ancestry: &Ancestry,
+        exact: bool,
+    ) -> Result<()> {
+        let op = &self.operations[id];
+        let signed = Snapshot::from(entry.parents()?);
+        let parents = ancestry.prefix(&signed)?;
+        if op.observed.database != db.root_id().to_string()
+            || (exact && op.observed.frontier != signed)
+            || !op
+                .observed
+                .frontier
+                .tips()
+                .iter()
+                .all(|tip| parents.contains(tip))
+        {
+            return Err(ConversationError::InvalidScope(
+                "operation binding outside Entry ancestry".into(),
+            ));
+        }
+        let observed = if op.observed.frontier == signed {
+            parents
+        } else {
+            ancestry.prefix(&op.observed.frontier)?
+        };
+        let subset = self.operations_in(&observed);
+        // Byte-identical reimport is not a new event; the original
+        // occurrence still has to pass signed-boundary validation.
+        if !subset.contains_key(id) {
+            self.require_descriptor(&observed)?;
+            view::validate_at_observed(op, &subset, &self.legacy)?;
+        }
+        Ok(())
+    }
 }
 
 /// Read signed Entry bodies only through the caller's Database handle, not the
@@ -357,14 +408,19 @@ async fn entries(db: &Database, name: &str, frontier: &Snapshot) -> Result<Vec<E
 
 /// Per-read main ancestry. All tests of observed parents share these immutable
 /// entries; a long prefix is not fetched anew for each atom/provenance record.
-struct Ancestry(BTreeMap<ID, Vec<ID>>);
+#[derive(Default)]
+struct Ancestry {
+    parents: BTreeMap<ID, Vec<ID>>,
+    path_entries: BTreeMap<String, Vec<Entry>>,
+    has_flat_stores: bool,
+}
 
 impl Ancestry {
     async fn load(db: &Database, frontier: &Snapshot) -> Result<Self> {
-        let mut entries = BTreeMap::new();
+        let mut ancestry = Self::default();
         let mut pending = frontier.tips().to_vec();
         while let Some(id) = pending.pop() {
-            if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(id) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = ancestry.parents.entry(id) {
                 let entry = db.get_entry(slot.key()).await?;
                 if !entry.in_tree(db.root_id()) {
                     return Err(ConversationError::InvalidScope("foreign ancestry".into()));
@@ -372,9 +428,20 @@ impl Ancestry {
                 let parents = entry.parents()?;
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
+                for name in entry.subtrees() {
+                    if paths::is_store(&name) {
+                        ancestry
+                            .path_entries
+                            .entry(name)
+                            .or_default()
+                            .push(entry.clone());
+                    } else if [STORE, provenance::STORE, pins::STORE].contains(&name.as_str()) {
+                        ancestry.has_flat_stores = true;
+                    }
+                }
             }
         }
-        Ok(Self(entries))
+        Ok(ancestry)
     }
 
     fn prefix(&self, frontier: &Snapshot) -> Result<BTreeSet<ID>> {
@@ -382,7 +449,7 @@ impl Ancestry {
         let mut pending = frontier.tips().to_vec();
         while let Some(id) = pending.pop() {
             if seen.insert(id.clone()) {
-                let parents = self.0.get(&id).ok_or_else(|| {
+                let parents = self.parents.get(&id).ok_or_else(|| {
                     ConversationError::InvalidScope("tip outside selected ancestry".into())
                 })?;
                 pending.extend(parents.iter().cloned());
@@ -400,6 +467,16 @@ pub(super) async fn open(
     let ancestry = Ancestry::load(db, frontier).await?;
     let (descriptor, descriptor_entries, mut contract) =
         contract::inspect_at(db, frontier, txn, &ancestry).await?;
+    if descriptor
+        .as_ref()
+        .is_some_and(contract::Descriptor::frozen_paths)
+        || !ancestry.path_entries.is_empty()
+        || !paths::registered_stores(txn).await?.is_empty()
+    {
+        return Err(ConversationError::Unsupported(
+            "select a conversation path".into(),
+        ));
+    }
     let fenced_turn = descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::fenced_turn);
@@ -451,10 +528,7 @@ pub(super) async fn open(
         pins: Default::default(),
         legacy_frontier,
         descriptor_entries,
-        locations: BTreeMap::new(),
-        operations: BTreeMap::new(),
-        op_atoms: BTreeMap::new(),
-        provenance: Default::default(),
+        ..Default::default()
     };
     let (pins, pin_originals) = pins::read(db, frontier, txn, &ancestry, &read).await?;
     read.pins = pins;
@@ -467,21 +541,13 @@ pub(super) async fn open(
         for (hash, text) in originals.delta(entry, STORE)? {
             match atom::decode_v1::<Operation>(&text) {
                 Ok(op) => {
-                    if read
-                        .op_atoms
-                        .insert(op.op_id.clone(), hash.clone())
-                        .is_some_and(|old| old != hash)
-                    {
+                    let id = op.op_id.clone();
+                    if read.insert_operation(entry, hash, op) {
                         originals
                             .issues
-                            .push(ConversationError::IdentityConflict(op.op_id.clone()));
+                            .push(ConversationError::IdentityConflict(id.clone()));
                     }
-                    read.locations
-                        .entry(entry.id())
-                        .or_default()
-                        .insert(op.op_id.clone());
-                    occurrences.push((entry, op.op_id.clone()));
-                    read.operations.insert(op.op_id.clone(), op);
+                    occurrences.push((entry, id));
                 }
                 Err(error) => originals.issues.push(error),
             }
@@ -497,35 +563,9 @@ pub(super) async fn open(
     read.inspection.issues.extend(originals.issues);
     if read.inspection.issues.is_empty() {
         for (entry, id) in occurrences {
-            let op = &read.operations[&id];
-            let check = async {
-                let parents = ancestry.prefix(&Snapshot::from(entry.parents()?))?;
-                if op.observed.database != db.root_id().to_string()
-                    || (pinned_executions
-                        && op.observed.frontier != Snapshot::from(entry.parents()?))
-                    || !op
-                        .observed
-                        .frontier
-                        .tips()
-                        .iter()
-                        .all(|tip| parents.contains(tip))
-                {
-                    return Err(ConversationError::InvalidScope(
-                        "operation binding outside Entry ancestry".into(),
-                    ));
-                }
-                let observed = ancestry.prefix(&op.observed.frontier)?;
-                let subset = read.operations_in(&observed);
-                // Byte-identical reimport is not a new event; the original
-                // occurrence still has to pass signed-boundary validation.
-                if !subset.contains_key(&id) {
-                    read.require_descriptor(&observed)?;
-                    view::validate_at_observed(op, &subset, &read.legacy)?;
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(error) = check {
+            if let Err(error) =
+                read.validate_operation(entry, &id, db, &ancestry, pinned_executions)
+            {
                 read.inspection.issues.push(error);
             }
         }

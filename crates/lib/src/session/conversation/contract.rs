@@ -11,6 +11,7 @@ pub(super) const FENCED_TURN: &str = "fenced-turn-v1";
 pub(super) const FENCED_COMPACTION: &str = "fenced-compaction-v1";
 pub(super) const FENCED_INPUT_APPENDS: &str = "fenced-input-appends-v1";
 pub(super) const PINNED_EXECUTIONS: &str = "pinned-executions-v1";
+pub(super) const FROZEN_PATHS: &str = "frozen-paths-v1";
 
 /// Context-owned legacy semantic stores covered by this reader increment.
 /// Job/input/auxiliary conversion and full write-door integration remain pending;
@@ -66,7 +67,9 @@ impl Descriptor {
         let mut supported = BTreeSet::from(["append-v1".into(), "replace-v1".into()]);
         if self.fenced_turn() {
             supported.insert(FENCED_TURN.into());
-            if self.fenced_compaction() {
+            if self.frozen_paths() {
+                supported.insert(FROZEN_PATHS.into());
+            } else if self.fenced_compaction() {
                 supported.insert(FENCED_COMPACTION.into());
             } else if self.pinned_executions() {
                 supported.insert(PINNED_EXECUTIONS.into());
@@ -99,6 +102,10 @@ impl Descriptor {
 
     pub(super) fn pinned_executions(&self) -> bool {
         self.required_operations.contains(PINNED_EXECUTIONS)
+    }
+
+    pub(super) fn frozen_paths(&self) -> bool {
+        self.required_operations.contains(FROZEN_PATHS)
     }
 }
 
