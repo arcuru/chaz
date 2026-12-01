@@ -439,8 +439,8 @@ pub(crate) const NOT_READY: &str = "This workspace chat is not ready yet, so not
      to the agent. See !chaz workspace status in the Lobby.";
 pub(crate) const LITERAL_RENAME: &str = "Workspace chats keep the name you give them; \
      use !chaz chat rename <name> instead of the model-generated rename.";
-pub(crate) const FIXED_BINDING: &str = "This is a workspace chat; its session binding is fixed \
-     and cannot be attached, detached or switched here.";
+pub(crate) const FIXED_BINDING: &str = "This is a workspace chat; attach, detach and \
+     participation are unavailable. Only the configured workspace manager can start fresh with !chaz clear.";
 
 /// Route one event. `command` is the text after `!chaz` for a command, or
 /// `None` for a plain message; `marked` says the room carries a workspace
@@ -564,6 +564,56 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
 
     pub(crate) fn index(&self) -> RoomIndex {
         self.index.clone()
+    }
+
+    /// The only managed chat binding change. Ordinary fixed-binding checks
+    /// are unchanged; the callback recovers only the exact in-progress clear.
+    pub(super) async fn clear_chat<F, Fut>(
+        &self,
+        sender: &str,
+        room: &str,
+        replace: F,
+    ) -> anyhow::Result<eidetica::Database>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = anyhow::Result<eidetica::Database>>,
+    {
+        anyhow::ensure!(
+            self.manager.as_deref() == Some(sender),
+            "only the configured workspace manager can clear this chat"
+        );
+        // Clear runs inside a sync callback. A management operation may own
+        // this lock while waiting for a room echo that needs sync to advance.
+        let mut guard = self
+            .state
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("workspace is busy; try !chaz clear again later"))?;
+        let mut state = guard
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("workspace not set up"))?;
+        anyhow::ensure!(
+            state.agent_db_id == self.sessions.agent_id()?,
+            "workspace agent changed"
+        );
+        let chat = state
+            .chats
+            .iter_mut()
+            .find(|c| c.room_id == room && c.ready)
+            .ok_or_else(|| anyhow::anyhow!("workspace chat is not ready"))?;
+        let expected = chat
+            .session_db_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("workspace chat has no recorded session"))?;
+        let db = replace(expected.clone()).await?;
+        let sid = db.root_id().to_string();
+        if expected != sid {
+            self.sessions.set_label(&sid, &chat.label).await?;
+            chat.session_db_id = Some(sid);
+            self.save(&state).await?;
+            *guard = Some(state);
+            self.rename_requests.lock().unwrap().remove(room);
+        }
+        Ok(db)
     }
 
     /// Called only after committing a live, waking Matrix message. Do not

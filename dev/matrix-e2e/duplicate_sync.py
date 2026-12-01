@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Loopback-only Synapse proxy: duplicate timeline events in bridge /sync replies."""
+"""Loopback Synapse proxy for duplicate and historical /sync delivery."""
 
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-PORT, UPSTREAM_PORT = map(int, sys.argv[1:])
+PORT, UPSTREAM_PORT = map(int, sys.argv[1:3])
+REPLAY = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+REPLAY_LOCK = Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -32,12 +36,24 @@ class Handler(BaseHTTPRequestHandler):
             payload = response.read()
             if response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
                 data = json.loads(payload)
-                for room in data.get("rooms", {}).get("join", {}).values():
-                    events = room.get("timeline", {}).get("events", [])
-                    duplicates = [e for e in events if e.get("type") == "m.room.message"]
-                    events.extend(duplicates)
-                    for event in duplicates:
-                        print("redelivered: " + event["event_id"], flush=True)
+                rooms = data.get("rooms", {}).get("join", {})
+                if REPLAY is None:
+                    for room in rooms.values():
+                        events = room.get("timeline", {}).get("events", [])
+                        duplicates = [e for e in events if e.get("type") == "m.room.message"]
+                        events.extend(duplicates)
+                        for event in duplicates:
+                            print("redelivered: " + event["event_id"], flush=True)
+                else:
+                    with REPLAY_LOCK:
+                        if REPLAY.exists():
+                            replay = json.loads(REPLAY.read_text())
+                            events = rooms.get(replay["room"], {}).get("timeline", {}).get("events")
+                            if events:
+                                events[:0] = replay["events"]
+                                REPLAY.unlink()
+                                for event in replay["events"]:
+                                    print("replayed: " + event["event_id"], flush=True)
                 payload = json.dumps(data).encode()
             self.send_response(response.status)
             self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))

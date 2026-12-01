@@ -106,8 +106,9 @@ filter is not a promise to exclude other authors from room history.
 On joining an ordinary room, the bridge creates or reuses its session and imports only
 messages before the bot's join as context; that history never triggers an agent
 turn. On rejoin it imports only messages from the time the bot was away.
-`!chaz clear` stops the historical import at that marker. Restarting or
-attaching a room to an existing session does not replay history as live input.
+After `!chaz clear`, the new session never imports messages from before the
+clear, even after a restart or rejoin. Restarting or attaching a room to an
+existing session does not replay history as live input.
 A new addressed message is handled once.
 
 ### When one room is still starting
@@ -367,7 +368,7 @@ Send these on the room's main timeline, not inside a thread — a mode belongs t
 | ------------------------------ | ----------------------------------------------------------------------------- |
 | `!chaz approve` / `!chaz deny` | Decide the pending tool approval (or react to the notice with ✅ / ❌ / ⏭)    |
 | `!chaz send <msg>`             | One-shot message with no conversation context                                 |
-| `!chaz clear`                  | Mark the cutoff for room-history import; does not erase the session           |
+| `!chaz clear`                  | Start a fresh session in this room; keep the old session and Matrix history   |
 | `!chaz rename`                 | Rename the Matrix room based on conversation content (not in workspace chats) |
 | `!chaz party`                  | 🎉                                                                            |
 
@@ -393,6 +394,33 @@ Only the login's configured `workspace_manager` may run these; see
 | `!chaz chat rename <chat> <name>`                    | Lobby                            | Rename a chat by handle; the room and session stay the same              |
 | `!chaz chat rename <name>`                           | inside a workspace chat          | Rename this chat                                                         |
 | `!chaz chat confirm-rename <proposal> <exact title>` | inside the chat that proposed it | Confirm the agent's exact title once                                     |
+
+## Start fresh in the same room
+
+`!chaz clear` replaces the room's Chaz session, not the Matrix room.
+Use it on the main timeline of a normal room. It is refused in threads and in
+`threaded-sessions` rooms. In a workspace chat only the configured manager can
+clear, and the room keeps its name and place in the Space.
+
+The previous Chaz transcript remains in the session UI. An old turn may finish
+there, but the detached session stops posting new replies and approvals to this
+room. The Matrix timeline remains readable in your Matrix client; pre-clear
+events do not become context for the new session.
+
+1. Send `!chaz info` to see the current session ID, then send `!chaz clear` on
+   the main timeline. Wait for:
+
+   ```text
+   Started a fresh Chaz session: <new ID>. The previous session and Matrix history were kept.
+   ```
+
+2. Address the bot as you normally would. The new message goes to the new
+   session. `!chaz info` shows its ID, while scrolling up still shows the same
+   room's older messages.
+3. If the bridge reports ``Clear is incomplete. Send `!chaz clear` again to finish it.``,
+   repeat the command from the same timeline (as the manager in a workspace
+   chat). This finishes the pending replacement, not a second reset. An
+   unrelated missing or conflicting workspace binding is not repaired by clear.
 
 ## Attached rooms and reply routing
 
@@ -866,10 +894,11 @@ What is automatic and what you do:
   typed. You can also ask the agent to propose a title and confirm it yourself.
   The older model-based `!chaz rename` is refused in workspace chats. Rooms
   and sessions are identified by ID, never by name.
-- **Bindings are fixed.** `attach`, `detach` and `participation` are refused
-  in workspace chats, and the bot never creates a replacement session for a
-  chat whose session it cannot open. Literal rename and approval reactions also
-  refuse a missing or competing binding. Replies and tool approvals use the
+- **Bindings are fixed except for an explicit clear.** `attach`, `detach` and
+  `participation` are refused in workspace chats. The manager can use
+  [`!chaz clear`](#start-fresh-in-the-same-room) to replace a healthy binding;
+  normal chat handling never substitutes for a missing or competing session.
+  Literal rename and approval reactions also refuse those bindings. Replies and tool approvals use the
   ordinary [reply routing](#attached-rooms-and-reply-routing) for that room
   only; nothing is ever posted to the Lobby or another chat instead.
 

@@ -22,6 +22,7 @@ use tokio::{
 use tracing::error;
 
 use super::{
+    clear,
     history::read_room_history,
     owning_agent_entry,
     threads::{RoomMode, read_room_mode},
@@ -130,7 +131,14 @@ pub(super) struct JoinHistory {
     workspace_rooms: workspace::RoomIndex,
     startup_slots: Semaphore,
     // Independent room locks; the map lock never spans an RPC.
-    backfilled: StdMutex<HashMap<String, Arc<Mutex<Option<BackfilledRoom>>>>>,
+    rooms: StdMutex<HashMap<String, Arc<Mutex<RoomHistory>>>>,
+    pub(super) clears: clear::Store,
+}
+
+#[derive(Default)]
+pub(super) struct RoomHistory {
+    backfilled: Option<BackfilledRoom>,
+    pub(super) cutoff: clear::Cutoff,
 }
 
 #[derive(Debug)]
@@ -156,6 +164,7 @@ impl JoinHistory {
         owning_agent: String,
         workspace_rooms: workspace::RoomIndex,
     ) -> Self {
+        let clears = clear::Store::new(&server, login_id.clone());
         Self {
             server,
             bridge_db,
@@ -164,8 +173,19 @@ impl JoinHistory {
             owning_agent,
             workspace_rooms,
             startup_slots: Semaphore::new(MAX_CONCURRENT_STARTUP_ROOMS),
-            backfilled: Default::default(),
+            rooms: Default::default(),
+            clears,
         }
+    }
+
+    /// Serialize live routing and clear with any startup/rejoin import.
+    pub(super) fn room(&self, id: &str) -> Arc<Mutex<RoomHistory>> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Bootstrap a joined room before routing live events. Retry failures without
@@ -174,6 +194,21 @@ impl JoinHistory {
         &self,
         room: &Room,
         import: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let id = room.room_id().as_str();
+        let slot = self.room(id);
+        let mut state = slot.lock().await;
+        let clear = self.clears.read(id).await?;
+        self.backfill_locked(room, import, clear.as_ref(), &mut state)
+            .await
+    }
+
+    pub(super) async fn backfill_locked(
+        &self,
+        room: &Room,
+        import: bool,
+        clear: Option<&clear::Record>,
+        state: &mut RoomHistory,
     ) -> anyhow::Result<HashSet<String>> {
         let Self {
             server,
@@ -192,14 +227,7 @@ impl JoinHistory {
             return Ok(HashSet::new());
         }
         let room_id = room.room_id().to_string();
-        let slot = self
-            .backfilled
-            .lock()
-            .unwrap()
-            .entry(room_id.clone())
-            .or_default()
-            .clone();
-        let mut done = slot.lock().await;
+        let done = &mut state.backfilled;
         let agent = owning_agent_entry(server, owning_agent)
             .ok_or_else(|| anyhow::anyhow!("owning agent {owning_agent} not hosted"))?;
         let client = room.client();
@@ -215,9 +243,9 @@ impl JoinHistory {
         // Binding recovery must remain reachable when ordinary routing is
         // ambiguous, without creating a session just to run attach/detach. Still
         // apply the join cutoff so delayed historical commands cannot mutate it.
-        if !import {
+        if !import || clear.is_some_and(clear::Record::is_pending) {
             let (_, prejoin_ids) =
-                read_room_history(room, &join_id, None, user_id.as_str(), login_id).await?;
+                read_room_history(room, &join_id, None, user_id.as_str(), login_id, false).await?;
             confirm_join(room, user_id, &join_id).await?;
             return Ok(prejoin_ids);
         }
@@ -227,7 +255,7 @@ impl JoinHistory {
         // create or import into a room-wide session the mode detached.
         if read_room_mode(bridge_db, login_id, &room_id).await? == RoomMode::ThreadedSessions {
             let (_history, prejoin_ids) =
-                read_room_history(room, &join_id, None, user_id.as_str(), login_id).await?;
+                read_room_history(room, &join_id, None, user_id.as_str(), login_id, false).await?;
             confirm_join(room, user_id, &join_id).await?;
             *done = Some(BackfilledRoom {
                 join_id,
@@ -256,7 +284,7 @@ impl JoinHistory {
         // Reconstruct the cutoff even after restart: the checkpoint alone cannot
         // distinguish a delayed pre-join command or a message before !chaz clear.
         let already_imported = previous.as_deref() == Some(join_id.as_str());
-        let (history, prejoin_ids) = read_room_history(
+        let (mut history, prejoin_ids) = read_room_history(
             room,
             &join_id,
             if already_imported {
@@ -266,8 +294,25 @@ impl JoinHistory {
             },
             user_id.as_str(),
             login_id,
+            clear.is_none(),
         )
         .await?;
+        if !already_imported && let Some(record) = clear {
+            // A restart can find the current join before the clear event. A
+            // rejoin after clear can import only the now-proven newer entries.
+            if state.cutoff.allows(room, record, &join_id).await? {
+                history.retain(|entry| {
+                    entry
+                        .routing
+                        .as_ref()
+                        .and_then(|r| r.source.as_ref())
+                        .and_then(|source| source.message_id.as_deref())
+                        .is_some_and(|id| state.cutoff.includes(id))
+                });
+            } else {
+                history.clear();
+            }
+        }
         confirm_join(room, user_id, &join_id).await?;
         if !already_imported {
             session.backfill(history, (&room_id, &join_id)).await?;

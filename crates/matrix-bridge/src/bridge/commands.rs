@@ -14,7 +14,7 @@ use matrix_sdk::{
     Room, RoomMemberships,
     room::MessagesOptions,
     ruma::{
-        OwnedUserId,
+        EventId, OwnedUserId,
         events::room::message::{MessageType, RoomMessageEventContent},
     },
 };
@@ -75,6 +75,7 @@ pub async fn send(
     config: &Config,
     message_counts: &Mutex<HashMap<String, u64>>,
     secrets: &SecretStore,
+    clear: Option<&EventId>,
 ) -> Result<(), ()> {
     if rate_limit(&room, &sender, config, message_counts).await {
         return Ok(());
@@ -85,7 +86,7 @@ pub async fn send(
         .collect::<Vec<&str>>()
         .join(" ");
 
-    let context = get_context(&room, config, secrets, None).await.unwrap();
+    let context = get_context(&room, config, secrets, clear).await?;
     let no_context = ChatContext {
         messages: vec![Message::new(MessageRole::User, input.to_string())],
         model: context.model,
@@ -122,11 +123,12 @@ pub async fn rename(
     config: &Config,
     message_counts: &Mutex<HashMap<String, u64>>,
     secrets: &SecretStore,
+    clear: Option<&EventId>,
 ) -> Result<(), ()> {
     if rate_limit(&room, &sender, config, message_counts).await {
         return Ok(());
     }
-    if let Ok(context) = get_context(&room, config, secrets, None).await {
+    if let Ok(context) = get_context(&room, config, secrets, clear).await {
         let mut context = context;
         context.model = config.chat_summary_model.clone();
         context.messages.push(Message::new(
@@ -253,11 +255,11 @@ fn clean_summary_response(response: &str, max_length: Option<usize>) -> String {
 
 /// Gets the context of the current conversation from Matrix room history.
 /// Used by legacy commands (send, rename) that bypass the session DB.
-pub async fn get_context(
+async fn get_context(
     room: &Room,
     config: &Config,
     secrets: &SecretStore,
-    session_db: Option<&eidetica::Database>,
+    clear: Option<&EventId>,
 ) -> Result<ChatContext, ()> {
     let mut context = ChatContext {
         messages: Vec::new(),
@@ -266,10 +268,21 @@ pub async fn get_context(
     };
 
     let mut options = MessagesOptions::backward();
+    let mut found_clear = clear.is_none();
 
     'outer: while let Ok(batch) = room.messages(options).await {
         for message in batch.chunk {
             let raw = message.raw();
+            if clear.is_some_and(|id| {
+                raw.get_field::<String>("event_id")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(id.as_str())
+            }) {
+                found_clear = true;
+                break 'outer;
+            }
             if let Some((sender, content)) = raw.get_field::<String>("sender").unwrap_or(None).zip(
                 raw.get_field::<RoomMessageEventContent>("content")
                     .unwrap_or(None),
@@ -285,7 +298,7 @@ pub async fn get_context(
                         if text_content.body.starts_with("!chaz model") && context.model.is_none() {
                             let model = text_content.body.split_whitespace().nth(2);
                             if let Some(model) = model
-                                && get_backend(session_db, config, secrets)
+                                && get_backend(None, config, secrets)
                                     .await
                                     .validate_model(model)
                                     .is_ok()
@@ -293,7 +306,9 @@ pub async fn get_context(
                                 context.model = Some(model.to_string());
                             }
                         }
-                        if text_content.body.starts_with("!chaz clear") {
+                        if clear.is_none()
+                            && super::history::legacy_clear_marker(&content, &text_content.body)
+                        {
                             break 'outer;
                         }
                         if text_content.body.starts_with("!chaz") {
@@ -348,15 +363,8 @@ pub async fn get_context(
             break;
         }
     }
-    // Apply session meta overrides from the resolved session DB (if any).
-    if let Some(db) = session_db {
-        let meta = chaz_core::session::read_meta_from_db(db).await;
-        if let Some(model) = &meta.model {
-            context.model = Some(model.clone());
-        }
-        if let Some(prompt) = &meta.role_prompt {
-            context.system_prompt = Some(prompt.clone());
-        }
+    if !found_clear {
+        return Err(());
     }
 
     context.messages.reverse();

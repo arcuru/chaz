@@ -5,9 +5,18 @@ use chrono::Utc;
 use matrix_sdk::{
     Room,
     room::MessagesOptions,
-    ruma::events::room::message::{MessageType, RoomMessageEventContent},
+    ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent},
 };
 use std::collections::HashSet;
+
+/// Historical cutoff for rooms without a durable reset. Do not mistake a
+/// thread command for a main-timeline marker.
+pub(super) fn legacy_clear_marker(content: &RoomMessageEventContent, text: &str) -> bool {
+    !matches!(content.relates_to, Some(Relation::Thread(_)))
+        && text
+            .strip_prefix("!chaz clear")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
 
 /// Read messages strictly before this login's join event, stopping at the
 /// prior leave on a rejoin. Keep event IDs past a clear marker too: the sync
@@ -19,6 +28,7 @@ pub async fn read_room_history(
     previous_join_id: Option<&str>,
     bot_user_id: &str,
     login_id: &str,
+    legacy_clear: bool,
 ) -> anyhow::Result<(Vec<SessionEntry>, HashSet<String>)> {
     let mut entries = Vec::new();
     let mut prejoin_ids = HashSet::new();
@@ -66,9 +76,9 @@ pub async fn read_room_history(
                 // TODO(multimodal): backfill skips non-text events (images,
                 // files, etc.). See docs/src/user_guide/matrix.md "Limitations".
                 if let MessageType::Text(text_content) = &content.msgtype {
-                    if text_content.body.starts_with("!chaz clear") {
-                        // A clear marker is a safe lower bound even when a
-                        // previous leave event lies further back.
+                    if legacy_clear && legacy_clear_marker(&content, &text_content.body) {
+                        // Preserve the historical import rule for rooms without
+                        // a recorded reset. A live clear needs authorization.
                         importing = false;
                         continue;
                     }
