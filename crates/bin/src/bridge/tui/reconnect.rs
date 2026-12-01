@@ -241,6 +241,7 @@ pub(super) fn disconnect(app: &mut App, reason: &str) {
 /// A successful open can already be waiting in the operation channel when
 /// the generation is retired. Keep the view, never admit work on its old DB.
 pub(super) fn suspend_tab(tab: &mut Tab) {
+    refresh::invalidate_branch(tab);
     tab.live.cancel_reads();
     tab.live.observation = None;
     tab.live.rebind_needed = true;
