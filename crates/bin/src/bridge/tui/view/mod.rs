@@ -418,6 +418,11 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 
 pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
     match &app.overlay {
+        Some(Overlay::Branches { cursor, at }) => {
+            let (cursor, at) = (*cursor, at.clone());
+            app.click_regions.clear();
+            ui_branches(f, app, cursor, &at);
+        }
         Some(Overlay::Help { scroll }) => {
             let scroll = *scroll;
             ui_help_overlay(f, app, scroll, true);
@@ -437,6 +442,59 @@ pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
         Some(Overlay::RenamePrompt { .. }) => ui_rename_overlay(f, app),
         None => {}
     }
+}
+
+fn ui_branches(f: &mut ratatui::Frame, app: &App, cursor: usize, at: &eidetica::Snapshot) {
+    let tab = app.active();
+    let Some(view) = &tab.live.branch else {
+        return;
+    };
+    let area = centered_rect(f.area(), 85, 70);
+    let label = super::field_sheet::one_line(&tab.title());
+    let block = Block::bordered()
+        .title(format!(" {label} · choose a reply to continue after "))
+        .title_bottom(" ↑/↓ choose · Enter view · Esc back ");
+    let inner = block.inner(area);
+    let cursor = cursor.min(view.replies.len().saturating_sub(1));
+    let start = (cursor + 1).saturating_sub(usize::from(inner.height));
+    let lines = if &view.displayed_at != at {
+        vec![Line::from(
+            "Session changed. Esc, then /branch to reselect.",
+        )]
+    } else if view.replies.is_empty() {
+        vec![Line::from("No settled replies available")]
+    } else {
+        view.replies
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(inner.height.into())
+            .map(|(i, reply)| {
+                let tip = if reply.tip { " [tip]" } else { "" };
+                let current = if view.selected.as_ref() == Some(&reply.point) {
+                    " [viewing]"
+                } else {
+                    ""
+                };
+                let style = if i == cursor {
+                    theme::selected()
+                } else {
+                    Style::default()
+                };
+                Line::styled(
+                    format!(
+                        "{} {}{tip}{current}",
+                        if i == cursor { "›" } else { " " },
+                        reply.preview
+                    ),
+                    style,
+                )
+            })
+            .collect()
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn ui_session_preview(f: &mut ratatui::Frame, preview: &mut super::session_preview::Preview) {
@@ -1227,11 +1285,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         );
         return;
     }
+    let branch_prompt = app
+        .active()
+        .live
+        .branch
+        .as_ref()
+        .map(super::branches::View::prompt);
     render_composer(
         f,
         chunks[6],
         &composer,
-        if app.active().job.is_some() {
+        if let Some(prompt) = &branch_prompt {
+            prompt
+        } else if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
         } else if app.active().active_turns > 0 {
             " > next-call input "
@@ -1558,7 +1624,11 @@ fn build_transcript(
             _ => {}
         }
         let debug_prefix = if debug_mode {
-            let ts = entry.timestamp.format("%H:%M:%S");
+            let ts = if tab.live.branch.is_some() {
+                "unknown".into()
+            } else {
+                entry.timestamp.format("%H:%M:%S").to_string()
+            };
             let typ = format!("{:?}", entry.entry_type);
             format!("[{ts} {typ:<10}] ")
         } else {

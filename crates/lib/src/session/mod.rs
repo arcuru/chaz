@@ -52,6 +52,9 @@ pub(crate) use registry::JobRequest;
 pub(crate) use registry::PreparedAgentJob;
 mod transport;
 pub(crate) mod turn_recorder;
+#[cfg(feature = "tui-path-fixture")]
+#[doc(hidden)]
+pub use turn_recorder::PathFixture;
 pub mod usage;
 pub(crate) mod wait_resume;
 pub(crate) mod wire;
@@ -921,20 +924,10 @@ impl Session {
         database: Database,
         snapshot: &Snapshot,
     ) -> anyhow::Result<Self> {
-        let (entry_ids, entries) = Self::history_at(&database, snapshot)
+        Self::history_at(&database, snapshot)
             .await?
-            .entries()
-            .await?
-            .into_iter()
-            .unzip();
-        Ok(Self {
-            conversation_id,
-            database,
-            signing_key: None,
-            entries,
-            entry_ids,
-            store_name: "entries".into(),
-        })
+            .linear_session(conversation_id)
+            .await
     }
 
     /// Load entries from eidetica

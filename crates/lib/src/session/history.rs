@@ -380,6 +380,12 @@ impl HistoryRead<'_> {
             .as_ref())
     }
 
+    /// Check whether the verified read uses the opt-in path format. An invalid
+    /// path Session is an error, not a legacy Session.
+    pub async fn has_conversation_paths(&self) -> anyhow::Result<bool> {
+        Ok(self.paths().await?.is_some())
+    }
+
     /// Enumerate the opt-in Stores and their latest successful replies. A
     /// linear Session has no path Stores; an invalid one cannot look empty.
     pub async fn conversation_paths(&self) -> anyhow::Result<Vec<ConversationPath>> {
@@ -518,6 +524,23 @@ impl HistoryRead<'_> {
     pub async fn entries(&self) -> anyhow::Result<Vec<(TurnRequestId, SessionEntry)>> {
         self.require_legacy()?;
         entry_rows(&self.txn, "entries").await
+    }
+
+    /// Hydrate a linear Session from this same accepted read. Path-format
+    /// history cannot enter the flat composer through this constructor.
+    pub async fn linear_session(
+        &self,
+        conversation_id: crate::types::ConversationId,
+    ) -> anyhow::Result<Session> {
+        let (entry_ids, entries) = self.entries().await?.into_iter().unzip();
+        Ok(Session {
+            conversation_id,
+            database: self.database.clone(),
+            signing_key: None,
+            entries,
+            entry_ids,
+            store_name: "entries".into(),
+        })
     }
 
     pub async fn context(&self) -> anyhow::Result<SessionContextView> {
