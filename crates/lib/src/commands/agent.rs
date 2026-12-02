@@ -363,8 +363,7 @@ pub(super) async fn agent_new(
         return CommandOutcome::Error("Agent name required".to_string());
     }
 
-    // Reject duplicates at the registry level early — create_new_agent_db also
-    // rejects at the DB-name level, but this catches in-memory collisions too.
+    // The creation helper also checks DB names; this catches in-memory collisions.
     if server.agents().get(name).is_some() {
         return CommandOutcome::Error(format!("Agent '{name}' already registered"));
     }
@@ -383,15 +382,17 @@ pub(super) async fn agent_new(
         ..Default::default()
     };
 
-    let (agent_db, pubkey) = match server
+    let (agent_db, pubkey, bank_entry) = match server
         .registry()
-        .create_new_agent_db(name, &cfg, &meta)
+        .create_new_agent_db_with_bank(name, &cfg, &meta)
         .await
     {
         Ok(p) => p,
         Err(e) => return CommandOutcome::Error(format!("Failed to create Agent DB: {e}")),
     };
     let db_id = agent_db.id();
+
+    server.memory_bank_index().register(bank_entry);
 
     // Register in the peer-local agent index.
     server.agent_index().register(crate::hosted_index::DbEntry {

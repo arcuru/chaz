@@ -44,15 +44,30 @@ pub(crate) async fn register_login_from_bootstrap_metadata(
 }
 
 impl SessionRegistry {
-    /// Create a new Agent DB. Backs `/agent new`. Wraps
-    /// `agent_db::create_agent_db` with the registry's user mutex and
-    /// rejects duplicate display names up front.
+    /// Create a new Agent DB and its standalone default memory bank.
     pub async fn create_new_agent_db(
         &self,
         display_name: &str,
         cfg: &crate::agent_db::AgentDbConfig,
         meta: &crate::agent_db::AgentMeta,
     ) -> anyhow::Result<(crate::agent_db::AgentDb, eidetica::auth::crypto::PublicKey)> {
+        let (agent, key, _) = self
+            .create_new_agent_db_with_bank(display_name, cfg, meta)
+            .await?;
+        Ok((agent, key))
+    }
+
+    /// `/agent new` also needs the owner entry to update the hosted bank index.
+    pub(crate) async fn create_new_agent_db_with_bank(
+        &self,
+        display_name: &str,
+        cfg: &crate::agent_db::AgentDbConfig,
+        meta: &crate::agent_db::AgentMeta,
+    ) -> anyhow::Result<(
+        crate::agent_db::AgentDb,
+        eidetica::auth::crypto::PublicKey,
+        crate::hosted_index::DbEntry,
+    )> {
         let mut user = self.user.lock().await;
         if let Some((existing, _)) = crate::agent_db::find_agent_db(&user, display_name).await {
             anyhow::bail!(
@@ -61,7 +76,8 @@ impl SessionRegistry {
                 existing.id()
             );
         }
-        crate::agent_db::create_agent_db(&mut user, display_name, cfg, meta).await
+        crate::agent_db::create_agent_db_with_default_memory(&mut user, display_name, cfg, meta)
+            .await
     }
 
     /// Open an Agent DB via this peer's user. Succeeds only if this peer

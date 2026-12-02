@@ -6,7 +6,7 @@
 //!
 //! Well-known stores inside each Agent DB:
 //! - `config`  (DocStore) — serializable agent definition mirroring `AgentConfig`
-//! - `memory`  (Table<MemoryEntry>) — per-agent facts
+//! - `memory`  (Table<MemoryEntry>) — legacy per-agent facts
 //! - `meta`    (DocStore) — display name, description, capabilities, avatar
 //! - `history` (Table<SessionHistoryEntry>) — sessions this agent participated in
 //!
@@ -32,6 +32,7 @@ use eidetica::AccountSession;
 use eidetica::Database;
 use eidetica::Snapshot;
 use eidetica::auth::crypto::PublicKey;
+use eidetica::auth::types::{AuthKey, Permission};
 use eidetica::crdt::Doc;
 use eidetica::crdt::doc::{List, Value};
 use eidetica::entry::ID;
@@ -44,6 +45,8 @@ use tracing::info;
 pub const CONFIG_STORE: &str = "config";
 pub use chaz_memory_store::{MEMORY_STORE, MemoryEntry};
 pub const META_STORE: &str = "meta";
+// Provisioning-only: separate from both editable records and the bank alias table.
+const DEFAULT_MEMORY_BANK_KEY: &str = "default_memory_bank_id";
 pub const HISTORY_STORE: &str = "history";
 pub const MEMORY_BANKS_STORE: &str = "memory_banks";
 pub const SCHEDULES_STORE: &str = "schedules";
@@ -709,6 +712,29 @@ impl AgentDb {
         &self.database
     }
 
+    /// The provisioned standalone bank's root. Only a truly absent locator
+    /// denotes a legacy agent; a malformed locator must not redirect memory.
+    pub async fn default_memory_bank_id(&self) -> anyhow::Result<Option<ID>> {
+        let meta = self
+            .database
+            .get_store_viewer::<DocStore>(META_STORE)
+            .await?;
+        let meta = meta.get_all().await?;
+        anyhow::ensure!(
+            !meta.is_tombstone_literal(DEFAULT_MEMORY_BANK_KEY),
+            "default memory bank ID was deleted"
+        );
+        let Some(value) = meta.get_literal(DEFAULT_MEMORY_BANK_KEY) else {
+            return Ok(None);
+        };
+        let text = value
+            .as_text()
+            .context("default memory bank ID must be text")?;
+        let id = ID::parse(text).context("invalid default memory bank ID")?;
+        anyhow::ensure!(!id.is_empty(), "empty default memory bank ID");
+        Ok(Some(id))
+    }
+
     pub async fn read_config(&self) -> anyhow::Result<AgentDbConfig> {
         Self::config_in(&self.database.new_transaction().await?).await
     }
@@ -1152,8 +1178,7 @@ impl AgentDb {
     // -----------------------------------------------------------------
 
     /// List every external memory bank this agent has been granted access
-    /// to. The agent's own DB (with its self `memory` subtree) is *not*
-    /// included — self memory is implicit.
+    /// to by name. The default memory locator is separate from this list.
     pub async fn list_memory_banks(&self) -> anyhow::Result<Vec<MemoryBankRef>> {
         let txn = self.database.new_transaction().await?;
         let store = txn
@@ -1281,12 +1306,90 @@ pub fn agent_db_name(display_name: &str) -> String {
     format!("agent:{display_name}")
 }
 
-/// Create a new Agent DB. Generates a fresh key on `user`, creates the DB
-/// signed by that key with `name: agent:<display_name>` in settings, then
-/// populates the config/meta stores from `agent_cfg` and `meta`. Returns
-/// the DB handle alongside the fresh pubkey so the caller can register it
-/// in the agents-I-host index.
+/// Create a new Agent DB and its standalone default memory bank.
 pub async fn create_agent_db(
+    user: &mut AccountSession,
+    display_name: &str,
+    agent_cfg: &AgentDbConfig,
+    meta: &AgentMeta,
+) -> anyhow::Result<(AgentDb, PublicKey)> {
+    let (agent, key, _) =
+        create_agent_db_with_default_memory(user, display_name, agent_cfg, meta).await?;
+    Ok((agent, key))
+}
+
+/// Shape produced by Chaz before standalone defaults, for compatibility tests.
+#[cfg(test)]
+pub(crate) async fn create_legacy_agent_fixture(
+    user: &mut AccountSession,
+    display_name: &str,
+    agent_cfg: &AgentDbConfig,
+    meta: &AgentMeta,
+) -> anyhow::Result<(AgentDb, PublicKey)> {
+    let (agent_db, key) = prepare_agent_db(user, display_name, agent_cfg, meta).await?;
+    crate::db_kind::write_marker(
+        agent_db.database(),
+        crate::db_kind::KIND_AGENT,
+        display_name,
+    )
+    .await?;
+    Ok((agent_db, key))
+}
+
+/// Explicit new-agent provisioning. Return the bank's owner entry for the
+/// same hosted-bank registration that discovery would do after a restart.
+pub(crate) async fn create_agent_db_with_default_memory(
+    user: &mut AccountSession,
+    display_name: &str,
+    agent_cfg: &AgentDbConfig,
+    meta: &AgentMeta,
+) -> anyhow::Result<(AgentDb, PublicKey, crate::hosted_index::DbEntry)> {
+    let (agent_db, key) = prepare_agent_db(user, display_name, agent_cfg, meta).await?;
+    // Use the fresh root for a unique bank name even if an operator already
+    // created a bank named after this agent. The name is not used to open it.
+    let bank_name = format!("default-memory-{}", agent_db.id());
+    let (bank, bank_key) = crate::memory_bank_db::create_memory_bank(
+        user,
+        &bank_name,
+        &crate::memory_bank_db::MemoryBankMeta {
+            display_name: Some(bank_name.clone()),
+            description: Some(format!("Default memory for {display_name}")),
+        },
+    )
+    .await?;
+    let txn = bank.database().new_transaction().await?;
+    txn.get_settings()?
+        .set_auth_key(
+            &key,
+            AuthKey::active(Some(display_name), Permission::Write(10)),
+        )
+        .await?;
+    txn.commit().await?;
+
+    let bank_id = bank.id();
+    let txn = agent_db.database().new_transaction().await?;
+    txn.get_store::<DocStore>(META_STORE)
+        .await?
+        .set_string(DEFAULT_MEMORY_BANK_KEY, bank_id.to_string())
+        .await?;
+    txn.commit().await?;
+
+    // Discovery must not see a new agent as legacy while provisioning it.
+    crate::db_kind::write_marker(
+        agent_db.database(),
+        crate::db_kind::KIND_AGENT,
+        display_name,
+    )
+    .await?;
+    let bank_entry = crate::hosted_index::DbEntry {
+        db_id: bank_id,
+        display_name: bank_name,
+        pubkey: bank_key,
+    };
+    Ok((agent_db, key, bank_entry))
+}
+
+async fn prepare_agent_db(
     user: &mut AccountSession,
     display_name: &str,
     agent_cfg: &AgentDbConfig,
@@ -1310,12 +1413,6 @@ pub async fn create_agent_db(
     agent_db.ensure_stores().await?;
     agent_db.write_config(agent_cfg).await?;
     agent_db.write_meta(meta).await?;
-    crate::db_kind::write_marker(
-        agent_db.database(),
-        crate::db_kind::KIND_AGENT,
-        display_name,
-    )
-    .await?;
     // The creating peer is the natural home for agent-owned Fresh timer
     // fires. Co-owners invited later don't override this unless
     // `/agent rehost --agent` is run explicitly.
@@ -1409,6 +1506,37 @@ mod tests {
         .await
         .unwrap();
         user
+    }
+
+    #[tokio::test]
+    async fn default_memory_bank_id_distinguishes_absent_from_invalid() {
+        let mut user = test_peer_user().await;
+        let (agent, _) = create_legacy_agent_fixture(
+            &mut user,
+            "legacy",
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.default_memory_bank_id().await.unwrap(), None);
+
+        for value in [
+            Value::Int(1),
+            Value::Text(String::new()),
+            Value::Text("bad root".into()),
+            Value::Deleted,
+        ] {
+            let txn = agent.database().new_transaction().await.unwrap();
+            txn.get_store::<DocStore>(META_STORE)
+                .await
+                .unwrap()
+                .set_literal(DEFAULT_MEMORY_BANK_KEY, value)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            assert!(agent.default_memory_bank_id().await.is_err());
+        }
     }
 
     #[tokio::test]

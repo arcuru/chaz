@@ -2,7 +2,7 @@
 //! plus autonomous memory recall ("auto-recall") via [`ContextTail`] and a
 //! [`MemoryAccess`] cap impl for other extensions.
 //!
-//! The extension manages both per-agent memory (AgentDb::memory) and
+//! The extension manages both default memory (a standalone bank for new agents) and
 //! shared memory banks (MemoryBankDb::memory). All storage is eidetica.
 //!
 //! ## Configuration
@@ -341,21 +341,14 @@ impl ContextTail for MemoryContextTail {
                 return Ok(None);
             }
 
-            let entry = match self.agent_index.find_by_name(agent_name) {
-                Some(e) => e,
-                None => return Ok(None),
-            };
-
-            let agent_db = match self
+            let Ok(selected) = self
                 .registry
-                .open_agent_db(&entry.db_id, Some(&entry.pubkey))
+                .turn_memory_agent(agent_name, call.agent_identity, &self.agent_index)
                 .await
-            {
-                Ok(Some(db)) => db,
-                _ => return Ok(None),
+            else {
+                return Ok(None);
             };
-
-            let db = agent_db.database();
+            let db = selected.agent.database();
 
             // Read auto-recall config from agent DB
             let config = load_auto_recall_config(db).await;
@@ -367,20 +360,24 @@ impl ContextTail for MemoryContextTail {
             let entry_cap = Some(config.auto_recall_max_chars);
 
             // Search own memory
-            let own_results = search_memory(
-                db,
-                &query,
-                &[],
-                max_entries,
-                entry_cap,
-                self.embedder.as_deref(),
-            )
-            .await
-            .unwrap_or_default();
+            let own = selected.open(&self.registry, Permission::Read).await;
+            let mut own_results = String::new();
+            if let Ok(db) = &own {
+                own_results = search_memory(
+                    db,
+                    &query,
+                    &[],
+                    max_entries,
+                    entry_cap,
+                    self.embedder.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+            }
 
             // Collect bank names to search: persistent grants + session-scoped attachments
             let mut bank_names: Vec<String> = Vec::new();
-            if let Ok(bank_refs) = agent_db.list_memory_banks().await {
+            if let Ok(bank_refs) = selected.agent.list_memory_banks().await {
                 for bref in &bank_refs {
                     bank_names.push(bref.name.clone());
                 }
@@ -409,6 +406,12 @@ impl ContextTail for MemoryContextTail {
                     let Some(bank_entry) = self.memory_bank_index.find_by_name(bank_name) else {
                         continue;
                     };
+                    if own
+                        .as_ref()
+                        .is_ok_and(|db| db.root_id() == &bank_entry.db_id)
+                    {
+                        continue;
+                    }
                     let Ok(bank) = self
                         .registry
                         .open_agent_bank(caller, &bank_entry.db_id, Permission::Read)
@@ -442,6 +445,13 @@ impl ContextTail for MemoryContextTail {
                 }
             }
 
+            if let Ok(db) = &own
+                && SessionRegistry::check_index_grant(db, &selected.caller.pubkey, Permission::Read)
+                    .await
+                    .is_err()
+            {
+                own_results.clear();
+            }
             if own_results.is_empty() && bank_results.is_empty() {
                 return Ok(None);
             }
@@ -492,10 +502,17 @@ impl MemoryAccessImpl {
         // extension's Agent, not an argument from a model tool call.
         let caller = self
             .agent_index
-            .find_by_name(agent_name)
+            .find_unique_by_name(agent_name)?
             .ok_or_else(|| anyhow::anyhow!("agent not found: {agent_name}"))?;
         let (db, bank_label) = match scope {
-            MemoryScope::Agent => (open_agent_memory_db(&self.registry, &caller).await?, None),
+            MemoryScope::Agent => (
+                self.registry
+                    .default_memory(caller.clone())
+                    .await?
+                    .open(&self.registry, minimum)
+                    .await?,
+                None,
+            ),
             MemoryScope::Bank { name } => {
                 let entry = self
                     .memory_bank_index
@@ -526,11 +543,14 @@ impl MemoryAccess for MemoryAccessImpl {
             let scored = search_memory_structured(&db, query, &[], 10, self.embedder.as_deref())
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
-            if let Some(name) = &bank_label {
-                SessionRegistry::check_index_grant(&db, &caller.pubkey, Permission::Read)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("memory bank unavailable for recall: {name}"))?;
-            }
+            SessionRegistry::check_index_grant(&db, &caller.pubkey, Permission::Read)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "memory bank unavailable for recall: {}",
+                        bank_label.as_deref().unwrap_or("self")
+                    )
+                })?;
             Ok(scored
                 .into_iter()
                 .map(|h| MemoryHit {
@@ -551,7 +571,7 @@ impl MemoryAccess for MemoryAccessImpl {
         scope: MemoryScope,
     ) -> CapFuture<'a, ()> {
         Box::pin(async move {
-            let (caller, db, bank) = self
+            let (caller, db, _) = self
                 .open_scope(agent_name, scope, Permission::Write(u32::MAX))
                 .await?;
             let entry = MemoryEntry {
@@ -560,28 +580,12 @@ impl MemoryAccess for MemoryAccessImpl {
                 timestamp: chrono::Utc::now(),
                 tags: Vec::new(),
             };
-            write_memory_entry(
-                &db,
-                entry,
-                self.embedder.as_deref(),
-                bank.as_ref().map(|_| &caller),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            write_memory_entry(&db, entry, self.embedder.as_deref(), Some(&caller))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
             Ok(())
         })
     }
-}
-
-async fn open_agent_memory_db(
-    registry: &SessionRegistry,
-    entry: &crate::hosted_index::DbEntry,
-) -> anyhow::Result<Database> {
-    let db = registry
-        .open_agent_db(&entry.db_id, Some(&entry.pubkey))
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no key for agent: {}", entry.display_name))?;
-    Ok(db.database().clone())
 }
 
 // ── Slash command: /memory ────────────────────────────────────────────
@@ -2163,8 +2167,7 @@ mod tests {
             session_db_id: call.session_db_id.clone(),
             ..call
         };
-        let text = tail.context_tail(&name_only).await.unwrap().unwrap();
-        assert!(!text.contains("from bank:"), "{text}");
+        assert!(tail.context_tail(&name_only).await.unwrap().is_none());
         registry
             .revoke_on_memory_bank(&attached.db_id, &own.pubkey)
             .await

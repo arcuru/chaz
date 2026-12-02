@@ -494,7 +494,7 @@ mod tests {
 
         let (agents, memory_banks, skill_banks) = build_from_user(&user).await.unwrap();
         assert_eq!(agents.len(), 1);
-        assert_eq!(memory_banks.len(), 1);
+        assert_eq!(memory_banks.len(), 2); // The agent default plus the named bank.
         assert_eq!(skill_banks.len(), 1);
         assert!(agents.find_by_name("alpha").is_some());
         assert!(memory_banks.find_by_name("patrick").is_some());

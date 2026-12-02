@@ -117,7 +117,7 @@ impl MemoryAccess for MemoryAccessImpl {
 }
 ```
 
-`MemoryScope::Agent` → agent's own `AgentDb::memory`.
+`MemoryScope::Agent` → the Agent's default bank (`AgentDb::memory` for legacy Agents).
 `MemoryScope::Bank { name }` → resolve bank name via `HostedIndex`, search
 `MemoryBankDb::memory`.
 
