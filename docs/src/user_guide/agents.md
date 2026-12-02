@@ -410,9 +410,9 @@ Chaz writes agent config and agent, memory-bank, and skill-bank display metadata
 ## Provider catalog (library metadata only)
 
 The AgentDB Provider catalog records known Provider DB roots and a default set for
-future selection. It does **not** implement Provider creation, session attachment,
-resource grants, discovery, or execution. No CLI or YAML management workflow is
-provided for this catalog, and current session creation does not consume it.
+future selection. Registration does not create a Provider or grant session
+access. No CLI or YAML management workflow is provided for this catalog, and
+current session creation does not consume it.
 
 A `ProviderRef` has a stable `db_id`, a mutable `display_name`, optional
 `peer_pubkey`, and `sync_addresses: Vec<(String, String)>` routing hints, like
@@ -497,6 +497,100 @@ Session protected policy is not stored in this catalog.
    catalog row and its default in one transaction, but leaves existing sessions
    alone. A Read-only handle can inspect the catalog and config; its valid
    upsert, default-update, and removal attempts are refused by native auth.
+
+## Provider identity and setup intent
+
+A Provider's identity is its database root, not its label or peer address.
+Creating two Providers with the same name makes two roots. Reopen by the saved
+root; if it is missing or inaccessible, do not create a replacement.
+
+Setup intent is a record of which Providers a session Admin selected. It is
+not an attachment: it gives no Provider access to the session or its resources,
+and no runtime reads it to act on the selection. Reopening is inspection, not
+recovery or confirmation. The [session architecture](../architecture/sessions.md#provider-identity-and-session-setup-intent)
+describes the stored fields and concurrency limits.
+
+| Library API                                                               | Meaning                                                                                                                                             |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider_db::ProviderDb::create(account, meta)`                          | Make a fresh Provider DB and return its handle and native Admin public key.                                                                         |
+| `ProviderDb::open(account, root)` / `ProviderDb::from_database(db, root)` | Validate an exact root, its Provider marker and metadata version. Use the second form with a handle opened under an explicitly chosen key.          |
+| `ProviderDb::read_meta()` / `write_meta(meta)`                            | Inspect or edit the version 1 display name and optional description. Reads require native Read; edits require Write or Admin. No key grants change. |
+| `session::provider_bootstrap::read(session)`                              | A native reader can inspect a valid recorded intent; only absence returns `None`.                                                                   |
+| `session::provider_bootstrap::initialize(session, intent)`                | Current native session Admin can record an absent intent or retry the same ID and payload. A different record is a conflict.                        |
+
+### API walkthrough: record and reopen a selection
+
+1. In a disposable account, start with a writable `AgentDb` and an explicitly
+   allocated, unindexed session. Use native handles to the same session: one
+   signed by an Admin and one by an ordinary Write key. The example adds a
+   Provider and sets the default for this disposable AgentDB.
+
+   ```rust,ignore
+   use chaz_core::{
+       agent_db::{AgentDb, ProviderRef, select_providers},
+       provider_db::{ProviderDb, ProviderMeta},
+       session::provider_bootstrap::{self, ProviderBindingIntent, ProviderBootstrapIntent},
+   };
+   use eidetica::{AccountSession, Database, entry::ID};
+   use uuid::Uuid;
+
+   async fn record(
+       account: &mut AccountSession,
+       agent: &AgentDb,
+       admin: &Database,
+       writer: &Database,
+   ) -> anyhow::Result<ProviderBootstrapIntent> {
+       let (provider, _) = ProviderDb::create(account, &ProviderMeta::new("build-box", None)).await?;
+       let root = provider.id().to_string();
+       agent.upsert_provider(ProviderRef {
+           db_id: root.clone(), display_name: "build-box".into(),
+           peer_pubkey: None, sync_addresses: vec![],
+       }).await?;
+       agent.set_default_providers(&[root]).await?;
+       let selected = select_providers(
+           &agent.list_providers().await?, &agent.read_config().await?.default_providers, None,
+       )?;
+       let mut providers = Vec::new();
+       for reference in selected {
+           providers.push(ProviderBindingIntent {
+               provider_db_id: ID::parse(&reference.db_id)?, attachment_id: Uuid::new_v4(),
+           });
+       }
+       let intent = ProviderBootstrapIntent {
+           schema_version: 1, bootstrap_id: Uuid::new_v4(), agent_db_id: agent.id(),
+           session_db_id: admin.root_id().clone(),
+           source_frontier: agent.database().snapshot().await?.into_tips(),
+           providers,
+       };
+       let refused = provider_bootstrap::initialize(writer, &intent).await.unwrap_err();
+       println!("{refused}");
+       assert_eq!(provider_bootstrap::read(writer).await?, None);
+       provider_bootstrap::initialize(admin, &intent).await?;
+       // Retry with the saved IDs and payload, not today's catalog defaults.
+       provider_bootstrap::initialize(admin, &intent).await?;
+       Ok(intent)
+   }
+   ```
+
+2. The Write handle prints `Provider bootstrap intent requires current session Admin`.
+   The Admin's two calls leave the same intent. An Admin cannot use this API
+   to replace it with a different selection or bootstrap ID.
+
+3. After reopening the same backend and logging into the account, pass the
+   retained intent to this check. Reopen uses exact IDs and creates nothing.
+
+   ```rust,ignore
+   async fn inspect(
+       account: &AccountSession,
+       saved: &ProviderBootstrapIntent,
+   ) -> anyhow::Result<()> {
+       let provider = ProviderDb::open(account, &saved.providers[0].provider_db_id).await?;
+       assert_eq!(provider.read_meta().await?.display_name, "build-box");
+       let session = account.open_database(&saved.session_db_id).await?;
+       assert_eq!(provider_bootstrap::read(&session).await?.as_ref(), Some(saved));
+       Ok(())
+   }
+   ```
 
 ## Session participation
 

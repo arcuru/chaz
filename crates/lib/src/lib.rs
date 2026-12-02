@@ -38,6 +38,7 @@ pub mod model_info_store;
 mod native_doc;
 pub mod openai;
 pub mod prompt_store;
+pub mod provider_db;
 pub mod responses;
 pub mod routine;
 pub mod runtime;
