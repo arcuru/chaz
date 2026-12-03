@@ -817,6 +817,16 @@ impl MemoryCommand {
             Err(msg) => return ExtensionCommandOutcome::Error(msg),
         };
 
+        let agent_db = match self.registry.open_index_agent(&agent).await {
+            Ok(db) => db,
+            Err(e) => return ExtensionCommandOutcome::Error(format!("Cannot open agent DB: {e}")),
+        };
+        let is_default = match agent_db.default_memory_bank_id().await {
+            Ok(root) => root.as_ref() == Some(&bank.db_id),
+            Err(e) => {
+                return ExtensionCommandOutcome::Error(format!("Cannot read default bank: {e}"));
+            }
+        };
         let key_label = format!("memory:{}:{}", bank.display_name, agent.display_name);
         if let Err(e) = self
             .registry
@@ -828,33 +838,12 @@ impl MemoryCommand {
             ));
         }
 
-        let agent_db = match self
-            .registry
-            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
-            .await
-        {
-            Ok(Some(db)) => db,
-            Ok(None) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but can't open agent '{}'s DB to record the ref — rolled back",
-                    agent.display_name
-                ));
-            }
-            Err(e) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but failed to open agent DB — rolled back: {e}"
-                ));
-            }
-        };
-
+        if is_default {
+            return ExtensionCommandOutcome::Text(format!(
+                "Granted agent '{}' {:?} access to its default memory bank '{}'",
+                agent.display_name, permission, bank.display_name
+            ));
+        }
         let ref_entry = crate::agent_db::MemoryBankRef {
             name: bank.display_name.clone(),
             db_id: bank.db_id.to_string(),
@@ -900,13 +889,14 @@ impl MemoryCommand {
             return ExtensionCommandOutcome::Error(format!("Failed to revoke auth: {e}"));
         }
 
-        let ref_removed = match self
-            .registry
-            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
-            .await
-        {
-            Ok(Some(db)) => db.detach_memory_bank(&bank.display_name).await.ok(),
-            _ => None,
+        let ref_removed = match self.registry.open_index_agent(&agent).await {
+            Ok(db) => match db.default_memory_bank_id().await {
+                // There is no named mirror for the default; keep the locator.
+                Ok(Some(id)) if id == bank.db_id => Some(true),
+                Ok(_) => db.detach_memory_bank(&bank.display_name).await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
         };
 
         let mut msg = format!(
@@ -1697,6 +1687,44 @@ mod tests {
         assert_eq!(banks[0].name, "patrick");
         assert_eq!(banks[0].db_id, bank_db_id.to_string());
         assert_eq!(banks[0].permission, crate::agent_db::BankPermission::Write);
+    }
+
+    #[tokio::test]
+    async fn default_bank_grant_does_not_write_agent_db() -> anyhow::Result<()> {
+        use eidetica::auth::types::Permission;
+        let (_i, registry, cmd) = fixture().await;
+        let (agent, _, bank) = registry
+            .create_new_agent_db_with_bank("alpha", &Default::default(), &Default::default())
+            .await?;
+        let reader = registry.new_ephemeral_key("reader").await?;
+        registry
+            .grant_on_agent_db(&agent.id(), &reader, "reader", Permission::Read)
+            .await?;
+        cmd.agent_index.register(DbEntry {
+            db_id: agent.id(),
+            display_name: "alpha".into(),
+            pubkey: reader.clone(),
+        });
+        let bank_id = bank.db_id.clone();
+        cmd.memory_bank_index.register(bank);
+        let view = agent.database().snapshot().await?;
+        let authorized = registry.open_memory_bank(&bank_id, None).await?.unwrap();
+        for (token, perm) in [("read", Permission::Read), ("write", Permission::Write(10))] {
+            assert_text(
+                cmd.grant_cmd(&format!("{bank_id} alpha {token}")).await,
+                "Granted",
+            );
+            let settings = authorized.database().get_settings().await?;
+            assert_eq!(settings.get_auth_key(&reader).await?.permissions(), &perm);
+        }
+        assert_text(cmd.revoke_cmd(&format!("{bank_id} alpha")).await, "Revoked");
+        assert!(
+            SessionRegistry::check_index_grant(authorized.database(), &reader, Permission::Read)
+                .await
+                .is_err()
+        );
+        assert_eq!(agent.database().snapshot().await?, view);
+        Ok(())
     }
 
     #[tokio::test]

@@ -13,6 +13,8 @@ Chaz agents have persistent memory that survives restarts and travels across pee
 
 Agents created before standalone defaults keep their original memory, vectors and sharing permissions. There is no migration on startup or import. A named reference to another Agent DB still means **that DB's own table**; it does not follow the other Agent's default. To share a new Agent's notes, share its bank, not its Agent DB.
 
+If `/agent new` is interrupted before publication, retry with the same agent name. A partial database or bank may remain on disk, but the retry does not adopt it or expose it as the agent's default. If the agent was already published, the duplicate-name check refuses to replace it.
+
 ### Walkthrough: use the same default on two peers
 
 1. Create `alpha` with `/agent new alpha`. In a turn as `alpha`, call `remember {"key":"lens","value":"cabinet 4"}`. The result is `Remembered: lens = cabinet 4`. `/memory list` shows a bank named `default-memory-<agent-db-id>` and its own DB ID.
@@ -98,7 +100,7 @@ Bank management is shared across transports. TUI uses `/memory <sub>`; Matrix us
 | `/memory new <name> [description]`                         | Create a new standalone bank DB on this peer. The peer holds the bank's key.                                                                                                      |
 | `/memory list`                                             | List banks hosted by this peer.                                                                                                                                                   |
 | `/memory delete <ref>`                                     | Unregister the bank from this peer's index. The DB itself is preserved as an archive.                                                                                             |
-| `/memory grant <bank> <agent> <read\|write>`               | Authorise an agent on a bank. Writes bank AuthSettings first, then mirrors a ref into the agent's DB.                                                                             |
+| `/memory grant <bank> <agent> <read\|write>`               | Authorise an agent on a bank. Updates bank AuthSettings; only a named (non-default) bank needs a reference written to the Agent DB.                                               |
 | `/memory revoke <bank> <agent>`                            | Reverse a grant. Revokes auth, then best-effort removes the ref.                                                                                                                  |
 | `/memory share <bank>`                                     | Generate a DatabaseTicket URL for the bank (like `/agent share`).                                                                                                                 |
 | `/memory unshare <bank>`                                   | Disable the logged-in user's sync preference for the bank (also from a service client). Does not revoke existing keys.                                                            |
@@ -265,7 +267,7 @@ Auto-recall is read-only — it searches existing memory stores, never writes. T
 
 ## Bank Grant: What Actually Happens
 
-The grant path is order-sensitive. The auth side is authoritative; the ref is a view cache. If they disagree, auth wins.
+A grant on the Agent's own default bank only changes bank AuthSettings. Revoking it removes access, not the default locator. For a named bank the grant path is order-sensitive. The auth side is authoritative; the ref is a view cache. If they disagree, auth wins.
 
 ```mermaid
 sequenceDiagram

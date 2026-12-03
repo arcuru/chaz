@@ -1327,12 +1327,7 @@ pub(crate) async fn create_legacy_agent_fixture(
     meta: &AgentMeta,
 ) -> anyhow::Result<(AgentDb, PublicKey)> {
     let (agent_db, key) = prepare_agent_db(user, display_name, agent_cfg, meta).await?;
-    crate::db_kind::write_marker(
-        agent_db.database(),
-        crate::db_kind::KIND_AGENT,
-        display_name,
-    )
-    .await?;
+    publish_agent(&agent_db, display_name, None).await?;
     Ok((agent_db, key))
 }
 
@@ -1367,26 +1362,31 @@ pub(crate) async fn create_agent_db_with_default_memory(
     txn.commit().await?;
 
     let bank_id = bank.id();
-    let txn = agent_db.database().new_transaction().await?;
-    txn.get_store::<DocStore>(META_STORE)
-        .await?
-        .set_string(DEFAULT_MEMORY_BANK_KEY, bank_id.to_string())
-        .await?;
-    txn.commit().await?;
-
-    // Discovery must not see a new agent as legacy while provisioning it.
-    crate::db_kind::write_marker(
-        agent_db.database(),
-        crate::db_kind::KIND_AGENT,
-        display_name,
-    )
-    .await?;
+    publish_agent(&agent_db, display_name, Some(&bank_id)).await?;
     let bank_entry = crate::hosted_index::DbEntry {
         db_id: bank_id,
         display_name: bank_name,
         pubkey: bank_key,
     };
     Ok((agent_db, key, bank_entry))
+}
+
+/// Both lookup paths (database name and entity marker) become visible only
+/// once the bank and its grant exist. Never adopt a partial root by name.
+async fn publish_agent(agent: &AgentDb, name: &str, bank: Option<&ID>) -> anyhow::Result<()> {
+    let txn = agent.database().new_transaction().await?;
+    txn.get_settings()?.set_name(&agent_db_name(name)).await?;
+    let meta = txn.get_store::<DocStore>(META_STORE).await?;
+    if let Some(id) = bank {
+        meta.set_string(DEFAULT_MEMORY_BANK_KEY, id.to_string())
+            .await?;
+    }
+    meta.set_string(crate::db_kind::KIND_KEY, crate::db_kind::KIND_AGENT)
+        .await?;
+    meta.set_string(crate::db_kind::DISPLAY_NAME_KEY, name)
+        .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 async fn prepare_agent_db(
@@ -1400,7 +1400,7 @@ async fn prepare_agent_db(
         .add_private_key(Some(&format!("agent:{display_name}")))
         .await?;
     let mut settings = Doc::new();
-    settings.set("name", agent_db_name(display_name).as_str());
+    settings.set("name", format!("pending-agent:{key}").as_str());
     let database = user.create_database(settings, &key).await?;
     info!(
         agent = display_name,
@@ -1506,6 +1506,26 @@ mod tests {
         .await
         .unwrap();
         user
+    }
+
+    #[tokio::test]
+    async fn interrupted_creation_does_not_claim_agent_name() -> anyhow::Result<()> {
+        let mut user = test_peer_user().await;
+        let cfg = AgentDbConfig::default();
+        let meta = AgentMeta::default();
+        let (partial, _) = prepare_agent_db(&mut user, "alpha", &cfg, &meta).await?;
+        assert!(find_agent_db(&user, "alpha").await.is_none());
+        assert!(
+            crate::db_kind::read_marker(partial.database())
+                .await
+                .is_none()
+        );
+        let (published, _) = create_agent_db(&mut user, "alpha", &cfg, &meta).await?;
+        let (found, _) = find_agent_db(&user, "alpha").await.unwrap();
+        assert_eq!(found.id(), published.id());
+        assert_ne!(found.id(), partial.id());
+        assert!(found.default_memory_bank_id().await?.is_some());
+        Ok(())
     }
 
     #[tokio::test]
