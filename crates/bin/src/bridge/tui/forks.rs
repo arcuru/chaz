@@ -123,7 +123,7 @@ pub(super) fn preview_result(app: &mut App, ticket: u64, result: Result<Preview,
 pub(super) fn render(f: &mut ratatui::Frame, picker: &Picker, popup: Rect) {
     f.render_widget(Clear, popup);
     let block = Block::bordered()
-        .title(" Fork chat ")
+        .title(" New chat from quoted dialogue through a reply ")
         .border_style(theme::accent());
     let inner = block.inner(popup);
     f.render_widget(block, popup);
