@@ -21,11 +21,13 @@ use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::message::get_message_events;
 use matrix_sdk::ruma::api::client::room::create_room;
 use matrix_sdk::ruma::api::client::uiaa;
+use matrix_sdk::ruma::events::relation::Thread;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UInt};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UInt};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
@@ -71,6 +73,8 @@ enum Command {
         room: OwnedRoomId,
         #[arg(long)]
         body: String,
+        #[arg(long)]
+        thread_root: Option<OwnedEventId>,
     },
     /// Wait for a new message from `sender` in `room`. By default it must be
     /// encrypted on the wire, decrypt, and contain `contains`. With
@@ -85,6 +89,12 @@ enum Command {
         contains: String,
         #[arg(long)]
         withheld: bool,
+        /// Require native encrypted media on this exact root with no fallback.
+        #[arg(long, requires = "image", conflicts_with = "withheld")]
+        thread_root: Option<OwnedEventId>,
+        /// Compare downloaded and decrypted media with this fixture PNG.
+        #[arg(long, requires = "thread_root")]
+        image: Option<PathBuf>,
         #[arg(long, default_value_t = 120)]
         timeout: u64,
     },
@@ -235,7 +245,11 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        Command::Send { room, body } => {
+        Command::Send {
+            room,
+            body,
+            thread_root,
+        } => {
             let (client, mut saved) = restore(&args.dir).await?;
             sync(&client, &mut saved, &args.dir).await?;
             let room = client.get_room(&room).context("unknown room")?;
@@ -243,7 +257,10 @@ async fn main() -> anyhow::Result<()> {
                 room.latest_encryption_state().await?.is_encrypted(),
                 "room is not encrypted"
             );
-            let response = room.send(RoomMessageEventContent::text_plain(body)).await?;
+            let mut content = RoomMessageEventContent::text_plain(body);
+            content.relates_to =
+                thread_root.map(|root| Relation::Thread(Thread::without_fallback(root)));
+            let response = room.send(content).await?;
             println!("{}", response.response.event_id);
         }
         Command::Expect {
@@ -251,6 +268,8 @@ async fn main() -> anyhow::Result<()> {
             sender,
             contains,
             withheld,
+            thread_root,
+            image,
             timeout,
         } => {
             let (client, mut saved) = restore(&args.dir).await?;
@@ -277,6 +296,48 @@ async fn main() -> anyhow::Result<()> {
                         }
                         TimelineEventKind::Decrypted(_) => {
                             ensure!(!withheld, "{id} decrypted, but its key should be withheld");
+                            if let (Some(root), Some(png)) = (&thread_root, &image) {
+                                if raw["content"]["msgtype"] != "m.image" {
+                                    continue;
+                                }
+                                let relation = &raw["content"]["m.relates_to"];
+                                ensure!(
+                                    relation["rel_type"] == "m.thread"
+                                        && relation["event_id"].as_str() == Some(root.as_str())
+                                        && relation.get("m.in_reply_to").is_none()
+                                        && relation["is_falling_back"] != true,
+                                    "native image {id} has the wrong thread relation or a fallback: {relation}"
+                                );
+                                let content: RoomMessageEventContent =
+                                    serde_json::from_value(raw["content"].clone())?;
+                                let MessageType::Image(image) = content.msgtype else {
+                                    bail!("{id} is not a native image");
+                                };
+                                ensure!(
+                                    matches!(image.source, MediaSource::Encrypted(_)),
+                                    "media is not encrypted"
+                                );
+                                let bytes = tokio::time::timeout(
+                                    Duration::from_secs(timeout),
+                                    client.media().get_media_content(
+                                        &matrix_sdk::media::MediaRequestParameters {
+                                            source: image.source,
+                                            format: matrix_sdk::media::MediaFormat::File,
+                                        },
+                                        false,
+                                    ),
+                                )
+                                .await??;
+                                ensure!(
+                                    bytes == std::fs::read(png)?,
+                                    "decrypted media did not match the generator output"
+                                );
+                                println!(
+                                    "m.image {id} root {root}; encrypted event and media; {} matching PNG bytes; no fallback",
+                                    bytes.len()
+                                );
+                                return Ok(());
+                            }
                             let body = raw["content"]["body"].as_str().unwrap_or_default();
                             if body.contains(&contains) {
                                 println!("{id}");

@@ -19,6 +19,7 @@ pub enum BridgeEventRole {
     Outbound,
     Receipt,
     MatrixRenameProposal,
+    MatrixImage,
 }
 
 impl BridgeEventRole {
@@ -28,6 +29,7 @@ impl BridgeEventRole {
             Self::Outbound => "outbound",
             Self::Receipt => "receipt",
             Self::MatrixRenameProposal => "matrix_rename_proposal",
+            Self::MatrixImage => "matrix_image",
         }
     }
 }
@@ -64,6 +66,7 @@ impl BridgeEvent {
             "outbound" => Some(BridgeEventRole::Outbound),
             "receipt" => Some(BridgeEventRole::Receipt),
             "matrix_rename_proposal" => Some(BridgeEventRole::MatrixRenameProposal),
+            "matrix_image" => Some(BridgeEventRole::MatrixImage),
             _ => None,
         }
     }

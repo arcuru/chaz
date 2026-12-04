@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, error, warn};
 
+use super::matrix_image::{ImageReference, ImageRefused};
 use super::render_outbound;
 use crate::agent::AgentRegistry;
 use crate::session::{
@@ -181,8 +182,45 @@ impl DeliveryStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundChunk {
     pub body: String,
+    pub image: Option<ImageReference>,
     /// See [`DeliveryBinding::idempotency_key`].
     pub idempotency_key: String,
+}
+
+fn is_addressed(entry: &SessionEntry) -> bool {
+    matches!(
+        entry.bridge_role(),
+        Some(BridgeEventRole::Outbound | BridgeEventRole::MatrixImage)
+    )
+}
+
+fn image_reference(
+    binding: &DeliveryBinding,
+    entry: &SessionEntry,
+    rows: &[(TurnRequestId, SessionEntry)],
+) -> Option<ImageReference> {
+    let routing = entry.routing.as_ref()?;
+    let artifact =
+        uuid::Uuid::parse_str(routing.destinations.first()?.message_id.as_deref()?).ok()?;
+    let request = routing.reply_to.as_deref()?;
+    let (_, origin) = rows
+        .iter()
+        .find(|(id, row)| id.as_str() == request && row.entry_type == EntryType::Message)?;
+    let origin = origin.routing.as_ref()?;
+    let source = origin.source.as_ref()?;
+    if source.transport != "matrix"
+        || source.login_id != binding.login_id
+        || source.channel != binding.channel
+    {
+        return None;
+    }
+    Some(ImageReference {
+        artifact,
+        binding: binding.key(),
+        request: request.to_owned(),
+        origin_event: source.message_id.clone()?,
+        route: origin.matrix_image_route?,
+    })
 }
 
 type SendFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>;
@@ -454,8 +492,10 @@ impl DeliveryReconciler {
         let pending: Vec<&(TurnRequestId, SessionEntry)> = rows
             .iter()
             .filter(|(id, entry)| {
-                (if entry.bridge_role() == Some(BridgeEventRole::Outbound) {
-                    entry.sender == self.owning_agent
+                (if is_addressed(entry) {
+                    (entry.bridge_role() != Some(BridgeEventRole::MatrixImage)
+                        || self.binding.transport == "matrix")
+                        && entry.sender == self.owning_agent
                         && self.agents.get(&entry.sender).is_some()
                         && entry.routing.as_ref().is_some_and(|routing| {
                             routing.source.is_none()
@@ -485,7 +525,8 @@ impl DeliveryReconciler {
             .collect();
 
         for (id, entry) in pending {
-            if entry.bridge_role() == Some(BridgeEventRole::Outbound) {
+            let is_image = entry.bridge_role() == Some(BridgeEventRole::MatrixImage);
+            if is_addressed(entry) {
                 let attachment = crate::session::session_attachment(&self.session_db).await?;
                 anyhow::ensure!(
                     attachment
@@ -496,14 +537,24 @@ impl DeliveryReconciler {
                     "external attachment changed before delivery"
                 );
             }
-            let body = if entry.bridge_role() == Some(BridgeEventRole::Outbound) {
+            let image = is_image
+                .then(|| image_reference(&self.binding, entry, &rows))
+                .flatten();
+            let body = if is_addressed(entry) {
                 // Bound destination, owning agent, and supported role were
                 // checked above; never render the JSON envelope as a message.
                 entry.bridge_body().expect("supported outbound has a body")
             } else {
                 render_outbound(&self.owning_agent, &entry.sender, &entry.content)
             };
-            let chunks = (self.chunk)(&body);
+            let chunks = match (&image, is_image) {
+                (Some(_), _) => vec![String::new()],
+                (None, true) => {
+                    warn!(entry = %id, "Refused Matrix image with no matching origin");
+                    Vec::new()
+                }
+                (None, false) => (self.chunk)(&body),
+            };
             let start = match state.progress.entries.get(id.as_str()) {
                 Some(DeliveryMark::Chunks(count)) => *count,
                 _ => 0,
@@ -515,7 +566,17 @@ impl DeliveryReconciler {
                 }
                 let chunk = OutboundChunk {
                     body,
-                    idempotency_key: self.binding.idempotency_key(id.as_str(), index),
+                    // Copies of a local artifact reference must not acquire a
+                    // second transport identity from a different outbox row.
+                    idempotency_key: self.binding.idempotency_key(
+                        image
+                            .as_ref()
+                            .map(|r| r.artifact.to_string())
+                            .as_deref()
+                            .unwrap_or(id.as_str()),
+                        index,
+                    ),
+                    image: image.clone(),
                 };
                 debug!(entry_id = %id, transport = %self.binding.transport,
                     outbound_id = ?entry.routing.as_ref().and_then(|r| r.destinations.first())
@@ -523,6 +584,15 @@ impl DeliveryReconciler {
                     channel = %self.binding.channel, idempotency_key = %chunk.idempotency_key,
                     "Delivering addressed row chunk");
                 if let Err(error) = (self.send)(chunk).await {
+                    if is_image && error.is::<ImageRefused>() {
+                        warn!(entry = %id, %error, "Refused Matrix image; no delivery receipt");
+                        state
+                            .progress
+                            .entries
+                            .insert(id.as_str().to_string(), DeliveryMark::Complete);
+                        self.store.save(&self.binding, &state.progress).await?;
+                        break;
+                    }
                     warn!(
                         session_db_id = %self.binding.session_db_id,
                         channel = %self.binding.channel,
@@ -542,9 +612,7 @@ impl DeliveryReconciler {
                 // complete. If this commit fails the same transport transaction
                 // ID safely retries. A second pass sees the confirmation and
                 // doesn't append another acknowledgement.
-                if mark == DeliveryMark::Complete
-                    && entry.bridge_role() == Some(BridgeEventRole::Outbound)
-                {
+                if mark == DeliveryMark::Complete && is_addressed(entry) {
                     self.confirm_bridge_send(entry, &rows).await?;
                 }
                 state.progress.entries.insert(id.as_str().to_string(), mark);

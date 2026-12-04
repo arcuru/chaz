@@ -419,7 +419,8 @@ pub(super) fn plan_exact_wait(
             ) {
                 rate_limited_calls.push((name.clone(), result.timestamp));
             }
-            matrix_send_queued |= name == "matrix__send" && *outcome == ToolResultOutcome::Success;
+            matrix_send_queued |= crate::bridge::matrix_image::queues_matrix_reply(name)
+                && *outcome == ToolResultOutcome::Success;
             message_sequences.push(*sequence);
             messages.push(RuntimeMessage::ToolResult {
                 call_id: call.id.clone(),

@@ -76,6 +76,15 @@ readiness line, the bridge's Matrix login, the agent's join, then the reply —
 the step that times out tells you which of the four broke, without reading a
 log first.
 
+The default encrypted cases also send a generated PNG across a private local
+handoff shared by the two peers. A stub executable writes one fixed PNG in
+the generator's private output directory, with deliberately unusable stdout.
+The verified recipient checks `m.image`, the exact thread root (different
+from the requesting event ID), no fallback and the downloaded, decrypted
+bytes. Missing, tampered and stale-route records each hit the refusal path;
+whole-room ciphertext counts after a barrier rule out a stray post on the
+timeline or another thread. No image provider is called.
+
 Two constraints worth holding onto, because both have caused confusing
 failures:
 
