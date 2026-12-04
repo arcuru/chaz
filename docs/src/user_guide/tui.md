@@ -488,7 +488,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | `/sessions`, `/s`     | Open the session hub (also `Ctrl+P`)                                                              |
 | `/new`                | Create a new session and switch to it (also `Ctrl+T`)                                             |
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
-| `/fork`               | Preview and fork from a completed reply in an eligible local chat                                 |
+| `/fork`               | Start a new chat with quoted dialogue through a completed reply                                   |
 | `/parent`             | Open the original reply in a chat fork or the spawning call in a Worker (also `Alt+P`)            |
 | `/groups`             | List the configured agent groups                                                                  |
 | `/join <ref>`         | Switch to a session by name or eidetica DB ID                                                     |
