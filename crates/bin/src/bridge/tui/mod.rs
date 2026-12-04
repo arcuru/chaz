@@ -1692,6 +1692,11 @@ fn enter_session_picker(app: &mut App, filter: Option<String>) {
         app.overlay = None;
     }
     app.retire_picker();
+    if app.workers_filter != filter {
+        // The first frame draws before the new watch can replace these rows.
+        app.session_list.clear();
+        app.worker_groups = workers::Groups::default();
+    }
     app.workers_filter = filter;
     app.picker_index = 0;
     app.mode = TuiMode::SessionPicker;
@@ -2671,6 +2676,49 @@ mod session_picker_tests {
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn picker_scope_change_hides_previous_rows_until_catalog_arrives() {
+        let mut app = App::new(HashSet::new(), test_tab().await);
+        open_session_picker(&mut app);
+        let mut previous = index(1);
+        previous.name = Some("Previous scope row".into());
+        apply_session_catalog(&mut app, vec![previous]);
+        app.picker_index = 1;
+        assert!(
+            draw_picker(&mut app, 100, 13)
+                .join("\n")
+                .contains("Previous scope row")
+        );
+        assert_eq!(app.picker_selection(), "session-1");
+
+        // Draw as the event loop does, before the new watch delivers a catalog.
+        workers::open_picker(&mut app);
+        let pending = draw_picker(&mut app, 100, 13).join("\n");
+        assert!(pending.contains("Workers (parent-filtered)"), "{pending}");
+        assert!(!pending.contains("Previous scope row"), "{pending}");
+        assert!(pending.contains("Loading sessions"), "{pending}");
+        assert!(visible_ids(&app).is_empty());
+        input::handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            input::handle_picker_key(&mut app, enter).as_deref(),
+            Some("__new__")
+        );
+
+        let mut replacement = index(2);
+        replacement.name = Some("Current scope row".into());
+        apply_session_catalog(&mut app, vec![replacement]);
+        let ready = draw_picker(&mut app, 100, 13).join("\n");
+        assert!(ready.contains("Current scope row"), "{ready}");
+        assert!(!ready.contains("Previous scope row"), "{ready}");
+        assert_eq!(visible_ids(&app), HashSet::from(["session-2".to_string()]));
+        input::handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            input::handle_picker_key(&mut app, enter).as_deref(),
+            Some("session-2")
+        );
     }
 
     #[tokio::test]
