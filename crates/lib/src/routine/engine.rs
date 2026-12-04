@@ -17,6 +17,7 @@
 //! peer fires a given routine on a synced session. See
 //! [[scheduling-primitives]] hint #10.
 
+use super::schedule_load::{self, ScheduleLoad};
 use super::types::{
     AGENT_SCHEDULE_EXTENSION, AgentSchedulePayload, Routine, RoutineId, RoutineScope,
     RoutineTarget, Trigger, next_interval_fire,
@@ -293,12 +294,13 @@ impl RoutineEngine {
         self.register_session(session_db_id, session_db).await
     }
 
-    /// Register an agent's schedules with the engine. Reads the owning
-    /// agent's `schedules` store, converts each enabled [`Schedule`] into the
-    /// engine's in-memory [`Routine`] form (dispatched to the
-    /// `agent_schedule` extension), and seeds the heap with
-    /// [`RoutineScope::Agent`]. Mirrors [`Self::register_session`] —
-    /// persistence stays in the Agent DB; the engine only schedules.
+    /// Register an agent's schedules with the engine (cold load). Reads the
+    /// owning agent's `schedules` store, converts each schedule classified
+    /// as armable into the engine's in-memory [`Routine`] form (dispatched
+    /// to the `agent_schedule` extension), and seeds the heap with
+    /// [`RoutineScope::Agent`]. Enabled is not due: an overdue one-shot is
+    /// held here. Mirrors [`Self::register_session`] — persistence stays in
+    /// the Agent DB; the engine only schedules and never writes it.
     ///
     /// [`Schedule`]: crate::agent_db::Schedule
     pub async fn register_agent(
@@ -306,12 +308,44 @@ impl RoutineEngine {
         agent_db_id: &str,
         agent_db: &AgentDb,
     ) -> anyhow::Result<()> {
+        self.register_agent_with_live(agent_db_id, agent_db, &HashMap::new())
+            .await
+    }
+
+    /// Seed an agent's schedules. Each definition is classified by
+    /// [`schedule_load::classify`]: disabled, retired, held (an overdue
+    /// one-shot this load did not already have armed, or a format this
+    /// version cannot read) are left unarmed and unwritten. `live` names
+    /// one-shot slots already armed in this process; an unchanged one stays
+    /// armed however late it is.
+    async fn register_agent_with_live(
+        self: &Arc<Self>,
+        agent_db_id: &str,
+        agent_db: &AgentDb,
+        live: &HashMap<RoutineId, Trigger>,
+    ) -> anyhow::Result<()> {
         let schedules = agent_db.list_schedules().await?;
+        let format = schedule_load::read_format(agent_db).await;
+        let now = Utc::now();
         let routines: Vec<_> = schedules
             .into_iter()
-            .filter(|schedule| schedule.enabled)
+            .filter(|schedule| {
+                let id = schedule_load::agent_routine_id(agent_db_id, &schedule.id);
+                let armed = live.get(&id) == Some(&schedule.trigger);
+                match schedule_load::classify(schedule, &format, now, armed) {
+                    ScheduleLoad::Arm => true,
+                    ScheduleLoad::Inactive(reason) | ScheduleLoad::Held(reason) => {
+                        tracing::debug!(
+                            agent = agent_db_id,
+                            schedule = %schedule.id,
+                            "not arming schedule at load: {reason}"
+                        );
+                        false
+                    }
+                }
+            })
             .filter_map(|schedule| match schedule_to_routine(agent_db_id, &schedule) {
-                Ok(routine) => Some((schedule, routine)),
+                Ok(routine) => Some(routine),
                 Err(e) => {
                     warn!(agent = agent_db_id, schedule = %schedule.id, "skipping unconvertible schedule: {e}");
                     None
@@ -320,27 +354,11 @@ impl RoutineEngine {
             .collect();
         let last_fired = load_last_fired(
             &self.chaz_peer,
-            routines
-                .iter()
-                .map(|(_, routine)| routine.id.clone())
-                .collect(),
+            routines.iter().map(|routine| routine.id.clone()).collect(),
         )
         .await;
         let mut state = self.state.lock().await;
-        let now = Utc::now();
-        for (schedule, routine) in routines {
-            // A schedule past its expiry / fire-count bound is never
-            // seeded — a restart must not resurrect a retired schedule.
-            // The authoritative enable=false write happens in the fire
-            // path; this is the load-time guard.
-            if let Some(reason) = schedule.retirement_reason(now) {
-                tracing::debug!(
-                    agent = agent_db_id,
-                    schedule = %schedule.id,
-                    "skipping retired schedule at load: {reason}"
-                );
-                continue;
-            }
+        for routine in routines {
             let last = last_fired.get(routine.id.as_str()).copied();
             if let Some(when) = next_fire_time(&routine.trigger, last) {
                 state.push(RoutineEntry {
@@ -377,7 +395,8 @@ impl RoutineEngine {
     }
 
     /// Resync one agent's schedules from its DB into the heap: drop the
-    /// in-memory entries for the agent, then reload the enabled rows.
+    /// in-memory entries for the agent, then reclassify its rows. A
+    /// one-shot this process already had armed stays armed even if late.
     /// This is how a schedule add/remove takes effect without a restart —
     /// same contract as [`Self::reload_session`].
     pub async fn reload_agent(
@@ -386,20 +405,28 @@ impl RoutineEngine {
         agent_db: &AgentDb,
     ) -> anyhow::Result<()> {
         let scope = RoutineScope::Agent(agent_db_id.to_string());
-        let prior_intervals: HashMap<_, _> = {
+        let (prior_intervals, live_one_shots): (HashMap<_, _>, HashMap<_, _>) = {
             let state = self.state.lock().await;
-            state
-                .routines
-                .iter()
-                .filter(|(_, entry)| entry.scope == scope)
-                .filter_map(|(id, entry)| match entry.routine.trigger {
-                    Trigger::Interval { .. } => Some((id.clone(), entry.clone())),
-                    _ => None,
-                })
-                .collect()
+            let owned = || {
+                state
+                    .routines
+                    .iter()
+                    .filter(|(_, entry)| entry.scope == scope)
+            };
+            (
+                owned()
+                    .filter(|(_, entry)| matches!(entry.routine.trigger, Trigger::Interval { .. }))
+                    .map(|(id, entry)| (id.clone(), entry.clone()))
+                    .collect(),
+                owned()
+                    .filter(|(_, entry)| matches!(entry.routine.trigger, Trigger::OneShot { .. }))
+                    .map(|(id, entry)| (id.clone(), entry.routine.trigger.clone()))
+                    .collect(),
+            )
         };
         self.deregister_agent(agent_db_id).await;
-        self.register_agent(agent_db_id, agent_db).await?;
+        self.register_agent_with_live(agent_db_id, agent_db, &live_one_shots)
+            .await?;
 
         // A metadata-only interval edit must not move an already scheduled
         // first fire, but it must invalidate already-detached payloads: the
@@ -439,7 +466,7 @@ impl RoutineEngine {
         agent_db_id: &str,
         schedule_id: &str,
     ) -> anyhow::Result<()> {
-        let id = RoutineId::new(format!("agent:{agent_db_id}:{schedule_id}"));
+        let id = schedule_load::agent_routine_id(agent_db_id, schedule_id);
         // A lifecycle change is followed by reload_agent. Remove the old
         // incarnation while clearing its anchor so an in-flight completion
         // cannot recreate that anchor between these two operations.
@@ -562,6 +589,16 @@ impl RoutineEngine {
         state.routines.get(id).map(|e| e.routine.clone())
     }
 
+    /// Whether this process has `id` armed with `trigger`. Read-only; the
+    /// schedule view uses it to tell a late live slot from a held one.
+    pub async fn is_armed(&self, id: &RoutineId, trigger: &Trigger) -> bool {
+        let state = self.state.lock().await;
+        state
+            .routines
+            .get(id)
+            .is_some_and(|entry| &entry.routine.trigger == trigger)
+    }
+
     /// Generation of the current routine entry, if it is still live.
     /// A generation is scoped to this engine construction as well as the
     /// entry incarnation, so it cannot collide after an engine restart.
@@ -571,6 +608,21 @@ impl RoutineEngine {
             .routines
             .get(id)
             .map(|entry| format!("{}:{}", self.generation_seed, entry.incarnation))
+    }
+
+    /// The slot and definition the generation was armed with. While a fire
+    /// is being dispatched this is still the popped slot.
+    pub(crate) async fn armed_schedule(
+        &self,
+        id: &RoutineId,
+        generation: &str,
+    ) -> Option<(DateTime<Utc>, String)> {
+        let state = self.state.lock().await;
+        let entry = state.routines.get(id).filter(|entry| {
+            format!("{}:{}", self.generation_seed, entry.incarnation) == generation
+        })?;
+        let revision = entry.routine.target.payload.get("revision")?.as_str()?;
+        Some((entry.next_fire, revision.to_owned()))
     }
 
     /// Single iteration of the run loop. Public for tests; the
@@ -620,8 +672,11 @@ impl RoutineEngine {
     /// fire, dispatches through `ExtensionHub::dispatch_routine`, and
     /// either reschedules recurring triggers or removes one-shots.
     async fn fire_due(self: &Arc<Self>) {
-        let now = Utc::now();
-        let mut to_fire: Vec<RoutineId> = Vec::new();
+        self.fire_due_at(Utc::now()).await;
+    }
+
+    pub(crate) async fn fire_due_at(self: &Arc<Self>, now: DateTime<Utc>) {
+        let mut to_fire: Vec<(RoutineId, u64)> = Vec::new();
         {
             let mut state = self.state.lock().await;
             while let Some(Reverse((when, id))) = state.heap.peek() {
@@ -636,21 +691,63 @@ impl RoutineEngine {
                 if let Some(entry) = state.routines.get(&id)
                     && entry.next_fire == when
                 {
-                    to_fire.push(id);
+                    to_fire.push((id, entry.incarnation));
                 }
             }
         }
 
-        for id in to_fire {
-            self.fire_one(&id).await;
+        for (id, incarnation) in to_fire {
+            self.fire_one(&id, incarnation).await;
         }
     }
 
-    async fn fire_one(self: &Arc<Self>, id: &RoutineId) {
+    /// Test driver: run the real due-fire loop for one loaded routine
+    /// without a wall-clock timer. Recurring controls are made due first.
+    #[cfg(test)]
+    pub(crate) async fn fire_due_for_test(self: &Arc<Self>, id: &RoutineId) {
+        {
+            let mut state = self.state.lock().await;
+            let entry = state.routines.get_mut(id).expect("schedule loaded");
+            if entry.routine.trigger.is_recurring() {
+                entry.next_fire = Utc::now() - chrono::Duration::seconds(1);
+            }
+            let when = entry.next_fire;
+            state.heap.retain(|Reverse((_, queued_id))| queued_id != id);
+            state.heap.push(Reverse((when, id.clone())));
+        }
+        self.fire_due().await;
+    }
+
+    /// Test hook: the incarnation a heap pop would carry right now.
+    #[cfg(test)]
+    pub(crate) async fn incarnation_for_test(&self, id: &RoutineId) -> Option<u64> {
+        self.state
+            .lock()
+            .await
+            .routines
+            .get(id)
+            .map(|e| e.incarnation)
+    }
+
+    /// Test hook: dispatch as if `incarnation` had been popped earlier.
+    #[cfg(test)]
+    pub(crate) async fn fire_popped_for_test(self: &Arc<Self>, id: &RoutineId, incarnation: u64) {
+        self.fire_one(id, incarnation).await;
+    }
+
+    /// Dispatch the entry popped from the heap as `incarnation`. A reload,
+    /// replacement or removal between the pop and this lookup makes the
+    /// popped slot stale: it is skipped, never dispatched with the newer
+    /// definition.
+    async fn fire_one(self: &Arc<Self>, id: &RoutineId, incarnation: u64) {
         // Snapshot under lock; release before "dispatching".
         let snapshot = {
             let state = self.state.lock().await;
-            state.routines.get(id).cloned()
+            state
+                .routines
+                .get(id)
+                .filter(|entry| entry.incarnation == incarnation)
+                .cloned()
         };
         let Some(entry) = snapshot else {
             return;
@@ -664,6 +761,7 @@ impl RoutineEngine {
                             serde_json::from_value(entry.routine.target.payload.clone())?;
                         payload.generation =
                             Some(format!("{}:{}", self.generation_seed, entry.incarnation));
+                        payload.slot = Some(entry.next_fire);
                         serde_json::to_value(payload).map_err(Into::into)
                     })()
                 } else {
@@ -801,12 +899,14 @@ fn schedule_to_routine(
         owner_agent_db_id: owner_agent_db_id.to_string(),
         schedule_id: t.id.clone(),
         generation: None,
+        slot: None,
+        revision: t.lifetime.as_ref().map(|_| t.revision_key()).transpose()?,
         prompt: t.prompt.clone(),
         target: serde_json::to_value(&t.target)?,
         one_shot: !t.trigger.is_recurring(),
     };
     Ok(Routine {
-        id: RoutineId::new(format!("agent:{owner_agent_db_id}:{}", t.id)),
+        id: schedule_load::agent_routine_id(owner_agent_db_id, &t.id),
         name: t.id.clone(),
         trigger: t.trigger.clone(),
         target: RoutineTarget {
@@ -1753,6 +1853,180 @@ mod tests {
         // deregister clears in-memory state.
         engine.deregister_agent(&owner).await;
         assert!(engine.list_routines().await.is_empty());
+    }
+
+    async fn armed_agent_slots(engine: &RoutineEngine) -> HashMap<String, DateTime<Utc>> {
+        let state = engine.state.lock().await;
+        let queued: Vec<_> = state
+            .heap
+            .iter()
+            .map(|Reverse(slot)| slot.clone())
+            .collect();
+        state
+            .routines
+            .values()
+            .filter(|entry| matches!(entry.scope, RoutineScope::Agent(_)))
+            .inspect(|entry| {
+                assert!(
+                    queued.contains(&(entry.next_fire, entry.routine.id.clone())),
+                    "armed entry must be queued"
+                );
+            })
+            .map(|entry| (entry.routine.name.clone(), entry.next_fire))
+            .collect()
+    }
+
+    async fn sorted_schedules(adb: &crate::agent_db::AgentDb) -> Vec<crate::agent_db::Schedule> {
+        let mut rows = adb.list_schedules().await.unwrap();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    #[tokio::test]
+    async fn cold_load_holds_overdue_one_shot_without_resetting_row_state() {
+        use crate::agent_db::{Schedule, ScheduleTarget};
+        let (_inst, _user, peer, adb) = agent_fixture().await;
+        let owner = adb.id().to_string();
+        let now = Utc::now();
+        let pinned = ScheduleTarget::Pinned {
+            session_db_id: "sha256:s".into(),
+        };
+        let hourly = || Trigger::Cron {
+            expr: "0 0 * * * *".into(),
+        };
+        let future_at = now + chrono::Duration::hours(1);
+        let mut rows = vec![
+            Schedule::new(
+                "overdue",
+                Trigger::OneShot {
+                    fire_at: now - chrono::Duration::days(30),
+                },
+                "stale",
+                pinned.clone(),
+            ),
+            Schedule::new(
+                "future",
+                Trigger::OneShot { fire_at: future_at },
+                "soon",
+                pinned,
+            ),
+        ];
+        let mut counted = Schedule::new("counted", hourly(), "tick", ScheduleTarget::Fresh);
+        (counted.max_fires, counted.fire_count) = (Some(8), 3);
+        let mut spent = Schedule::new("spent", hourly(), "tick", ScheduleTarget::Fresh);
+        (spent.max_fires, spent.fire_count) = (Some(2), 2);
+        let mut expired = Schedule::new("expired", hourly(), "tick", ScheduleTarget::Fresh);
+        expired.expires_at = Some(now - chrono::Duration::hours(1));
+        let mut disabled = Schedule::new("disabled", hourly(), "tick", ScheduleTarget::Fresh);
+        (disabled.enabled, disabled.fire_count) = (false, 1);
+        disabled.last_error = Some("boom".into());
+        rows.extend([counted, spent, expired, disabled]);
+        for row in rows {
+            adb.upsert_schedule(row).await.unwrap();
+        }
+        let before = sorted_schedules(&adb).await;
+
+        let engine = RoutineEngine::new(peer.clone(), None).await.unwrap();
+        engine.register_agent(&owner, &adb).await.unwrap();
+        let armed = armed_agent_slots(&engine).await;
+        let mut names: Vec<_> = armed.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["counted", "future"]);
+        assert_eq!(armed["future"], future_at, "future one-shot keeps its date");
+
+        // Neither a reload nor another cold load arms or rewrites anything.
+        engine.reload_agent(&owner, &adb).await.unwrap();
+        let reopened = RoutineEngine::new(peer, None).await.unwrap();
+        reopened.register_agent(&owner, &adb).await.unwrap();
+        assert_eq!(armed_agent_slots(&engine).await, armed);
+        assert_eq!(armed_agent_slots(&reopened).await, armed);
+        assert_eq!(sorted_schedules(&adb).await, before);
+
+        let loads = schedule_load::view(&adb, &before, Some(&reopened)).await;
+        let held: Vec<_> = before
+            .iter()
+            .zip(&loads)
+            .filter(|(_, load)| matches!(load, ScheduleLoad::Held(_)))
+            .map(|(row, _)| row.id.as_str())
+            .collect();
+        assert_eq!(held, ["overdue"], "only the overdue one-shot is held");
+    }
+
+    #[tokio::test]
+    async fn late_live_one_shot_stays_armed_on_reload_but_not_after_restart() {
+        use crate::agent_db::{Schedule, ScheduleTarget};
+        let (_inst, _user, peer, adb) = agent_fixture().await;
+        let owner = adb.id().to_string();
+        let fire_at = Utc::now() + chrono::Duration::seconds(1);
+        let mut wake = Schedule::new(
+            "wake",
+            Trigger::OneShot { fire_at },
+            "check",
+            ScheduleTarget::Fresh,
+        );
+        adb.upsert_schedule(wake.clone()).await.unwrap();
+        let engine = RoutineEngine::new(peer.clone(), None).await.unwrap();
+        engine.register_agent(&owner, &adb).await.unwrap();
+        assert_eq!(armed_agent_slots(&engine).await.get("wake"), Some(&fire_at));
+        let late = (fire_at - Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(late + std::time::Duration::from_millis(50)).await;
+        assert!(Utc::now() > fire_at);
+
+        // An unrelated edit reloads the Agent while the armed slot is late.
+        wake.prompt = "check again".into();
+        adb.upsert_schedule(wake).await.unwrap();
+        engine.reload_agent(&owner, &adb).await.unwrap();
+        assert_eq!(armed_agent_slots(&engine).await.get("wake"), Some(&fire_at));
+        let rows = adb.list_schedules().await.unwrap();
+        assert_eq!(
+            schedule_load::view(&adb, &rows, Some(&engine)).await,
+            [ScheduleLoad::Arm]
+        );
+
+        let restarted = RoutineEngine::new(peer, None).await.unwrap();
+        restarted.register_agent(&owner, &adb).await.unwrap();
+        assert!(armed_agent_slots(&restarted).await.is_empty());
+        assert!(matches!(
+            &schedule_load::view(&adb, &rows, Some(&restarted)).await[..],
+            [ScheduleLoad::Held(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn newer_scheduling_format_marker_holds_every_schedule_unchanged() {
+        use crate::agent_db::{Schedule, ScheduleTarget};
+        let (_inst, _user, peer, adb) = agent_fixture().await;
+        let owner = adb.id().to_string();
+        let mut counted = Schedule::new(
+            "counted",
+            Trigger::Cron {
+                expr: "0 0 * * * *".into(),
+            },
+            "tick",
+            ScheduleTarget::Fresh,
+        );
+        (counted.max_fires, counted.fire_count) = (Some(8), 3);
+        adb.upsert_schedule(counted).await.unwrap();
+        // A pin naming an Executor DB this peer cannot open.
+        let txn = adb.database().new_transaction().await.unwrap();
+        txn.get_store::<Table<serde_json::Value>>(schedule_load::SCHEDULING_EXECUTOR_STORE)
+            .await
+            .unwrap()
+            .insert(serde_json::json!({ "db_id": "sha256:unavailable" }))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let before = sorted_schedules(&adb).await;
+
+        let engine = RoutineEngine::new(peer, None).await.unwrap();
+        engine.register_agent(&owner, &adb).await.unwrap();
+        engine.reload_agent(&owner, &adb).await.unwrap();
+        assert!(armed_agent_slots(&engine).await.is_empty());
+        assert_eq!(sorted_schedules(&adb).await, before);
+        assert!(matches!(
+            &schedule_load::view(&adb, &before, Some(&engine)).await[..],
+            [ScheduleLoad::Held(reason)] if reason.contains("newer scheduling format")
+        ));
     }
 
     async fn agent_interval_next_fire(

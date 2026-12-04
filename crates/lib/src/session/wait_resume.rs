@@ -10,6 +10,7 @@
 
 use super::{Session, TurnRequestId, TurnTranscriptMessage, TurnTranscriptRecord};
 use crate::runtime::{JobWaitIntent, RuntimeMessage, RuntimeResume, ToolResultOutcome};
+use crate::schedule_state::ScheduleReference;
 use chrono::{DateTime, Utc};
 use eidetica::Snapshot;
 use eidetica::store::Table;
@@ -91,6 +92,7 @@ pub struct ResumableWait {
     pub checkpoint: JobWaitCheckpoint,
     pub runtime: RuntimeResume,
     pub next_sequence: u64,
+    pub(crate) scheduled: Vec<(u64, ScheduleReference)>,
 }
 
 impl Session {
@@ -169,16 +171,43 @@ impl Session {
         if &checkpoint.request_id != request_id {
             return Ok(Err("checkpoint belongs to another request"));
         }
-        let records = self.turn_transcript(&checkpoint.attempt_id).await?;
-        Ok(
-            plan_job_wait_resume(&checkpoint, &records).map(|(runtime, next_sequence)| {
-                ResumableWait {
-                    checkpoint,
-                    runtime,
-                    next_sequence,
+        let txn = self.database().new_transaction().await?;
+        let records = self
+            .turn_transcript_in(&txn, &checkpoint.attempt_id)
+            .await?;
+        let mut scheduled = Vec::new();
+        let (runtime, next_sequence) =
+            match plan_job_wait(&checkpoint, &records, Some(&mut scheduled)) {
+                Ok(plan) => plan,
+                Err(reason) => return Ok(Err(reason)),
+            };
+        let rows = Self::scheduled_bindings_in(&txn, &checkpoint.attempt_id).await?;
+        // Both directions: a missing marker or receipt cannot silently turn a
+        // private continuation into an ordinary one. Bound-but-not-dispatched
+        // input remains eligible at the next boundary, not in restored context.
+        let mut included = 0;
+        for row in rows {
+            use super::scheduled::ScheduledInputState::*;
+            if row.request_id != *request_id {
+                return Ok(Err("scheduled receipt names another request"));
+            }
+            match row.state {
+                Bound => {}
+                Included(sequence) if scheduled.contains(&(sequence, row.reference)) => {
+                    included += 1
                 }
-            }),
-        )
+                _ => return Ok(Err("scheduled wait receipt differs")),
+            }
+        }
+        if included != scheduled.len() {
+            return Ok(Err("scheduled wait receipt missing"));
+        }
+        Ok(Ok(ResumableWait {
+            checkpoint,
+            runtime,
+            next_sequence,
+            scheduled,
+        }))
     }
 
     /// Whether any attempt without a completion has a wait checkpoint, so
@@ -212,9 +241,18 @@ impl Session {
 /// Rebuild the attempt's runtime state from its paired transcript, ending at
 /// the checkpointed wait. Any gap, mismatch, completed or advanced turn,
 /// unknown record, or wait that is not the last call of its batch refuses.
+#[cfg(test)]
 pub(crate) fn plan_job_wait_resume(
     checkpoint: &JobWaitCheckpoint,
     records: &[TurnTranscriptRecord],
+) -> Result<(RuntimeResume, u64), &'static str> {
+    plan_job_wait(checkpoint, records, None)
+}
+
+fn plan_job_wait(
+    checkpoint: &JobWaitCheckpoint,
+    records: &[TurnTranscriptRecord],
+    scheduled: Option<&mut Vec<(u64, ScheduleReference)>>,
 ) -> Result<(RuntimeResume, u64), &'static str> {
     if checkpoint.version != JOB_WAIT_CHECKPOINT_VERSION {
         return Err("unknown checkpoint version");
@@ -253,6 +291,7 @@ pub(crate) fn plan_job_wait_resume(
             policy_timeout_seconds: checkpoint.policy_timeout_seconds,
         },
         records,
+        scheduled,
     )
 }
 
@@ -275,6 +314,7 @@ pub(super) struct ExactWait<'a> {
 pub(super) fn plan_exact_wait(
     checkpoint: ExactWait<'_>,
     records: &[TurnTranscriptRecord],
+    mut scheduled: Option<&mut Vec<(u64, ScheduleReference)>>,
 ) -> Result<(RuntimeResume, u64), &'static str> {
     let mut sorted = records.to_vec();
     sorted.sort_by_key(|record| record.sequence);
@@ -291,6 +331,8 @@ pub(super) fn plan_exact_wait(
     let mut message_sequences = Vec::new();
     let mut input_ids = std::collections::HashSet::new();
     let mut steering_pending = false;
+    let mut scheduled_pending = false;
+    let mut delivery_ids = std::collections::HashSet::new();
     let mut metadata = Vec::new();
     let mut matrix_send_queued = false;
     let mut rate_limited_calls = Vec::new();
@@ -306,6 +348,7 @@ pub(super) fn plan_exact_wait(
         } = &record.message
         {
             if steering_pending
+                || scheduled_pending
                 || *sequence != model_sequence
                 || !super::steering::validate_boundary(
                     inputs,
@@ -318,6 +361,33 @@ pub(super) fn plan_exact_wait(
             steering_pending = true;
             messages.extend(inputs.iter().map(|r| RuntimeMessage::User(r.text.clone())));
             message_sequences.extend(std::iter::repeat_n(*sequence, inputs.len()));
+            continue;
+        }
+        if let TurnTranscriptMessage::ScheduledInput {
+            model_sequence: sequence,
+            references,
+        } = &record.message
+        {
+            let Some(scheduled) = scheduled.as_deref_mut() else {
+                return Err("private scheduled input is not supported by this wait carrier");
+            };
+            if scheduled_pending
+                || *sequence != model_sequence
+                || references.is_empty()
+                || references.iter().any(|reference| {
+                    reference.validate().is_err()
+                        || !delivery_ids.insert(reference.delivery_id.clone())
+                })
+            {
+                return Err("scheduled boundary does not match the attempt/call");
+            }
+            scheduled_pending = true;
+            scheduled.extend(
+                references
+                    .iter()
+                    .cloned()
+                    .map(|reference| (*sequence, reference)),
+            );
             continue;
         }
         let TurnTranscriptMessage::ModelResponse {
@@ -338,6 +408,7 @@ pub(super) fn plan_exact_wait(
             return Err("transcript advanced past the checkpoint");
         }
         steering_pending = false;
+        scheduled_pending = false;
         if tool_calls.is_empty() {
             if *sequence >= checkpoint.model_sequence {
                 return Err("checkpointed response has no calls");

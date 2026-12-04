@@ -454,7 +454,7 @@ Whichever bound is hit first wins; both are optional (omit = unbounded). `fire_c
 }
 ```
 
-Use `schedule_list` to inspect a schedule. There is no separate show tool. A failed turn does not consume a `max_fires` slot; chaz refunds the reservation and tries the interval again after its next period. To recover a schedule that reached a bound, raise or replace the bound and set `enabled` to `true` in the same `schedule_modify` call.
+Use `schedule_list` to inspect a schedule. There is no separate show tool. A row that is not armed carries `(disabled)`, `(retired: …)` or `(held: …)`; see [Overdue one-shots are held](./agents.md#overdue-one-shots-are-held). A failed turn does not consume a `max_fires` slot; chaz refunds the reservation and tries the interval again after its next period. To recover a schedule that reached a bound, raise or replace the bound and set `enabled` to `true` in the same `schedule_modify` call.
 
 Schedules belong to one Agent. Only that Agent's home daemon executes them: Fresh schedules use the Agent-level home, and Pinned schedules use the Agent's home for that session. Other daemons skip the fire. Ownership changes are explicit through `/agent rehost`; this is not a distributed-locking or automatic-failover scheme.
 
@@ -471,6 +471,7 @@ One-shot wakeup that fires a directive into this session after a delay, then del
 
 - `after_seconds` is bounded to `[30, 2_592_000]` (30 seconds to 30 days).
 - The wakeup time has up to 30 s of jitter past the requested delay (poll interval).
+- If chaz is not running at `fire_at`, the wake is held on the next start, not fired; see [Overdue one-shots are held](./agents.md#overdue-one-shots-are-held).
 - Generated rule id has the form `wakeup-<epoch_ms>`; it surfaces in `/schedule list` and `schedule_list` with an `@YYYY-MM-DD HH:MM:SSZ` marker in place of a cron expression.
 
 ## Paged file reads
