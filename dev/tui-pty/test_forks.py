@@ -115,6 +115,7 @@ default_agents: [chaz]
                     self.assertEqual(len(calls), 3)
                     one_execution()
                     process.send("/fork\r")
+                    process.expect_screen("New chat from quoted dialogue through a reply")
                     process.expect_screen("> Reply 1 of 2")
                     process.send("\r")
                     process.expect_screen("Enter: Fork into new session")
