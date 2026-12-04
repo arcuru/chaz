@@ -120,6 +120,8 @@ async fn run_once(
                 owner_agent_db_id: owner.db_id.to_string(),
                 schedule_id: id.into(),
                 generation: None,
+                slot: None,
+                revision: None,
                 prompt: prompt.into(),
                 target: serde_json::to_value(stale_target).unwrap(),
                 one_shot: false,

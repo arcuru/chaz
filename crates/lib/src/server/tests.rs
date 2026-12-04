@@ -925,7 +925,8 @@ use eidetica::backend::database::InMemory;
 use eidetica::{Instance, NewAccount};
 
 /// Build a Server with the minimum wiring needed to exercise hydration.
-async fn server_fixture() -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>) {
+pub(super) async fn server_fixture() -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>)
+{
     server_fixture_with_host(Arc::new(crate::tool_host::NativeToolHost::new())).await
 }
 
@@ -1450,6 +1451,8 @@ fn fresh_schedule_payload(
         owner_agent_db_id: owner_agent_db_id.to_string(),
         schedule_id: schedule_id.to_string(),
         generation: None,
+        slot: None,
+        revision: None,
         prompt: prompt.to_string(),
         target: serde_json::to_value(crate::agent_db::ScheduleTarget::Fresh).unwrap(),
         one_shot: true,
@@ -1467,6 +1470,8 @@ fn pinned_schedule_payload(
         owner_agent_db_id: owner_agent_db_id.to_string(),
         schedule_id: schedule_id.to_string(),
         generation: None,
+        slot: None,
+        revision: None,
         prompt: prompt.to_string(),
         target: serde_json::to_value(crate::agent_db::ScheduleTarget::Pinned {
             session_db_id: session_db_id.to_string(),
@@ -3389,7 +3394,7 @@ async fn await_call_count(mock: &crate::test_support::MockBackend, expected: usi
     .expect("backend call count did not advance");
 }
 
-async fn await_no_processing(server: &Server, sid: &str) {
+pub(super) async fn await_no_processing(server: &Server, sid: &str) {
     tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
         loop {
             if !server.processing.lock().await.contains(sid) {
@@ -8128,6 +8133,7 @@ async fn a_stop_that_lands_before_the_turn_starts_still_stops_it() {
                     job_retry: None,
                     job_incarnation: None,
                     job_authority: None,
+                    scheduled: None,
                     call_depth: 0,
                     max_call_depth: 0,
                     parent_tools: None,
@@ -9283,6 +9289,7 @@ async fn job_wait_executor_shutdown_and_observed_yield_stop_observation_or_reacq
                         job_retry: None,
                         job_incarnation: token,
                         job_authority: None,
+                        scheduled: None,
                         call_depth: 0,
                         max_call_depth: 10,
                         parent_tools: None,
@@ -10441,3 +10448,6 @@ async fn api_override_preserves_default_and_actual_compact_target_after_discover
 
 #[path = "context_tests.rs"]
 mod context_tests;
+
+#[path = "schedule_timer_tests.rs"]
+mod schedule_timer_tests;

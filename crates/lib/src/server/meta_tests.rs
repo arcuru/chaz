@@ -166,6 +166,8 @@ async fn heartbeat_pass_reads_meta_once_and_next_callback_observes_late_stop() {
                 RunningTurn {
                     attempt: attempt.clone(),
                     cancel: cancel.clone(),
+                    schedule_agent: None,
+                    input_binding: Default::default(),
                 },
             );
             server
@@ -197,6 +199,8 @@ async fn heartbeat_pass_reads_meta_once_and_next_callback_observes_late_stop() {
                 RunningTurn {
                     attempt: attempt.clone(),
                     cancel: cancel.clone(),
+                    schedule_agent: None,
+                    input_binding: Default::default(),
                 },
             );
             executor

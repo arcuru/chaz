@@ -438,6 +438,7 @@ async fn ordered_inputs_at(
 /// Executor-only call boundary, after the entire native tool exchange. The
 /// close marker distinguishes concurrent late publication from acceptance;
 /// it is best-effort local serialization, not distributed fencing.
+#[cfg(test)]
 pub(crate) async fn input_boundary(
     db: &Database,
     attempt_id: &str,
@@ -445,18 +446,40 @@ pub(crate) async fn input_boundary(
     closing: bool,
 ) -> anyhow::Result<Vec<String>> {
     let txn = db.new_transaction().await?;
+    let messages = input_boundary_in_txn(db, &txn, attempt_id, model_sequence, closing).await?;
+    txn.commit().await?;
+    Ok(messages)
+}
+
+pub(super) async fn input_closed(
+    txn: &eidetica::Transaction,
+    attempt_id: &str,
+) -> anyhow::Result<bool> {
+    match txn
+        .get_store::<Table<bool>>(CLOSED)
+        .await?
+        .get(attempt_id)
+        .await
+    {
+        Ok(closed) => Ok(closed),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) async fn input_boundary_in_txn(
+    db: &Database,
+    txn: &eidetica::Transaction,
+    attempt_id: &str,
+    model_sequence: u64,
+    closing: bool,
+) -> anyhow::Result<Vec<String>> {
+    if input_closed(txn, attempt_id).await? {
+        return Ok(Vec::new());
+    }
     let pending = ordered_inputs(db).await?;
     let receipts = txn.get_store::<Table<JobInputState>>(RECEIPTS).await?;
     let previous = receipts.search(|_: &JobInputState| true).await?;
-    let closed = txn.get_store::<Table<bool>>(CLOSED).await?;
-    if closed
-        .search(|_: &bool| true)
-        .await?
-        .iter()
-        .any(|(id, v)| id == attempt_id && *v)
-    {
-        return Ok(Vec::new());
-    }
     let calls = txn.get_store::<Table<u64>>(CALLS).await?;
     let mut messages = Vec::new();
     for request in pending.into_iter().filter(|r| r.attempt_id == attempt_id) {
@@ -468,11 +491,13 @@ pub(crate) async fn input_boundary(
         messages.push((request.id, request.text));
     }
     if messages.is_empty() && closing {
-        closed.set(attempt_id, true).await?;
+        txn.get_store::<Table<bool>>(CLOSED)
+            .await?
+            .set(attempt_id, true)
+            .await?;
     }
     // Selection is not incorporation. Required projection and budgets still
     // run before the recorder promotes these inputs at dispatch.
-    txn.commit().await?;
     Ok(messages.into_iter().map(|(_, text)| text).collect())
 }
 
