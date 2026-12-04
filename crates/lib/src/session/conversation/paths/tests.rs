@@ -805,7 +805,7 @@ async fn frozen_paths_recheck_current_read_authority_on_a_cached_history() {
 }
 
 #[tokio::test]
-async fn linear_history_still_uses_native_legacy_rows() {
+async fn registered_path_without_descriptor_never_falls_back_to_linear_history() {
     let (_instance, _user, db) = test_session_db().await;
     let txn = db.new_transaction().await.unwrap();
     let table = txn
@@ -838,4 +838,37 @@ async fn linear_history_still_uses_native_legacy_rows() {
     assert_eq!(context.groups[0].entry_id(), Some(&rows[0].0));
     assert_eq!(context.entries().next().unwrap().content, "legacy message");
     assert_eq!(db.snapshot().await.unwrap(), Snapshot::from([tip]));
+    Session::require_legacy_history(&db).await.unwrap();
+
+    // Register a reserved Store without a descriptor or any path records.
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_index()
+        .await
+        .unwrap()
+        .set_entry(
+            child_name(),
+            <ConversationStore as eidetica::Registered>::type_id(),
+            Doc::new(),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let history = Session::history(&db).await.unwrap();
+    assert!(
+        history
+            .conversation_paths()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("path Stores without their descriptor")
+    );
+    assert_eq!(
+        (
+            history.context().await.is_err(),
+            Session::require_legacy_history(&db).await.is_err(),
+        ),
+        (true, true),
+        "both ordinary context and legacy admission must refuse the malformed Session"
+    );
 }

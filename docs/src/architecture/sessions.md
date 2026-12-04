@@ -238,7 +238,8 @@ Store to get A and B; read the child to get A and C. A's publication and native
 call/result IDs are the same in both views. A later root reply doesn't change
 the child, even if another Store branches from C. A missing settlement or an
 origin that points elsewhere fails the read; it never falls back to the root
-or switches to the newest reply.
+or switches to the newest reply. Even an empty registered path Store without
+its descriptor prevents legacy reads and execution.
 
 There is no production writer or command for this format yet. The fixtures
 use disposable data. As with linear history, the caller's current Session DB

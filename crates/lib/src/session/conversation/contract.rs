@@ -187,14 +187,16 @@ pub(crate) async fn has_traces(
     txn: &Transaction,
 ) -> Result<bool> {
     let index = txn.get_index().await?;
+    // One registry read covers both fixed names and the reserved path prefix.
+    let registered = index.list().await?;
     for store in FORMAT_STORES {
-        match index.get_entry(store).await {
-            Ok(_) => return Ok(true),
-            Err(eidetica::Error::Store(error)) if matches!(error.as_ref(), eidetica::store::StoreError::KeyNotFound { key, .. } if key == store) =>
-                {}
-
-            Err(error) => return Err(error.into()),
+        if registered.iter().any(|name| name.as_str() == *store) {
+            index.get_entry(store).await?;
+            return Ok(true);
         }
+    }
+    if registered.iter().any(|name| super::paths::is_store(name)) {
+        return Ok(true);
     }
     // The local lookup is structural only, at Session's accepted frontier;
     // never use the raw backend to fetch bodies or inspect unverified history.

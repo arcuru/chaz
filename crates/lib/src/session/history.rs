@@ -340,13 +340,7 @@ impl HistoryRead<'_> {
     }
 
     async fn paths(&self) -> anyhow::Result<Option<&Paths>> {
-        // Explicit path reads also detect registered Stores missing their
-        // descriptor, without adding a registry listing to linear reads.
-        if matches!(self.format, Format::Legacy)
-            && conversation::paths::registered_stores(&self.txn)
-                .await?
-                .is_empty()
-        {
+        if matches!(self.format, Format::Legacy) {
             return Ok(None);
         }
         // The service checks current membership on each remote read. The

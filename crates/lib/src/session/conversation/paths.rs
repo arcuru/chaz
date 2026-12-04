@@ -87,7 +87,7 @@ pub(super) fn is_store(name: &str) -> bool {
     name.starts_with(PREFIX)
 }
 
-pub(in crate::session) async fn registered_stores(txn: &Transaction) -> Result<BTreeSet<String>> {
+pub(super) async fn registered_stores(txn: &Transaction) -> Result<BTreeSet<String>> {
     Ok(txn
         .get_index()
         .await?
