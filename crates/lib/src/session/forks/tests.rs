@@ -9,7 +9,11 @@ use crate::{
         worker_links::{self, WorkerCallSite},
     },
 };
-use eidetica::{Instance, NewAccount, auth::types::AuthKey, backend::database::Sqlite};
+use eidetica::{
+    Instance, NewAccount,
+    auth::types::AuthKey,
+    backend::{BackendError, database::Sqlite},
+};
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -40,8 +44,23 @@ async fn open_disposable(
     path: &Path,
     fresh: bool,
 ) -> anyhow::Result<(SessionRegistry, HostedIndex)> {
-    let backend =
-        Box::new(Sqlite::connect(&format!("sqlite://{}?mode=rwc", path.display())).await?);
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let backend = loop {
+        match Sqlite::connect(&url).await {
+            Ok(backend) => break Box::new(backend),
+            // Reopening a disposable peer can briefly race the previous
+            // owner's SQLite lease release, even after dropping its registry.
+            Err(eidetica::Error::Backend(error))
+                if !fresh
+                    && matches!(error.as_ref(), BackendError::StorageAlreadyOwned { .. })
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let (instance, user) = if fresh {
         Instance::create_backend(backend, NewAccount::with_password("fork", "fixture-only")).await?
     } else {
