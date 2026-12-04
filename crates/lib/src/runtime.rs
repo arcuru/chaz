@@ -3419,7 +3419,8 @@ async fn settle_tool_result(
     } else {
         ToolResultOutcome::Success
     };
-    let queued_this_call = call.name == "matrix__send" && outcome.is_success();
+    let queued_this_call = crate::bridge::matrix_image::queues_matrix_reply(&call.name)
+        && outcome.is_success();
     let wrapped = wrap_tool_result(&call.name, &bounded, &outcome);
     record_tool_result(
         recorder,
