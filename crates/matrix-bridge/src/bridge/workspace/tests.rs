@@ -354,6 +354,27 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn clear_refuses_a_workspace_operation_waiting_for_sync() {
+    let h = harness("12").await;
+    // A management operation can hold this lock while waiting for a new room's
+    // sync echo. The message callback for clear must not wait on that lock.
+    let _operation = h.ws.state.lock().await;
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(1),
+        h.ws.clear_chat(MANAGER, "!chat:example.org", |_| async {
+            panic!("busy workspace must not start replacement")
+        }),
+    )
+    .await
+    .expect("clear blocked the sync callback")
+    .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "workspace is busy; try !chaz clear again later"
+    );
+}
+
+#[tokio::test]
 async fn setup_previews_then_creates_and_reuses_notifications() {
     let h = harness("12").await;
     let preview = h.send(Origin::Direct, "workspace setup").await;

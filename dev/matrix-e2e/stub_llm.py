@@ -292,6 +292,14 @@ class Handler(BaseHTTPRequestHandler):
         if not has_tool_result:
             sys.stderr.write("stub_llm: turn: " + user_text + "\n")
 
+        for kind in ("ordinary", "managed"):
+            if f"post-clear-{kind}-probe" in user_text:
+                if f"pre-clear-{kind}-sentinel" in json.dumps(messages):
+                    self._send({"error": "pre-clear context reached the fresh session"}, status=400)
+                else:
+                    self._fixture_reply(content=f"{self.server.reply} clear-{kind}")
+                return
+
         if "delayed thread response" in user_text and not RELEASE_DELAYED.is_set():
             sys.stderr.write("stub_llm: delaying thread response\n")
             if not RELEASE_DELAYED.wait(60):

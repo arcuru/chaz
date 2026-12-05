@@ -10,7 +10,7 @@ use eidetica::{Database, Instance, NewAccount, backend::database::InMemory, stor
 use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path_regex},
+    matchers::{method, path_regex, query_param},
 };
 
 const LOGIN: &str = "@bot:example.com";
@@ -611,6 +611,161 @@ async fn detach_stops_delivery_and_approval_observers_without_history_replay() {
             .iter()
             .any(|entry| entry.content == "old local final")
     );
+}
+
+#[tokio::test]
+async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript() {
+    let fx = Fixture::new().await;
+    let old = fx.bound().await;
+    let mut old_session =
+        Session::new(ConversationId(old.root_id().to_string()), old.clone()).await;
+    old_session
+        .add_entry(chaz_core::bridge::inbound_user_entry(
+            "matrix",
+            LOGIN,
+            ROOM,
+            "@manager:example.com",
+            None,
+            "old sentinel",
+            Some("$old".into()),
+        ))
+        .await
+        .unwrap();
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    let target = RoomTarget::timeline(room.clone());
+    let clear_event = matrix_sdk::ruma::EventId::parse("$clear").unwrap();
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/context/.*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "end":"after-clear", "event":{"event_id":"$clear"}
+        })))
+        .expect(1)
+        .mount(&http)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/messages"))
+        .and(query_param("dir", "f"))
+        .and(query_param("from", "after-clear"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "start":"after-clear", "chunk":[{"event_id":"$fresh"}]
+        })))
+        .mount(&http)
+        .await;
+    let store = clear::Store::new(&server, LOGIN.into());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(Channels {
+        bindings: Mutex::new(None), // fail at install, after the durable replacement
+        stopped,
+        observer_tasks: Default::default(),
+    });
+    let approvals = Arc::new(ApprovalRelay {
+        slots: Mutex::default(),
+    });
+    let clear = clear::Clear {
+        store: &store,
+        server: &server,
+        owning_agent: "default",
+        attached: &attached,
+        approvals: &approvals,
+    };
+    let error = clear
+        .run(&target, None, "@manager:example.com", &clear_event, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Matrix generation stopped");
+    assert!(fx.route(&old).guard().await.is_err());
+    let (_, first) = fx
+        .registry
+        .find_channel_session(&fx.agent, LOGIN, "matrix", LOGIN, ROOM)
+        .await
+        .unwrap()
+        .expect("replacement was already bound when observer installation failed");
+    assert_ne!(first.root_id(), old.root_id());
+
+    // Reopen the journal as a fresh bridge generation would. A retry uses
+    // the first clear event/marker, not the new command to create another DB.
+    let store = clear::Store::new(&server, LOGIN.into());
+    let pending = store.read(ROOM).await.unwrap().unwrap();
+    assert!(pending.is_pending());
+    *attached.bindings.lock().await = Some(HashMap::new());
+    let clear = clear::Clear {
+        store: &store,
+        ..clear
+    };
+    let retry = matrix_sdk::ruma::EventId::parse("$retry").unwrap();
+    let id = clear
+        .run(&target, None, "@manager:example.com", &retry, Some(pending))
+        .await
+        .unwrap();
+    assert_eq!(id, first.root_id().to_string());
+    let complete = store.read(ROOM).await.unwrap().unwrap();
+    assert!(!complete.is_pending());
+    assert_eq!(complete.event_id, clear_event);
+
+    // A cold event cache can't infer the cutoff from the empty DB. Positively
+    // prove a fresh event, and reject replay of both the command and old turn.
+    let mut cutoff = clear::Cutoff::default();
+    assert!(cutoff.allows(&room, &complete, "$fresh").await.unwrap());
+    assert!(!cutoff.allows(&room, &complete, "$old").await.unwrap());
+    assert!(!cutoff.allows(&room, &complete, "$clear").await.unwrap());
+    assert!(store.read(OTHER_ROOM).await.unwrap().is_none());
+
+    // Cold join bootstrap sees a valid pre-join message, but it must not
+    // copy that message into the replacement whose cutoff is after the join.
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/state$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "event_id":"$join", "type":"m.room.member", "state_key": LOGIN,
+            "content":{"membership":"join"}
+        }])))
+        .mount(&http)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/messages"))
+        .and(query_param("dir", "b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "start":"newest", "chunk":[{"event_id":"$join"}, {
+                "event_id":"$prejoin", "type":"m.room.message", "sender":"@manager:example.com",
+                "content":{"msgtype":"m.text", "body":"pre-join sentinel"}, "origin_server_ts":1
+            }]
+        })))
+        .mount(&http)
+        .await;
+    let history = JoinHistory::new(
+        server.clone(),
+        BridgeDb::from_database(fx.registry.chaz_peer().clone()),
+        Arc::new(Config::default()),
+        LOGIN.into(),
+        "default".into(),
+        workspace::RoomIndex::default(),
+    );
+    assert!(
+        history
+            .backfill(&room, true)
+            .await
+            .unwrap()
+            .contains("$prejoin")
+    );
+    assert!(
+        Session::try_new(ConversationId(id), first)
+            .await
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    assert!(
+        Session::try_new(ConversationId(old.root_id().to_string()), old)
+            .await
+            .unwrap()
+            .entries()
+            .iter()
+            .any(|entry| entry.content == "old sentinel")
+    );
+    stop.send_replace(true);
+    for channel in attached.bindings.lock().await.take().unwrap().into_values() {
+        channel.finish().await;
+    }
 }
 
 #[tokio::test]

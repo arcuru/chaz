@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod attachment_tests;
 mod bootstrap;
+mod clear;
 pub(crate) mod client;
 mod commands;
 mod history;
@@ -676,7 +677,8 @@ fn help_text() -> String {
         "`extensions <list|add|remove|settings|set> …` — per-session extensions",
         "`channels` — rooms bound to this session",
         "",
-        "Matrix-local: `attach <session>` · `detach [<exact-session-db-id>]` · `participation <on|off|status>` · `clear` · `send <msg>` · `rename` · `party`",
+        "Matrix-local: `attach <session>` · `detach [<exact-session-db-id>]` · `participation <on|off|status>` · `send <msg>` · `rename` · `party`",
+        "`clear` starts a fresh session in the same room, keeping the old session and Matrix history. Use it on the main timeline; workspace chats require the configured manager.",
         "Workspace: `workspace help` — personal Space, command-only Lobby and named chats",
         "`room mode [normal|threaded-sessions]` — how this room routes messages",
         "",
@@ -831,17 +833,26 @@ async fn detach_room_binding(
         .detach_channel_session(&agent, login_id, "matrix", login_id, room_id, expected)
         .await?;
     if let Some(sid) = &removed {
-        let channel = bindings
-            .as_mut()
-            .and_then(|channels| channels.remove(&(room_id.to_owned(), sid.clone())));
-        if let Some(channel) = channel {
-            channel.finish().await;
-        }
-        pending.slots.lock().await.retain(|_, request| {
-            request.route.channel != room_id || request.session_db.root_id().to_string() != *sid
-        });
+        finish_detached_route(&mut bindings, room_id, sid, pending).await;
     }
     Ok(removed)
+}
+
+async fn finish_detached_route(
+    bindings: &mut Option<HashMap<(String, String), AttachedChannel>>,
+    room_id: &str,
+    session: &str,
+    pending: &PendingApprovals,
+) {
+    if let Some(channel) = bindings
+        .as_mut()
+        .and_then(|channels| channels.remove(&(room_id.to_owned(), session.to_owned())))
+    {
+        channel.finish().await;
+    }
+    pending.slots.lock().await.retain(|_, request| {
+        request.route.channel != room_id || request.session_db.root_id().to_string() != session
+    });
 }
 
 /// `!chaz attach <session>` — bind this room to a specific session and install
@@ -1260,9 +1271,6 @@ impl Bridge for MatrixBridge {
             let workspace = Arc::downgrade(&workspace);
             let workspace_rooms = workspace_rooms.clone();
             let bridge_db = bridge_db.clone();
-            // Serialize mode switches and inbound writes per room.
-            let room_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Arc::default();
-
             mc.client().add_event_handler(
                 move |event: OriginalSyncRoomMessageEvent, room: Room| {
                     let server = server.clone();
@@ -1283,7 +1291,6 @@ impl Bridge for MatrixBridge {
                     let workspace = workspace.upgrade();
                     let workspace_rooms = workspace_rooms.clone();
                     let bridge_db = bridge_db.clone();
-                    let room_locks = room_locks.clone();
                     async move {
                         let (Some(attached_channels), Some(workspace)) = (attached_channels, workspace) else { return; };
                         let handle = async move {
@@ -1341,16 +1348,6 @@ impl Bridge for MatrixBridge {
                             }
                             _ => None,
                         };
-                        // Even room-local commands/approvals must not act through
-                        // a stale or competing session binding.
-                        if let Some(expected) = managed_session {
-                            let Some(agent) = owning_agent_entry(&server, &owning_agent) else { return; };
-                            if let Err(e) = resolve_workspace_session(&server, &agent, &login_id, &room_id, expected).await {
-                                error!(room_id, "Workspace binding unavailable: {e}");
-                                let _ = room.send(RoomMessageEventContent::notice_plain(MANAGED_SESSION_UNAVAILABLE)).await;
-                                return;
-                            }
-                        }
                         // Apply the join cutoff before commands or address checks:
                         // delayed history must not execute an old command either.
                         let binding_command = command_inner.as_deref().is_some_and(|inner| {
@@ -1368,7 +1365,37 @@ impl Bridge for MatrixBridge {
                                 return;
                             }
                         }
-                        let prejoin_ids = match history.backfill(&room, !binding_command).await {
+                        // Don't wait on a quarantined startup read: this lock
+                        // is also held by the per-room history worker above.
+                        let slot = history.room(&room_id);
+                        let mut room_history = slot.lock().await;
+                        if seen_events.lock().await.contains(event.event_id.as_str()) {
+                            return;
+                        }
+                        let clear_record = match history.clears.read(&room_id).await {
+                            Ok(record) => record,
+                            Err(e) => {
+                                error!(room_id, "Matrix clear state unreadable: {e}");
+                                return;
+                            }
+                        };
+                        let clear_pending = clear_record.as_ref().is_some_and(clear::Record::is_pending);
+                        let clear_command = command_inner.as_deref().is_some_and(|inner| {
+                            inner.split_whitespace().next() == Some("clear")
+                        });
+                        // A clear (including a retry after unbinding) performs
+                        // its own exact checks. Normal routing is unchanged.
+                        if let Some(expected) = managed_session.filter(|_| !clear_command && !clear_pending) {
+                            let Some(agent) = owning_agent_entry(&server, &owning_agent) else { return; };
+                            if let Err(e) = resolve_workspace_session(&server, &agent, &login_id, &room_id, expected).await {
+                                error!(room_id, "Workspace binding unavailable: {e}");
+                                let _ = room.send(RoomMessageEventContent::notice_plain(MANAGED_SESSION_UNAVAILABLE)).await;
+                                return;
+                            }
+                        }
+                        let prejoin_ids = match history.backfill_locked(
+                            &room, !binding_command && !clear_command, clear_record.as_ref(), &mut room_history,
+                        ).await {
                             Ok(ids) => ids,
                             Err(e) => {
                                 error!(room_id, "Join history backfill failed: {e}");
@@ -1388,20 +1415,6 @@ impl Bridge for MatrixBridge {
                         // after the room's mode changed, which is what keeps a
                         // mode switch from stranding live conversations.
                         //
-                        // Serialize mode switches and inbound writes for this
-                        // room, and dedupe sync redelivery under that lock.
-                        // Dedupe after successful bootstrap, so a failed fetch
-                        // does not consume the event on a later sync retry.
-                        let lock = room_locks
-                            .lock()
-                            .await
-                            .entry(room_id.clone())
-                            .or_default()
-                            .clone();
-                        let _guard = lock.lock().await;
-                        if seen_events.lock().await.contains(event.event_id.as_str()) {
-                            return;
-                        }
                         let mode = if managed_chat {
                             RoomMode::Normal
                         } else {
@@ -1460,6 +1473,39 @@ impl Bridge for MatrixBridge {
                             None => RoomTarget::timeline(room.clone()),
                         };
 
+                        if clear_command && (mode == RoomMode::ThreadedSessions
+                            || matches!(event.content.relates_to, Some(Relation::Thread(_))))
+                        {
+                            seen_events.lock().await.insert(event.event_id.to_string());
+                            notice(&target, "`clear` resets a room-wide session. Use it on the main timeline of a normal room, not in a thread or a `threaded-sessions` room.").await;
+                            return;
+                        }
+                        // Thread sessions have their own history and are not
+                        // subject to a main-timeline clear. In normal rooms an
+                        // unmanaged thread still uses the main-timeline session.
+                        let uses_timeline = continued_root.is_none() && mode == RoomMode::Normal;
+                        if let Some(record) = clear_record.as_ref().filter(|_| uses_timeline) {
+                            if !(clear_pending && clear_command && record.event_id == event.event_id) {
+                                match room_history.cutoff.allows(&room, record, event.event_id.as_str()).await {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        debug!(room_id, event_id = %event.event_id, "Matrix event not after clear");
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        error!(room_id, "Could not check Matrix clear boundary: {e:#}");
+                                        return;
+                                    }
+                                }
+                            }
+                            if clear_pending && !clear_command {
+                                if command_inner.is_some() {
+                                    notice(&target, "Clear is incomplete. Send `!chaz clear` again to finish it.").await;
+                                }
+                                return;
+                            }
+                        }
+
                         if let Some(inner) = command_inner {
                             seen_events.lock().await.insert(event.event_id.to_string());
                             if place.is_none() && workspace::is_workspace_command(&inner) {
@@ -1491,11 +1537,21 @@ impl Bridge for MatrixBridge {
                                     return;
                                 }
                                 "clear" => {
-                                    notice(
-                                        &target,
-                                        "!chaz clear: All messages before this will be ignored",
-                                    )
-                                    .await;
+                                    let clear = clear::Clear {
+                                        store: &history.clears,
+                                        server: &server,
+                                        owning_agent: &owning_agent,
+                                        attached: &attached_channels,
+                                        approvals: &pending_approvals,
+                                    };
+                                    let text = match clear.run(
+                                        &target, managed_chat.then_some(workspace.as_ref()),
+                                        event.sender.as_str(), &event.event_id, clear_record,
+                                    ).await {
+                                        Ok(id) => format!("Started a fresh Chaz session: {id}. The previous session and Matrix history were kept."),
+                                        Err(e) => format!("!chaz Error: clear did not finish: {e:#}"),
+                                    };
+                                    notice(&target, text).await;
                                     return;
                                 }
                                 "room" => {
@@ -1547,6 +1603,7 @@ impl Bridge for MatrixBridge {
                                         &config,
                                         &message_counts,
                                         &secrets,
+                                        clear_record.as_ref().map(|record| record.event_id.as_ref()),
                                     )
                                     .await;
                                     return;
@@ -1559,6 +1616,7 @@ impl Bridge for MatrixBridge {
                                         &config,
                                         &message_counts,
                                         &secrets,
+                                        clear_record.as_ref().map(|record| record.event_id.as_ref()),
                                     )
                                     .await;
                                     return;

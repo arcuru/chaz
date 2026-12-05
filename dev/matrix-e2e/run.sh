@@ -250,6 +250,23 @@ retire_pid() {
 	done
 }
 
+# Wait for the bridge's HTTP sync listener to release its port before reuse.
+restart_bridge() {
+	local name="$1"
+	kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+	wait_for "bridge to exit" 30 sh -c "! kill -0 $BRIDGE_PID 2>/dev/null"
+	retire_pid "$BRIDGE_PID"
+	if [[ $TRANSPORT == "http" ]]; then
+		# SO_REUSEADDR as the bridge's listener sets it: TIME_WAIT is fine,
+		# another live socket on the port is not.
+		wait_for "bridge sync port to be released" 60 python3 -c \
+			"import socket as s; k = s.socket(); k.setsockopt(s.SOL_SOCKET, s.SO_REUSEADDR, 1); k.bind(('127.0.0.1', $BRIDGE_SYNC_PORT)); k.listen()"
+	fi
+	spawn "$name" env RUST_LOG="$BRIDGE_RUST_LOG" "$CHAZ_MATRIX_BIN" --config "$BRIDGE_CONFIG"
+	BRIDGE_PID="$SPAWNED_PID"
+	BRIDGE_LOG="$WORKSPACE/$name.log"
+}
+
 SERVER_NAME="e2e.test"
 SYNAPSE_PORT="$(free_port)"
 PROXY_PORT="$(free_port)"
@@ -389,12 +406,14 @@ log "starting synapse"
 spawn synapse synapse_homeserver --config-path "$SYNAPSE_DIR/homeserver.yaml"
 wait_for "synapse" 120 curl -sf --max-time "$CURL_MAX_TIME" "$HOMESERVER/_matrix/client/versions"
 
-# Deliver each bridge timeline event twice, proving the root/reply dedupe path
-# under real SDK sync rather than merely repeating a homeserver transaction.
+# Exercise real SDK redelivery: duplicate thread events, or inject saved
+# pre-clear events once after the bridge has restarted.
 BRIDGE_HOMESERVER="$HOMESERVER"
-if [[ $THREADS -eq 1 ]]; then
+if [[ $REAL_MODEL -eq 0 ]]; then
     BRIDGE_HOMESERVER="http://127.0.0.1:$PROXY_PORT"
-    spawn duplicate-sync python3 "$HERE/duplicate_sync.py" "$PROXY_PORT" "$SYNAPSE_PORT"
+    replay=()
+    [[ $THREADS -eq 1 ]] || replay=("$WORKSPACE/clear-replay.json")
+    spawn duplicate-sync python3 "$HERE/duplicate_sync.py" "$PROXY_PORT" "$SYNAPSE_PORT" "${replay[@]}"
     wait_for "sync proxy" 30 curl -sf --max-time "$CURL_MAX_TIME" "$BRIDGE_HOMESERVER/_matrix/client/versions"
 fi
 
@@ -1425,24 +1444,6 @@ session_id_in_thread() {
 		sed -n '1s/^Session: \([^[:space:]]*\).*/\1/p'
 }
 
-# Restart the bridge for a threaded case. Its HTTP sync listener must come back
-# on the same port, so wait for the old process's socket to be released first.
-restart_bridge() {
-	local name="$1"
-	kill -TERM "$BRIDGE_PID" 2>/dev/null || true
-	wait_for "bridge to exit" 30 sh -c "! kill -0 $BRIDGE_PID 2>/dev/null"
-	retire_pid "$BRIDGE_PID"
-	if [[ $TRANSPORT == "http" ]]; then
-		# SO_REUSEADDR as the bridge's listener sets it: TIME_WAIT is fine,
-		# another live socket on the port is not.
-		wait_for "bridge sync port to be released" 60 python3 -c \
-			"import socket as s; k = s.socket(); k.setsockopt(s.SOL_SOCKET, s.SO_REUSEADDR, 1); k.bind(('127.0.0.1', $BRIDGE_SYNC_PORT)); k.listen()"
-	fi
-	spawn "$name" env RUST_LOG="$BRIDGE_RUST_LOG" "$CHAZ_MATRIX_BIN" --config "$BRIDGE_CONFIG"
-	BRIDGE_PID="$SPAWNED_PID"
-	BRIDGE_LOG="$WORKSPACE/$name.log"
-}
-
 TIMELINE_MARKERS="$(timeline_marker_count)"
 [[ $TIMELINE_MARKERS =~ ^[0-9]+$ ]] || fail "could not baseline main-timeline replies"
 log "threaded-sessions: main-timeline reply baseline is $TIMELINE_MARKERS"
@@ -1540,6 +1541,8 @@ thread_said_count_is "$ROOT_B" "alpha-work" 0 "thread alias leaked to beta"
 [[ $(timeline_marker_count "alpha-work") == 0 ]] || fail "thread alias leaked onto the timeline"
 thread_send "$PUPPET_TOKEN" "$ROOT_A" "!chaz send unrelated room history" >/dev/null
 wait_for "whole-room send refusal" "$REPLY_TIMEOUT" thread_said_at_least "$ROOT_A" "unavailable in thread contexts" 1
+thread_send "$PUPPET_TOKEN" "$ROOT_A" '!chaz clear' >/dev/null
+wait_for "thread clear refusal" "$REPLY_TIMEOUT" thread_said_at_least "$ROOT_A" 'resets a room-wide session' 1
 # The proxy positively proves both roots were redelivered; each still ran once.
 for root in "$ROOT_A" "$ROOT_B"; do
 	grep -qF "redelivered: $root" "$WORKSPACE/duplicate-sync.log" || fail "proxy did not redeliver root $root"
@@ -2175,10 +2178,13 @@ ws_name_event() { ws_state "$1" | jq -ce '.[] | select(.type == "m.room.name") |
 NAME_BEFORE="$(ws_name_event "$CHAT_ID")"
 SIBLING_NAME_BEFORE="$(ws_name_event "$OTHER_CHAT_ID")"
 [[ $(jq -r .name <<<"$NAME_BEFORE") == "Winter bike" ]] || fail "missing original Matrix name"
-WORKSPACE_SESSION_ID="$(sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$BRIDGE_LOG" |
-    awk -v room="$CHAT_ID" '/Matrix outbound delivery installed/ && $NF == "room_id=" room {
-        for (i=1; i<NF; i++) if ($i ~ /^session_db_id=/) print substr($i, 15)
-    }')"
+ws_session() {
+    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$BRIDGE_LOG" |
+        awk -v room="$1" '/Matrix outbound delivery installed/ && $NF == "room_id=" room {
+            for (i=1; i<NF; i++) if ($i ~ /^session_db_id=/) session = substr($i, 15)
+        } END { if (session != "") print session }'
+}
+WORKSPACE_SESSION_ID="$(ws_session "$CHAT_ID")"
 [[ $WORKSPACE_SESSION_ID =~ ^[a-z0-9]+$ ]] || fail "could not identify the workspace session before rename"
 ws_say "$CHAT_ID" "Rename this chat to Storm commute"
 ws_expect "$CHAT_ID" "!chaz chat confirm-rename"
@@ -2205,6 +2211,69 @@ ws_expect "$CHAT_ID" "no current unconfirmed manager request"
 ws_say "$CHAT_ID" "workspace rename continuity ping"
 ws_expect "$CHAT_ID" "$MARKER rename-continuity"
 printf '\033[1;32mPASS\033[0m — workspace rename: proposal alone and denied confirmation changed neither title; exact confirmation renamed the same room and session; follow-up kept its history\n' >&2
+
+log "Case W6: clear an ordinary room and a managed chat in place"
+declare -A clear_rooms=([ordinary]="$CONTROL_ROOM" [managed]="$CHAT_ID")
+declare -A replacement
+SIBLING_SESSION="$(ws_session "$OTHER_CHAT_ID")"
+[[ $SIBLING_SESSION =~ ^[a-z0-9]+$ ]] || fail "could not identify the sibling session"
+for kind in ordinary managed; do
+    room="${clear_rooms[$kind]}"
+    sentinel="pre-clear-$kind-sentinel"
+    OLD_EVENT="$(probe --dir "$SIGNED_DIR" send --room "$room" --body "$sentinel")"
+    ws_expect "$room" "$MARKER"
+    old_session="$(ws_session "$room")"
+    [[ $old_session =~ ^[a-z0-9]+$ ]] || fail "could not identify the old $kind session"
+    grep -F 'stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -F "$sentinel" >/dev/null ||
+        fail "the old $kind session did not receive its sentinel"
+    CLEAR_EVENT="$(probe --dir "$SIGNED_DIR" send --room "$room" --body '!chaz clear')"
+    ws_expect "$room" 'Started a fresh Chaz session:'
+    replacement[$kind]="$(ws_session "$room")"
+    [[ ${replacement[$kind]} =~ ^[a-z0-9]+$ && ${replacement[$kind]} != "$old_session" ]] ||
+        fail "clear did not change the $kind room's session ID"
+    # Both original encrypted events must still be readable in this room.
+    # Save them for exact event-ID replay through /sync after restarting.
+    room_uri="$(jq -rn --arg r "$room" '$r|@uri')"
+    for id in "$OLD_EVENT" "$CLEAR_EVENT"; do
+        mx GET "/_matrix/client/v3/rooms/$room_uri/event/$(jq -rn --arg id "$id" '$id|@uri')" "$PUPPET_TOKEN" |
+            jq -ce --arg id "$id" 'select(.event_id == $id and .type == "m.room.encrypted") | del(.room_id)' ||
+            fail "old Matrix event not readable after clear"
+    done | jq -cs --arg room "$room" '{room:$room, events:.}' >"$WORKSPACE/clear-$kind-events.json"
+done
+# Let a non-manager through the login filter for the managed authorization
+# check, without weakening the earlier allow-list and encryption probes.
+sed -i "s/^    allow_list:.*/    allow_list: \"^($PUPPET_MXID|$STRANGER_MXID)\$\"/" "$BRIDGE_CONFIG"
+restart_bridge bridge-after-clear
+wait_for "bridge after clear" 120 grep -q "The client is ready" "$BRIDGE_LOG"
+for kind in ordinary managed; do
+    room="${clear_rooms[$kind]}"
+    before="$(probe --dir "$SIGNED_DIR" wire --room "$room" --sender "$AGENT_MXID")"
+    mv "$WORKSPACE/clear-$kind-events.json" "$WORKSPACE/clear-replay.json"
+    ws_say "$room" "post-clear-$kind-probe"
+    ws_expect "$room" "$MARKER clear-$kind"
+    [[ ! -f $WORKSPACE/clear-replay.json ]] || fail "sync did not replay the $kind clear and old message"
+    ws_say "$room" '!chaz info'
+    ws_expect "$room" "Session: ${replacement[$kind]}"
+    after="$(probe --dir "$SIGNED_DIR" wire --room "$room" --sender "$AGENT_MXID")"
+    [[ $after -eq $((before + 2)) ]] || fail "expected only one reply plus info in the fresh $kind session"
+    request_count="$(grep -F 'stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -cF "post-clear-$kind-probe")"
+    [[ $request_count -eq 1 ]] || fail "expected one turn in the fresh $kind session"
+done
+[[ $(grep -c 'Matrix event not after clear' "$BRIDGE_LOG") -eq 4 ]] ||
+    fail "the bridge's replay guard did not reject both stale events in each room"
+
+STRANGER_DIR="$WORKSPACE/probe-stranger"
+probe --dir "$STRANGER_DIR" login --homeserver "$HOMESERVER" --user stranger --password "$STRANGER_PASSWORD"
+CHAT_URI="$(jq -rn --arg r "$CHAT_ID" '$r|@uri')"
+mx POST "/_matrix/client/v3/rooms/$CHAT_URI/invite" "$PUPPET_TOKEN" "$(jq -nc --arg u "$STRANGER_MXID" '{user_id:$u}')" >/dev/null
+mx POST "/_matrix/client/v3/rooms/$CHAT_URI/join" "$STRANGER_TOKEN" '{}' >/dev/null
+probe --dir "$STRANGER_DIR" send --room "$CHAT_ID" --body '!chaz clear' >/dev/null
+ws_expect "$CHAT_ID" 'only the configured workspace manager can clear this chat'
+ws_say "$CHAT_ID" '!chaz info'
+ws_expect "$CHAT_ID" "Session: ${replacement[managed]}"$'\n'"Description: Storm commute"
+ws_say "$OTHER_CHAT_ID" '!chaz info'
+ws_expect "$OTHER_CHAT_ID" "Session: $SIBLING_SESSION"
+printf '\033[1;32mPASS\033[0m — clear: new IDs in the same rooms; one reply each with no old context after restart and replay; old Matrix events readable; non-manager refused and sibling unchanged\n' >&2
 fi
 
 # A fresh two-peer fixture keeps threaded cases independent of the deliberate
