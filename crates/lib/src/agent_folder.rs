@@ -66,13 +66,18 @@ impl AgentFolders {
         ))
     }
 
+    pub fn lock_path(&self, id: &str) -> PathBuf {
+        self.root
+            .join(".locks")
+            .join(blake3::hash(id.as_bytes()).to_hex().as_str())
+    }
+
     /// File locks serialize separate trusted CLI/daemon processes using the
     /// same local root. A crash releases the OS lock; no stale PID bookkeeping.
     fn lock_file(&self, id: &str) -> anyhow::Result<File> {
         checked_dir(&self.root, true)?;
-        let locks = self.root.join(".locks");
-        checked_dir(&locks, true)?;
-        let path = locks.join(blake3::hash(id.as_bytes()).to_hex());
+        checked_dir(&self.root.join(".locks"), true)?;
+        let path = self.lock_path(id);
         if path.exists() {
             regular_file(&path)?;
         }

@@ -247,6 +247,16 @@ async fn same_name_agents_keep_separate_managed_folders() {
     server.ensure_hosted_indices_complete().await.unwrap();
     let first_yaml = first_path.join("agent.yaml");
     let second_yaml = second_path.join("agent.yaml");
+    // Folder initialization runs in the background; wait for it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(std::fs::read_to_string(&second_yaml).is_ok_and(|yaml| yaml.contains(&second_id))
+            && server.watched_agent_configs.lock().await.len() >= 2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background folder initialization did not finish");
     let first_accepted = first_db.read_config().await.unwrap();
     let valid_first = std::fs::read_to_string(&first_yaml).unwrap();
     assert!(valid_first.contains(&first_id));
@@ -511,6 +521,163 @@ async fn folder_migration_preserves_saved_text_and_unavailable_snapshot_blocks()
         server.agent_for_execution(runtime).await.is_err(),
         "must not execute a guessed prompt after migration failure"
     );
+    server.shutdown().await;
+}
+
+/// The executor's real deferred startup, behind the turn gate it releases.
+async fn deferred_startup(server: Arc<Server>) {
+    server.mark_startup_pending();
+    let registry = server.registry.clone();
+    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
+    crate::server::build::run_deferred_startup(
+        server.clone(),
+        registry,
+        serde_yaml::from_str(
+            "{ eidetica: { connection: 'sqlite:///unused', login: { username: t, password: t } } }",
+        )
+        .unwrap(),
+        BackendManager::new(&None, secrets),
+        false,
+        false,
+        crate::server::build::McpReadiness::Deferred,
+        server.mcp_registry().clone(),
+    )
+    .await;
+}
+
+async fn await_status(server: &Server, entry: &DbEntry, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !server.agent_folder_status(&entry.db_id).contains(expected) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "status never contained {expected:?}: {}",
+            server.agent_folder_status(&entry.db_id)
+        )
+    });
+}
+
+#[tokio::test]
+async fn held_folder_locks_hold_only_unmigrated_agents_turns() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (local, sources) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    server.set_agent_config_root(local.path().join("agents"));
+    let folders = server.agent_folders().unwrap();
+    let (alpha, alpha_db) = portable_agent(&server, &registry, sources.path()).await;
+    let (beta, beta_db) = seed_agent(&server, &registry, "beta").await;
+    let mut beta_cfg = beta_db.read_config().await.unwrap();
+    crate::agent_bundle::import_sources(&mut beta_cfg).unwrap();
+    beta_db.write_config(&beta_cfg).await.unwrap();
+    server.initialize_agent_folders().await;
+    // A pending local draft: never imported, and an unchanged DB revision
+    // must not overwrite it.
+    let alpha_yaml = folder(&server, &alpha).join("agent.yaml");
+    let draft = std::fs::read_to_string(&alpha_yaml)
+        .unwrap()
+        .replace("model: test-model", "model: draft-model");
+    assert!(draft.contains("draft-model"), "{draft}");
+    std::fs::write(&alpha_yaml, &draft).unwrap();
+    let alpha_cfg = alpha_db.read_config().await.unwrap();
+
+    let (legacy, legacy_db) = seed_agent(&server, &registry, "legacy").await;
+    let mut legacy_before = legacy_db.read_config().await.unwrap();
+    assert!(legacy_before.prompt_sources.is_none());
+    legacy_before.system_prompt = "Saved legacy prompt".into();
+    legacy_db.write_config(&legacy_before).await.unwrap();
+    server.load_hosted_agents(vec![legacy.clone()], &[]).await;
+    // Independent file descriptors hold the same locks a second process would.
+    let held =
+        [&alpha, &beta, &legacy].map(|entry| folders.lock(&entry.db_id.to_string()).unwrap());
+    beta_cfg.system_prompt = "BETA CHANGED".into();
+    beta_db.write_config(&beta_cfg).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), deferred_startup(server.clone()))
+        .await
+        .expect("a held folder lock stopped turn processing");
+    assert!(server.is_startup_ready());
+
+    // The unmigrated agent's turn is held with a diagnostic, not refused and
+    // not migrated without the lock.
+    let (_, legacy_session) = registry.create_session(Some("legacy-turn")).await.unwrap();
+    let legacy_sid = legacy_session.root_id().to_string();
+    registry
+        .attach_agent_to_session(&legacy_sid, &legacy)
+        .await
+        .unwrap();
+    let legacy_model = Arc::new(crate::test_support::MockBackend::new());
+    legacy_model.push_text("legacy reply");
+    let backend = BackendManager::with_mock(
+        legacy_model.clone(),
+        crate::security::SecretStore::new(registry.chaz_peer().clone()).await,
+    );
+    server
+        .register_session(&legacy_session, backend, Some("legacy".into()), None)
+        .await
+        .unwrap();
+    write_user_message_with_content(&legacy_session, &legacy_sid, "wait for migration").await;
+    await_status(&server, &legacy, "migration waiting").await;
+    let status = server.agent_folder_status(&legacy.db_id);
+    let lock = folders.lock_path(&legacy.db_id.to_string());
+    assert!(status.contains(lock.to_str().unwrap()), "{status}");
+    assert!(legacy_model.recorded_calls().is_empty());
+    assert_eq!(legacy_db.read_config().await.unwrap(), legacy_before);
+
+    // A DB-ready agent takes its turn meanwhile, from accepted DB config.
+    record_model_prompts(
+        &server,
+        &registry,
+        &alpha,
+        "FIRST\n\nSECOND\n\nINLINE",
+        Some("WORKER\n\nWORKER INLINE"),
+    )
+    .await;
+    assert!(legacy_model.recorded_calls().is_empty());
+    assert!(!folder(&server, &legacy).exists(), "projected without lock");
+    assert!(
+        !std::fs::read_to_string(folder(&server, &beta).join("agent.yaml"))
+            .unwrap()
+            .contains("BETA CHANGED"),
+        "exported without lock"
+    );
+
+    drop(held);
+    assert!(
+        await_agent_reply(&legacy_session, &legacy_sid, "legacy").await,
+        "held turn did not resume after unlock"
+    );
+    let calls = legacy_model.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].messages.iter().any(|message| matches!(
+        message,
+        crate::runtime::RuntimeMessage::System(text) if text == &legacy_before.system_prompt
+    )));
+    assert!(
+        legacy_db
+            .read_config()
+            .await
+            .unwrap()
+            .prompt_sources
+            .is_some()
+    );
+    assert!(folder(&server, &legacy).join("agent.yaml").exists());
+    let beta_yaml = folder(&server, &beta).join("agent.yaml");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&beta_yaml)
+            .unwrap()
+            .contains("BETA CHANGED")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("changed DB config was not exported after unlock");
+    // Queued behind the background pass on the same locks.
+    server.initialize_agent_folders().await;
+    assert_eq!(std::fs::read_to_string(&alpha_yaml).unwrap(), draft);
+    assert_eq!(alpha_db.read_config().await.unwrap(), alpha_cfg);
     server.shutdown().await;
 }
 
