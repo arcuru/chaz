@@ -576,6 +576,12 @@ fn default_schedule_max_failures() -> u32 {
 pub enum ScheduleTarget {
     /// Fire into this existing session.
     Pinned { session_db_id: String },
+    /// Fire into this session, without using its ambient model context. A
+    /// separate target kind makes older readers refuse rather than run unscoped.
+    ScopedPinned {
+        session_db_id: String,
+        scope: crate::grants::JobScope,
+    },
     /// Create a fresh session per fire (autonomous recurring task).
     Fresh,
 }
@@ -1092,6 +1098,9 @@ impl AgentDb {
     /// (same pattern as `attach_memory_bank`'s dedup-by-name).
     pub async fn upsert_schedule(&self, schedule: Schedule) -> anyhow::Result<()> {
         validate_schedule_trigger(&schedule.trigger)?;
+        if let ScheduleTarget::ScopedPinned { scope, .. } = &schedule.target {
+            scope.validate()?;
+        }
         let txn = self.database.new_transaction().await?;
         let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
         let existing = store.search(|t: &Schedule| t.id == schedule.id).await?;

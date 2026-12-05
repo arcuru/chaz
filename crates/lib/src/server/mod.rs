@@ -4059,6 +4059,7 @@ impl Server {
                 attempt_id: Some(attempt.attempt_id.clone()),
                 request_budget_tokens: Some(assembled.request_budget_tokens),
                 sources: assembled.sources,
+                ..Default::default()
             };
             let capacity = permit.map(|permit| runtime::ExecutionCapacity::new(
                 semaphore,

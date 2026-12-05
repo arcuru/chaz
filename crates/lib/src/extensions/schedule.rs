@@ -181,6 +181,7 @@ fn fmt_schedule_line(t: &Schedule) -> String {
     };
     let target_label = match &t.target {
         ScheduleTarget::Pinned { .. } => "pinned",
+        ScheduleTarget::ScopedPinned { .. } => "scoped_pinned",
         ScheduleTarget::Fresh => "fresh",
     };
     let mut bounds = Vec::new();

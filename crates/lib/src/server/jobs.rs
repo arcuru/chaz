@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 impl Server {
     /// Job authority cannot use the permissive per-turn hydrator: an unreadable
     /// DB must retry, not fall back to YAML or a previously hydrated snapshot.
-    async fn read_job_authority(
+    pub(super) async fn read_job_authority(
         &self,
         entry: &crate::hosted_index::DbEntry,
     ) -> anyhow::Result<crate::agent::Agent> {

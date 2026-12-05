@@ -631,7 +631,7 @@ pub fn check_fs_path(
 /// Lexically normalize a path: drop `.`, resolve `..` against prior components,
 /// without touching the filesystem. Component-wise so `starts_with` is a true
 /// path-boundary check (`/work` does not match `/workother`).
-fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for comp in path.components() {

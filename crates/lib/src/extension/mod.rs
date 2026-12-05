@@ -1185,6 +1185,15 @@ impl ExtensionHub {
         !self.context_projection.is_empty()
     }
 
+    pub(crate) fn check_prompt_only_compatible(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.context_projection.iter().any(|grant| grant.required)
+                && !self.durable_context.iter().any(|grant| grant.required),
+            "prompt-only job conflicts with required ambient context extensions"
+        );
+        Ok(())
+    }
+
     /// Resolve the context projectors eligible for one model call.
     ///
     /// Eligible = granted ∩ instantiated for this agent/session (session
