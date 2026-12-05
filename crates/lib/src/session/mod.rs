@@ -42,6 +42,7 @@ pub(crate) mod history;
 mod index_access;
 pub mod jobs;
 mod keys;
+pub mod provider_bootstrap;
 mod registry;
 pub mod roots;
 #[cfg(test)]
