@@ -61,7 +61,7 @@ pub(in crate::session) async fn stage_pinned_descriptor(
 }
 
 #[cfg(test)]
-async fn stage_contract(
+pub(super) async fn stage_contract(
     txn: &Transaction,
     db: &Database,
     at: &Snapshot,

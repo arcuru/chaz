@@ -78,12 +78,16 @@ pub use context_compaction::{
     CompactToolScope, CompletedTurnActivity, ContextCompaction, ContextReplacement,
 };
 pub(crate) use conversation::canonical_json;
+pub use conversation::paths::{
+    ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint,
+};
 pub use conversation::{
     CallId, CallInput, CallMessageBinding, ConversationError, ConversationInspection,
     ConversationOriginals, FactId, Fidelity, ObservedBinding, RecordRef, RepresentationId,
 };
 pub use history::{
-    ContextGroup, HistoryGroup, HistoryOrigin, HistoryRead, SessionContextView, TranscriptRow,
+    ContextGroup, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead, SessionContextView,
+    TranscriptRow,
 };
 
 /// Type of session entry. Participants (users and agents alike) write entries

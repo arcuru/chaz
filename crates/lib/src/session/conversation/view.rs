@@ -547,6 +547,7 @@ impl ConversationView {
                     sender: sender.into(),
                     content: content.clone(),
                     kind,
+                    representation_id: Some(row.id.clone()),
                     reply_to,
                 })
             })

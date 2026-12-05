@@ -219,6 +219,35 @@ cancellation rows, and bridge outbox/delivery retain their existing safeguards.
 In particular the absence of a dispatch record here must not be used to justify
 removing effect intents from an executor that can recover or resume external work.
 
+#### Frozen conversation paths
+
+The opt-in `frozen-paths-v1` format uses one named ConversationStore per path
+inside a fresh Session DB. The first child write contains the accepted input
+and an origin: the parent Store and its exact successful settlement snapshot.
+Subsequent child writes add only local records. They don't copy the inherited
+messages, native exchanges or receipts. The signed transaction can observe
+newer work than the history named by its origin.
+
+| API on `Session::history`     | Result                                                                  |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `conversation_paths()`        | Store IDs and their latest settled replies; empty on linear history.    |
+| `conversation_path(id)`       | Ordered settled points, display rows and grouped context for one Store. |
+| `conversation_path_at(point)` | The same view through one exact settled reply.                          |
+
+After A and B settle on the root Store, the fixture creates C from A's point.
+The child transaction observes B, but names A as its origin. Read the root
+Store to get A and B; read the child to get A and C. A's publication and native
+call/result IDs are the same in both views. A later root reply doesn't change
+the child, even if another Store branches from C. A missing settlement or an
+origin that points elsewhere fails the read; it never falls back to the root
+or switches to the newest reply. Even an empty registered path Store without
+its descriptor prevents legacy reads and execution.
+
+There is no production writer or command for this format yet. The fixtures
+use disposable data. As with linear history, the caller's current Session DB
+access applies. Paths select history, not permissions. These reads don't
+admit an executor, change a cursor or grant access to a parent.
+
 ### Assistant `ResponseMetadata`
 
 Every assistant `Message` entry carries an optional `ResponseMetadata`: the model name, an optional provider and response ID, a `TokenUsage` (prompt/completion/cached/cache_creation/reasoning tokens plus an optional `cost_usd`), and any extra wire-format fields the backend retained. This is populated from the `LLMResponse` returned by the configured `LLMBackend` at the moment the assistant turn is committed to the session DB — there is no separate billing log.
