@@ -289,10 +289,36 @@ deduplicates identical records, and sorts by root. Invalid/unknown selected IDs
 or conflicting same-root metadata fail closed; labels and legacy agent defaults
 are never fallback identities. See the [API reference and walkthrough](../user_guide/agents.md#provider-catalog-library-metadata-only).
 
-This is metadata construction only. No session creation, auto-attachment, native
-grants, Provider lifecycle, offer/result consumption, or resource execution is
-wired to these APIs. Catalog removal is not session revocation; protected session
-policy remains a separate Admin-only concern.
+Catalog removal is not session revocation. Provider creation and session setup
+are explicit library calls, not side effects of catalog registration or selection.
+
+### Provider identity and session setup intent
+
+A Provider DB has a native root, a `meta.kind` of `provider` and a versioned
+display record. Creation uses a fresh native Admin key and writes the marker and
+record in genesis. Opening checks the requested root, kind and metadata version.
+The display name and peer routing hints cannot resolve a missing root. Provider
+metadata follows native Read/Write permissions; its keys live in native auth.
+Multiple keys held by one account are not a sandbox.
+
+An explicit caller can persist one intent as a JSON string at
+`_settings` → `chaz.provider_bootstrap` in the target session DB. In version 1 it
+contains `schema_version`, a UUID `bootstrap_id`, `agent_db_id`, `session_db_id`,
+`source_frontier` (entry IDs) and an ordered `providers` list of
+`{provider_db_id, attachment_id}` pairs. Each Provider root and attachment UUID
+must be unique within the list. The session ID must match the containing root.
+The stored frontier is a reference, not proof that an AgentDB writer issued it.
+
+Readers can inspect the intent. Initialization and identical retries require
+current native session Admin. A different observed intent is a conflict, and
+unreadable settings are not treated as absent. The write touches only that
+settings path; it does not change native auth. This is not a distributed
+compare-and-set. Serialize setup on the same session rather than using this
+record to arbitrate concurrent initialization or authority changes.
+
+No runtime consumer uses the intent. Recording or reopening it does not create
+an attachment, grant a Provider session access, publish a session, confirm an
+operator or dispatch a tool. See the [library walkthrough](../user_guide/agents.md#provider-identity-and-setup-intent).
 
 ## Session Lifecycle
 
