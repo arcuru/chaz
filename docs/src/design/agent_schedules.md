@@ -100,6 +100,104 @@ increments and persists `fire_count`, retiring in the same write if the
 increment crossed `max_fires`. `register_agent` also skips an
 already-retired schedule at load, so a restart never resurrects one.
 
+Load is a read-only classification (`routine::schedule_load`), not
+"enabled means due". A one-shot already due at load is held unless this
+process has the same slot armed (a late live slot is ordinary lateness, not
+downtime): its best-effort delete-after-fire means an enabled overdue row
+cannot show whether it ran. An Agent with a version-1 scheduling Executor
+selection (`scheduling_executor` store) uses the handoff format below: only
+its Pinned one-shots that carry a `lifetime` are armed, a slot that passed
+before this load is not armed (catch-up is off; the fire history says
+whether it was handed off earlier), and its other schedules are held. A
+selection this version cannot read holds every schedule of that Agent.
+So does a definition lifetime without its Executor selection: the daemon
+cannot safely reconstruct ownership from the old counters.
+Classification writes nothing:
+counts, disabled and expired rows are never reset, and the list view shows
+the same classification without initializing anything.
+
+The owned-Executor handoff that will replace reserve/refund/delete-by-ID
+(`schedule_state`, `Server::prepare_pinned_schedule`/`publish_pinned_schedule`)
+is what the registered `agent_schedule` handler runs for an Agent in the
+handoff format. Nothing outside tests selects an Executor yet, so no
+installation writes that format. For one Pinned one-shot slot,
+preparation validates the hosted Agent, current definition (which must carry
+a `lifetime`; legacy rows are held), enablement/expiry/budget, the target
+Session's home, membership and keys, then reserves
+`(Agent, lifetime, revision, slot)` under one stable delivery ID in the
+selected Executor and commits an inert Ack plus private reference in the
+Session (not a turn request, so ordinary selection and `/retry` ignore it).
+Publication reopens current authority, rechecks the clock generation,
+slot and definition revision, and
+commits the Session link, publication order, fire history and slot
+consumption in one Executor transaction. A lost reply reads back the same
+identity, even after a later edit. Local definition edits and handoff writes
+serialize by Agent DB identity; if an edit commits first, the publication
+checks the new definition rather than a cached one. This is not a
+cross-process fence. Editing and restoring the old payload does not make
+the old revision current again. A new occurrence needs
+`fire_count + unreleased occurrences < max_fires`; its own reservation is
+already counted. Pinned work stays on
+the Session's home: if that peer does not own the selected Executor, or the
+selection is missing, conflicting or unreadable, the verbs hold rather than
+repin, copy keys, reattach or pick another Executor.
+
+An idle-delivery adapter exercises a fixture publication on the ordinary
+turn runner. It returns without starting if the target is busy or no
+execution permit is available. With processing and capacity reserved, it
+rechecks the exact publication and writes a Started attempt on that Ack's
+request ID. The same Ack cannot start another attempt, even if the Started
+reply was lost or recording later failed. Before dispatch the runner checks
+current authority again and adds the private wake only to the model request,
+not the context projection, compaction input or a resumable snapshot. The
+same recorder commits call evidence and the local outcome. It does not post
+automatically to an attached room or make expired, edited or interrupted
+wakes runnable again.
+
+A busy Chat can bind a committed wake to its current attempt, but only
+when that attempt is running the owning Agent. Binding and input close
+serialize locally. A different Agent or a closed input boundary leaves the
+wake unbound; an already bound wake cannot start an idle turn. The ordinary
+runner incorporates the reference at the next model boundary, after the
+whole tool batch. A durable dispatch reference records intent; only the
+paired model response records inclusion. Inclusion settles the Pinned
+occurrence even if the containing turn subsequently fails. A completed turn
+that never dispatched the input can release its reservation; a dispatch with
+no observed response stays reserved. None of these outcomes re-arms the slot.
+
+For an exact `job_wait` continuation, the runner checks the same attempt's
+transcript and inclusion receipts and re-resolves the references for that
+Agent before observing the child. If the definition or authority cannot be
+resolved, that attempt stays held; the runner does not omit the wake or
+replay the earlier tool calls. Fixed resource waits cannot restore private
+wakes. Later independent turns, context projections, compaction and
+Session display do not receive the wake text. This does not prevent a model
+from echoing it into its output.
+
+The registered handler awaits preparation and publication of the slot it
+was handed, under that dispatch's clock generation and a bounded storage
+budget; it never waits for idleness, a permit or a model. Only a committed
+publication is acknowledged, and the clock then retires the one-shot. A
+hold or failure drops the slot without retry. The engine dispatches the
+exact incarnation it popped: a reload, replacement or removal between the
+heap pop and the dispatch makes the popped slot stale. A payload without a
+generation, or with one that is no longer live, holds. New definitions of
+a handoff-format Agent get a fresh `lifetime`; edits keep it, and removing
+and re-adding an id starts a new one.
+
+Delivery is separate from the clock. The handler names the target Session
+to the server's processing loop, which on each pass rereads that Agent's
+ledger and the Session and, in publication order per target, binds an
+unclaimed wake to the exact active Agent or starts it as an idle turn. A
+target busy with another Agent, a missing permit or startup defers that
+target without blocking others; a finished turn wakes the loop again.
+After a restart the executor rediscovers unsettled publications. A committed
+Pinned wake waits if the Session is not registered yet; it does not open an
+idle Session or change its route. Ordinary registration wakes the delivery
+loop. An unclaimed wake proven revoked is released without running it; a held
+wake cannot block other valid publications. The in-memory list is a hint, not
+state: the Executor and Session records decide what runs.
+
 This deliberately leaves the engine's in-memory cron slot ticking until
 the next reload/restart — each post-bound tick simply early-returns at
 the fire path. Correctness lives at the DB-backed chokepoint, not in the

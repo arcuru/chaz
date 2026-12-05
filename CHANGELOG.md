@@ -46,6 +46,16 @@ All notable changes to this project will be documented in this file.
   could send the request to a path, host, or private address the grant
   denies. A 3xx response is now returned as-is; `web_fetch` reports its
   `Location`, and fetching that URL is a new request checked against the grant.
+- An Agent-owned one-shot whose `fire_at` had already passed when chaz loaded
+  it is now held instead of fired on start: its best-effort delete means it may
+  already have run. `schedule_list` and `/schedule list` show it as
+  `(held: …)`; remove it or schedule a new wake. A one-shot this process
+  already armed still fires when late, and a future one keeps its time.
+  Loading never rewrites a row, so counts, disabled and expired rows are left as
+  they were.
+- A schedule replaced or removed between the clock taking its due slot and
+  dispatching it no longer dispatches the replacement early; the stale slot is
+  skipped and the replacement keeps its own time.
 
 ## [0.3.0](https://github.com/arcuru/chaz/compare/v0.2.0...v0.3.0) - 2024-10-25
 

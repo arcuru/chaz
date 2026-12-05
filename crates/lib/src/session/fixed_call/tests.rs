@@ -224,6 +224,41 @@ async fn round_trip() -> Result<()> {
     let deadline = Utc::now() + TimeDelta::seconds(30);
     let mut a = FixedCall::open(&owner, fx.binding.clone(), &requester_key).await?;
     let original_records = pending_records(&a.observe().await?.txn, &call).await?;
+    let slot = Utc::now();
+    let mut private_records = original_records.clone();
+    let mut boundary = private_records[0].clone();
+    private_records[0].sequence += 1;
+    boundary.message = TurnTranscriptMessage::ScheduledInput {
+        model_sequence: 0,
+        references: vec![crate::schedule_state::ScheduleReference {
+            version: 1,
+            owner_agent_db_id: "agent".into(),
+            schedule_id: "wake".into(),
+            lifetime: "lifetime".into(),
+            revision: "revision".into(),
+            slot,
+            occurrence_id: crate::schedule_state::occurrence_id(
+                "agent", "lifetime", "revision", &slot,
+            )?,
+            delivery_id: "delivery".into(),
+        }],
+    };
+    private_records.insert(0, boundary);
+    let private_request = Request {
+        binding: fx.binding.clone(),
+        call: call.clone(),
+        arguments: "{}".into(),
+        context: context.clone(),
+        transcript_digest: digest(&private_records)?,
+        issued_at: Utc::now(),
+        deadline,
+    };
+    assert!(
+        plan(&private_request, &private_records)
+            .unwrap_err()
+            .to_string()
+            .contains("private scheduled input is not supported")
+    );
     let wrong_target = Request {
         binding: wrong,
         call: call.clone(),

@@ -223,6 +223,42 @@ pub async fn open_for_agent(
     Ok(db)
 }
 
+/// Scheduling writes use the selected Executor's direct owner key, after a
+/// delegated read proves the Agent/reference/kind link. The Agent key and the
+/// delegation bound must both permit writes: owning the Executor cannot
+/// upgrade a read-only Agent. An Executor owned by another peer refuses.
+pub(crate) async fn open_scheduling_writer(
+    user: &mut AccountSession,
+    agent: &AgentDb,
+    reference: &ExecutorRef,
+    agent_key: &PublicKey,
+) -> anyhow::Result<Database> {
+    let peer = user.get_default_key()?;
+    anyhow::ensure!(
+        reference.peer_pubkey == peer.to_string(),
+        "selected scheduling Executor is owned by another peer"
+    );
+    let delegated = open_for_agent(user, agent, reference, agent_key).await?;
+    let permission = crate::session::jobs::require_observer_write(agent.database()).await?;
+    let grant = delegated
+        .get_settings()
+        .await?
+        .auth_snapshot()
+        .await?
+        .get_delegated_tree(agent.database().root_id())?;
+    anyhow::ensure!(
+        permission
+            .clamp_to_bounds(&grant.permission_bounds)
+            .can_write(),
+        "scheduling Executor delegation does not permit writes"
+    );
+    let db = user
+        .open_database_with_key(delegated.root_id(), &peer)
+        .await?;
+    crate::session::jobs::require_observer_write(&db).await?;
+    Ok(db)
+}
+
 pub(crate) async fn reconcile_job(
     db: &Database,
     session: &Database,

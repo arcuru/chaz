@@ -555,19 +555,26 @@ struct Crashed {
     /// Keeps the preparing client alive so a later step can publish.
     registry: Arc<crate::session::SessionRegistry>,
     prepared: Option<crate::session::PreparedAgentJob>,
+    scheduled: Option<crate::schedule_state::ScheduleReference>,
+}
+
+enum InputAtCrash {
+    None,
+    Ordinary,
+    Scheduled,
 }
 
 /// Process A runs `effect`, then waits on the child and dies after
 /// persisting the checkpoint.
 async fn crash_while_waiting(fx: &Fixture, seconds: u64, mode: ChildAtCrash) -> Crashed {
-    crash_while_waiting_with_input(fx, seconds, mode, false).await
+    crash_while_waiting_with_input(fx, seconds, mode, InputAtCrash::None).await
 }
 
 async fn crash_while_waiting_with_input(
     fx: &Fixture,
     seconds: u64,
     mode: ChildAtCrash,
-    steer: bool,
+    input: InputAtCrash,
 ) -> Crashed {
     let a = fx.start().await;
     let registry = a.server.registry.clone();
@@ -600,7 +607,7 @@ async fn crash_while_waiting_with_input(
     let parent_mock = Arc::new(MockBackend::new());
     parent_mock.push_tool_calls([("effect-call".into(), "effect".into(), "{}".into())]);
     parent_mock.push_tool_calls([wait_call(&child, seconds)]);
-    let gate = steer.then(|| parent_mock.block_next_call());
+    let gate = (!matches!(input, InputAtCrash::None)).then(|| parent_mock.block_next_call());
     a.register_parent(&db, &parent_mock).await;
     Session::new(sid.clone(), db.clone())
         .await
@@ -614,6 +621,7 @@ async fn crash_while_waiting_with_input(
         })
         .await
         .unwrap();
+    let mut scheduled = None;
     if let Some(gate) = gate {
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
             .await
@@ -623,14 +631,58 @@ async fn crash_while_waiting_with_input(
             .unwrap()
             .pop()
             .unwrap();
-        Session::new(sid.clone(), db.clone())
-            .await
-            .submit_turn_input(crate::session::steering::JobInputRequest::new(
-                attempt,
-                "before checkpoint steering".into(),
-            ))
-            .await
-            .unwrap();
+        if matches!(input, InputAtCrash::Scheduled) {
+            use super::schedule_handoff::{PinnedHandoff, tests::arm_pinned_fixture};
+            let agent = registry
+                .open_agent_db(&fx.agent.db_id, Some(&fx.agent.pubkey))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, generation, slot) =
+                arm_pinned_fixture(&a.server, &fx.agent, &agent, &sid.0, Some(1)).await;
+            let PinnedHandoff::Prepared(reference) = a
+                .server
+                .prepare_pinned_schedule(&fx.agent.db_id.to_string(), "wake", &generation, slot)
+                .await
+                .unwrap()
+            else {
+                panic!("prepare Pinned input")
+            };
+            assert!(
+                a.server
+                    .bind_busy_schedule_input(&sid.0, &reference)
+                    .await
+                    .is_err(),
+                "inert input cannot bind"
+            );
+            assert!(matches!(
+                a.server
+                    .publish_pinned_schedule(&reference, &generation)
+                    .await
+                    .unwrap(),
+                PinnedHandoff::Published(_)
+            ));
+            for _ in 0..2 {
+                assert_eq!(
+                    a.server
+                        .bind_busy_schedule_input(&sid.0, &reference)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some(attempt.as_str())
+                );
+            }
+            scheduled = Some(reference);
+        } else {
+            Session::new(sid.clone(), db.clone())
+                .await
+                .submit_turn_input(crate::session::steering::JobInputRequest::new(
+                    attempt,
+                    "before checkpoint steering".into(),
+                ))
+                .await
+                .unwrap();
+        }
         gate.release();
     }
     let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
@@ -667,6 +719,7 @@ async fn crash_while_waiting_with_input(
         first_mock: parent_mock,
         registry,
         prepared,
+        scheduled,
     }
 }
 
@@ -1818,7 +1871,9 @@ async fn user_stop_during_resumed_job_wait_pairs_history_and_preserves_monitor_d
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpointed_wait_restores_prior_steering_without_model_or_effect_replay() {
     let fx = Fixture::new("wait-prior-steering").await;
-    let crashed = crash_while_waiting_with_input(&fx, 240, ChildAtCrash::Unpublished, true).await;
+    let crashed =
+        crash_while_waiting_with_input(&fx, 240, ChildAtCrash::Unpublished, InputAtCrash::Ordinary)
+            .await;
     let b = fx.start().await;
     await_resumed(&b, &crashed.checkpoint.attempt_id).await;
     assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
@@ -1858,6 +1913,196 @@ async fn checkpointed_wait_restores_prior_steering_without_model_or_effect_repla
             .await
             .len(),
         1
+    );
+    b.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpointed_wait_restores_busy_pinned_input_only_in_the_same_attempt() {
+    use super::schedule_handoff::tests::{SENTINEL, raw_schedule_test_rows};
+    use crate::session::scheduled::ScheduledInputState;
+    let fx = Fixture::new("wait-scheduled-steering").await;
+    let crashed = crash_while_waiting_with_input(
+        &fx,
+        240,
+        ChildAtCrash::Unpublished,
+        InputAtCrash::Scheduled,
+    )
+    .await;
+    let reference = crashed.scheduled.as_ref().unwrap();
+    let attempt = &crashed.checkpoint.attempt_id;
+    let count_wake = |call: &crate::test_support::RecordedCall| {
+        call.messages.iter().filter(|message|
+        matches!(message, runtime::RuntimeMessage::System(text) if text == SENTINEL)).count()
+    };
+
+    let calls = crashed.first_mock.recorded_calls();
+    assert_eq!(calls.iter().map(count_wake).collect::<Vec<_>>(), [0, 1]);
+    assert!(calls[1].messages.iter().any(|message| matches!(message,
+        runtime::RuntimeMessage::ToolResult { call_id, .. } if call_id == "effect-call")));
+    let mut session = Session::new(ConversationId(crashed.sid.clone()), crashed.db.clone()).await;
+    let rows = session.turn_transcript(attempt).await.unwrap();
+    assert!(
+        matches!(&rows[1].message, TurnTranscriptMessage::ToolResult { call_id, .. } if call_id == "effect-call")
+    );
+    assert!(
+        matches!(&rows[2].message, TurnTranscriptMessage::ScheduledInput { model_sequence: 1, references } if references == std::slice::from_ref(reference))
+    );
+    let binding = session.scheduled_binding(reference).await.unwrap().unwrap();
+    assert_eq!(
+        (&binding.attempt_id, &binding.request_id, binding.state),
+        (
+            attempt,
+            &crashed.checkpoint.request_id,
+            ScheduledInputState::Included(1)
+        )
+    );
+    // A surviving transcript marker alone cannot resume a torn wait. Use the
+    // real typed load, then restore the fixture for the restart exercise.
+    let txn = crashed.db.new_transaction().await.unwrap();
+    txn.get_store::<eidetica::store::Table<crate::session::scheduled::ScheduledBinding>>(
+        "scheduled_input_bindings",
+    )
+    .await
+    .unwrap()
+    .delete(&reference.delivery_id)
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert!(
+        session
+            .resumable_job_wait(&crashed.checkpoint.request_id, crashed.checkpoint.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("indexed scheduled binding unavailable")
+    );
+    let txn = crashed.db.new_transaction().await.unwrap();
+    txn.get_store::<eidetica::store::Table<crate::session::scheduled::ScheduledBinding>>(
+        "scheduled_input_bindings",
+    )
+    .await
+    .unwrap()
+    .set(&reference.delivery_id, binding)
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert!(
+        session.turn_inputs().await.unwrap().is_empty(),
+        "private input is not ordinary steering text"
+    );
+    let snapshot = Session::context_entries_at(
+        crashed.db.clone(),
+        crashed.checkpoint.context_snapshot.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        snapshot
+            .iter()
+            .any(|entry| entry.content == "observe the child")
+    );
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains(SENTINEL));
+
+    let b = fx.start().await;
+    await_resumed(&b, attempt).await;
+    assert!(
+        b.child_mock.recorded_calls().is_empty(),
+        "only the exact pending wait resumes"
+    );
+    b.child_mock.push_text("parent done");
+    crashed
+        .registry
+        .publish_agent_job(crashed.prepared.unwrap())
+        .await
+        .unwrap();
+    await_calls(&b.child_mock, 2).await;
+    await_no_processing(&b.server, &crashed.sid).await;
+    assert_eq!(
+        fx.effects.load(Ordering::SeqCst),
+        1,
+        "the earlier tool must not reissue"
+    );
+    let resumed = b.child_mock.recorded_calls();
+    assert_eq!(
+        count_wake(&resumed[0]),
+        0,
+        "the child cannot see the parent's wake"
+    );
+    assert_eq!(count_wake(&resumed[1]), 1);
+    assert!(wait_result(&resumed[1]).contains("finished"));
+    session = Session::new(ConversationId(crashed.sid.clone()), crashed.db).await;
+    let attempts = session.attempts_for_test().await;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(&attempts[0].attempt_id, attempt);
+    assert_eq!(
+        attempts[0].status,
+        crate::session::TurnAttemptStatus::Completed
+    );
+    assert_eq!(
+        b.server
+            .deliver_idle_schedule(&crashed.sid, reference)
+            .await
+            .unwrap(),
+        None
+    );
+    let raw = raw_schedule_test_rows(
+        session.database(),
+        &[
+            "entries",
+            "job_inputs",
+            "job_wait_checkpoints",
+            "scheduled_inputs",
+            "scheduled_input_bindings",
+            "scheduled_attempt_inputs",
+            "turn_transcript",
+        ],
+    )
+    .await;
+    assert!(
+        raw.contains(&reference.delivery_id),
+        "the persisted scan sees the reference"
+    );
+    assert!(!raw.contains(SENTINEL));
+
+    // An unreadable old binding must hold its own attempt, not a later
+    // independent Chat request that doesn't carry that reference.
+    let mut unknown =
+        serde_json::to_value(session.scheduled_binding(reference).await.unwrap().unwrap()).unwrap();
+    unknown["state"] = serde_json::json!("FutureState");
+    let txn = session.database().new_transaction().await.unwrap();
+    txn.get_store::<eidetica::store::Table<serde_json::Value>>("scheduled_input_bindings")
+        .await
+        .unwrap()
+        .set(&reference.delivery_id, unknown)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(session.scheduled_binding(reference).await.is_err());
+
+    b.child_mock.push_text("later done");
+    session
+        .add_entry(SessionEntry {
+            sender: "user".into(),
+            content: "separate later request".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Directive,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    await_calls(&b.child_mock, 3).await;
+    await_no_processing(&b.server, &crashed.sid).await;
+    let later = &b.child_mock.recorded_calls()[2];
+    assert!(later.messages.iter().any(|message| matches!(message, runtime::RuntimeMessage::User(text) if text == "separate later request")));
+    assert!(!format!("{:?}", later.messages).contains(SENTINEL));
+    let reopened = Session::new(ConversationId(crashed.sid), session.database().clone()).await;
+    assert!(
+        reopened
+            .entries()
+            .iter()
+            .any(|entry| entry.content == "later done")
     );
     b.server.shutdown().await;
 }

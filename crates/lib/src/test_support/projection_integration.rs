@@ -427,7 +427,7 @@ impl RuntimeRecorder for BoundaryRecorder {
         &'a self,
         _model_sequence: u64,
         closing: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RuntimeMessage>, String>> + Send + 'a>> {
+    ) -> futures::future::BoxFuture<'a, Result<runtime::InputBoundary, String>> {
         let input = if closing {
             &self.closing
         } else {
@@ -440,7 +440,12 @@ impl RuntimeRecorder for BoundaryRecorder {
             .map(RuntimeMessage::User)
             .into_iter()
             .collect();
-        Box::pin(async move { Ok(messages) })
+        Box::pin(async move {
+            Ok(runtime::InputBoundary {
+                messages,
+                has_private: false,
+            })
+        })
     }
 
     fn input_dispatch<'a>(

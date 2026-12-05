@@ -89,6 +89,20 @@ impl SessionRegistry {
         Ok(Some(crate::agent_db::AgentDb::from_database(db)))
     }
 
+    /// Open the Agent's selected scheduling Executor for writing with this
+    /// peer's direct owner key. An Executor owned by another peer, or an Agent
+    /// key or delegation without write authority, refuses: no other Executor
+    /// is created, selected or written in its place.
+    pub async fn open_scheduling_writer(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+        reference: &crate::agent_db::ExecutorRef,
+        agent_key: &eidetica::auth::crypto::PublicKey,
+    ) -> anyhow::Result<eidetica::Database> {
+        let mut user = self.user.lock().await;
+        crate::executor_db::open_scheduling_writer(&mut user, agent, reference, agent_key).await
+    }
+
     /// Open a Memory Bank DB via this peer's user (Memory Banks Stage
     /// 9.C). Returns `None` if this peer holds no key for the DB —
     /// expected for bank references an agent's key was revoked from, or

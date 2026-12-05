@@ -28,8 +28,13 @@ impl RuntimeRecorder for Recorder {
         &'a self,
         _: u64,
         _: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RuntimeMessage>, String>> + Send + 'a>> {
-        Box::pin(async move { Ok(std::mem::take(&mut *self.input.lock().unwrap())) })
+    ) -> futures::future::BoxFuture<'a, Result<InputBoundary, String>> {
+        Box::pin(async move {
+            Ok(InputBoundary {
+                messages: std::mem::take(&mut *self.input.lock().unwrap()),
+                has_private: false,
+            })
+        })
     }
 
     fn record<'a>(

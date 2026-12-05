@@ -773,10 +773,49 @@ Routines are created two ways, both compiling to the same `Routine` rows fired b
 
 Firing is **server-side and independent of any UI**. A rule fires whenever chaz is running and the session is registered — you do _not_ need the session open or focused in the TUI, and for Matrix no one needs to be in the room. The agent turn runs on the server regardless; a bridge only affects when you _see_ the result. (Agent-owned schedules use the standalone fire path described above — no `Directive` entry is written, the schedule's `prompt` is passed as invocation-scoped input. Static-config session routines still write a `Directive` into their target session.)
 
-- **chaz must be running.** The engine is one per-process task, not a system cron. While chaz is down nothing fires. A missed cron tick is skipped; an interval resumes from its last successful-dispatch anchor, so if its period elapsed during downtime it fires immediately on restart. A one-shot whose `fire_at` passed while down fires once on the next start.
+- **chaz must be running.** The engine is one per-process task, not a system cron. While chaz is down nothing fires. A missed cron tick is skipped; an interval resumes from its last successful-dispatch anchor, so if its period elapsed during downtime it fires immediately on restart. A one-shot whose `fire_at` passed before chaz loaded it is held, not fired — see [Overdue one-shots are held](#overdue-one-shots-are-held).
 - **The session must still be registered.** Closing/deregistering a session prunes its routines from the engine, so a closed session stops firing.
 - **The home daemon must be running and host the Agent.** A non-home daemon skips the fire. Rehost the Agent or pinned session explicitly if ownership moves.
 - **Changes are live.** `/schedule add|remove`, `schedule_modify`, and `schedule_once` take effect on the running engine immediately — no restart needed.
+
+### Overdue one-shots are held
+
+Enabled does not mean due. A one-shot deletes its row after it fires, but that delete is best-effort: a crash or restart after the turn ran can leave an enabled row whose `fire_at` has passed and which says nothing about whether it already ran. Firing it again on the next start could repeat the work, so chaz classifies every Agent schedule when it loads (startup and each reload) instead:
+
+| Row at load                                               | What the engine does                     | List marker      |
+| --------------------------------------------------------- | ---------------------------------------- | ---------------- |
+| Future one-shot, cron or interval                         | Arms it; a one-shot keeps its `fire_at`  | none             |
+| One-shot already due and not armed in this process        | Holds it: not armed, row unchanged       | `(held: …)`      |
+| One-shot this process armed earlier, now late             | Keeps it armed; lateness is not downtime | none             |
+| `enabled: false`                                          | Leaves it alone                          | `(disabled)`     |
+| Past `expires_at`, or `fire_count` at `max_fires`         | Leaves it alone                          | `(retired: …)`   |
+| Agent whose schedules belong to a newer scheduling format | Holds every schedule of that Agent       | `(held: …)`      |
+| Handoff-format Agent, Pinned one-shot whose time passed   | Leaves it unarmed; it is never replayed  | `(not armed: …)` |
+
+Classification only reads. Neither loading nor listing writes the row, so `fire_count`, `enabled`, `expires_at` and errors are never reset, and a held row stays held across restarts until you remove it or replace it. A newer scheduling format is recognized by a selected scheduling Executor recorded on the Agent; if this version cannot read that state, it arms nothing for that Agent rather than falling back to the old counters. Run a version that understands it on that Agent's home peer.
+
+The handoff format (a selected scheduling Executor this version reads) is not yet enabled by any command; see [Agent-owned schedules](../design/agent_schedules.md) for its delivery model. Under it, only Pinned one-shots run, each slot at most once, and its other schedules show `(held: …)`.
+
+**Walkthrough.** An agent called `schedule_once` with `after_seconds: 1800` and chaz stopped before the wake was due.
+
+1. **Restart after the time passed.** The wake is not fired. The agent's `schedule_list` shows:
+
+   ```text
+   Schedules on 'alpha':
+   - **wakeup-1767225600000** [@2026-01-01 00:30:00Z] (held: one-shot was already due when loaded; it may have run before a restart. Remove it, or schedule a new wake) → pinned — Check whether the build finished
+   ```
+
+2. **Recover.** Check whether the work happened; the target session shows the scheduled turn's reply if it completed. If it still needs doing, call `schedule_once` again for a new wake, then remove the held row with `schedule_remove`:
+
+   ```json
+   { "id": "wakeup-1767225600000" }
+   ```
+
+   ```text
+   Removed schedule 'wakeup-1767225600000' from agent 'alpha'
+   ```
+
+A wake that is armed and merely late — the engine was busy, or an unrelated schedule edit reloaded the Agent at that moment — is not held; it fires as usual.
 
 ### `/schedule` commands
 

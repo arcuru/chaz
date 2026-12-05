@@ -39,6 +39,7 @@ use eidetica::instance::InstanceError;
 use eidetica::store::{DocStore, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Weak};
 use tracing::info;
 
 pub const CONFIG_STORE: &str = "config";
@@ -620,6 +621,16 @@ pub struct Schedule {
     /// so `max_fires` survives restarts.
     #[serde(default)]
     pub fire_count: u32,
+    /// Definition lifetime for the owned-Executor scheduling path: edits keep
+    /// it, remove/recreate starts a new one. `None` is a legacy definition,
+    /// which that path holds rather than adopting. Assigned by
+    /// [`AgentDb::upsert_schedule`] only for the handoff format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<String>,
+    /// Set on a handoff-format definition edit so restoring an older payload
+    /// does not make any of that payload's old deliveries current again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition_edit: Option<String>,
 }
 
 impl Schedule {
@@ -642,7 +653,26 @@ impl Schedule {
             expires_at: None,
             max_fires: None,
             fire_count: 0,
+            lifetime: None,
+            definition_edit: None,
         }
+    }
+
+    /// Content identity of the executable definition, independent of the
+    /// legacy counters and failure bookkeeping. Any edit to the trigger,
+    /// prompt, target, bounds, enablement or lifetime changes it.
+    pub fn revision_key(&self) -> anyhow::Result<String> {
+        let mut material = serde_json::to_value(self)?;
+        let fields = material
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("schedule is not an object"))?;
+        for operational in ["fire_count", "consecutive_failures", "last_error"] {
+            fields.remove(operational);
+        }
+        Ok(format!(
+            "v1:{}",
+            blake3::hash(&serde_json::to_vec(&material)?)
+        ))
     }
 
     /// Why this schedule should retire *before* running another fire, if
@@ -691,6 +721,8 @@ pub struct ScheduleFire {
 pub struct AgentDb {
     database: Database,
 }
+
+type ScheduleLocks = std::sync::Mutex<HashMap<ID, Weak<tokio::sync::Mutex<()>>>>;
 
 impl AgentDb {
     /// Wrap an existing database as an `AgentDb`. Use when the caller already
@@ -1079,6 +1111,25 @@ impl AgentDb {
     // Agent-owned schedules
     // -----------------------------------------------------------------
 
+    /// Serialize local definition and handoff writes by DB root, even across
+    /// reopened handles. Acquire before opening transactions; callers must not
+    /// hold the clock heap or call another schedule mutator under this guard.
+    pub(crate) async fn lock_schedule_mutations(id: &ID) -> tokio::sync::OwnedMutexGuard<()> {
+        static LOCKS: LazyLock<ScheduleLocks> = LazyLock::new(ScheduleLocks::default);
+        let lock = {
+            let mut locks = LOCKS.lock().expect("schedule lock registry poisoned");
+            if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                locks.retain(|_, lock| lock.strong_count() != 0);
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(id.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     /// List every schedule owned by this agent.
     pub async fn list_schedules(&self) -> anyhow::Result<Vec<Schedule>> {
         let txn = self.database.new_transaction().await?;
@@ -1090,11 +1141,38 @@ impl AgentDb {
     /// Insert a schedule, or replace the existing one with the same `id`.
     /// Dedup-by-id keeps edits and failure-state updates idempotent
     /// (same pattern as `attach_memory_bank`'s dedup-by-name).
-    pub async fn upsert_schedule(&self, schedule: Schedule) -> anyhow::Result<()> {
+    ///
+    /// An edit keeps the replaced row's lifetime (a legacy row keeps none).
+    /// A new id gets a fresh lifetime only when the Agent uses the handoff
+    /// scheduling format, so remove and recreate never reuses one.
+    pub async fn upsert_schedule(&self, mut schedule: Schedule) -> anyhow::Result<()> {
         validate_schedule_trigger(&schedule.trigger)?;
+        let _guard = Self::lock_schedule_mutations(self.database.root_id()).await;
+        let assigns = schedule.lifetime.is_none()
+            && crate::routine::schedule_load::read_format(self).await
+                == crate::routine::schedule_load::ScheduleFormat::Handoff;
         let txn = self.database.new_transaction().await?;
         let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
         let existing = store.search(|t: &Schedule| t.id == schedule.id).await?;
+        if schedule.lifetime.is_none() {
+            schedule.lifetime = match existing.first() {
+                Some((_, prior)) => prior.lifetime.clone(),
+                None if assigns => Some(uuid::Uuid::new_v4().to_string()),
+                None => None,
+            };
+        }
+        if let Some((_, prior)) = existing.first()
+            && schedule.lifetime.is_some()
+        {
+            anyhow::ensure!(
+                schedule.lifetime == prior.lifetime,
+                "schedule lifetime changed"
+            );
+            schedule.definition_edit = prior.definition_edit.clone();
+            if schedule.revision_key()? != prior.revision_key()? {
+                schedule.definition_edit = Some(uuid::Uuid::new_v4().to_string());
+            }
+        }
         for (row_id, _) in existing {
             store.delete(&row_id).await?;
         }
@@ -1106,6 +1184,7 @@ impl AgentDb {
     /// Remove the schedule with the given `id`. Returns true if a row was
     /// removed; no-op (false) on an unknown id.
     pub async fn remove_schedule(&self, id: &str) -> anyhow::Result<bool> {
+        let _guard = Self::lock_schedule_mutations(self.database.root_id()).await;
         let txn = self.database.new_transaction().await?;
         let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
         let existing = store.search(|t: &Schedule| t.id == id).await?;

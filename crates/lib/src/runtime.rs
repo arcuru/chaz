@@ -46,6 +46,15 @@ pub enum RuntimeEvent {
 
 /// Awaited persistence boundary for completed runtime messages.
 pub trait RuntimeRecorder: Send + Sync {
+    /// Invocation-only system input. Only the dispatched request sees it,
+    /// not context projectors, compaction, snapshots or call recorders.
+    fn private_inputs(
+        &self,
+        _model_sequence: u64,
+    ) -> futures::future::BoxFuture<'_, Result<PrivateInputs, String>> {
+        Box::pin(async { Ok(PrivateInputs::default()) })
+    }
+
     fn context_compaction(&self) -> Option<&dyn crate::session::ContextCompaction> {
         None
     }
@@ -89,8 +98,8 @@ pub trait RuntimeRecorder: Send + Sync {
         &'a self,
         _model_sequence: u64,
         _closing: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RuntimeMessage>, String>> + Send + 'a>> {
-        Box::pin(async { Ok(Vec::new()) })
+    ) -> futures::future::BoxFuture<'a, Result<InputBoundary, String>> {
+        Box::pin(async { Ok(InputBoundary::default()) })
     }
 
     /// Local incorporation after required projection and budget checks, before
@@ -1309,10 +1318,41 @@ impl<'a> RoundProjector<'a> {
             Some(request) => (request.messages.as_slice(), request.tools.as_slice()),
             None => (messages, tools),
         };
-        backend
-            .validate_request_replay(model, self.resolved_model, messages)
-            .map_err(|error| error.to_string())?;
         let cache = projected.as_ref().map_or(&self.scope.cache, |r| &r.cache);
+        let PrivateInputs {
+            instructions: private,
+            definition_guard,
+        } = match recorder {
+            Some(recorder) => recorder.private_inputs(model_round).await?,
+            None => PrivateInputs::default(),
+        };
+        let private_request = (!private.is_empty()).then(|| {
+            let mut cache = cache.clone();
+            for anchor in &mut cache.anchors {
+                if let crate::cache::CacheAnchor::Message(index) = anchor {
+                    *index += private.len();
+                }
+            }
+            ProjectedRequest {
+                messages: private
+                    .into_iter()
+                    .map(RuntimeMessage::System)
+                    .chain(messages.iter().cloned())
+                    .collect(),
+                tools: tools.to_vec(),
+                cache,
+            }
+        });
+        if let Some(request) = &private_request {
+            projection::check_budget(request, self.scope.request_budget_tokens)
+                .map_err(|e| e.to_string())?;
+        }
+        let (wire_messages, wire_cache) = private_request
+            .as_ref()
+            .map_or((messages, cache), |r| (r.messages.as_slice(), &r.cache));
+        backend
+            .validate_request_replay(model, self.resolved_model, wire_messages)
+            .map_err(|error| error.to_string())?;
         let mut observation = crate::session::usage::CallObservation {
             model_sequence: model_round,
             timestamp: chrono::Utc::now(),
@@ -1321,7 +1361,7 @@ impl<'a> RoundProjector<'a> {
                 .or_else(|| backend.default_model())
                 .unwrap_or_default(),
             request_budget_tokens: self.scope.request_budget_tokens,
-            input_tokens: crate::context::estimate_request_tokens(messages, tools) as u64,
+            input_tokens: crate::context::estimate_request_tokens(wire_messages, tools) as u64,
             output_tokens: None,
             prices: backend.model_info_for_call(model, None),
             metadata: None,
@@ -1341,15 +1381,17 @@ impl<'a> RoundProjector<'a> {
                 })
                 .await?;
         }
+        // Local edits serialize through dispatch intent, never a provider call.
+        drop(definition_guard);
         let started = std::time::Instant::now();
         let response = llm_call_with_retry(
             backend,
             model,
-            messages,
+            wire_messages,
             tools,
             self.resolved_model,
             max_retries,
-            cache,
+            wire_cache,
         )
         .await;
         if let Ok(response) = &response {
@@ -1648,7 +1690,9 @@ async fn run_prepared_turn(
             projector.append_boundary_input(
                 &mut messages,
                 model_sequence,
-                input_boundary(&recorder, model_sequence, false).await?,
+                input_boundary(&recorder, model_sequence, false)
+                    .await?
+                    .messages,
             );
             // Boxed: keeps projection state off this already large future.
             let Some(response) = until_cancelled(
@@ -1693,7 +1737,11 @@ async fn run_prepared_turn(
                     if !pending.is_empty() {
                         projector.note_exchange(messages.len(), model_sequence);
                         messages.push(RuntimeMessage::assistant(content, provider_extra));
-                        projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
+                        projector.append_boundary_input(
+                            &mut messages,
+                            model_sequence + 1,
+                            pending.messages,
+                        );
                         model_sequence += 1;
                         continue;
                     }
@@ -1851,8 +1899,8 @@ async fn run_prepared_turn(
     }
     loop {
         let pending_input = input_boundary(&recorder, model_sequence, false).await?;
-        boundary_input_seen |= !pending_input.is_empty();
-        projector.append_boundary_input(&mut messages, model_sequence, pending_input);
+        boundary_input_seen |= !pending_input.messages.is_empty();
+        projector.append_boundary_input(&mut messages, model_sequence, pending_input.messages);
         // Project a fresh copy of the derived baseline for this logical
         // call; transport retries reuse the accepted request.
         let Some(response) = until_cancelled(
@@ -1916,8 +1964,12 @@ async fn run_prepared_turn(
                 if !pending.is_empty() {
                     projector.note_exchange(messages.len(), model_sequence);
                     messages.push(RuntimeMessage::assistant(content, provider_extra));
-                    boundary_input_seen = true;
-                    projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
+                    boundary_input_seen |= !pending.messages.is_empty();
+                    projector.append_boundary_input(
+                        &mut messages,
+                        model_sequence + 1,
+                        pending.messages,
+                    );
                     model_sequence += 1;
                     continue;
                 }
@@ -1963,8 +2015,12 @@ async fn run_prepared_turn(
                 // Return the last tool result as the response.
                 info!("Empty response after tool calls, using last tool result");
                 if !pending.is_empty() {
-                    boundary_input_seen = true;
-                    projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
+                    boundary_input_seen |= !pending.messages.is_empty();
+                    projector.append_boundary_input(
+                        &mut messages,
+                        model_sequence + 1,
+                        pending.messages,
+                    );
                     model_sequence += 1;
                     continue;
                 }
@@ -2061,7 +2117,11 @@ async fn run_prepared_turn(
                                 content: String::new(),
                             });
                         }
-                        projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
+                        projector.append_boundary_input(
+                            &mut messages,
+                            model_sequence + 1,
+                            pending.messages,
+                        );
                         model_sequence += 1;
                         continue;
                     }
@@ -2725,14 +2785,32 @@ impl RuntimeRecorder for EventRecorder {
     }
 }
 
+#[derive(Default)]
+pub struct InputBoundary {
+    pub messages: Vec<RuntimeMessage>,
+    pub has_private: bool,
+}
+
+#[derive(Default)]
+pub struct PrivateInputs {
+    pub instructions: Vec<String>,
+    pub(crate) definition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl InputBoundary {
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty() && !self.has_private
+    }
+}
+
 async fn input_boundary(
     recorder: &Option<Arc<dyn RuntimeRecorder>>,
     model_sequence: u64,
     closing: bool,
-) -> Result<Vec<RuntimeMessage>, String> {
+) -> Result<InputBoundary, String> {
     match recorder {
         Some(recorder) => recorder.input_boundary(model_sequence, closing).await,
-        None => Ok(Vec::new()),
+        None => Ok(InputBoundary::default()),
     }
 }
 

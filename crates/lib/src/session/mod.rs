@@ -46,6 +46,8 @@ mod registry;
 pub mod roots;
 #[cfg(test)]
 mod roots_tests;
+pub(crate) mod scheduled;
+pub use scheduled::ScheduleInputAnchor;
 pub mod steering;
 pub(crate) use registry::JobRequest;
 #[cfg(test)]
@@ -794,6 +796,11 @@ session_wire_enum! {
         Steering {
             model_sequence: u64,
             inputs: Vec<steering::JobInputRequest>,
+        },
+        /// Invocation-private input: durable identity only, never wake text.
+        ScheduledInput {
+            model_sequence: u64,
+            references: Vec<crate::schedule_state::ScheduleReference>,
         },
         /// The executor settled this attempt at the user's request.
         Cancelled,
@@ -1907,12 +1914,25 @@ impl Session {
         if let Some(branch) = branch {
             execution::transcript_in_txn(&txn, branch, &record).await?;
         }
-        if let TurnTranscriptMessage::Steering {
-            model_sequence,
-            inputs,
-        } = &record.message
-        {
-            steering::dispatch_in_txn(&txn, *model_sequence, inputs).await?;
+        match &record.message {
+            TurnTranscriptMessage::Steering {
+                model_sequence,
+                inputs,
+            } => {
+                steering::dispatch_in_txn(&txn, *model_sequence, inputs).await?;
+            }
+            TurnTranscriptMessage::ScheduledInput {
+                model_sequence,
+                references,
+            } => {
+                self.dispatch_schedule_inputs(&txn, &record, *model_sequence, references)
+                    .await?;
+            }
+            TurnTranscriptMessage::ModelResponse { model_sequence, .. } => {
+                self.observe_schedule_inputs(&txn, &record, *model_sequence)
+                    .await?;
+            }
+            _ => {}
         }
         let record_sequence = record.sequence;
         let display_attempt = record.attempt_id.clone();
@@ -1948,6 +1968,14 @@ impl Session {
         attempt_id: &str,
     ) -> anyhow::Result<Vec<TurnTranscriptRecord>> {
         let txn = self.database.new_transaction().await?;
+        self.turn_transcript_in(&txn, attempt_id).await
+    }
+
+    async fn turn_transcript_in(
+        &self,
+        txn: &eidetica::Transaction,
+        attempt_id: &str,
+    ) -> anyhow::Result<Vec<TurnTranscriptRecord>> {
         let mut records: Vec<_> = txn
             .get_store::<Table<TurnTranscriptRecord>>(TURN_TRANSCRIPT_STORE)
             .await?
