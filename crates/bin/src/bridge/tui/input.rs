@@ -34,7 +34,8 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("/sessions", "open session picker"),
         ("/jobs", "open Jobs ancestry and wait monitor"),
         ("/workers", "inspect this session's linked Workers"),
-        ("/parent", "return to the exact spawning call (Alt+P)"),
+        ("/parent", "open the parent reply or spawning call (Alt+P)"),
+        ("/fork", "new chat from quoted dialogue through a reply"),
         ("/new", "create a new session [agent group] (Ctrl+T)"),
         ("/groups", "list configured agent groups"),
         ("/join ", "switch to session by name or DB ID"),
@@ -300,6 +301,16 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
         return OverlayKey::Consumed;
     }
     match overlay {
+        Overlay::Fork(picker) => {
+            if key.code == KeyCode::Esc {
+                app.overlay = None;
+            } else if let Some(action) = picker.key(key.code) {
+                if matches!(action, ChatAction::ConfirmFork(_)) {
+                    app.overlay = None;
+                }
+                return OverlayKey::Chat(action);
+            }
+        }
         Overlay::ContextHelp(page) => {
             use super::{HelpAction, HelpPage};
 
@@ -565,7 +576,10 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         _ => return None,
     }
 
-    if matches!(app.overlay, Some(Overlay::ContextHelp(_))) {
+    if matches!(
+        app.overlay,
+        Some(Overlay::ContextHelp(_) | Overlay::Fork(_))
+    ) {
         return None;
     }
 
@@ -1124,6 +1138,7 @@ fn parse_chat_line(app: &mut App, text: &str) -> Option<ChatAction> {
         "/jobs" => return Some(ChatAction::OpenJobs),
         "/workers" => return Some(ChatAction::OpenWorkers),
         "/parent" => return Some(ChatAction::OpenParent),
+        "/fork" => return Some(ChatAction::OpenFork),
         "/models" => return Some(ChatAction::OpenModelsSettings),
         "/settings" => return Some(ChatAction::OpenSettings(SettingsScope::Session)),
         "/clear" => {
@@ -2088,6 +2103,7 @@ mod tests {
             "/jobs",
             "/workers",
             "/parent",
+            "/fork",
             "/models",
             "/settings",
             "/clear",

@@ -1,6 +1,6 @@
 //! Only Session's authorized history handle selects a format. ConversationStore
 //! validates and interprets immutable data; it does not commit or execute it.
-mod atom;
+pub(in crate::session) mod atom;
 mod compaction;
 pub(super) mod contract;
 mod legacy;
