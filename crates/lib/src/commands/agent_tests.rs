@@ -97,6 +97,31 @@ pub(in crate::commands) fn cmd_ctx<'a>(
 }
 
 #[tokio::test]
+async fn agent_update_pin_refuses_a_legacy_session() {
+    let (_i, server, _registry, secrets, backend, sid, sdb) = fixture().await;
+    let ctx = cmd_ctx(&server, &secrets, &backend, &sid, &sdb);
+    assert!(matches!(
+        dispatch(
+            Command::AgentNew {
+                name: "alpha".into(),
+                overrides: vec![],
+            },
+            &ctx
+        )
+        .await,
+        CommandOutcome::Text(_)
+    ));
+    let before = sdb.snapshot().await.unwrap();
+    let super::super::Parsed::Command(command) = super::super::parse("/agent update-pin alpha")
+    else {
+        panic!("expected update-pin command");
+    };
+    let outcome = dispatch(command, &ctx).await;
+    assert!(matches!(outcome, CommandOutcome::Error(e) if e.contains("Agent is not pinned")));
+    assert_eq!(sdb.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn agent_new_writes_overrides_into_db_and_registers() {
     let (_i, server, registry, secrets, backend, sid, sdb) = fixture().await;
     let ctx = cmd_ctx(&server, &secrets, &backend, &sid, &sdb);

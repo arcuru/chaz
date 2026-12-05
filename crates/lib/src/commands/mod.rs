@@ -130,6 +130,8 @@ pub enum Command {
     AgentAdd(String),
     /// Detach an agent (by name or DB ID) from the current session.
     AgentRemove(String),
+    /// Update an existing Agent config pin in the current session.
+    AgentUpdatePin(String),
     /// List agents currently attached to the session.
     AgentsList,
     /// Multi-agent chat-room status: roster, host, burst-budget state.
@@ -480,6 +482,7 @@ pub async fn dispatch(cmd: Command, ctx: &CommandContext<'_>) -> CommandOutcome 
         Command::ListChannels => Box::pin(session::list_channels(ctx)).await,
         Command::AgentAdd(r) => Box::pin(agent::agent_add(&r, ctx)).await,
         Command::AgentRemove(r) => Box::pin(agent::agent_remove(&r, ctx)).await,
+        Command::AgentUpdatePin(r) => Box::pin(agent::agent_update_pin(&r, ctx)).await,
         Command::AgentsList => Box::pin(agent::agents_list(ctx)).await,
         Command::AgentRoom => Box::pin(agent::agent_room(ctx)).await,
         Command::AgentSetHost(arg) => Box::pin(agent::agent_set_host(arg.as_deref(), ctx)).await,
@@ -552,6 +555,7 @@ pub async fn dispatch(cmd: Command, ctx: &CommandContext<'_>) -> CommandOutcome 
 fn command_needs_complete_hosted_indices(command: &Command) -> bool {
     match command {
         Command::AgentHosted
+        | Command::AgentUpdatePin(_)
         | Command::AgentHomeStatus(None)
         | Command::SharingRequests
         | Command::SharingStatus => true,

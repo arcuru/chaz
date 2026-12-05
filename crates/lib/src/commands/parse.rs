@@ -120,6 +120,17 @@ pub fn parse(input: &str) -> Parsed {
             Parsed::Command(Command::AgentRemove(r.to_string()))
         };
     }
+    if let Some(arg) = text
+        .strip_prefix("/agent update-pin ")
+        .or_else(|| (text == "/agent update-pin").then_some(""))
+    {
+        let r = arg.trim();
+        return if r.is_empty() {
+            Parsed::Usage("Usage: /agent update-pin <name|db_id>".to_string())
+        } else {
+            Parsed::Command(Command::AgentUpdatePin(r.to_string()))
+        };
+    }
     if let Some(arg) = text.strip_prefix("/agent new ") {
         let mut parts = arg.split_whitespace();
         let name = match parts.next() {

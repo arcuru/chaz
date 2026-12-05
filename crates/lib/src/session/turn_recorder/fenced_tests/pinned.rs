@@ -66,12 +66,8 @@ async fn sqlite_pins_and_steering() {
     let first = agent(&instance, "first", A).await;
     let other = agent(&instance, "other", OTHER).await;
     let initial = session(&db).await;
-    let a = Session::fixture_pin_agent(&initial, &first, false)
-        .await
-        .unwrap();
-    let other_pin = Session::fixture_pin_agent(&initial, &other, false)
-        .await
-        .unwrap();
+    let a = Session::fixture_join_agent(&initial, &first).await.unwrap();
+    let other_pin = Session::fixture_join_agent(&initial, &other).await.unwrap();
     first.write_config(&config(B)).await.unwrap();
     let (root, first_id, other_id) = (db.root_id().clone(), first.id(), other.id());
     drop((initial, first, other, db, instance));
@@ -148,9 +144,21 @@ async fn sqlite_pins_and_steering() {
                 Snapshot::from([input.clone()])
             );
             let correction = append_correction(&db, &Snapshot::from([input.clone()])).await;
-            let b = Session::fixture_pin_agent(&session, &first, true)
+            let b = Session::update_agent_pin(&db, &first)
                 .await
+                .unwrap()
                 .unwrap();
+            assert_eq!(
+                db.get_entry(&b).await.unwrap().parents().unwrap(),
+                std::slice::from_ref(&correction)
+            );
+            assert!(
+                Session::update_agent_pin(&db, &first)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(db.snapshot().await.unwrap(), Snapshot::from([b.clone()]));
             release.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(30), wait_for_tool)
                 .await
@@ -491,12 +499,8 @@ async fn pinned_fixture_conflicting_updates_do_not_choose_a_winner() {
     let first = agent(&instance, "first", A).await;
     let other = agent(&instance, "other", OTHER).await;
     let session = session(&db).await;
-    Session::fixture_pin_agent(&session, &first, false)
-        .await
-        .unwrap();
-    let other_pin = Session::fixture_pin_agent(&session, &other, false)
-        .await
-        .unwrap();
+    Session::fixture_join_agent(&session, &first).await.unwrap();
+    let other_pin = Session::fixture_join_agent(&session, &other).await.unwrap();
     let base = db.snapshot().await.unwrap();
     for prompt in ["one sibling", "other sibling"] {
         first.write_config(&config(prompt)).await.unwrap();
@@ -525,6 +529,13 @@ async fn pinned_fixture_conflicting_updates_do_not_choose_a_winner() {
         &other_pin
     );
     assert!(
+        Session::update_agent_pin(&db, &first)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("concurrent pins")
+    );
+    assert!(
         Box::pin(Session::start_pinned_fixture(
             session,
             first,
@@ -539,13 +550,62 @@ async fn pinned_fixture_conflicting_updates_do_not_choose_a_winner() {
 }
 
 #[tokio::test]
+async fn pin_update_requires_membership_and_live_session_write_permission() {
+    use eidetica::{
+        auth::{AuthKey, SigKey, crypto::generate_keypair, types::Permission},
+        database::DatabaseKey,
+    };
+
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let first = agent(&instance, "first", A).await;
+    let other = agent(&instance, "other", OTHER).await;
+    let session = session(&db).await;
+    let pin = Session::fixture_join_agent(&session, &first).await.unwrap();
+    assert!(
+        Session::update_agent_pin(&db, &other)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Agent is not pinned")
+    );
+    assert_eq!(db.snapshot().await.unwrap(), Snapshot::from([pin]));
+
+    let (key, public) = generate_keypair();
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .set_auth_key(&public, AuthKey::active(Some("reader"), Permission::Read))
+        .await
+        .unwrap();
+    let settings = txn.commit().await.unwrap();
+    let reader = db.clone().with_key(DatabaseKey::with_identity(
+        key,
+        SigKey::from_pubkey(&public),
+    ));
+    for prompt in [A, B] {
+        if prompt == B {
+            first.write_config(&config(B)).await.unwrap();
+        }
+        assert!(
+            Session::update_agent_pin(&reader, &first)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no current Session write permission")
+        );
+        assert_eq!(
+            db.snapshot().await.unwrap(),
+            Snapshot::from([settings.clone()])
+        );
+    }
+}
+
+#[tokio::test]
 async fn pinned_fixture_refuses_inherited_attempt_row_and_nonlocal_input() {
     let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
     let first = agent(&instance, "first", A).await;
     let session = session(&db).await;
-    Session::fixture_pin_agent(&session, &first, false)
-        .await
-        .unwrap();
+    Session::fixture_join_agent(&session, &first).await.unwrap();
     let mut invalid = message("user", "not local");
     invalid.entry_type = EntryType::Cancel;
     assert!(
@@ -621,9 +681,7 @@ async fn pinned_fixture_repeated_wake_and_lost_ack_do_not_dispatch_again() {
     let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
     let first = agent(&instance, "first", A).await;
     let session = session(&db).await;
-    Session::fixture_pin_agent(&session, &first, false)
-        .await
-        .unwrap();
+    Session::fixture_join_agent(&session, &first).await.unwrap();
     // With nothing unsettled, the Agent's own reply still owes nothing.
     let pinned = db.snapshot().await.unwrap();
     let own = Box::pin(Session::start_pinned_fixture(
@@ -690,9 +748,7 @@ async fn pinned_fixture_unsettled_attempt_only_holds_its_own_agent() {
     let other = agent(&instance, "other", OTHER).await;
     let session = session(&db).await;
     for agent in [&first, &other] {
-        Session::fixture_pin_agent(&session, agent, false)
-            .await
-            .unwrap();
+        Session::fixture_join_agent(&session, agent).await.unwrap();
     }
     let start = |agent: &AgentDb, display: &str| {
         Box::pin(Session::start_pinned_fixture(
@@ -727,9 +783,7 @@ async fn pinned_fixture_unavailable_revision_never_accepts_input() {
     let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
     let first = agent(&instance, "first", A).await;
     let session = session(&db).await;
-    Session::fixture_pin_agent(&session, &first, false)
-        .await
-        .unwrap();
+    Session::fixture_join_agent(&session, &first).await.unwrap();
     let history = Session::history(&db).await.unwrap();
     let (_, mut missing) = history
         .agent_pin(&first.id())
@@ -766,9 +820,7 @@ async fn pinned_fixture_refuses_result_and_tools_after_live_revocation() {
         let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
         let first = agent(&instance, "first", A).await;
         let session = session(&db).await;
-        Session::fixture_pin_agent(&session, &first, false)
-            .await
-            .unwrap();
+        Session::fixture_join_agent(&session, &first).await.unwrap();
         let cancel = TurnCancel::new();
         let (input, _, recorder) = Box::pin(Session::start_pinned_fixture(
             session.clone(),
@@ -870,12 +922,8 @@ async fn sequential_agents() {
     let first = agent(&instance, "first", A).await;
     let other = agent(&instance, "other", OTHER).await;
     let session = session(&db).await;
-    Session::fixture_pin_agent(&session, &first, false)
-        .await
-        .unwrap();
-    Session::fixture_pin_agent(&session, &other, false)
-        .await
-        .unwrap();
+    Session::fixture_join_agent(&session, &first).await.unwrap();
+    Session::fixture_join_agent(&session, &other).await.unwrap();
 
     // A uses its tool, then publishes. Its own follow-up still replays the
     // native exchange, so the hiding below is reader-specific.

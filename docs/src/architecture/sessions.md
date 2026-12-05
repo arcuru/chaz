@@ -79,7 +79,7 @@ atom text and invalid delta bytes even when interpretation refuses.
 `recorded_call` reads the immutable preparation at its original observed
 selection, not the latest context and not a replay or dispatch receipt.
 
-Only tests can admit a v1 writer. They start from a fresh synthetic session and
+Only tests can admit a v1 execution writer. They start from a fresh synthetic session and
 use the regular runtime and its attempt-bound recorder with a loopback
 backend, an in-process tool, and one before-agent hook. The Store validates and
 stages data; the host commits it before dispatch or publication. It commits
@@ -109,7 +109,7 @@ projections as legacy rows. The single-turn fixture's descriptor requires
 `fenced-turn-v1` and `fenced-input-appends-v1`; readers that do not understand
 these capabilities must refuse the effective read. The second capability admits
 plain user appends, not new attempts. No production path creates this
-descriptor, enables v1 writes, or converts existing histories. The fixture
+descriptor, enables v1 execution, or converts existing histories. The fixture
 does not provide a distributed authority barrier or exercise durable projection
 hooks, bridge publication, or waits.
 Before enabling production writes, all authorized peers and rollback binaries
@@ -143,10 +143,12 @@ The `pinned-executions-v1` fixture starts a fresh Session with an Agent's
 config reference. Another Agent joins under its own AgentDB root ID, not a
 display name. The reference names an accepted AgentDB frontier and the digest
 of the stored config at that frontier. Editing AgentDB does not update a Session
-pin. An explicit Session update writes a new pin Entry, and the reader selects
-the unique pin visible to the input's signed parents. Concurrent updates to the
-same Agent from a common pin have no implicit winner. Unrelated Agents still
-resolve independently.
+pin. `/agent update-pin` writes one new pin Entry at the accepted Session tips
+if the selected Agent has a unique pin and its revision changed. The command
+uses the caller's Session writer identity. It does not enable the capability or
+write a first pin. The reader selects the unique pin visible to the input's
+signed parents. Concurrent updates to the same Agent from a common pin have no
+implicit winner. Unrelated Agents still resolve independently.
 
 An accepted message names its pin by Entry ID. Acceptance readback and calls in
 its tool loop keep that reference, even as the calls see new Session context. For
