@@ -3,8 +3,10 @@
 //! can grant one. All commits are owned here, outside the Store.
 use super::*;
 mod compaction;
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 pub(in crate::session) mod paths;
+#[cfg(feature = "tui-path-fixture")]
+pub use paths::PathFixture;
 mod pinned;
 #[cfg(test)]
 use crate::session::{
@@ -56,7 +58,7 @@ pub(super) struct FencedTurn {
     terminal: Option<FactId>,
     #[cfg(test)]
     fail: Option<FailCommit>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "tui-path-fixture"))]
     path_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -126,15 +128,21 @@ impl Session {
         };
         let (frontier, input, attempt) = accept_fixture_input(db, &active, &branch, entry).await?;
         drop(session_guard);
-        Ok(Self::fenced_recorder(
+        let mut recorder = Self::fenced_recorder(
             session,
             (frontier, input, attempt),
             branch,
             agent,
             compaction,
             cancel,
-            fail,
-        ))
+        );
+        recorder
+            .fenced
+            .as_mut()
+            .expect("fenced recorder")
+            .get_mut()
+            .fail = fail;
+        Ok(recorder)
     }
 
     /// Start a fenced turn at an explicit accepted frontier of a compaction-
@@ -182,12 +190,14 @@ impl Session {
                 agent,
                 true,
                 None,
-                None,
             ),
             frontier,
         ))
     }
+}
 
+#[cfg(any(test, feature = "tui-path-fixture"))]
+impl Session {
     fn fenced_recorder(
         session: Arc<Mutex<Self>>,
         accepted: (Snapshot, RepresentationId, TurnAttempt),
@@ -195,7 +205,6 @@ impl Session {
         agent: String,
         compaction: bool,
         cancel: Option<TurnCancel>,
-        fail: Option<FailCommit>,
     ) -> TurnRecorder {
         let (frontier, input, attempt) = accepted;
         let identity = TurnCallIdentity {
@@ -222,14 +231,15 @@ impl Session {
             tools: Vec::new(),
             exchanges: Default::default(),
             terminal: None,
-            fail,
+            #[cfg(test)]
+            fail: None,
             path_permit: None,
         }));
         recorder
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "tui-path-fixture"))]
 fn ensure_fixture_message(branch: &str, agent: &str, entry: &SessionEntry) -> anyhow::Result<()> {
     ensure!(
         !branch.is_empty()
@@ -843,7 +853,7 @@ impl TurnRecorder {
             "injected refusal after staging completion"
         );
         Box::pin(state.commit(session, &self.attempt, txn)).await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "tui-path-fixture"))]
         state.path_permit.take();
         Ok(())
     }

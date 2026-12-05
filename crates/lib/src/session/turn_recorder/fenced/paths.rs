@@ -10,6 +10,11 @@ use crate::session::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+#[cfg(feature = "tui-path-fixture")]
+mod tui_fixture;
+#[cfg(feature = "tui-path-fixture")]
+pub use tui_fixture::PathFixture;
+
 /// Bind a send to the Store, exact point, and view the caller actually showed.
 /// The point's owning Store can differ from the Store displaying it.
 pub(in crate::session) struct PathSelection {
@@ -193,7 +198,6 @@ impl PathWriter {
             self.agent.clone(),
             false,
             Some(cancel),
-            None,
         );
         let state = recorder.fenced.as_mut().expect("fenced recorder").get_mut();
         state

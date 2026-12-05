@@ -32,6 +32,10 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
     vec![
         ("# Session", ""),
         ("/sessions", "open session picker"),
+        (
+            "/branch",
+            "view a settled reply in this Session (path format)",
+        ),
         ("/jobs", "open Jobs ancestry and wait monitor"),
         ("/workers", "inspect this session's linked Workers"),
         ("/parent", "return to the exact spawning call (Alt+P)"),
@@ -300,6 +304,34 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
         return OverlayKey::Consumed;
     }
     match overlay {
+        Overlay::Branches { cursor: index, at } => {
+            let view = app
+                .tabs
+                .get(app.active_tab)
+                .and_then(|tab| tab.live.branch.as_ref());
+            let view = view.filter(|view| &view.displayed_at == at);
+            let len = view.map_or(0, |view| view.replies.len());
+            match key.code {
+                KeyCode::Esc => app.overlay = None,
+                KeyCode::Up => *index = index.saturating_sub(1),
+                KeyCode::Down => *index = (*index + 1).min(len.saturating_sub(1)),
+                KeyCode::Enter => {
+                    let point = view
+                        .and_then(|view| view.replies.get(*index))
+                        .map(|reply| reply.point.clone());
+                    if let Some(point) = point {
+                        app.overlay = None;
+                        return OverlayKey::Chat(ChatAction::SelectBranch(point));
+                    }
+                    if view.is_none() {
+                        app.overlay = None;
+                        app.operations.notice =
+                            Some("Session changed; reopen /branch to reselect".into());
+                    }
+                }
+                _ => {}
+            }
+        }
         Overlay::ContextHelp(page) => {
             use super::{HelpAction, HelpPage};
 
@@ -1120,6 +1152,7 @@ fn parse_chat_line(app: &mut App, text: &str) -> Option<ChatAction> {
     // `Command::ListSessions` — this first look shadows the shared mapping for
     // the TUI only.
     match text {
+        "/branch" => return Some(ChatAction::OpenBranches),
         "/sessions" | "/s" => return Some(ChatAction::OpenPicker),
         "/jobs" => return Some(ChatAction::OpenJobs),
         "/workers" => return Some(ChatAction::OpenWorkers),
@@ -1141,7 +1174,11 @@ fn parse_chat_line(app: &mut App, text: &str) -> Option<ChatAction> {
         "/raw" => {
             let mut raw = String::new();
             for (i, entry) in app.active().entries.iter().enumerate() {
-                let ts = entry.timestamp.format("%H:%M:%S%.3f");
+                let ts = if app.active().live.branch.is_some() {
+                    "unknown".into()
+                } else {
+                    entry.timestamp.format("%H:%M:%S%.3f").to_string()
+                };
                 let typ = format!("{:?}", entry.entry_type);
                 let t = chaz_core::util::truncate_chars(&entry.content, 80);
                 let content_preview = if t.len() < entry.content.len() {
@@ -2084,6 +2121,7 @@ mod tests {
 
         // Verbs `parse_chat_line` handles before reaching the shared grammar.
         const VIEW_LOCAL: &[&str] = &[
+            "/branch",
             "/sessions",
             "/jobs",
             "/workers",
