@@ -92,6 +92,21 @@ pub(crate) async fn persist(
     Ok(())
 }
 
+/// Legacy `prepare_call` commits this row before dispatch. Even an
+/// observation with no response rules out automatic redispatch after a crash.
+pub(crate) async fn has_admission_after(
+    txn: &eidetica::Transaction,
+    invocation: &str,
+    model_sequence: u64,
+) -> eidetica::Result<bool> {
+    Ok(!txn
+        .get_store::<eidetica::store::Table<CallEvidence>>(STORE)
+        .await?
+        .search(|row| row.invocation == invocation && row.call.model_sequence > model_sequence)
+        .await?
+        .is_empty())
+}
+
 /// New backends distinguish omitted fields from explicitly reported zero.
 /// Old metadata retains its historical reported-count semantics.
 pub(crate) fn mark_usage_fields(

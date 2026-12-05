@@ -834,6 +834,20 @@ pub async fn build(
         mcp_registry.clone(),
         executor,
     );
+    if let Some(binding) = &config.matrix_history {
+        anyhow::ensure!(
+            opts.run_agent_loop
+                && binding.matrix_session().is_some()
+                && !crate::instance::is_service_connection(
+                    &crate::instance::required_settings(config)?.0.connection
+                ),
+            "matrix_history requires a direct executor and an explicit Matrix binding"
+        );
+        server
+            .matrix_history
+            .set(binding.clone())
+            .expect("fresh server");
+    }
     if !targeted_indices {
         server.mark_hosted_indices_complete();
     }

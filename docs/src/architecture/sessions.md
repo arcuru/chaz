@@ -845,8 +845,25 @@ The journal lock prevents overlap on that one serving peer's journal; it is
 not a distributed lock or a guarantee of immediate revocation across peers.
 Do not copy or restore the journal independently of the operator and binding.
 The disposable proof uses two native peers and a local marker instead of
-Matrix credentials or a model. A Matrix adapter must still enforce its room
-membership, history boundaries and page limits.
+Matrix credentials or a model.
+
+The opt-in [Matrix history adapter](../user_guide/matrix.md#search-and-read-older-room-messages-on-demand)
+uses the same carrier on a direct, explicitly provisioned room root. It allows
+distinct sequential reads only after the previous request is retired. The
+bridge validates current membership and a bounded history anchor before serving
+a new or saved reply, and signs its window cut. Observed clear/join/leave changes
+close that cut. This is a check against the locally accepted replica, not an
+instantaneous revocation guarantee across a disconnected bridge and daemon.
+
+The executor issues only after admitting the final tool in the model batch.
+Pairing advances the native recorder without a second write. On restart the
+executor rebuilds the pinned input and exact pending or paired tail instead of
+invoking the tool again. A paired tail cannot resume if the next logical model
+round was already admitted, even without a response. Immediately before
+dispatch the recorder path requires the current signed window, original
+model connection, matching attachment and authority; a stale pair is
+retained without releasing its text. Live notices are not authorization, and neither the request nor pairing
+is a Message or a bridge delivery event.
 
 ### Shared active-turn steering
 

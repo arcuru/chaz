@@ -52,6 +52,9 @@ pub struct Config {
     /// Tool-approval settings. Shared with the bridge binaries, which read the
     /// same block out of the same file.
     pub approvals: Option<crate::bridge::ApprovalsConfig>,
+    /// One independently pinned Matrix history binding for an explicitly
+    /// provisioned direct root. Never inferred from a session or login.
+    pub matrix_history: Option<crate::session::fixed_call::Binding>,
     /// Scheduled tasks
     pub schedules: Option<Vec<ScheduleConfig>>,
     /// MCP (Model Context Protocol) subprocess servers
@@ -1256,6 +1259,10 @@ fn known_config_keys() -> HashSet<&'static str> {
         "label",
         "unlock_password",
         "logins",
+        "matrix_history",
+        "matrix_history.",
+        "matrix_history_serving",
+        "matrix_history_serving.",
     ] {
         keys.insert(k);
     }

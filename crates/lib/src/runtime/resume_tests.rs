@@ -521,12 +521,14 @@ async fn retirement_failure_stops_live_and_resumed_turns_before_recording_or_con
             None,
             None,
             None,
-            resumed.then(|| {
-                resume_fixture(
-                    now + chrono::Duration::seconds(30),
-                    now + chrono::Duration::seconds(300),
-                )
-            }),
+            resumed
+                .then(|| {
+                    resume_fixture(
+                        now + chrono::Duration::seconds(30),
+                        now + chrono::Duration::seconds(300),
+                    )
+                })
+                .map(TurnResume::JobWait),
             ModelCallScope::default(),
         )
         .await;

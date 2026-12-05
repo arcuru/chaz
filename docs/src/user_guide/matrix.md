@@ -120,6 +120,63 @@ failure. That message is not submitted as a turn; resend it once the room is
 available again. The bridge does not shorten the history import or reset the
 room's session to get it online.
 
+### Search and read older room messages on demand
+
+`matrix__history` is an opt-in tool for a separately provisioned direct Matrix
+root session. It is not enabled by `!chaz attach`, and it is not available in
+threads, worker sessions, or service-connected peers. On such a root the
+operator pins the same Admin-installed binding as `matrix_history` on the
+daemon and as `matrix_history_serving.binding` on the bridge. For this pilot,
+use the authenticated account's full Matrix user ID as the login ID, not an
+alias. `matrix_history_serving.journal` points to the original private journal on the
+bridge. Both peers must understand the signed Matrix window and sequential
+fixed-call format before enabling this configuration. The disposable setup in
+[`dev/matrix-e2e`](https://github.com/arcuru/chaz/tree/main/dev/matrix-e2e) shows
+the direct keys, exact room, and initial journal provisioning; do not use its
+fixture program against an existing room or daemon.
+
+| Tool argument | Meaning                                                                                                                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `limit`       | Maximum timeline events examined, 8 by default and at most 12. Membership events and non-text events can use part of this budget.                                                                 |
+| `query`       | Optional literal, case-sensitive text to find within the page. If a match is present, the page includes other readable messages for context and marks matching rows. Searches one page at a time. |
+| `cursor`      | Opaque token from a truncated response. Pass it to inspect the next older page; omit `query` to read that page unfiltered.                                                                        |
+
+The bridge reads the one bound room with its own Matrix login. It stops at a
+visible `!chaz clear`, the bot's prior leave, or the visible room start. It will
+not guess what an empty server page meant. `complete` means it observed a real
+boundary; `truncated` carries a cursor even if no text matched; `unavailable`
+means it could not safely return the requested page. Cursors can become
+unusable after a clear, membership change, bridge restart, or a gap in the
+visible timeline. A requesting agent should not invent a cursor or silently
+treat an unavailable page as empty history.
+
+The result is part of the original turn's native tool exchange, not a new
+user message or a room send. Existing join import works as before. Room text
+can be visible via history even if its sender is not in the live `allow_list`.
+Only enable this in a room whose history the selected agent, backend, and
+session readers may see. The first version needs a restorable turn: no
+interactive approval, turn-local hooks, context projection or autocompaction.
+A turn that retrieved history does not send that context to turn-complete
+observers or checkpoint a separate `job_wait`. If the room is detached during
+a history wait, reattaching does not restore that wait. Stop using that
+binding and provision a fresh disposable root and journal; do not reuse the
+old root or reset its journal.
+
+For example, ask the agent to find an earlier use of `release owner`, and read
+the messages around it:
+
+1. `matrix__history({"query":"release owner","limit":8})` can return
+   `{"status":"truncated","messages":[],"cursor":"…"}`. The first page had
+   no match; it does not say the whole room had none.
+2. Pass that cursor with the same query. If it finds a match, the result
+   includes the surrounding messages from that page. To read the page without
+   filtering, reuse the cursor that _entered_ that page, omitting the query.
+3. If the bridge restarts, an old cursor can return
+   `{"status":"unavailable","reason":"Fixed resource unavailable"}`. Start
+   a new search from the current room head rather than guessing what was on
+   the page. If a clear now bounds the search, `{"status":"complete","messages":[]}`
+   means the requested text was not found in that bounded search.
+
 ### Scripted bring-up
 
 The approval round-trip in step 5 exists because the bridge's key is unknown

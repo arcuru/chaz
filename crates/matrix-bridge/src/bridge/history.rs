@@ -4,10 +4,42 @@ use chaz_core::session::SessionEntry;
 use chrono::Utc;
 use matrix_sdk::{
     Room,
-    room::MessagesOptions,
+    room::{Messages, MessagesOptions},
     ruma::events::room::message::{MessageType, RoomMessageEventContent},
 };
 use std::collections::HashSet;
+
+pub(super) mod on_demand;
+
+pub(super) fn is_clear_marker(body: &str) -> bool {
+    let mut words = body.split_whitespace();
+    words.next() == Some("!chaz") && words.next() == Some("clear")
+}
+
+async fn read_batch(
+    room: &Room,
+    from: Option<&str>,
+    limit: Option<u32>,
+) -> anyhow::Result<Messages> {
+    let mut options = MessagesOptions::backward().from(from);
+    if let Some(limit) = limit {
+        options.limit = limit.into();
+    }
+    Ok(room.messages(options).await?)
+}
+
+fn history_body(body: &str) -> Option<&str> {
+    if !body.starts_with("!chaz") {
+        return Some(body);
+    }
+    let command = body.trim_start_matches("!chaz").trim();
+    let verb = command.split_whitespace().next()?.to_lowercase();
+    (![
+        "help", "party", "send", "list", "rename", "print", "model", "clear", "backend", "role",
+    ]
+    .contains(&verb.as_str()))
+    .then_some(command)
+}
 
 /// Read messages strictly before this login's join event, stopping at the
 /// prior leave on a rejoin. Keep event IDs past a clear marker too: the sync
@@ -23,13 +55,13 @@ pub async fn read_room_history(
     let mut entries = Vec::new();
     let mut prejoin_ids = HashSet::new();
     let mut importing = true;
-    let mut options = MessagesOptions::backward();
+    let mut from = None;
     let mut past_join = false;
     let mut found_join = false;
     let mut found_leave = previous_join_id.is_none();
 
     'outer: loop {
-        let batch = room.messages(options).await?;
+        let batch = read_batch(room, from.as_deref(), None).await?;
         for message in batch.chunk {
             let raw = message.raw();
             let event_id = raw.get_field::<String>("event_id")?.unwrap_or_default();
@@ -72,30 +104,8 @@ pub async fn read_room_history(
                         importing = false;
                         continue;
                     }
-                    if text_content.body.starts_with("!chaz") {
-                        let command = text_content.body.trim_start_matches("!chaz").trim();
-                        if command.is_empty() {
-                            continue;
-                        }
-                        if let Some(cmd) = command.split_whitespace().next()
-                            && [
-                                "help", "party", "send", "list", "rename", "print", "model",
-                                "clear", "backend", "role",
-                            ]
-                            .contains(&cmd.to_lowercase().as_str())
-                        {
-                            continue;
-                        }
-                    }
-
-                    let body = if text_content.body.starts_with("!chaz") {
-                        text_content
-                            .body
-                            .trim_start_matches("!chaz")
-                            .trim()
-                            .to_string()
-                    } else {
-                        text_content.body.clone()
+                    let Some(body) = history_body(&text_content.body) else {
+                        continue;
                     };
                     let timestamp = raw
                         .get_field::<u64>("origin_server_ts")
@@ -109,7 +119,7 @@ pub async fn read_room_history(
                         room.room_id().as_str(),
                         &sender,
                         None,
-                        &body,
+                        body,
                         Some(event_id.clone()),
                     );
                     entry.timestamp = timestamp;
@@ -118,7 +128,7 @@ pub async fn read_room_history(
             }
         }
         if let Some(token) = batch.end {
-            options = MessagesOptions::backward().from(Some(token.as_str()));
+            from = Some(token);
         } else {
             break;
         }
