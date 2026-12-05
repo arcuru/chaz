@@ -151,6 +151,57 @@ Two things worth knowing:
 - **`/agent share` also writes the ticket to `$XDG_CONFIG_HOME/chaz/shares/`.**
   Point `XDG_CONFIG_HOME` somewhere disposable if you do not want that.
 
+## Reply reactions on the next turn
+
+| Matrix action                                               | What Chaz does                                                                                                                                       |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| React 👍, 👎, ❤️, 🎉, ✅, or ❌ to a recent assistant reply | Tracks distinct allowed senders per emoji, in memory, in joined plaintext rooms. No setting is needed.                                               |
+| Send the next DM, mention, or message to the managed thread | May include changed counts with the original assistant reply, if that reply is selected for the model. Ambient chat alone does not collect feedback. |
+| Remove a reaction before the next message is accepted       | Removes its contribution. A redacted reply stops collecting feedback.                                                                                |
+| Send `!chaz clear`, detach, or restart the bridge           | Drops the affected live feedback. Old replies aren't looked up again.                                                                                |
+
+The Matrix event ID returned when Chaz sent the reply is how it knows what you
+reacted to. Prompt reactions still use [the approval flow](bridges.md); a ✅ on
+an ordinary reply neither approves anything nor asks the agent to run. Reactions
+to user messages, explicit `matrix__send` posts, and replies in encrypted rooms
+aren't imported. In a shared plaintext room, only live events from the bot's
+effective `allow_list` count; it doesn't import the totals your Matrix client
+may display.
+
+When the bridge accepts a message, it saves the changed counts and reply
+references with that input, without reactor identities. If you share that
+session, a recipient can read the saved metadata even if they never joined the
+Matrix room. Removing a reaction later can't recall the saved count or a model
+request. The bridge's one-hour live limit does not delete accepted metadata.
+See [the delivery and context design](../design/transport_bridges.md#matrix-feedback-on-a-delivered-reply)
+for the retention bounds and conditions that omit feedback.
+
+### Example: react, then follow up in the same thread
+
+1. In a managed plaintext thread, ask for a draft. Say the bot's reply is
+   `Use the shorter title.` Add a 👍 to that reply. Chaz posts nothing in
+   response to the reaction.
+2. Send `Give me another option` in that thread. If the earlier reply is
+   selected, its model-facing assistant content looks like this (it isn't a
+   new message in Matrix):
+
+   ```json
+   {
+     "kind": "matrix_reply",
+     "sender": "chaz",
+     "delivery": "sent",
+     "body": "Use the shorter title.",
+     "reaction_observation": { "👍": 1 }
+   }
+   ```
+
+3. A follow-up in a sibling thread gets no count, and a second follow-up in
+   this thread doesn't repeat unchanged feedback. If you remove the reaction
+   before the bridge accepts your first follow-up, its assistant content
+   instead contains `{"kind":"matrix_reply","sender":"chaz","delivery":"sent","body":"Use the shorter title."}`.
+   To give feedback that must reach the model even when it can no longer see
+   the original reply, say it in your next addressed message.
+
 ## Maintenance: listing and leaving rooms
 
 `chaz-matrix rooms` provides separate list and reset commands. `rooms list`

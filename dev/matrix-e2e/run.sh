@@ -1583,6 +1583,50 @@ group_send "$PUPPET_TOKEN" "$(jq -nc '{msgtype:"m.text",body:"!chaz approve"}')"
 wait_for "top-level approval refusal" "$REPLY_TIMEOUT" group_said_at_least "No pending approval requests" 1
 thread_said_count_is "$APPROVAL_A" "$MARKER" 0 "top-level approve resolved alpha"
 thread_said_count_is "$APPROVAL_B" "$MARKER" 0 "top-level approve resolved beta"
+
+# A real ordinary final has an exact native event ID. The loopback model logs
+# its actual request, including assistant envelopes, not just user text.
+log "Case T4f: ordinary reply reactions annotate only the next addressed turn"
+feedback_turn() {
+	thread_send "$PUPPET_TOKEN" "$1" "feedback-probe-$2" >/dev/null
+	wait_for "feedback-probe-$2 reply" "$REPLY_TIMEOUT" \
+		thread_said_at_least "$1" "$MARKER feedback-probe-$2" 1
+}
+FEEDBACK_ROOT="$(group_send_id "$PUPPET_TOKEN" '{"msgtype":"m.text","body":"feedback-probe-target"}')"
+wait_for "feedback target reply" "$REPLY_TIMEOUT" \
+	thread_said_at_least "$FEEDBACK_ROOT" "$MARKER feedback-probe-target" 1
+FEEDBACK_REPLY="$(mx GET "/_matrix/client/v3/rooms/$GROUP_URI/messages?dir=b&limit=400" "$PUPPET_TOKEN" |
+	jq -er --arg a "$AGENT_MXID" --arg r "$FEEDBACK_ROOT" --arg b "$MARKER feedback-probe-target" \
+		'first(.chunk[] | select(.sender==$a and .content["m.relates_to"].event_id==$r and .content.body==$b)).event_id')"
+# Confirm the bridge processed the exact event (including redelivery) before
+# checking idle or moving the acceptance cut. HTTP PUT alone cannot prove it.
+sync_observed() {
+	local token
+	token="$(awk -v event="$1" '$1=="batch:" && $2==event {print $3; exit}' "$WORKSPACE/duplicate-sync.log")"
+	[[ -n $token ]] && grep -qxF "since: $token" "$WORKSPACE/duplicate-sync.log"
+}
+reaction() {
+	mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/send/m.reaction/e2e-$(date +%s%N)" "$1" \
+		"$(jq -nc --arg e "$2" --arg key "$3" '{"m.relates_to":{rel_type:"m.annotation",event_id:$e,key:$key}}')" | jq -er .event_id
+}
+redact_reaction() {
+	local event
+	event="$(mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/redact/$(jq -rn --arg e "$1" '$e|@uri')/e2e-$(date +%s%N)" \
+		"$PUPPET_TOKEN" '{}' | jq -er .event_id)"
+	wait_for "bridge processed redaction" "$REPLY_TIMEOUT" sync_observed "$event"
+}
+TURNS_BEFORE="$(stub_requests)"
+OK_REACTION="$(reaction "$PUPPET_TOKEN" "$FEEDBACK_REPLY" '✅')"
+REMOVED_REACTION="$(reaction "$PUPPET_TOKEN" "$FEEDBACK_REPLY" '👎')"
+FORBIDDEN_REACTION="$(reaction "$STRANGER_TOKEN" "$FEEDBACK_REPLY" '🎉')"
+WRONG_REACTION="$(reaction "$PUPPET_TOKEN" "$FEEDBACK_ROOT" '❌')"
+for event in "$OK_REACTION" "$FORBIDDEN_REACTION" "$WRONG_REACTION"; do
+	wait_for "bridge processed reaction $event" "$REPLY_TIMEOUT" sync_observed "$event"
+done
+redact_reaction "$REMOVED_REACTION"
+[[ "$(stub_requests)" == "$TURNS_BEFORE" ]] || fail "a reaction woke the model"
+thread_said_count_is "$APPROVAL_A" "$MARKER" 0 "ordinary ✅ resolved alpha approval"
+thread_said_count_is "$APPROVAL_B" "$MARKER" 0 "ordinary ✅ resolved beta approval"
 thread_send "$PUPPET_TOKEN" "$APPROVAL_A" "!chaz approve" >/dev/null
 wait_for "alpha approval acknowledgement" "$REPLY_TIMEOUT" thread_said_at_least "$APPROVAL_A" "✅ Approved" 1
 wait_for "alpha approved result" "$REPLY_TIMEOUT" thread_said_at_least "$APPROVAL_A" "$MARKER" 1
@@ -1598,6 +1642,49 @@ wait_for "text-deny prompt" "$REPLY_TIMEOUT" thread_said_at_least "$APPROVAL_C" 
 thread_send "$PUPPET_TOKEN" "$APPROVAL_C" "!chaz deny" >/dev/null
 wait_for "text-deny acknowledgement" "$REPLY_TIMEOUT" thread_said_at_least "$APPROVAL_C" "❌ Denied" 1
 wait_for "text-deny result" "$REPLY_TIMEOUT" thread_said_at_least "$APPROVAL_C" "$MARKER" 1
+
+SIBLING_ROOT="$(group_send_id "$PUPPET_TOKEN" '{"msgtype":"m.text","body":"feedback-probe-sibling"}')"
+wait_for "sibling feedback control" "$REPLY_TIMEOUT" \
+	thread_said_at_least "$SIBLING_ROOT" "$MARKER feedback-probe-sibling" 1
+feedback_turn "$FEEDBACK_ROOT" positive
+feedback_turn "$FEEDBACK_ROOT" unchanged
+redact_reaction "$OK_REACTION"
+feedback_turn "$FEEDBACK_ROOT" removed
+NEW_REACTION="$(reaction "$PUPPET_TOKEN" "$FEEDBACK_REPLY" '✅')"
+wait_for "bridge processed re-add" "$REPLY_TIMEOUT" sync_observed "$NEW_REACTION"
+feedback_turn "$FEEDBACK_ROOT" readded
+NEW_REACTION="$(reaction "$PUPPET_TOKEN" "$FEEDBACK_REPLY" '👍')"
+wait_for "bridge processed change before clear" "$REPLY_TIMEOUT" sync_observed "$NEW_REACTION"
+thread_send "$PUPPET_TOKEN" "$FEEDBACK_ROOT" '!chaz clear' >/dev/null
+wait_for "feedback cutoff" "$REPLY_TIMEOUT" thread_said_at_least "$FEEDBACK_ROOT" '!chaz clear:' 1
+feedback_turn "$FEEDBACK_ROOT" cleared
+python3 - "$WORKSPACE/stub-llm.log" "$MARKER" "$STRANGER_MXID" <<'PY' || fail "incorrect request-level reaction observations"
+import json
+import sys
+
+path, marker, stranger = sys.argv[1:]
+prefix = 'stub_llm: feedback request: '
+probes = [json.loads(line.removeprefix(prefix)) for line in open(path) if line.startswith(prefix)]
+for phase, expected in [('sibling', []), ('positive', [{'✅': 1}]), ('unchanged', []),
+                        ('removed', []), ('readded', [{'✅': 1}]), ('cleared', [])]:
+    requests = [p['messages'] for p in probes if p['marker'] == 'feedback-probe-' + phase]
+    assert len(requests) == 1, (phase, len(requests))
+    observed = []
+    for message in requests[0]:
+        try:
+            content = json.loads(message.get('content') or '')
+        except (ValueError, TypeError):
+            continue
+        if isinstance(content, dict) and 'reaction_observation' in content:
+            assert message['role'] == 'assistant', (phase, message)
+            assert content['kind'] == 'matrix_reply' and content['delivery'] == 'sent', (phase, content)
+            assert content['body'] == marker + ' feedback-probe-target', (phase, content)
+            observed.append(content['reaction_observation'])
+    assert stranger not in json.dumps(requests[0]), phase
+    assert observed == expected, (phase, observed, expected)
+PY
+printf '\033[1;32mPASS\033[0m — ordinary reply feedback: exact selected final, scope, replay, redaction, cutoff and no reaction wake or approval\n' >&2
+
 
 # Case T4 — the room-wide verbs are refused rather than silently doing the
 # room-wide thing, at the top level and inside a thread alike.

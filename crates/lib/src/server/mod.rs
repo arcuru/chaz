@@ -138,6 +138,32 @@ async fn bridge_reply_for_turn(
     ))
 }
 
+async fn matrix_feedback_for_turn(
+    session: &Session,
+    registry: &SessionRegistry,
+    request_id: &crate::session::TurnRequestId,
+    agent: &str,
+    attachment: Option<&crate::session::TransportAttachment>,
+) -> Option<runtime::MatrixFeedbackProjection> {
+    let attachment = attachment.filter(|a| a.transport == "matrix" && a.conversational_replies)?;
+    let (routing, _) = crate::tools::current_matrix_origin(session, Some(request_id), attachment)?;
+    let source = routing.source.as_ref()?;
+    let feedback = routing.matrix_reply_feedback.as_ref()?;
+    if source.sender.as_deref().is_none_or(str::is_empty)
+        || source.message_id.as_deref().is_none_or(str::is_empty)
+        || routing.matrix_room.as_ref()?.encrypted != Some(false)
+    {
+        return None;
+    }
+    crate::tools::ensure_agent_owns_login(registry, session, agent, "matrix", &attachment.login_id)
+        .await
+        .ok()?;
+    Some(runtime::MatrixFeedbackProjection {
+        attachment: attachment.clone(),
+        feedback: feedback.clone(),
+    })
+}
+
 /// Revalidate a selected request after acquiring the per-session processing
 /// slot; selection can be older than another turn's completed commit.
 async fn fresh_attempt_for_request(
@@ -3838,7 +3864,7 @@ impl Server {
                     return;
                 }
             };
-            let (session_model, assembled) = {
+            let (session_model, assembled, matrix_feedback) = {
                 let s = session.lock().await;
                 let meta = s.read_meta().await;
                 let roster: Vec<String> =
@@ -3885,7 +3911,9 @@ impl Server {
                         .with_invocation(&active_extensions, Some(attempt.request_id.as_str()))
                         .try_build()
                         .await;
-                (session_model, assembled)
+                let matrix_feedback = matrix_feedback_for_turn(&s, &registry, &attempt.request_id,
+                    &agent_name, attachment.as_ref()).await;
+                (session_model, assembled, matrix_feedback)
             };
             let assembled = match assembled {
                 Ok(assembled) => assembled,
@@ -3939,6 +3967,7 @@ impl Server {
                 attempt_id: Some(attempt.attempt_id.clone()),
                 request_budget_tokens: Some(assembled.request_budget_tokens),
                 sources: assembled.sources,
+                matrix_feedback,
             };
             let capacity = permit.map(|permit| runtime::ExecutionCapacity::new(
                 semaphore,
@@ -4041,6 +4070,10 @@ impl Server {
                         .and_then(|routing| routing.destinations.first())
                         .and_then(|destination| destination.message_id.clone())
                         .map(|id| crate::session::EntryRouting {
+                            // The bridge only binds feedback for a request it
+                            // accepted on the current live Matrix route.
+                            reply_to: attachment.as_ref().filter(|a| a.transport == "matrix")
+                                .map(|_| attempt.request_id.to_string()),
                             outbound_id: Some(id),
                             ..Default::default()
                         });
