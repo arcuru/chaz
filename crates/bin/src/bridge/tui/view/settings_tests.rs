@@ -3097,6 +3097,30 @@ fn field_frame(
     draw(&mut terminal, app, server, backend)
 }
 
+#[tokio::test]
+async fn overview_advertises_and_dispatches_generate_now() {
+    let (_instance, server, backend, mut app) = fixture().await;
+    open(&mut app, SettingsScope::Session, 0);
+    for (w, h) in [(100, 30), (40, 8)] {
+        let rows = field_frame(&mut app, &server, &backend, w, h);
+        assert!(contains(&rows, "g generate now"), "{w}×{h}: {rows:?}");
+    }
+    assert!(matches!(
+        key(&mut app, KeyCode::Char('g')),
+        input::SettingsKey::DispatchCommand(chaz_core::commands::Command::GenerateSessionMetadata)
+    ));
+    open(
+        &mut app,
+        SettingsScope::Session,
+        SessionSettingsCategory::ALL.len() - 1,
+    );
+    assert!(matches!(
+        key(&mut app, KeyCode::Char('g')),
+        input::SettingsKey::None
+    ));
+    server.shutdown().await;
+}
+
 /// Peer agent defaults and session overrides share one typed sheet; inputs
 /// are validated before writes, resets remove only the target layer.
 #[tokio::test]

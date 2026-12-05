@@ -486,7 +486,6 @@ async fn auxiliary_failures_do_not_fail_or_repeat_the_user_turn() {
     for case in [
         "backend",
         "empty",
-        "multiline",
         "unicode-line",
         "unicode-paragraph",
         "long",
@@ -513,7 +512,6 @@ async fn auxiliary_failures_do_not_fail_or_repeat_the_user_turn() {
                 r#"{"expression":"1+1"}"#.into(),
             )]),
             "empty" => f.mock.push_text(""),
-            "multiline" => f.mock.push_text("Bad\nname"),
             "unicode-line" => f.mock.push_text("Bad\u{2028}name"),
             "unicode-paragraph" => f.mock.push_text("Bad\u{2029}name"),
             "long" => f.mock.push_text("x".repeat(81)),
@@ -1274,4 +1272,154 @@ async fn deregister_cancels_naming_even_when_session_cannot_be_reopened() {
     .expect("deregister must cancel naming even without a readable session");
     assert!(f.ctx.session.lock().await.read_meta().await.name.is_none());
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn automatic_naming_fills_an_absent_description_from_the_same_call() {
+    for preset in [None, Some("Mine")] {
+        let f = Fixture::new(json!({"enabled": true})).await;
+        let db = f.ctx.session.lock().await.database().clone();
+        crate::session::set_session_description(&db, preset)
+            .await
+            .unwrap();
+        f.mock.push_text("main reply");
+        f.mock
+            .push_text("Name: Trip planning\nDescription: Planning a week in Lisbon.");
+        assert!(
+            f.run(vec![RuntimeMessage::User("request".into())])
+                .await
+                .is_ok()
+        );
+        assert_eq!(f.mock.recorded_calls().len(), 2, "one auxiliary call");
+        let meta = f.ctx.session.lock().await.read_meta().await;
+        assert_eq!(meta.name.as_deref(), Some("Trip planning"));
+        assert_eq!(
+            meta.description.as_deref(),
+            Some(preset.unwrap_or("Planning a week in Lisbon."))
+        );
+        assert_eq!(f.settings().await["status"], "named");
+    }
+}
+
+async fn generate(f: &Fixture) -> anyhow::Result<Generated> {
+    let db = f.ctx.session.lock().await.database().clone();
+    generate_in(f, &db).await
+}
+
+async fn generate_in(f: &Fixture, db: &eidetica::Database) -> anyhow::Result<Generated> {
+    f.hub
+        .generate_session_metadata(
+            &f.ctx.agent_name,
+            Some("turn-model"),
+            db,
+            &[RuntimeMessage::User("user: plan my trip".into())],
+            &f.backend,
+            &permissive_security(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn on_demand_generation_replaces_fields_without_enabling_automatic_calls() {
+    let f = Fixture::new(json!({"enabled": false})).await;
+    let db = f.ctx.session.lock().await.database().clone();
+    f.registry
+        .set_session_name(&f.id().await, "Old".into())
+        .await
+        .unwrap();
+    crate::session::set_session_description(&db, Some("Old description"))
+        .await
+        .unwrap();
+    f.mock
+        .push_text("Trip planning\nPlanning a week in Lisbon.");
+    let generated = generate(&f).await.unwrap();
+    assert_eq!(generated.name.as_deref(), Some("Trip planning"));
+    assert_eq!(
+        generated.description.as_deref(),
+        Some("Planning a week in Lisbon.")
+    );
+    let meta = f.ctx.session.lock().await.read_meta().await;
+    assert_eq!(meta.name.as_deref(), Some("Trip planning"));
+    assert_eq!(
+        meta.description.as_deref(),
+        Some("Planning a week in Lisbon.")
+    );
+    let settings = f.settings().await;
+    assert_eq!(settings["status"], "generated");
+    assert!(
+        settings.get("attempted").is_none(),
+        "automatic attempt untouched"
+    );
+    assert!(!settings["last_usage"].is_null(), "usage recorded");
+    let calls = f.mock.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "turn-model");
+    // Automatic naming stays off after a manual generation.
+    f.mock.push_text("main reply");
+    assert!(
+        f.run(vec![RuntimeMessage::User("next".into())])
+            .await
+            .is_ok()
+    );
+    assert_eq!(f.mock.recorded_calls().len(), 2);
+
+    // Unusable suggestions keep the stored values and say why.
+    f.mock.push_text("sk-1234567890123456789012345");
+    let generated = generate(&f).await.unwrap();
+    assert!(generated.name.is_none() && generated.description.is_none());
+    assert_eq!(f.settings().await["status"], "preserved");
+    let meta = f.ctx.session.lock().await.read_meta().await;
+    assert_eq!(meta.name.as_deref(), Some("Trip planning"));
+    assert!(
+        generated
+            .notes
+            .iter()
+            .any(|n| n.starts_with("name not changed"))
+    );
+    assert!(
+        generated
+            .notes
+            .iter()
+            .any(|n| n == "description not changed: no suggestion")
+    );
+}
+
+#[tokio::test]
+async fn edits_during_on_demand_generation_win_and_inactive_sessions_refuse() {
+    let f = Fixture::new(json!({})).await;
+    let db = f.ctx.session.lock().await.database().clone();
+    f.mock.push_text("Generated\nGenerated description.");
+    let gate = f.mock.block_next_call();
+    let f = Arc::new(f);
+    let task = {
+        let f = f.clone();
+        tokio::spawn(async move { generate(&f).await })
+    };
+    gate.wait_started().await;
+    crate::session::set_session_description(&db, Some("Typed by the user"))
+        .await
+        .unwrap();
+    gate.release();
+    let generated = task.await.unwrap().unwrap();
+    assert_eq!(generated.name.as_deref(), Some("Generated"));
+    assert!(generated.description.is_none());
+    assert!(
+        generated
+            .notes
+            .iter()
+            .any(|n| n == "description not changed: edited during generation")
+    );
+    let meta = f.ctx.session.lock().await.read_meta().await;
+    assert_eq!(meta.description.as_deref(), Some("Typed by the user"));
+
+    let calls = f.mock.recorded_calls().len();
+    // A session where the extension was never activated.
+    let (_, other) = f.registry.create_session(None).await.unwrap();
+    let error = generate_in(&f, &other).await.err().unwrap().to_string();
+    assert!(error.contains("not active"), "{error}");
+    assert_eq!(
+        f.mock.recorded_calls().len(),
+        calls,
+        "no call when inactive"
+    );
 }

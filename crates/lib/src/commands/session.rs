@@ -465,6 +465,21 @@ pub(super) async fn compact(ctx: &CommandContext<'_>) -> CommandOutcome {
     .await
 }
 
+/// Submit an on-demand name/description request to the session's executor.
+pub(super) async fn generate_metadata(ctx: &CommandContext<'_>) -> CommandOutcome {
+    let source_snapshot = match ctx.session_db.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return CommandOutcome::Error(format!("Failed to snapshot session: {error}"));
+        }
+    };
+    submit_command(
+        crate::session::SessionCommand::GenerateMetadata { source_snapshot },
+        ctx,
+    )
+    .await
+}
+
 async fn submit_command(
     command: crate::session::SessionCommand,
     ctx: &CommandContext<'_>,
@@ -511,6 +526,27 @@ async fn submit_command(
                     "Session compacted by command {command_id}. Summary ({} chars) persisted.",
                     summary.len()
                 ))
+            }
+            crate::session::SessionCommandOutcome::MetadataGenerated {
+                name,
+                description,
+                notes,
+            } => {
+                let mut lines = Vec::new();
+                if let Some(name) = name {
+                    lines.push(format!("Session name set: {name}"));
+                }
+                if let Some(description) = description {
+                    lines.push(format!("Session description set: {description}"));
+                }
+                lines.extend(notes.into_iter().map(|note| {
+                    let mut note = note;
+                    if let Some(first) = note.get(..1) {
+                        note = first.to_uppercase() + &note[1..];
+                    }
+                    note
+                }));
+                CommandOutcome::Text(lines.join("\n"))
             }
             crate::session::SessionCommandOutcome::RetryAccepted { target_attempt_id } => {
                 CommandOutcome::Text(format!(
