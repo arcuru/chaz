@@ -756,11 +756,10 @@ impl Backend {
         };
         let effort = reasoning.effort;
         match (self.api_for_model(model), reasoning.format) {
-            (ModelApi::ChatCompletions, None | Some(ReasoningFormat::OpenRouter)) => {
-                Ok(Some(ReasoningControl::Object(effort)))
-            }
+            (ModelApi::ChatCompletions, None | Some(ReasoningFormat::OpenRouter))
+            | (ModelApi::Responses, None) => Ok(effort.map(ReasoningControl::Object)),
             (ModelApi::ChatCompletions, Some(ReasoningFormat::OpenAI)) => {
-                Ok(Some(ReasoningControl::TopLevel(effort)))
+                Ok(effort.map(ReasoningControl::TopLevel))
             }
             (api, Some(format)) => Err(format!(
                 "backend '{}' model '{model}': reasoning.format '{}' selects a Chat Completions field, but the model's API is '{}'. Remove reasoning.format; {}",
@@ -768,11 +767,10 @@ impl Backend {
                 format.as_str(),
                 api.as_str(),
                 match api {
-                    ModelApi::Responses => "Responses always sends reasoning.effort",
+                    ModelApi::Responses => "Responses uses reasoning.effort",
                     _ => "Chaz sends no reasoning control on native Anthropic Messages",
                 },
             )),
-            (ModelApi::Responses, None) => Ok(Some(ReasoningControl::Object(effort))),
             (ModelApi::AnthropicMessages, None) => Ok(None),
         }
     }
@@ -806,12 +804,16 @@ pub fn reasoning_report(backends: &[Backend]) -> ReasoningReport {
                     control.field(),
                     control.effort().as_str(),
                 )),
-                Ok(None) => report.not_sent.push(format!(
-                    "backend '{name}' model '{}': reasoning.effort={} is not sent; Chaz has no reasoning control for the {} API, so the provider default applies",
-                    model.name,
-                    reasoning.effort.as_str(),
-                    api.as_str(),
-                )),
+                Ok(None) => {
+                    if let Some(effort) = reasoning.effort {
+                        report.not_sent.push(format!(
+                            "backend '{name}' model '{}': reasoning.effort={} is not sent; Chaz has no reasoning control for the {} API, so the provider default applies",
+                            model.name,
+                            effort.as_str(),
+                            api.as_str(),
+                        ));
+                    }
+                }
                 Err(message) => report.conflicts.push(message),
             }
         }
@@ -865,12 +867,23 @@ pub struct ReasoningConfig {
     /// How hard the provider should think for this model. Which values a
     /// provider accepts, and whether `none` disables thinking, depends on
     /// the model, API and provider.
-    pub effort: ReasoningEffort,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
     /// Chat Completions wire field for `effort`. Omit to keep the legacy
     /// `reasoning: {effort}` object. Only valid when the model's effective
     /// API is Chat Completions; native APIs use their own encoding.
     #[serde(default)]
     pub format: Option<ReasoningFormat>,
+    /// Responses only: request a readable summary by default, or omit it with `none`.
+    #[serde(default)]
+    pub summary: Option<ReasoningSummary>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningSummary {
+    Auto,
+    None,
 }
 
 /// Reasoning effort levels Chaz can send. Unknown strings fail config
@@ -1284,6 +1297,7 @@ fn known_config_keys() -> HashSet<&'static str> {
         "backends[].models[].reasoning",
         "backends[].models[].reasoning.effort",
         "backends[].models[].reasoning.format",
+        "backends[].models[].reasoning.summary",
         "backends[].models[].price_input",
         "backends[].models[].price_output",
         "backends[].models[].price_cache_read",
@@ -1819,8 +1833,9 @@ backends:
         assert_eq!(
             b.models.as_ref().unwrap()[0].reasoning,
             Some(ReasoningConfig {
-                effort: ReasoningEffort::None,
+                effort: Some(ReasoningEffort::None),
                 format: None,
+                summary: None,
             })
         );
         // secret_key scopes to backend name

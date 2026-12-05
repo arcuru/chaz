@@ -27,7 +27,8 @@ pub(super) fn backend(base: &str) -> Backend {
 
 pub(super) fn output() -> Vec<Value> {
     vec![
-        json!({"type":"reasoning", "id":"r1", "summary":[], "encrypted_content":"opaque1"}),
+        json!({"type":"reasoning", "id":"r1", "encrypted_content":"opaque1",
+            "summary":[{"type":"summary_text", "text":"Intermediate thinking"}]}),
         json!({"type":"message", "id":"m1", "role":"assistant", "status":"completed",
             "content":[{"type":"output_text", "text":"Working", "annotations":[]}]}),
         json!({"type":"function_call", "id":"fc1", "call_id":"call1", "name":"echo",
@@ -40,7 +41,11 @@ pub(super) fn output() -> Vec<Value> {
 
 pub(super) fn final_output() -> Vec<Value> {
     vec![
-        json!({"type":"reasoning", "id":"rf", "summary":[], "encrypted_content":"opaque-final"}),
+        json!({"type":"reasoning", "id":"rf", "encrypted_content":"opaque-final",
+            "content":[{"type":"reasoning_text", "text":"Not a summary"}],
+            "summary":[{"type":"summary_text", "text":"  First point  "},
+                       {"type":"future_part", "text":"Ignored"},
+                       {"type":"summary_text", "text":"Second point"}]}),
         json!({"type":"message", "id":"mf", "role":"assistant", "status":"completed",
             "content":[{"type":"output_text", "text":"Done", "annotations":[]}]}),
     ]
@@ -63,10 +68,8 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
     let secrets = empty_secrets().await;
     let mut config = backend(&format!("{}/v1/", server.uri()));
     config.max_tokens = Some(1234);
-    config.models.as_mut().unwrap()[0].reasoning = Some(ReasoningConfig {
-        effort: ReasoningEffort::XHigh,
-        format: None,
-    });
+    config.models.as_mut().unwrap()[0].reasoning =
+        Some(serde_yaml::from_str("effort: xhigh\nsummary: auto").unwrap());
     let client = Responses::new(&config, &secrets);
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
@@ -111,7 +114,10 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
     assert_eq!(request["model"], "test-model");
     assert_eq!(request["prompt_cache_key"], "opaque-key");
     assert_eq!(request["max_output_tokens"], 1234);
-    assert_eq!(request["reasoning"], json!({"effort":"xhigh"}));
+    assert_eq!(
+        request["reasoning"],
+        json!({"effort":"xhigh", "summary":"auto"})
+    );
     assert_eq!(
         request["tools"][0],
         json!({"type":"function", "name":"echo", "description":"Echo",
@@ -136,7 +142,12 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
         ["call1", "call2"]
     );
     assert_eq!(provider_extra[OUTPUT_ITEMS], json!(output()));
-    assert_eq!(metadata.unwrap().usage.cached_tokens, Some(60));
+    let metadata = metadata.unwrap();
+    assert_eq!(metadata.usage.cached_tokens, Some(60));
+    assert!(
+        metadata.reasoning_summary.is_none(),
+        "not a terminal answer"
+    );
     messages.push(RuntimeMessage::AssistantToolCalls {
         exchange_id: None,
         content,
@@ -179,7 +190,13 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
     else {
         panic!("expected text")
     };
-    assert_eq!(metadata.unwrap().extra[OUTPUT_ITEMS], json!(final_output()));
+    let metadata = metadata.unwrap();
+    assert_eq!(content, "Done");
+    assert_eq!(metadata.extra[OUTPUT_ITEMS], json!(final_output()));
+    assert_eq!(
+        metadata.reasoning_summary.as_deref(),
+        Some("First point\n\nSecond point")
+    );
     messages.push(RuntimeMessage::AssistantWithExtra {
         exchange_id: None,
         content: Some(content),
@@ -191,6 +208,73 @@ async fn ordered_wire_replay_keeps_every_item_and_call_id() {
         .unwrap();
     assert_eq!(&resumed.input[9..11], final_output());
     assert_eq!(resumed.input[11]["role"], "user");
+}
+
+#[tokio::test]
+async fn summaries_are_requested_by_default_but_never_fabricated_from_other_fields() {
+    let server = MockServer::start().await;
+    let config = backend(&server.uri());
+    let client = Responses::new(&config, &empty_secrets().await);
+    let mut body = response(vec![
+        json!({"type":"reasoning", "encrypted_content":"opaque"}),
+        json!({"type":"reasoning", "summary":[
+            {"type":"summary_text", "text":" \n "},
+            {"type":"summary_text", "text":null},
+            {"type":"reasoning_text", "text":"not designated"}]}),
+        json!({"type":"addition", "summary":[{"type":"summary_text", "text":"wrong item"}]}),
+        final_output().pop().unwrap(),
+    ]);
+    body["reasoning_summary"] = json!("arbitrary provider extra");
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let LLMResponse::Text {
+        content, metadata, ..
+    } = client
+        .chat_with_tools(&[], &[], "test-model", None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected text")
+    };
+    assert_eq!(content, "Done");
+    assert!(metadata.unwrap().reasoning_summary.is_none());
+    let requests = server.received_requests().await.unwrap();
+    let request: Value = requests[0].body_json().unwrap();
+    assert_eq!(request["reasoning"], json!({"summary":"auto"}));
+    assert_eq!(request["stream"], false);
+}
+
+#[tokio::test]
+async fn summary_opt_out_omits_only_summary() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(final_output())))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut config = backend(&server.uri());
+    let secrets = empty_secrets().await;
+    for reasoning in ["effort: low\nsummary: none", "summary: none"] {
+        config.models.as_mut().unwrap()[0].reasoning =
+            Some(serde_yaml::from_str(reasoning).unwrap());
+        Responses::new(&config, &secrets)
+            .chat_with_tools(&[], &[], "test-model", None)
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let with_effort: Value = requests[0].body_json().unwrap();
+    let without_effort: Value = requests[1].body_json().unwrap();
+    assert_eq!(with_effort["reasoning"], json!({"effort":"low"}));
+    assert!(
+        without_effort.get("reasoning").is_none(),
+        "{without_effort}"
+    );
 }
 
 #[test]
@@ -443,8 +527,9 @@ async fn unsupported_reasoning_and_corrupt_replay_fail_before_http() {
     let server = MockServer::start().await;
     let mut config = backend(&server.uri());
     config.models.as_mut().unwrap()[0].reasoning = Some(ReasoningConfig {
-        effort: ReasoningEffort::Max,
+        effort: Some(ReasoningEffort::Max),
         format: None,
+        summary: None,
     });
     let client = Responses::new(&config, &empty_secrets().await);
     assert!(matches!(

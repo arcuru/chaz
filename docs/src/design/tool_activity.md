@@ -37,7 +37,7 @@ provenance.
 The outer toggle retains inner choices.
 The existing `Ctrl+O` and `/expand` override — now a per-session default —
 applies to both levels;
-`Ctrl+T` remains new-tab, not expansion.
+`Ctrl+T` belongs to thinking summaries and does not affect tool expansion.
 No new keyboard mode, inspector pane, persistence preference or summarizer is
 needed.
 

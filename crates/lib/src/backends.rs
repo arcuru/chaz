@@ -1242,8 +1242,9 @@ mod tests {
                 name: "test-model".into(),
                 api: Some(api),
                 reasoning: Some(crate::config::ReasoningConfig {
-                    effort: crate::config::ReasoningEffort::High,
+                    effort: Some(crate::config::ReasoningEffort::High),
                     format: None,
+                    summary: None,
                 }),
                 price_input: None,
                 price_output: None,

@@ -537,7 +537,7 @@ class Startup(ServicePty):
         self.process.send("old-draft")
         self.process.expect_screen("old-draft", timeout=1)
         armed.set()
-        self.process.send("\x14")  # Ctrl+T
+        self.process.send("\x0e")  # Ctrl+N
         self.held()
         self.process.expect_screen("New session · loading", timeout=1)
         self.process.send("new-界EDIT\x7f!\r")
@@ -546,7 +546,7 @@ class Startup(ServicePty):
         self.assertEqual(self.control("entries", "ENTRIES"), "ENTRIES 1")
         self.process.send("\x10")  # Ctrl+P: hide, not cancel
         self.process.expect_screen("Sessions", timeout=1)
-        self.process.send("\x14")  # Ctrl+T: same pending composer, not a new write
+        self.process.send("\x0e")  # Ctrl+N: same pending composer, not a new write
         self.process.expect_screen("new-界EDI!", timeout=1)
         self.assertFalse(self.gate.release.is_set())
         self.process.capture(self.out / "loading-composer")

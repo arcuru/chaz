@@ -330,6 +330,7 @@ fn build_metadata(
         // Per-call occupancy comes from usage. The accumulator sets the
         // finalized turn's last-call context_tokens separately.
         context_tokens: None,
+        reasoning_summary: None,
         extra,
     })
 }
@@ -1308,8 +1309,9 @@ mod tests {
             name: "test-model".into(),
             api: None,
             reasoning: reasoning.map(|effort| crate::config::ReasoningConfig {
-                effort,
+                effort: Some(effort),
                 format: None,
+                summary: None,
             }),
             price_input: None,
             price_output: None,

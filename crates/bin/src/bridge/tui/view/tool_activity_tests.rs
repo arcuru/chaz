@@ -201,6 +201,82 @@ fn click(app: &mut App, region: ClickRegion, right: bool) {
 }
 
 #[tokio::test]
+async fn stored_thinking_summaries_have_independent_header_and_keyboard_toggles() {
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    let mut session = Session::new(
+        chaz_core::types::ConversationId("thinking".into()),
+        app.active().session_db.clone(),
+    )
+    .await;
+    for (i, (answer, summary)) in [
+        ("First answer", Some("First reasoning")),
+        ("Second answer", Some("Second reasoning")),
+        ("Answer without summary", None),
+        ("Answer with empty summary", Some(" \n ")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = entry("chaz", answer, EntryType::Message);
+        row.timestamp += chrono::Duration::seconds(i as i64);
+        row.metadata = Some(chaz_core::runtime::ResponseMetadata {
+            reasoning_summary: summary.map(str::to_owned),
+            extra: serde_json::from_value(serde_json::json!({
+                "openai_responses_output": [{"type":"reasoning", "encrypted_content":"OPAQUE MARKER"}],
+                "reasoning_summary": "PROVIDER EXTRA MARKER"
+            })).unwrap(),
+            ..Default::default()
+        });
+        session.add_entry(row).await.unwrap();
+    }
+    let mut directive = entry(
+        "user",
+        "first line\nFull directive body",
+        EntryType::Directive,
+    );
+    directive.timestamp += chrono::Duration::seconds(4);
+    session.add_entry(directive).await.unwrap();
+    reload(&mut app).await;
+
+    draw(&mut app, 80, 40);
+    let collapsed = text(&app);
+    assert_eq!(collapsed.matches("▸ Thinking summary").count(), 2);
+    assert!(collapsed.contains("First answer"));
+    assert!(!collapsed.contains("First reasoning"));
+    let header = *app
+        .click_regions
+        .iter()
+        .find(|r| matches!(r.target, ClickTarget::ToggleThinking(0)))
+        .unwrap();
+    click(&mut app, header, true);
+    reload(&mut app).await;
+    draw(&mut app, 80, 40);
+    let first = text(&app);
+    assert!(first.find("First reasoning").unwrap() < first.find("First answer").unwrap());
+    assert!(!first.contains("Second reasoning"));
+
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    assert!(input::handle_chat_key(&mut app, ctrl('o')).is_none());
+    draw(&mut app, 80, 40);
+    assert!(text(&app).contains("Full directive body"));
+    assert!(!text(&app).contains("Second reasoning"));
+    assert!(input::handle_chat_key(&mut app, ctrl('t')).is_none());
+    draw(&mut app, 80, 40);
+    let flipped = text(&app);
+    assert!(!flipped.contains("First reasoning"));
+    assert!(flipped.find("Second reasoning").unwrap() < flipped.find("Second answer").unwrap());
+    assert!(flipped.contains("Full directive body"));
+    assert!(!flipped.contains("OPAQUE MARKER"));
+    assert!(!flipped.contains("PROVIDER EXTRA MARKER"));
+
+    app.input = "/expand".into();
+    assert!(input::handle_chat_key(&mut app, KeyEvent::from(KeyCode::Enter)).is_none());
+    draw(&mut app, 80, 40);
+    assert!(text(&app).contains("Second reasoning"));
+    assert!(!text(&app).contains("Full directive body"));
+}
+
+#[tokio::test]
 async fn nested_tool_compact_height_is_constant_live_completed_and_reopened() {
     let mut heights = std::collections::BTreeMap::<u16, Vec<usize>>::new();
     let mut settled_heights = std::collections::BTreeMap::<u16, Vec<usize>>::new();

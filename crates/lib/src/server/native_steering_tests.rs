@@ -275,7 +275,8 @@ async fn blocked_model_and_batch(api: ModelApi) {
         "after provisional",
     )
     .await;
-    let provisional = text_items("provisional", "provisional");
+    let mut provisional = text_items("provisional", "provisional");
+    provisional[0]["summary"] = json!([{"type":"summary_text", "text":"Provisional summary"}]);
     reply.send(response(api, &provisional)).unwrap();
     let (third, reply) = wire.next().await;
     if api == ModelApi::Responses {
@@ -285,10 +286,23 @@ async fn blocked_model_and_batch(api: ModelApi) {
         user_text(input(&third, api).last().unwrap(), api),
         Some("after provisional")
     );
-    let final_items = text_items("final", "finished");
+    let mut final_items = text_items("final", "finished");
+    final_items[0]["summary"] = json!([{"type":"summary_text", "text":"Final summary"}]);
     reply.send(response(api, &final_items)).unwrap();
     await_no_processing(&server, &sid.0).await;
     let reopened = Session::new(sid.clone(), db.clone()).await;
+    let answer = reopened
+        .entries()
+        .iter()
+        .find(|e| e.content == "finished")
+        .unwrap();
+    assert_eq!(
+        answer
+            .metadata
+            .as_ref()
+            .and_then(|m| m.reasoning_summary.as_deref()),
+        (api == ModelApi::Responses).then_some("Final summary"),
+    );
     assert_eq!(reopened.attempts_for_test().await.len(), 1);
     assert_eq!(effects.load(Ordering::SeqCst), 2);
     let records = reopened.turn_transcript(&attempt).await.unwrap();

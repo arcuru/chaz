@@ -549,14 +549,14 @@ Format is per model because one gateway can front providers that speak different
 It is separate from `api`: the native Responses API always uses its own `reasoning.effort`, so any explicit `format` on a Responses or Anthropic Messages model refuses to start, even though the OpenRouter object looks similar.
 
 **Native Anthropic does not send effort.** Chaz has no mapping to Anthropic's `output_config.effort` yet.
-A model on `type: anthropic` with `reasoning` configured starts with a warning and keeps the provider default; its requests are unchanged.
+A model on `type: anthropic` with a configured `reasoning.effort` starts with a warning and keeps the provider default; its requests are unchanged.
 
 **Proxies can override you.** When Chaz talks to a gateway, Chaz's explicit value replaces a gateway _default_ that applies only to requests without one.
 A gateway that _forces_ a field overwrites whatever Chaz sent, and Chaz cannot see that.
 Chaz reports what it sent, not what reached the model.
 
-**What you see.** At startup the executor logs one line per configured model: `sends <field>=<value>` at info, the Anthropic warning, or the refusal.
-When a provider rejects a request that carried a control, the error keeps the provider's message and adds the field and value sent, without claiming that field was the cause.
+**What you see.** For a configured effort, the executor logs the field and value it sends, or a warning for Anthropic. It refuses an explicit Chat format on a native API.
+When a provider rejects a request that carried an effort, the error keeps the provider's message and adds the effort field and value, without claiming that field was the cause.
 A provider body that is not OpenAI-shaped (for example a bare 422) is kept as a single-line excerpt of at most 500 characters, with the backend's credential redacted, rather than replaced by a parser error.
 Rejections stay non-retryable.
 Reasoning token counts appear in usage only when the provider reports them; a missing count is unknown, not zero.
@@ -605,10 +605,10 @@ These settings live in the executor's YAML and take effect after restart.
 4. Move `example/openai-model` to `api: responses` but leave `format: openai`. The executor refuses to start:
 
    ```text
-   Error: invalid reasoning config: backend 'proxy' model 'example/openai-model': reasoning.format 'openai' selects a Chat Completions field, but the model's API is 'responses'. Remove reasoning.format; Responses always sends reasoning.effort
+   Error: invalid reasoning config: backend 'proxy' model 'example/openai-model': reasoning.format 'openai' selects a Chat Completions field, but the model's API is 'responses'. Remove reasoning.format; Responses uses reasoning.effort
    ```
 
-   Delete the `format` line. Responses then sends `reasoning: {"effort": "low"}` natively.
+   Delete the `format` line. Responses then sends `reasoning: {"effort": "low", "summary": "auto"}` natively.
 
 ## Choosing an API without renaming models
 
@@ -1024,16 +1024,17 @@ Chat Completions.
 Other models on the same connection keep their configured API or the backend
 family's default.
 
-| Setting or behavior                    | Responses transport                                                                                                                                                                   |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backends[].models[].api: responses`   | Select the native Responses client for this exact model ID.                                                                                                                           |
-| `backends[].models[].reasoning.effort` | Send `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; `max` is rejected before sending. Provider/model support may be narrower; an explicit `reasoning.format` refuses startup. |
-| `backends[].max_tokens`                | Send an optional `max_output_tokens` ceiling; omission leaves the provider default.                                                                                                   |
-| Conversation storage                   | Use stateless requests (`store: false`); replay opaque output only for the same API, requested raw model and connection origin.                                                       |
-| Cache identity                         | Send an opaque `prompt_cache_key` scoped to the caller, connection and persisted session.                                                                                             |
-| Cache accounting                       | Record the returned `usage.input_tokens_details.cached_tokens`; zero is a reported miss, absence or malformed data is unknown.                                                        |
-| Completed model switches               | Convert only retained visible text and complete real call/result pairs; unsupported history refuses before HTTP.                                                                      |
-| Pending waits                          | Changed or unknown origin refuses before wait observation, approval or further effects.                                                                                               |
+| Setting or behavior                     | Responses transport                                                                                                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backends[].models[].api: responses`    | Select the native Responses client for this exact model ID.                                                                                                                           |
+| `backends[].models[].reasoning.effort`  | Send `none`, `minimal`, `low`, `medium`, `high` or `xhigh`; `max` is rejected before sending. Provider/model support may be narrower; an explicit `reasoning.format` refuses startup. |
+| `backends[].models[].reasoning.summary` | Defaults to `auto` even without `effort`. Set `none` to omit the summary field for this Responses model.                                                                              |
+| `backends[].max_tokens`                 | Send an optional `max_output_tokens` ceiling; omission leaves the provider default.                                                                                                   |
+| Conversation storage                    | Use stateless requests (`store: false`); replay opaque output only for the same API, requested raw model and connection origin.                                                       |
+| Cache identity                          | Send an opaque `prompt_cache_key` scoped to the caller, connection and persisted session.                                                                                             |
+| Cache accounting                        | Record the returned `usage.input_tokens_details.cached_tokens`; zero is a reported miss, absence or malformed data is unknown.                                                        |
+| Completed model switches                | Convert only retained visible text and complete real call/result pairs; unsupported history refuses before HTTP.                                                                      |
+| Pending waits                           | Changed or unknown origin refuses before wait observation, approval or further effects.                                                                                               |
 
 ### What survives a restart
 
@@ -1042,6 +1043,13 @@ terminal text output also travels with the final entry's metadata.
 On the same origin, Chaz replays those items in order, followed by each tool's
 `function_call_output` using the original `call_id`.
 Reasoning items are not flattened into text or reconstructed from a summary.
+Chaz requests a readable summary (`reasoning.summary: auto`) by default on Responses, without setting `effort` unless you configure it.
+Requests remain non-streaming, and requesting a summary does not guarantee the provider returns one.
+If the endpoint rejects `reasoning.summary`, set `reasoning: { summary: none }` on that model and resend.
+If you already set an effort, keep it alongside `summary: none`; Chaz omits only the summary field.
+Chaz does not automatically retry with a different request body.
+The summary setting does not change Chat Completions or Anthropic Messages requests.
+See [Thinking summaries](tui.md#thinking-summaries) for how replies display them.
 Existing context budgets and explicit compaction still determine which history
 is retained in a request.
 An interrupted tool batch stays held unless it meets the existing pending-wait

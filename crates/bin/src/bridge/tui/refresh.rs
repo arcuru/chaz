@@ -16,6 +16,9 @@ pub(super) struct TabLive {
     pub(super) tool_activity: tool_activity::ToolActivity,
     pub(super) expanded_runs: HashSet<tool_activity::RunKey>,
     pub(super) expanded_tools: HashSet<tool_activity::CallKey>,
+    /// Thinking disclosure is independent of tools and follows stored row IDs.
+    pub(super) expand_thinking: bool,
+    pub(super) expanded_thinking: HashSet<String>,
     pub(super) steering: Option<chaz_core::session::steering::SteeringView>,
     pub(super) input_attempt: Option<String>,
     pub(super) inputs: Vec<chaz_core::session::steering::JobInput>,
@@ -169,6 +172,7 @@ impl Tab {
         self.live.tool_activity = Default::default();
         self.live.expanded_runs.clear();
         self.live.expanded_tools.clear();
+        self.live.expanded_thinking.clear();
         self.live.telemetry = None;
         self.live.local_entries.clear();
         self.scroll_offset = 0;

@@ -666,6 +666,7 @@ fn build_metadata(
         usage: usage.map(AnthUsage::into_token_usage).unwrap_or_default(),
         turn_attempt_id: None,
         context_tokens: None,
+        reasoning_summary: None,
         extra,
     })
 }

@@ -216,14 +216,16 @@ Usage comes from the response, not from the identity or a predicted cache hit.
 
 ## Reasoning controls
 
-`Backend::reasoning_control` is the single resolver for what a model's
-configured reasoning puts on the wire. It resolves the model's effective API
+`Backend::reasoning_control` resolves how a model's configured reasoning effort
+goes on the wire. It resolves the model's effective API
 first, then the optional Chat `format`, and returns the field to send, nothing
-(unlisted models, omitted `reasoning`, native Anthropic), or a configuration
+(unlisted models, omitted `effort`, native Anthropic), or a configuration
 error for an explicit Chat format on a native API.
 Startup (`config::reasoning_report`), client selection and both OpenAI-family
 request builders call it, so a refusal happens before any request and the
 builders cannot disagree about the field.
+Responses requests a summary independently: `auto` by default, or no summary
+field when the model sets `reasoning.summary: none`.
 The Chat and Responses clients keep the returned control for the request's
 lifetime and use it only to annotate a provider rejection; the error variant,
 and so retry classification, is unchanged.
