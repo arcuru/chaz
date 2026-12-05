@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Serializes transparently as `Option<Vec<T>>`: `Permissive` ↔ absent/`null`,
 /// `Only(v)` ↔ the sequence `v` (including the empty sequence `[]`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     from = "Option<Vec<T>>",
     into = "Option<Vec<T>>",
@@ -70,7 +70,7 @@ impl<T> From<Allowlist<T>> for Option<Vec<T>> {
 ///
 /// Each field is optional. Absence means "no grant configured" — tools decide
 /// their own permissive-or-restrictive default for unconfigured grants.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grants {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<ShellGrant>,
@@ -78,6 +78,39 @@ pub struct Grants {
     pub network: Option<NetworkGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs: Option<FsGrant>,
+}
+
+/// An invocation ceiling for a prompt-only job, not an authority grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobScope {
+    /// Exact runtime tool names. An empty list allows no tools.
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Grants,
+}
+
+impl JobScope {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        for name in &self.tools {
+            anyhow::ensure!(
+                !name.is_empty() && name.trim() == name && !name.contains('*'),
+                "job scope requires exact tool names"
+            );
+            anyhow::ensure!(
+                !matches!(
+                    name.as_str(),
+                    "spawn_agent"
+                        | "spawn_worker"
+                        | "schedule_add"
+                        | "schedule_modify"
+                        | "schedule_once"
+                ),
+                "job scope cannot delegate authority through '{name}'"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Grants {
@@ -191,14 +224,36 @@ impl ShellGrant {
 impl FsGrant {
     fn attenuate(base: &FsGrant, narrower: &FsGrant) -> FsGrant {
         FsGrant {
-            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, intersect_prefix),
-            allow_write: attenuate_allow(
-                &base.allow_write,
-                &narrower.allow_write,
-                intersect_prefix,
-            ),
+            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, intersect_paths),
+            allow_write: attenuate_allow(&base.allow_write, &narrower.allow_write, intersect_paths),
         }
     }
+}
+
+fn intersect_paths(base: &[String], narrower: &[String]) -> Vec<String> {
+    use crate::tool_host::normalize_lexical;
+    use std::path::Path;
+
+    let mut out = Vec::new();
+    for a in base {
+        let a_path = normalize_lexical(Path::new(a));
+        for b in narrower {
+            let b_path = normalize_lexical(Path::new(b));
+            // Use the host's lexical, component-wise comparison. Keep the
+            // original spelling of the more restrictive root.
+            let root = if b_path.starts_with(&a_path) {
+                b
+            } else if a_path.starts_with(&b_path) {
+                a
+            } else {
+                continue;
+            };
+            if !out.contains(root) {
+                out.push(root.clone());
+            }
+        }
+    }
+    out
 }
 
 impl NetworkGrant {
@@ -315,7 +370,7 @@ fn intersect_methods(a: Option<&[String]>, b: Option<&[String]>) -> Option<Optio
 }
 
 /// Shell command capability grant.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellGrant {
     /// Command prefixes that are allowed. `Permissive` (omitted) = allow-all;
     /// `Only([])` = deny-all.
@@ -327,7 +382,7 @@ pub struct ShellGrant {
 }
 
 /// Network capability grant.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkGrant {
     /// Allowed endpoint patterns. `Permissive` (omitted) = allow-all;
     /// `Only([])` = deny-all (no egress).
@@ -340,7 +395,7 @@ pub struct NetworkGrant {
 
 /// Filesystem capability grant. `Permissive` (omitted) = allow-all paths;
 /// `Only([])` = deny-all; `Only([roots])` = paths under those roots only.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsGrant {
     #[serde(default, skip_serializing_if = "Allowlist::is_permissive")]
     pub allow_read: Allowlist<String>,
@@ -351,7 +406,7 @@ pub struct FsGrant {
 /// An allowed endpoint pattern for a network grant.
 ///
 /// Canonical serializable form shared by config parsing and policy evaluation.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointPattern {
     /// Host to match. Exact ("api.example.com") or wildcard ("*.example.com").
     pub host: String,
@@ -766,7 +821,7 @@ mod tests {
         };
         let narrower = Grants {
             fs: Some(FsGrant {
-                allow_write: only(&["/work/sub", "/etc"]),
+                allow_write: only(&["/work/sub", "/work-other", "/etc"]),
                 allow_read: Allowlist::Permissive,
             }),
             ..Default::default()

@@ -769,6 +769,45 @@ Routines are created two ways, both compiling to the same `Routine` rows fired b
 - **Interactive** — `/schedule add|modify|remove|list` and the `schedule_add|modify|remove|list` / `schedule_once` tools (this section and [Tools](./tools.md)).
 - **Static config** — the `schedules:` block in the chaz config ([Configuration](./configuration.md)), imported as agent-owned schedules at executor startup.
 
+### Prompt-only scoped schedules
+
+A regular pinned schedule runs as its owning Agent and assembles the pinned session's context. A scoped pinned schedule still runs as that Agent and writes its audit and final to the session, but starts the model with only the schedule prompt. It does not replay session history, use the Agent's usual prompt, or add automatic recall or other ambient context. Later calls can see this fire's own tool exchanges. The job does not change what other turns in the session can see or do.
+
+Library callers create it with `AgentDb::upsert_schedule` and `ScheduleTarget::ScopedPinned { session_db_id, scope }`, then register or reload the Agent in the routine engine as for other schedules. Use a regular active session, not a delegated Agent job or Worker session. There is no new `/schedule`, tool, or YAML syntax for creating scoped targets.
+
+| `JobScope` field | Meaning                                                                                                                                                                                                              |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`          | Exact runtime tool names. `[]` allows none. An entry cannot enable a tool the Agent or active extension policy excludes. Spawning and schedule-creation or modification tools are not available to this kind of run. |
+| `capabilities`   | Optional additional ceiling for resources checked through `ToolHost`. It intersects with the existing session, Agent, and tool policy grants; it does not approve a call.                                            |
+
+Use a new schedule ID when introducing a scope. Older readers do not recognize `scoped_pinned`; upgrade peers that read or write the Agent's schedules before storing one. Remove scoped schedules with a compatible reader before downgrading. Existing `Pinned` and `Fresh` rows are unchanged.
+
+The scope restricts model input and runtime tool dispatch, not the process or peer. Choose tools that enforce the resource limits you need. A granted tool can return data it is authorized to read, and trusted tool policy hooks still run. Native filesystem limits are lexical, not a symlink or OS sandbox. Outputs and audit entries still go to the pinned session. A peer configured to require an ambient projection or durable context contributor refuses a scoped fire rather than bypassing its requirement.
+
+#### Walkthrough: search and save one disposable todo
+
+1. From the repository root, run the native scheduler example:
+
+   ```sh
+   nix run .#test -- --no-capture -E 'test(scoped_schedule_search_and_todo)'
+   ```
+
+   It uses an in-memory peer, a temporary directory, a scripted model, and a stub HTTP response at the normal `web_search` transport boundary. No request goes to a search service or model provider. The control fire first proves that the same Agent's ordinary scheduled turn receives seeded history and memory recall and can run `read_file`.
+
+2. The scoped interval retires after one fire. Its prompt is `Search the public web for 'rust ownership guide'. Write a single Markdown todo to <test path> to read the Rust Book result, including its URL.` The fixture checks the outgoing search request and result, then rereads the todo written by `write_file`:
+
+   ```markdown
+   - [ ] Read the Rust Book: https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html
+   ```
+
+3. The scripted model also makes the same internal read request as the control, and requests writes outside the effective ceiling. The runtime returns `Unknown tool: read_file` without calling the read handler; the host refuses the out-of-scope `write_file` paths. The model requests contain none of the seeded internal text. Restrict a real job by correcting its tool names and destination in the scope, not by asking the model to ignore data it already received.
+
+   ```text
+   scoped schedule: public search observed once; todo reread; no ambient context; read handler did not run; forbidden writes denied
+   ```
+
+   The fixture shuts down its engine and discards the local state. It does not use a production todo service or install a timer.
+
 ### When rules fire
 
 Firing is **server-side and independent of any UI**. A rule fires whenever chaz is running and the session is registered — you do _not_ need the session open or focused in the TUI, and for Matrix no one needs to be in the room. The agent turn runs on the server regardless; a bridge only affects when you _see_ the result. (Agent-owned schedules use the standalone fire path described above — no `Directive` entry is written, the schedule's `prompt` is passed as invocation-scoped input. Static-config session routines still write a `Directive` into their target session.)

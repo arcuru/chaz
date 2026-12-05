@@ -867,6 +867,8 @@ pub async fn execute_scoped(
 /// What a caller knows about a turn beyond its [`ToolContext`].
 #[derive(Clone, Debug)]
 pub struct ModelCallScope {
+    /// Admit no automatic context sources beyond the caller's explicit input.
+    pub prompt_only: bool,
     pub cache: crate::cache::CacheOptions,
     pub context_strategy: Option<String>,
     /// The durable attempt this execution belongs to, if any.
@@ -881,11 +883,22 @@ pub struct ModelCallScope {
 impl Default for ModelCallScope {
     fn default() -> Self {
         Self {
+            prompt_only: false,
             cache: crate::extensions::context::default_cache_options(),
             context_strategy: None,
             attempt_id: None,
             request_budget_tokens: None,
             sources: Vec::new(),
+        }
+    }
+}
+
+impl ModelCallScope {
+    pub(crate) fn prompt_only(budget: usize) -> Self {
+        Self {
+            prompt_only: true,
+            request_budget_tokens: Some(budget),
+            ..Self::default()
         }
     }
 }
@@ -920,9 +933,10 @@ impl<'a> RoundProjector<'a> {
         initial_len: usize,
     ) -> Self {
         let hub = hub.filter(|hub| {
-            hub.has_context_projection()
-                || hub.has_durable_context()
-                || scope.context_strategy.is_some()
+            !scope.prompt_only
+                && (hub.has_context_projection()
+                    || hub.has_durable_context()
+                    || scope.context_strategy.is_some())
         });
         let session_db = match hub {
             Some(_) => Some(tool_ctx.session.lock().await.database().clone()),
@@ -957,10 +971,11 @@ impl<'a> RoundProjector<'a> {
         initial: &[RuntimeMessage],
         recorder: &Option<Arc<dyn RuntimeRecorder>>,
     ) -> Result<(), String> {
-        if !self
-            .tool_ctx
-            .active_extensions
-            .contains(crate::extensions::autocompact::NAME)
+        if self.scope.prompt_only
+            || !self
+                .tool_ctx
+                .active_extensions
+                .contains(crate::extensions::autocompact::NAME)
         {
             return Ok(());
         }
@@ -1309,6 +1324,17 @@ impl<'a> RoundProjector<'a> {
             Some(request) => (request.messages.as_slice(), request.tools.as_slice()),
             None => (messages, tools),
         };
+        let input_tokens = crate::context::estimate_request_tokens(messages, tools);
+        if self.scope.prompt_only
+            && let Some(budget) = self.scope.request_budget_tokens
+            && input_tokens > budget
+        {
+            return Err(projection::ProjectionViolation::OverBudget {
+                estimated: input_tokens,
+                budget,
+            }
+            .to_string());
+        }
         backend
             .validate_request_replay(model, self.resolved_model, messages)
             .map_err(|error| error.to_string())?;
@@ -1321,7 +1347,7 @@ impl<'a> RoundProjector<'a> {
                 .or_else(|| backend.default_model())
                 .unwrap_or_default(),
             request_budget_tokens: self.scope.request_budget_tokens,
-            input_tokens: crate::context::estimate_request_tokens(messages, tools) as u64,
+            input_tokens: input_tokens as u64,
             output_tokens: None,
             prices: backend.model_info_for_call(model, None),
             metadata: None,
@@ -1537,6 +1563,12 @@ async fn run_turn(
     resume: Option<RuntimeResume>,
     scope: ModelCallScope,
 ) -> Result<RuntimeOutcome, TurnError> {
+    if scope.prompt_only
+        && let Some(hub) = hub
+    {
+        hub.check_prompt_only_compatible()
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(recorder) = &recorder {
         recorder.begin_turn(resume.is_some())?;
     }
@@ -1624,6 +1656,9 @@ async fn run_prepared_turn(
     projector: &mut RoundProjector<'_>,
 ) -> Result<RuntimeOutcome, TurnError> {
     let tools = &tool_ctx.tools;
+    // Keep tool-call/result policy hooks and live revocation, but do not
+    // run turn-context injection or follow-on model work for a scoped job.
+    let ambient_hub = hub.filter(|_| !projector.scope.prompt_only);
     let max_retries = backend.max_retries_for_model(model);
     let mut acc = MetadataAccumulator::default();
     let mut model_sequence = 0;
@@ -1698,7 +1733,7 @@ async fn run_prepared_turn(
                         continue;
                     }
                     return Ok(finalize_outcome(
-                        hub,
+                        ambient_hub,
                         (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                         RuntimeOutcome {
                             body: content,
@@ -1731,7 +1766,7 @@ async fn run_prepared_turn(
 
     // Hook: before_agent_start — append extension-injected messages.
     if resume.is_none()
-        && let (Some(hub), Some(ctx)) = (hub, hook_ctx.as_ref())
+        && let (Some(hub), Some(ctx)) = (ambient_hub, hook_ctx.as_ref())
     {
         let injected = hub.fire_before_agent_start(ctx).await;
         if !injected.is_empty() {
@@ -1925,7 +1960,7 @@ async fn run_prepared_turn(
                     info!("ReAct loop completed after {} tool iterations", iteration);
                 }
                 return Ok(finalize_outcome(
-                    hub,
+                    ambient_hub,
                     (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                     RuntimeOutcome {
                         body: content,
@@ -1970,7 +2005,7 @@ async fn run_prepared_turn(
                 }
                 if let Some(RuntimeMessage::ToolResult { content, .. }) = messages.last() {
                     return Ok(finalize_outcome(
-                        hub,
+                        ambient_hub,
                         (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                         RuntimeOutcome {
                             body: content.clone(),
@@ -2066,7 +2101,7 @@ async fn run_prepared_turn(
                         continue;
                     }
                     return Ok(finalize_outcome(
-                        hub,
+                        ambient_hub,
                         (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                         RuntimeOutcome {
                             body: String::new(),
