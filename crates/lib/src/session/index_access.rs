@@ -1,4 +1,4 @@
-//! Exact direct-key opens for native transcript queries and indexing.
+//! Exact direct-key opens for native transcript queries, indexing, and memory.
 
 use anyhow::{Context as _, Result, ensure};
 use eidetica::Database;
@@ -15,6 +15,33 @@ use crate::{
 };
 
 const UNAVAILABLE: &str = "transcript database unavailable";
+
+/// Resolved once so a turn cannot select one agent for config and another
+/// signer or memory root for its facts.
+pub(crate) struct DefaultMemory {
+    pub(crate) agent: AgentDb,
+    pub(crate) caller: DbEntry,
+    signer: AccountSigner,
+    root: Option<ID>,
+}
+
+impl DefaultMemory {
+    pub(crate) async fn open(
+        &self,
+        registry: &SessionRegistry,
+        minimum: Permission,
+    ) -> Result<Database> {
+        if let Some(root) = &self.root {
+            registry
+                .open_index_db(&self.signer, root, &[db_kind::KIND_BANK], minimum)
+                .await
+        } else {
+            let db = self.agent.database();
+            SessionRegistry::check_index_grant(db, &self.caller.pubkey, minimum).await?;
+            Ok(db.clone())
+        }
+    }
+}
 
 impl SessionRegistry {
     /// The caller is the Living Agent selected by the calling turn, not a tool argument.
@@ -37,6 +64,42 @@ impl SessionRegistry {
             .await
             .map(|(_, agent_db)| agent_db)
             .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+    }
+
+    /// Historical name-only contexts may still use legacy AgentDB memory. A
+    /// standalone bank requires the identity selected by the calling turn.
+    pub(crate) async fn turn_memory_agent(
+        &self,
+        name: &str,
+        identity: Option<&DbEntry>,
+        index: &crate::hosted_index::HostedIndex,
+    ) -> Result<DefaultMemory> {
+        let caller = match identity {
+            Some(actor) => {
+                ensure!(actor.display_name == name, "memory actor mismatch");
+                actor.clone()
+            }
+            None => index
+                .find_unique_by_name(name)?
+                .context("no hosted memory agent")?,
+        };
+        let selected = self.default_memory(caller).await?;
+        ensure!(
+            identity.is_some() || selected.root.is_none(),
+            "A Living Agent identity is required for default bank access"
+        );
+        Ok(selected)
+    }
+
+    pub(crate) async fn default_memory(&self, caller: DbEntry) -> Result<DefaultMemory> {
+        let (signer, agent) = self.index_actor(&caller).await?;
+        let root = agent.default_memory_bank_id().await?;
+        Ok(DefaultMemory {
+            agent,
+            caller,
+            signer,
+            root,
+        })
     }
 
     /// Open a selected memory table as the acting Agent. The selection (attachment,

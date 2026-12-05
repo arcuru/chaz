@@ -7,6 +7,7 @@ use crate::backends::BackendManager;
 use crate::hosted_index::HostedIndex;
 use crate::security::SecretStore;
 use crate::server::Server;
+use eidetica::auth::types::{Permission, SigKey};
 use eidetica::backend::database::InMemory;
 use eidetica::{Instance, NewAccount};
 use std::sync::Arc;
@@ -150,11 +151,53 @@ async fn agent_new_writes_overrides_into_db_and_registers() {
 
     // Persisted config in the AgentDb matches too.
     let user = registry.user_for_tests().await;
-    let (db, _pk) = find_agent_db(&user, "alpha").await.expect("DB exists");
+    let (db, pk) = find_agent_db(&user, "alpha").await.expect("DB exists");
     drop(user);
     let cfg = db.read_config().await.unwrap();
     assert_eq!(cfg.model.as_deref(), Some("opus"));
     assert_eq!(cfg.max_spawn_depth, Some(42));
+
+    // The bank is administrable by ID immediately; the agent itself only writes data.
+    let root = db.default_memory_bank_id().await.unwrap().unwrap();
+    let bank = server.memory_bank_index().find_by_id(&root).unwrap();
+    assert_ne!(bank.pubkey, pk);
+    let admin = registry
+        .open_memory_bank(&root, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        admin
+            .database()
+            .current_permission()
+            .await
+            .unwrap()
+            .can_admin()
+    );
+    let caller = server.agent_index().find_by_id(&db.id()).unwrap();
+    let memory = registry
+        .default_memory(caller.clone())
+        .await
+        .unwrap()
+        .open(&registry, Permission::Write(u32::MAX))
+        .await
+        .unwrap();
+    assert_eq!(memory.root_id(), &root);
+    assert_eq!(memory.auth_identity(), Some(&SigKey::from_pubkey(&pk)));
+    assert!(matches!(
+        memory.current_permission().await.unwrap(),
+        Permission::Write(_)
+    ));
+    registry.revoke_on_memory_bank(&root, &pk).await.unwrap();
+    assert!(
+        registry
+            .default_memory(caller)
+            .await
+            .unwrap()
+            .open(&registry, Permission::Read)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

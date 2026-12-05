@@ -361,6 +361,20 @@ pub async fn extend_targeted(
         agents.register(entry);
         stats.agent_database_opens += 1;
         let agent_db = crate::agent_db::AgentDb::from_database(db);
+        // Targeted discovery must expose the same hosted default bank as a
+        // full restart, without treating an unsynced locator as a local bank.
+        if let Ok(Some(db_id)) = agent_db.default_memory_bank_id().await
+            && let Some(pubkey) = user.find_key(&db_id)?
+            && let Ok(bank) = user.open_database_with_key(&db_id, &pubkey).await
+            && let Some((kind, display_name)) = read_marker(&bank).await
+            && kind == crate::db_kind::KIND_BANK
+        {
+            memory_banks.register(DbEntry {
+                db_id,
+                display_name,
+                pubkey,
+            });
+        }
         for bank in agent_db.list_memory_banks().await.unwrap_or_default() {
             let Ok(db_id) = ID::parse(&bank.db_id) else {
                 continue;
@@ -494,7 +508,7 @@ mod tests {
 
         let (agents, memory_banks, skill_banks) = build_from_user(&user).await.unwrap();
         assert_eq!(agents.len(), 1);
-        assert_eq!(memory_banks.len(), 1);
+        assert_eq!(memory_banks.len(), 2); // The agent default plus the named bank.
         assert_eq!(skill_banks.len(), 1);
         assert!(agents.find_by_name("alpha").is_some());
         assert!(memory_banks.find_by_name("patrick").is_some());
@@ -533,7 +547,13 @@ mod tests {
 
         let selected = selected.unwrap();
         let explicit = vec![(selected.clone(), "selected".to_string())];
-        let (agents, _, _, stats) = build_targeted(&user, &explicit, &[]).await.unwrap();
+        let (agents, banks, _, stats) = build_targeted(&user, &explicit, &[]).await.unwrap();
+        assert_eq!(banks.len(), 1);
+        assert!(
+            banks
+                .find_by_name(&format!("default-memory-{selected}"))
+                .is_some()
+        );
 
         assert_eq!(agents.len(), 1);
         assert!(agents.find_by_id(&selected).is_some());

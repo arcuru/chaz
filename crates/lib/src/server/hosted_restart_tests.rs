@@ -371,6 +371,7 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     .await;
     let (_, beta) = read_agent(&built, "beta").await;
     let (entry, db) = open_agent(&built, "alpha").await;
+    let default_bank = db.default_memory_bank_id().await.unwrap().unwrap();
     let bank_refs = db.list_memory_banks().await.unwrap();
     assert_eq!(bank_refs.len(), 1);
     let (session_id, session_db) = built
@@ -462,6 +463,17 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     assert!(hydrated.workers.contains_key("researcher"));
     assert!(!hydrated.workers.contains_key("writer"));
     let (_, db) = open_agent(&built, "alpha").await;
+    assert_eq!(
+        db.default_memory_bank_id().await.unwrap().as_ref(),
+        Some(&default_bank)
+    );
+    assert!(
+        built
+            .server
+            .memory_bank_index()
+            .find_by_id(&default_bank)
+            .is_some()
+    );
     assert_eq!(db.list_memory_banks().await.unwrap(), bank_refs);
     drop(db);
     let (_, session_db) = built.registry.open_session(&session_id.0).await.unwrap();

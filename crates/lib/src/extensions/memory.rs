@@ -2,7 +2,7 @@
 //! plus autonomous memory recall ("auto-recall") via [`ContextTail`] and a
 //! [`MemoryAccess`] cap impl for other extensions.
 //!
-//! The extension manages both per-agent memory (AgentDb::memory) and
+//! The extension manages both default memory (a standalone bank for new agents) and
 //! shared memory banks (MemoryBankDb::memory). All storage is eidetica.
 //!
 //! ## Configuration
@@ -341,21 +341,14 @@ impl ContextTail for MemoryContextTail {
                 return Ok(None);
             }
 
-            let entry = match self.agent_index.find_by_name(agent_name) {
-                Some(e) => e,
-                None => return Ok(None),
-            };
-
-            let agent_db = match self
+            let Ok(selected) = self
                 .registry
-                .open_agent_db(&entry.db_id, Some(&entry.pubkey))
+                .turn_memory_agent(agent_name, call.agent_identity, &self.agent_index)
                 .await
-            {
-                Ok(Some(db)) => db,
-                _ => return Ok(None),
+            else {
+                return Ok(None);
             };
-
-            let db = agent_db.database();
+            let db = selected.agent.database();
 
             // Read auto-recall config from agent DB
             let config = load_auto_recall_config(db).await;
@@ -367,20 +360,24 @@ impl ContextTail for MemoryContextTail {
             let entry_cap = Some(config.auto_recall_max_chars);
 
             // Search own memory
-            let own_results = search_memory(
-                db,
-                &query,
-                &[],
-                max_entries,
-                entry_cap,
-                self.embedder.as_deref(),
-            )
-            .await
-            .unwrap_or_default();
+            let own = selected.open(&self.registry, Permission::Read).await;
+            let mut own_results = String::new();
+            if let Ok(db) = &own {
+                own_results = search_memory(
+                    db,
+                    &query,
+                    &[],
+                    max_entries,
+                    entry_cap,
+                    self.embedder.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+            }
 
             // Collect bank names to search: persistent grants + session-scoped attachments
             let mut bank_names: Vec<String> = Vec::new();
-            if let Ok(bank_refs) = agent_db.list_memory_banks().await {
+            if let Ok(bank_refs) = selected.agent.list_memory_banks().await {
                 for bref in &bank_refs {
                     bank_names.push(bref.name.clone());
                 }
@@ -409,6 +406,12 @@ impl ContextTail for MemoryContextTail {
                     let Some(bank_entry) = self.memory_bank_index.find_by_name(bank_name) else {
                         continue;
                     };
+                    if own
+                        .as_ref()
+                        .is_ok_and(|db| db.root_id() == &bank_entry.db_id)
+                    {
+                        continue;
+                    }
                     let Ok(bank) = self
                         .registry
                         .open_agent_bank(caller, &bank_entry.db_id, Permission::Read)
@@ -442,6 +445,13 @@ impl ContextTail for MemoryContextTail {
                 }
             }
 
+            if let Ok(db) = &own
+                && SessionRegistry::check_index_grant(db, &selected.caller.pubkey, Permission::Read)
+                    .await
+                    .is_err()
+            {
+                own_results.clear();
+            }
             if own_results.is_empty() && bank_results.is_empty() {
                 return Ok(None);
             }
@@ -492,10 +502,17 @@ impl MemoryAccessImpl {
         // extension's Agent, not an argument from a model tool call.
         let caller = self
             .agent_index
-            .find_by_name(agent_name)
+            .find_unique_by_name(agent_name)?
             .ok_or_else(|| anyhow::anyhow!("agent not found: {agent_name}"))?;
         let (db, bank_label) = match scope {
-            MemoryScope::Agent => (open_agent_memory_db(&self.registry, &caller).await?, None),
+            MemoryScope::Agent => (
+                self.registry
+                    .default_memory(caller.clone())
+                    .await?
+                    .open(&self.registry, minimum)
+                    .await?,
+                None,
+            ),
             MemoryScope::Bank { name } => {
                 let entry = self
                     .memory_bank_index
@@ -526,11 +543,14 @@ impl MemoryAccess for MemoryAccessImpl {
             let scored = search_memory_structured(&db, query, &[], 10, self.embedder.as_deref())
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
-            if let Some(name) = &bank_label {
-                SessionRegistry::check_index_grant(&db, &caller.pubkey, Permission::Read)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("memory bank unavailable for recall: {name}"))?;
-            }
+            SessionRegistry::check_index_grant(&db, &caller.pubkey, Permission::Read)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "memory bank unavailable for recall: {}",
+                        bank_label.as_deref().unwrap_or("self")
+                    )
+                })?;
             Ok(scored
                 .into_iter()
                 .map(|h| MemoryHit {
@@ -551,7 +571,7 @@ impl MemoryAccess for MemoryAccessImpl {
         scope: MemoryScope,
     ) -> CapFuture<'a, ()> {
         Box::pin(async move {
-            let (caller, db, bank) = self
+            let (caller, db, _) = self
                 .open_scope(agent_name, scope, Permission::Write(u32::MAX))
                 .await?;
             let entry = MemoryEntry {
@@ -560,28 +580,12 @@ impl MemoryAccess for MemoryAccessImpl {
                 timestamp: chrono::Utc::now(),
                 tags: Vec::new(),
             };
-            write_memory_entry(
-                &db,
-                entry,
-                self.embedder.as_deref(),
-                bank.as_ref().map(|_| &caller),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            write_memory_entry(&db, entry, self.embedder.as_deref(), Some(&caller))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
             Ok(())
         })
     }
-}
-
-async fn open_agent_memory_db(
-    registry: &SessionRegistry,
-    entry: &crate::hosted_index::DbEntry,
-) -> anyhow::Result<Database> {
-    let db = registry
-        .open_agent_db(&entry.db_id, Some(&entry.pubkey))
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no key for agent: {}", entry.display_name))?;
-    Ok(db.database().clone())
 }
 
 // ── Slash command: /memory ────────────────────────────────────────────
@@ -813,6 +817,16 @@ impl MemoryCommand {
             Err(msg) => return ExtensionCommandOutcome::Error(msg),
         };
 
+        let agent_db = match self.registry.open_index_agent(&agent).await {
+            Ok(db) => db,
+            Err(e) => return ExtensionCommandOutcome::Error(format!("Cannot open agent DB: {e}")),
+        };
+        let is_default = match agent_db.default_memory_bank_id().await {
+            Ok(root) => root.as_ref() == Some(&bank.db_id),
+            Err(e) => {
+                return ExtensionCommandOutcome::Error(format!("Cannot read default bank: {e}"));
+            }
+        };
         let key_label = format!("memory:{}:{}", bank.display_name, agent.display_name);
         if let Err(e) = self
             .registry
@@ -824,33 +838,12 @@ impl MemoryCommand {
             ));
         }
 
-        let agent_db = match self
-            .registry
-            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
-            .await
-        {
-            Ok(Some(db)) => db,
-            Ok(None) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but can't open agent '{}'s DB to record the ref — rolled back",
-                    agent.display_name
-                ));
-            }
-            Err(e) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but failed to open agent DB — rolled back: {e}"
-                ));
-            }
-        };
-
+        if is_default {
+            return ExtensionCommandOutcome::Text(format!(
+                "Granted agent '{}' {:?} access to its default memory bank '{}'",
+                agent.display_name, permission, bank.display_name
+            ));
+        }
         let ref_entry = crate::agent_db::MemoryBankRef {
             name: bank.display_name.clone(),
             db_id: bank.db_id.to_string(),
@@ -896,13 +889,14 @@ impl MemoryCommand {
             return ExtensionCommandOutcome::Error(format!("Failed to revoke auth: {e}"));
         }
 
-        let ref_removed = match self
-            .registry
-            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
-            .await
-        {
-            Ok(Some(db)) => db.detach_memory_bank(&bank.display_name).await.ok(),
-            _ => None,
+        let ref_removed = match self.registry.open_index_agent(&agent).await {
+            Ok(db) => match db.default_memory_bank_id().await {
+                // There is no named mirror for the default; keep the locator.
+                Ok(Some(id)) if id == bank.db_id => Some(true),
+                Ok(_) => db.detach_memory_bank(&bank.display_name).await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
         };
 
         let mut msg = format!(
@@ -1696,6 +1690,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_bank_grant_does_not_write_agent_db() -> anyhow::Result<()> {
+        use eidetica::auth::types::Permission;
+        let (_i, registry, cmd) = fixture().await;
+        let (agent, _, bank) = registry
+            .create_new_agent_db_with_bank("alpha", &Default::default(), &Default::default())
+            .await?;
+        let reader = registry.new_ephemeral_key("reader").await?;
+        registry
+            .grant_on_agent_db(&agent.id(), &reader, "reader", Permission::Read)
+            .await?;
+        cmd.agent_index.register(DbEntry {
+            db_id: agent.id(),
+            display_name: "alpha".into(),
+            pubkey: reader.clone(),
+        });
+        let bank_id = bank.db_id.clone();
+        cmd.memory_bank_index.register(bank);
+        let view = agent.database().snapshot().await?;
+        let authorized = registry.open_memory_bank(&bank_id, None).await?.unwrap();
+        for (token, perm) in [("read", Permission::Read), ("write", Permission::Write(10))] {
+            assert_text(
+                cmd.grant_cmd(&format!("{bank_id} alpha {token}")).await,
+                "Granted",
+            );
+            let settings = authorized.database().get_settings().await?;
+            assert_eq!(settings.get_auth_key(&reader).await?.permissions(), &perm);
+        }
+        assert_text(cmd.revoke_cmd(&format!("{bank_id} alpha")).await, "Revoked");
+        assert!(
+            SessionRegistry::check_index_grant(authorized.database(), &reader, Permission::Read)
+                .await
+                .is_err()
+        );
+        assert_eq!(agent.database().snapshot().await?, view);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revoke_cmd_reverses_grant() {
         let (_i, registry, cmd) = fixture().await;
         seed_agent(&registry, &cmd, "alpha").await;
@@ -2163,8 +2195,7 @@ mod tests {
             session_db_id: call.session_db_id.clone(),
             ..call
         };
-        let text = tail.context_tail(&name_only).await.unwrap().unwrap();
-        assert!(!text.contains("from bank:"), "{text}");
+        assert!(tail.context_tail(&name_only).await.unwrap().is_none());
         registry
             .revoke_on_memory_bank(&attached.db_id, &own.pubkey)
             .await

@@ -1,11 +1,8 @@
 //! Memory tools — Memory Banks model.
 //!
 //! Two tools: `remember` / `recall`. Each takes an optional `bank`
-//! argument. When absent, operates on the running agent's own
-//! `AgentDb::memory` store (always accessible — the agent owns its own
-//! DB). When present, looks the name up in the agent's `memory_banks`
-//! subtree and operates on that bank's `memory` store; access is
-//! gated by eidetica AuthSettings on the bank DB, authoritatively.
+//! argument. Omitted selects the provisioned default bank (legacy: Agent DB);
+//! a name selects an attached bank. The reference is not a permission.
 //!
 //! There is no "global" scope. The older `MemoryGrant` capability type,
 //! `global_remember`/`global_recall` tools, and the
@@ -26,32 +23,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, warn};
-
-/// Shared helper: resolve the currently-running agent's `AgentDb` via the
-/// index. Fails with a descriptive error if the agent has no DB on this
-/// peer (e.g. imported without a key, or missing from the registry).
-async fn open_own_agent_db(
-    ctx: &ToolContext,
-    registry: &SessionRegistry,
-    index: &HostedIndex,
-) -> Result<crate::agent_db::AgentDb, String> {
-    let entry = index.find_by_name(&ctx.agent_name).ok_or_else(|| {
-        format!(
-            "Agent '{}' has no Living Agent DB on this peer",
-            ctx.agent_name
-        )
-    })?;
-    registry
-        .open_agent_db(&entry.db_id, Some(&entry.pubkey))
-        .await
-        .map_err(|e| format!("Failed to open agent DB: {e}"))?
-        .ok_or_else(|| {
-            format!(
-                "Peer holds no key for agent '{}' (DB {})",
-                ctx.agent_name, entry.db_id
-            )
-        })
-}
 
 /// Extract a required string argument, returning a uniform error message.
 fn str_arg<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -157,7 +128,7 @@ impl Tool for Remember {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "remember".to_string(),
-            description: "Store a fact in persistent memory. By default writes to this agent's own memory (travels with the agent via sync). Pass `bank` to write to a shared memory bank this agent has been granted Write access to — call list_memory_banks to discover options.".to_string(),
+            description: "Store a fact in persistent memory. By default writes to this agent's own memory. Pass `bank` to write to a shared memory bank this agent has been granted Write access to — call list_memory_banks to discover options.".to_string(),
             parameters: write_schema_banks(),
         }
     }
@@ -183,10 +154,22 @@ impl Tool for Remember {
                     Permission::Write(u32::MAX),
                 )
                 .await?;
-                (db, Some(caller), format!("Remembered in bank '{name}'"))
+                (db, caller.clone(), format!("Remembered in bank '{name}'"))
             } else {
-                let db = open_own_agent_db(ctx, &self.registry, &self.agent_index).await?;
-                (db.database().clone(), None, "Remembered".into())
+                let own = self
+                    .registry
+                    .turn_memory_agent(
+                        &ctx.agent_name,
+                        ctx.agent_identity.as_ref(),
+                        &self.agent_index,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let db = own
+                    .open(&self.registry, Permission::Write(u32::MAX))
+                    .await
+                    .map_err(|_| default_unavailable())?;
+                (db, own.caller, "Remembered".into())
             };
             let key = str_arg(&arguments, "key")?;
             let value = str_arg(&arguments, "value")?;
@@ -196,7 +179,7 @@ impl Tool for Remember {
                 timestamp: Utc::now(),
                 tags: string_array_arg(&arguments, "tags"),
             };
-            write_memory_entry(&db, entry, self.embedder.as_deref(), actor).await?;
+            write_memory_entry(&db, entry, self.embedder.as_deref(), Some(&actor)).await?;
             debug!(agent = %ctx.agent_name, %key, ?bank, "Stored memory");
             Ok(format!("{prefix}: {key} = {value}"))
         })
@@ -247,11 +230,24 @@ impl Tool for Recall {
             let embedder = self.embedder.as_deref();
             match arguments.get("bank").and_then(|v| v.as_str()) {
                 None => {
-                    let agent_db =
-                        open_own_agent_db(ctx, &self.registry, &self.agent_index).await?;
-                    do_recall(ctx, &arguments, agent_db.database(), "own", embedder)
+                    let own = self
+                        .registry
+                        .turn_memory_agent(
+                            &ctx.agent_name,
+                            ctx.agent_identity.as_ref(),
+                            &self.agent_index,
+                        )
                         .await
-                        .map_err(Into::into)
+                        .map_err(|e| e.to_string())?;
+                    let db = own
+                        .open(&self.registry, Permission::Read)
+                        .await
+                        .map_err(|_| default_unavailable())?;
+                    let result = do_recall(ctx, &arguments, &db, "own", embedder).await?;
+                    SessionRegistry::check_index_grant(&db, &own.caller.pubkey, Permission::Read)
+                        .await
+                        .map_err(|_| default_unavailable())?;
+                    Ok(result)
                 }
                 Some(bank_name) => {
                     let caller = bank_actor(ctx)?;
@@ -314,6 +310,10 @@ async fn resolve_agent_bank(
         .open_agent_bank(caller, &root, minimum)
         .await
         .map_err(|_| bank_unavailable(bank_name))
+}
+
+fn default_unavailable() -> String {
+    "Default memory unavailable; check sync and the current default memory grant".into()
 }
 
 fn bank_unavailable(bank_name: &str) -> String {
@@ -392,12 +392,35 @@ impl Tool for ListMemoryBanks {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let agent_db = open_own_agent_db(ctx, &self.registry, &self.agent_index).await?;
-            let banks = agent_db
+            let own = self
+                .registry
+                .turn_memory_agent(
+                    &ctx.agent_name,
+                    ctx.agent_identity.as_ref(),
+                    &self.agent_index,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let banks = own
+                .agent
                 .list_memory_banks()
                 .await
                 .map_err(|e| format!("Failed to list memory banks: {e}"))?;
-            let mut lines = vec!["- **self** (Write) — your own memory".to_string()];
+            let status = match own.open(&self.registry, Permission::Read).await {
+                Ok(db) => match SessionRegistry::check_index_grant(
+                    &db,
+                    &own.caller.pubkey,
+                    Permission::Read,
+                )
+                .await
+                {
+                    Ok(Permission::Read) => "Read",
+                    Ok(_) => "Write",
+                    Err(_) => "unavailable",
+                },
+                Err(_) => "unavailable",
+            };
+            let mut lines = vec![format!("- **self** ({status}) — your own memory")];
             for b in &banks {
                 lines.push(format!(
                     "- **{}** ({:?}) — DB {}",

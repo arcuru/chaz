@@ -299,7 +299,7 @@ The command runs until it exits, its `timeout` expires, an explicit shell policy
 
 ### remember / recall
 
-Persistent key-value memory. By default writes to the agent's own memory (its own Living Agent DB's `memory` subtree), which travels with the agent through eidetica sync and is naturally isolated from other agents.
+With no `bank` argument, these tools use the Agent's [default memory](memory.md#which-database-holds-my-notes): a standalone bank for new Agents, the Agent DB for older ones.
 
 ```json
 {"key": "user_timezone", "value": "America/New_York"}
