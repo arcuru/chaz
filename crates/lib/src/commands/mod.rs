@@ -106,6 +106,9 @@ pub enum Command {
     Sync(String),
     /// Summarize and compact the current session's context.
     Compact,
+    /// Ask `session_naming` to (re)generate this session's name and
+    /// description now, whether or not automatic naming is enabled.
+    GenerateSessionMetadata,
     /// Dump the transcript of the current session.
     Print,
     /// Ask the executor to stop the turn running in the current session, by
@@ -477,6 +480,7 @@ pub async fn dispatch(cmd: Command, ctx: &CommandContext<'_>) -> CommandOutcome 
         Command::SessionUnshare => Box::pin(session::unshare(ctx)).await,
         Command::Sync(ticket) => Box::pin(session::sync_ticket(&ticket, ctx)).await,
         Command::Compact => Box::pin(session::compact(ctx)).await,
+        Command::GenerateSessionMetadata => Box::pin(session::generate_metadata(ctx)).await,
         Command::Print => Box::pin(session::print_transcript(ctx)).await,
         Command::Stop => Box::pin(session::stop(ctx)).await,
         Command::ListChannels => Box::pin(session::list_channels(ctx)).await,

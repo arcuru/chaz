@@ -522,7 +522,7 @@ A provider that ignores its documented field cannot be forced to enforce the cei
    Set session_naming.enabled = true
    ```
 
-   After a successful reply, naming sends one tool-free request with `max_tokens: 128` (or a smaller configured backend ceiling), not `max_completion_tokens`.
+   After a successful reply, naming sends one tool-free request with `max_tokens: 192` (or a smaller configured backend ceiling), not `max_completion_tokens`.
 
 3. If the provider rejects the field, naming records `status: failed` without failing the main reply or retrying the request.
    Check that backend/model's documented dialect, correct `chat_token_limit`, restart the executor, then explicitly allow another naming attempt:

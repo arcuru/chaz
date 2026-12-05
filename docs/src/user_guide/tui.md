@@ -462,6 +462,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | `/share`              | Generate a shareable ticket URL for the current session                                           |
 | `/sync <ticket>`      | Sync a remote session via a ticket URL                                                            |
 | `/compact`            | Ask the executor to compact the current immutable session snapshot                                |
+| `/autoname`           | Generate (or regenerate) the name and description now ([details](extensions.md#generate-now))     |
 | `/context`            | Context-window usage for the current agent ([details](usage.md#context-window-snapshots-context)) |
 | `/autocompact [<n>]`  | Show or set automatic compaction ([details](extensions.md#automatic-compaction))                  |
 | `/print`              | Show the transcript, with reply previews where available                                          |
@@ -1002,15 +1003,15 @@ These tables list every category in sidebar order. Read-only pages are inspector
 | Identity      | Read-only connected account default public key and fingerprint, as in `/pubkey`. No credentials, private keys or key editing.                                                                                                                                                                                                                                                                              |
 | About         | Read-only version, state directory, in-process bridges, and configuration/count summary.                                                                                                                                                                                                                                                                                                                   |
 
-| Session category | Current behavior                                                                                                                               |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Overview         | Read-only active-session identity, creation time, entry count, attached-agent count and host, current agent, and effective model.              |
-| Agents           | Inspect the attached roster. `a` opens a filtered picker of hosted agents not already attached (`Enter` adds); `d` removes the selected agent. |
-| Models           | Edit the session-wide pin or a per-agent session override via the [model picker](#model-picker).                                               |
-| Routing          | Read-only recorded host/roster, locally indexed Active+Write candidates, home-key comparison, model-resolution inputs and cached TUI agent.    |
-| History          | Read-only counts by entry type and timestamp bounds from the selected tab's already-loaded cache, not database totals.                         |
-| Sharing          | Read-only local sync preference, first account-held public key and its direct auth status/permission; no tickets or permission changes.        |
-| Extensions       | Press `Enter` to view inherited extension preferences as an authorized hosted agent and edit overrides for this whole session.                 |
+| Session category | Current behavior                                                                                                                                                                       |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Overview         | Read-only active-session identity, creation time, entry count, attached-agent count and host, current agent, and effective model. `g` runs [Generate now](extensions.md#generate-now). |
+| Agents           | Inspect the attached roster. `a` opens a filtered picker of hosted agents not already attached (`Enter` adds); `d` removes the selected agent.                                         |
+| Models           | Edit the session-wide pin or a per-agent session override via the [model picker](#model-picker).                                                                                       |
+| Routing          | Read-only recorded host/roster, locally indexed Active+Write candidates, home-key comparison, model-resolution inputs and cached TUI agent.                                            |
+| History          | Read-only counts by entry type and timestamp bounds from the selected tab's already-loaded cache, not database totals.                                                                 |
+| Sharing          | Read-only local sync preference, first account-held public key and its direct auth status/permission; no tickets or permission changes.                                                |
+| Extensions       | Press `Enter` to view inherited extension preferences as an authorized hosted agent and edit overrides for this whole session.                                                         |
 
 ### Editing an agent folder from Peer Settings
 

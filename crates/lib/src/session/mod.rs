@@ -67,7 +67,7 @@ pub(crate) mod compatibility_tests;
 #[cfg(test)]
 pub(crate) mod test_helpers;
 
-pub use registry::SessionRegistry;
+pub use registry::{GeneratedField, SessionRegistry};
 pub use transport::{
     TransportAttachment, bind_conversational_transport, bind_transport, is_bound,
     session_attachment, transport_bindings, unbind_transport,
@@ -325,6 +325,10 @@ session_wire_enum! {
             target_request_id: TurnRequestId,
             expected_interrupted_attempt_id: String,
         },
+        /// Ask `session_naming` to (re)generate the name and description from
+        /// the conversation visible at this snapshot. Older executors retain
+        /// it as an unknown command and never run it.
+        GenerateMetadata { source_snapshot: Snapshot },
     }
 }
 
@@ -343,6 +347,9 @@ session_wire_enum! {
     pub enum SessionCommandOutcome {
         Compact { summary: String },
         RetryAccepted { target_attempt_id: String },
+        /// Values this command stored; `None` keeps the existing field (an
+        /// edit during generation, or no usable suggestion).
+        MetadataGenerated { name: Option<String>, description: Option<String>, notes: Vec<String> },
         Rejected { message: String },
         Failed { message: String },
     }

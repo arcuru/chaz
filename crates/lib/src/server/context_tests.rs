@@ -68,6 +68,7 @@ async fn context_extension_server(
         Arc::new(crate::extensions::context_report::ContextExtension::new(
             slot.clone(),
         )),
+        Arc::new(crate::extensions::session_naming::SessionNaming),
     ];
     if executor.is_some() {
         hub.set_context_strategy_grant(&Default::default()).unwrap();
@@ -391,4 +392,74 @@ fn parsed_command(text: &str) -> crate::commands::Command {
         panic!("expected a command: {text}");
     };
     command
+}
+
+#[tokio::test]
+async fn autoname_command_makes_one_executor_call_with_automatic_naming_off() {
+    use crate::commands::{Command, CommandContext, CommandOutcome, dispatch};
+    use crate::test_support::MockBackend;
+
+    let (_instance, server, registry) = context_extension_fixture().await;
+    let (entry, _adb) = seed_agent(&server, &registry, "alpha").await;
+    register_alpha_agent_runtime(&server);
+    let (_conv, db) = registry.create_session(Some("autoname")).await.unwrap();
+    let sid = db.root_id().to_string();
+    registry
+        .attach_agent_to_session(&sid, &entry)
+        .await
+        .unwrap();
+    server.extensions().record_active(&db).await.unwrap();
+    server.refresh_active_extensions(&sid).await;
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text("first reply");
+    let secrets = crate::security::SecretStore::new(registry.chaz_peer().clone()).await;
+    let backend = BackendManager::with_mock(mock.clone(), secrets.clone());
+    server
+        .register_session(&db, backend, Some("alpha".into()), None)
+        .await
+        .unwrap();
+    write_user_message_with_content(&db, &sid, "plan my Lisbon trip").await;
+    await_call_count(&mock, 1).await;
+    await_no_processing(&server, &sid).await;
+    assert_eq!(mock.recorded_calls().len(), 1, "automatic naming is off");
+
+    mock.push_text("Lisbon trip\nPlanning a week in Lisbon.");
+    let client_mock = Arc::new(MockBackend::new());
+    let client_backend = BackendManager::with_mock(client_mock.clone(), secrets.clone());
+    let ctx = CommandContext {
+        server: &server,
+        secrets: &secrets,
+        backend: &client_backend,
+        session_db_id: &sid,
+        session_db: &db,
+        current_agent: "alpha",
+        session_name: Some("autoname"),
+    };
+    match dispatch(Command::GenerateSessionMetadata, &ctx).await {
+        CommandOutcome::Text(text) => assert_eq!(
+            text,
+            "Session name set: Lisbon trip\nSession description set: Planning a week in Lisbon."
+        ),
+        CommandOutcome::Error(error) => panic!("generation failed: {error}"),
+        _ => panic!("unexpected outcome"),
+    }
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(client_mock.recorded_calls().is_empty());
+    let naming = &calls[1];
+    assert_eq!(naming.model, "test-model");
+    // Only the transcript and instruction leave the session: no system prompt.
+    assert!(
+        naming
+            .messages
+            .iter()
+            .all(|m| matches!(m, crate::runtime::RuntimeMessage::User(_)))
+    );
+    assert!(user_messages(naming)[0].contains("plan my Lisbon trip"));
+    let meta = crate::session::try_read_meta_from_db(&db).await.unwrap();
+    assert_eq!(meta.name.as_deref(), Some("Lisbon trip"));
+    assert_eq!(
+        meta.description.as_deref(),
+        Some("Planning a week in Lisbon.")
+    );
 }

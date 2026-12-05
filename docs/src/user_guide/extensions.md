@@ -30,7 +30,7 @@ declares — `Tool` and `Command` are registrations; the other hook kinds run at
 | `agent_schedule`    | _(routine handler)_          | Standalone fire path for agent-owned schedules. Not directly toggled by users; no tools or commands.                                                 |
 | `mcp-<server>`      | Tool                         | One extension per configured [MCP server](mcp.md), named `mcp-<server_name>`. Wraps the server and registers its tools under the server's namespace. |
 | `path_normalizer`   | ToolCall                     | Strips trailing slashes from `path` arguments on filesystem tools before they execute.                                                               |
-| `session_naming`    | TurnComplete                 | Opt-in, one-shot model-assisted naming of an unnamed session. See [Model-assisted session names](#model-assisted-session-names).                     |
+| `session_naming`    | TurnComplete                 | Opt-in automatic names and descriptions, or `/autoname` on demand. See [Model-assisted session names](#model-assisted-session-names).                |
 | `autocompact`       | Command                      | `/autocompact`: opt-in summary of older context when a request grows past a size. See [Automatic compaction](#automatic-compaction).                 |
 | `security_warnings` | ToolResult                   | Scans tool output for prompt-injection patterns and logs warnings (warning-only — output is unmodified).                                             |
 
@@ -766,7 +766,7 @@ the remaining chain and final budget check still run.
 ## Model-assisted session names
 
 `session_naming` is a built-in extension. It adds no tool to the main model.
-It is active by default but **makes no model calls until you enable it on a session**:
+It is active by default, but automatic calls are off unless enabled. Set an agent default in **Peer Settings → Extensions → Edit agent defaults**, or override it in **Session Settings → Extensions**. A session override wins over the agent default; Reset restores inheritance. To enable automatic naming for just this session:
 
 ```
 /extensions set session_naming enabled true
@@ -779,15 +779,18 @@ It is active by default but **makes no model calls until you enable it on a sess
 | `attempted`                           | `false` | Written before inference; set to `false` explicitly to permit one retry.                                                                 |
 | `/extensions settings session_naming` | —       | Inspect settings, `status`, and `last_usage`.                                                                                            |
 | `/extensions remove session_naming`   | —       | Stop the endpoint on this session; agent opt-outs work too.                                                                              |
-| `/name <text>`                        | —       | Set an explicit name; the extension never replaces it.                                                                                   |
+| `/name <text>`                        | —       | Set an explicit name; automatic naming never replaces it.                                                                                |
 | `/name`                               | —       | Clear the name; does not reset the naming attempt.                                                                                       |
+| `/autoname`                           | —       | Generate now: one call that (re)writes name and description, whether or not `enabled` is set. See [Generate now](#generate-now).         |
 
-The first eligible turn spends at most one auxiliary completion: 128 output tokens and a 10-second deadline, without tools or retries.
+The first eligible turn spends at most one auxiliary completion: 192 output tokens and a 10-second deadline, without tools or retries.
+That one reply supplies both a name and a one-sentence description; the description fills only an absent [session description](tui.md#session) and an unusable one never costs the name.
 For Chat Completions servers that require the legacy `max_tokens` field, configure the backend's [auxiliary output-limit dialect](configuration.md#auxiliary-output-limits-use-an-explicit-chat-dialect); the default remains `max_completion_tokens`.
 Naming runs in the background: neither the successful reply nor its end hooks wait for the auxiliary completion.
 Observations serialize per session, so a later turn cannot start a second naming call while the first is pending.
 The attempt marker persists with the session, so restarting the daemon, clearing the name, or removing/re-adding the extension does not repeat inference.
-There is no periodic renaming and no replacement policy: **every existing name is preserved**, including manual names and names generated earlier.
+There is no periodic renaming: automatic naming **preserves every existing name and description**, including manual values and values generated earlier.
+Replacing them is always an explicit [Generate now](#generate-now).
 An explicit rename made while inference is in flight is rechecked before applying the result.
 Child-agent turns and silent replies do not trigger naming.
 Settings changes take effect on the next eligible turn; they do not start inference by themselves.
@@ -804,6 +807,7 @@ A known smaller naming-model window causes a failed attempt rather than silently
 Selecting another model sends this same public context to that model's configured backend; choose it with the same care as the session model.
 
 Names must be nonempty, one line, at most 80 characters, and pass the runtime's secret-leak scan.
+Descriptions follow `/description`'s rules (one line, at most 200 characters) and the same scan.
 An unavailable model, timeout, tool-call response, invalid name or name already taken by another session leaves the user reply intact and consumes the attempt.
 `status` is `attempting`, `named`, `preserved` (a name appeared during inference), or `failed`.
 Stopping the originating turn, closing its session, or shutting down the daemon cancels pending naming work; dropping the runtime also aborts it.
@@ -860,7 +864,52 @@ As with `/name`, a name collision is an error, not a reason to take over another
 
    Send the next user prompt; its successful reply triggers one fresh naming attempt.
    Alternatively, use `/name Migration investigation` for a manual name with no naming-model call.
-   If you want to regenerate an existing name, both `/name` (clear it) and the explicit attempt reset are required.
+   To replace an existing name, use `/autoname` instead (see the next walkthrough).
+
+### Generate now
+
+`/autoname` (TUI: **Settings → Session → Overview**, key `g`) is an explicit action, separate from the `enabled` preference.
+It is how to name a session without turning on automatic calls, and how to regenerate a name or description that already exists.
+
+- **One request, one call.** An eligible invocation sends one auxiliary completion to the session's executor, with the same output limit, deadline and tool refusal as automatic naming. Nothing runs when you open, save or reset settings.
+- **Independent of automatic naming.** It works with `enabled: false`, and it neither reads nor writes `attempted`; it never enables later automatic calls. It still requires `session_naming` to be active for the session and agent, so `/extensions remove session_naming` or an agent opt-out also stops it.
+- **Same settings.** `model` resolves as for a turn: a session pin, then the current agent's preference, then the turn model. Usage is stored in `last_usage` and `status` becomes `generated`, `preserved` (nothing changed) or `failed`.
+- **Replaces, but never over an edit.** Both fields are read before inference. Each is written only if it still holds that value, so a `/name` or `/description` made while the call is pending wins and is reported. An invalid, secret-bearing or already-taken suggestion leaves that field unchanged with a note.
+- **Narrower context.** Generate now runs outside any turn, so it sends a transcript of the session's context messages, directives and summaries since the last summary — the same material `/compact` reads — with no system prompt, tool definitions, tool output or audit entries.
+
+### Walkthrough: generate on demand, and keep an edit made meanwhile
+
+1. In a session with automatic naming off, after a few turns about a database migration:
+
+   ```text
+   /autoname
+   Session name set: Migration diagnosis
+   Session description set: Diagnosing a failed schema migration on the staging database.
+   ```
+
+   The tab, the session picker and `/info` show the new values. `/extensions settings session_naming` shows `"status": "generated"`, the call's `last_usage`, and no `attempted` marker.
+
+2. Run `/autoname` again and, while it is pending, set a description yourself from another client:
+
+   ```text
+   /description Staging migration post-mortem
+   ```
+
+   The pending generation then reports:
+
+   ```text
+   Session name set: Staging migration rollback
+   Description not changed: edited during generation
+   ```
+
+   Your description is kept and the name is regenerated.
+
+3. With no messages yet, the command refuses without a model call:
+
+   ```text
+   /autoname
+   Command <command-id> failed: the conversation has no messages to name yet
+   ```
 
 ## Automatic compaction
 

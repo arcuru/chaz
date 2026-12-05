@@ -346,6 +346,12 @@ pub(super) fn ui_settings(
 fn settings_status_hint(app: &App, scope: SettingsScope) -> &'static str {
     let cur = app.settings_index(scope);
     match scope {
+        SettingsScope::Session
+            if SessionSettingsCategory::ALL.get(cur)
+                == Some(&SessionSettingsCategory::Overview) =>
+        {
+            return " g generate now · ↑↓ browse · Esc ";
+        }
         SettingsScope::Peer
             if PeerSettingsCategory::ALL.get(cur) == Some(&PeerSettingsCategory::Extensions) =>
         {
@@ -1725,6 +1731,11 @@ fn render_session_overview(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         about_kv("  current agent", &current_agent),
         about_kv("  effective model", &effective_model),
         about_kv("  host agent", &host_agent),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  g", theme::accent_bold()),
+            Span::raw("  Generate name and description now"),
+        ]),
     ];
     render_content(f, area, app, "Overview", lines, 4);
 }
