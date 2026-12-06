@@ -8,7 +8,9 @@ use super::{
 };
 use crate::{
     runtime::RuntimeMessage,
-    session::{ContextReplacement, SessionContextView, history::HistoryBody},
+    session::{
+        ContextReplacement, ConversationPathId, Session, SessionContextView, history::HistoryBody,
+    },
 };
 use eidetica::{Database, Snapshot, Transaction};
 use serde::Serialize;
@@ -112,6 +114,7 @@ pub(in crate::session) struct Staging<'a> {
     txn: &'a Transaction,
     pub observed: ObservedBinding,
     branch: &'a str,
+    path: Option<&'a str>,
 }
 
 impl<'a> Staging<'a> {
@@ -126,7 +129,30 @@ impl<'a> Staging<'a> {
         let input = db.new_transaction_at(at).await?;
         let read = Box::pin(open(db, at, &input)).await?;
         read.effective()?;
-        Ok(Self {
+        Ok(Self::new(db, at, txn, branch, None, read))
+    }
+
+    pub async fn on_path(
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+        branch: &'a str,
+        path: &'a ConversationPathId,
+    ) -> anyhow::Result<Self> {
+        let history = Box::pin(Session::history_at(db, at)).await?;
+        let read = Box::pin(history.conversation_path(path)).await?.read;
+        Ok(Self::new(db, at, txn, branch, Some(&path.store), read))
+    }
+
+    fn new(
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+        branch: &'a str,
+        path: Option<&'a str>,
+        read: ConversationRead,
+    ) -> Self {
+        Self {
             read,
             txn,
             observed: ObservedBinding {
@@ -134,7 +160,64 @@ impl<'a> Staging<'a> {
                 frontier: at.clone(),
             },
             branch,
+            path,
+        }
+    }
+
+    pub async fn observe(&self, observation: Observation) -> Result<()> {
+        Self::observe_in(self.txn, self.path, observation).await
+    }
+
+    pub async fn observe_in(
+        txn: &Transaction,
+        path: Option<&str>,
+        observation: Observation,
+    ) -> Result<()> {
+        match path {
+            Some(store) => super::paths::stage_evidence(txn, store, observation).await,
+            None => stage_observation(txn, observation).await,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_path_input(
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+        branch: &'a str,
+        path: &'a str,
+        history: super::paths::ConversationPathHistory,
+    ) -> Self {
+        Self::new(db, at, txn, branch, Some(path), history.read)
+    }
+
+    #[cfg(test)]
+    pub async fn accept_path_input(
+        &self,
+        id: uuid::Uuid,
+        entry: crate::session::SessionEntry,
+    ) -> Result<AcceptedInput> {
+        let mut op = self.new_append(vec![(
+            Payload::Input {
+                sender: entry.sender,
+                text: entry.content,
+            },
+            View::Message(MessageRole::User),
+        )])?;
+        op.op_id = id.to_string();
+        op.outputs[0].fact = op.fact_id(0);
+        let input = AcceptedInput {
+            fact: op.fact_id(0),
+            branch: self.branch.into(),
+            attempt: op.op_id.clone(),
+            pin: None,
+        };
+        self.stage(&op).await?;
+        self.observe(Observation::InputAccepted {
+            input: input.clone(),
         })
+        .await?;
+        Ok(input)
     }
 
     fn operation(&self, kind: OperationKind, targets: Vec<RepresentationId>) -> Result<Operation> {
@@ -228,7 +311,10 @@ impl<'a> Staging<'a> {
 
     async fn stage(&self, op: &Operation) -> Result<()> {
         view::validate_at_observed(op, &self.read.operations, &self.read.legacy)?;
-        atom_in(&self.txn.get_store::<ConversationStore>(STORE).await?, op).await
+        match self.path {
+            Some(store) => super::paths::stage_operation(self.txn, store, op.clone()).await,
+            None => atom_in(&self.txn.get_store::<ConversationStore>(STORE).await?, op).await,
+        }
     }
 }
 
