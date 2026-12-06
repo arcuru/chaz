@@ -250,12 +250,14 @@ admit an executor.
 The local executor fixture submits a stable ID with the displayed Store,
 reply and snapshot. It checks the current writer and rejects a stale view.
 Sending at an idle tip extends that Store; sending at an earlier reply writes
-the child origin, accepted input and Started attempt together. If a Store has
-an interrupted turn after the selected reply, a new turn forks from the reply
-instead of adopting the interrupted turn. Submitting the same ID again returns
-the original request identity without dispatching. A live turn holds the
-Session's local execution slot; a pending wait blocks rather than transferring
-that slot to a new request.
+the child origin, accepted input and Started attempt together. A receipt in the
+same commit binds the ID to the original sender, text and displayed selection.
+An exact retransmission returns the original request ID without dispatching,
+even after the view advances. Reusing the ID with changed input or selection
+is rejected. If a Store has an interrupted turn after the selected reply, a
+new turn forks from the reply instead of adopting the interrupted turn. A live
+turn holds the Session's local execution slot; a pending wait blocks rather
+than transferring that slot to a new request.
 
 Each request starts with the resolved path. The attempt-bound recorder checks
 the selected representations and native tool exchange members before each
