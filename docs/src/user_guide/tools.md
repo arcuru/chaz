@@ -299,14 +299,7 @@ The command runs until it exits, its `timeout` expires, an explicit shell policy
 
 ### remember / recall
 
-Persistent key-value memory. By default writes to the agent's own memory (its own Living Agent DB's `memory` subtree), which travels with the agent through eidetica sync and is naturally isolated from other agents.
-
-```json
-{"key": "user_timezone", "value": "America/New_York"}
-{"query": "timezone"}
-```
-
-**Shared memory banks.** Pass an optional `bank` argument to read or write a shared bank the agent has been granted access to. Banks are separate eidetica DBs (or other Agent DBs) configured by an operator via `/memory grant`; the agent's own grants are listed by `list_memory_banks`. Write access requires `write` permission on the bank.
+Persistent key-value memory. Pass `bank` to read or write a named bank that the agent can access. New agents start without a bank; see [Memory](memory.md#how-an-agent-gets-memory) to create one or grant an existing one. Omit `bank` only to use legacy self memory.
 
 ```json
 {"key": "deadline", "value": "Friday", "bank": "project-alpha"}
@@ -317,7 +310,7 @@ There is no "global" scope: cross-agent sharing is always a bank with an explici
 
 ### list_memory_banks
 
-Lists the memory banks this agent has been granted access to, with the permission level (Read or Write) for each. `self` is always listed — that's the agent's own memory. Use the names it returns with `remember` / `recall`'s `bank` argument.
+Lists the agent's named bank references with their recorded permissions. Use these names with `remember` / `recall`'s `bank` argument. `self` appears only for agents with legacy self memory; for that source, omit `bank`.
 
 ### describe_tool
 

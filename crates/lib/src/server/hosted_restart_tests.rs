@@ -244,8 +244,7 @@ async fn write_document(built: &BuiltServer, name: &str, cfg: &AgentDbConfig) {
 
 /// Create `alpha` on an empty runner with every scoped setting a legacy root
 /// definition could carry: scalar overrides at creation, then the larger
-/// structures through its managed folder and an explicit reload. Its memory
-/// bank attachment uses the explicit grant path.
+/// structures through its managed folder and an explicit reload.
 async fn create_alpha(built: &BuiltServer, prompt_path: &Path) -> AgentDbConfig {
     let path = prompt_path.display().to_string();
     create(
@@ -272,7 +271,7 @@ async fn create_alpha(built: &BuiltServer, prompt_path: &Path) -> AgentDbConfig 
         ..Default::default()
     }];
     write_document(built, "alpha", &cfg).await;
-    let (entry, db) = open_agent(built, "alpha").await;
+    let (entry, _) = open_agent(built, "alpha").await;
     assert!(
         built
             .server
@@ -281,33 +280,28 @@ async fn create_alpha(built: &BuiltServer, prompt_path: &Path) -> AgentDbConfig 
             .unwrap()
             .changed
     );
-    let (bank, _) = built
-        .registry
-        .create_new_memory_bank("notes", &Default::default())
-        .await
-        .unwrap();
+    read_agent(built, "alpha").await.1
+}
+
+async fn tracked_roots(built: &BuiltServer) -> std::collections::HashSet<eidetica::entry::ID> {
     built
         .registry
-        .grant_on_memory_bank(
-            &bank.id(),
-            &entry.pubkey,
-            "memory:notes:alpha",
-            crate::agent_db::BankPermission::Write,
-        )
+        .user_lock()
         .await
-        .unwrap();
-    db.attach_memory_bank(crate::agent_db::MemoryBankRef {
-        name: "notes".into(),
-        db_id: bank.id().to_string(),
-        permission: crate::agent_db::BankPermission::Write,
-    })
-    .await
-    .unwrap();
-    read_agent(built, "alpha").await.1
+        .databases()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tracked| tracked.database_id)
+        .collect()
 }
 
 #[tokio::test]
 async fn hosted_agents_survive_restart_without_root_definitions() {
+    use crate::tool::{Tool, ToolRegistry};
+    use crate::tools::{ListMemoryBanks, Recall, Remember};
+    use serde_json::json;
+
     let disk = Disk::new();
     std::fs::write(&disk.prompt_path, "file v1").unwrap();
     let runner = "default_agents: [alpha]\nagent_groups:\n  pair: [alpha, beta, ghost]\n";
@@ -339,10 +333,124 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     drop(empty_session);
     let hosted = command(&built, Command::AgentHosted).await.unwrap();
     assert!(!hosted.contains("alpha"), "{hosted}");
+    let roots_before = tracked_roots(&built).await;
 
     // The first agent is created by administration, with no LLM turn.
     let seeded = create_alpha(&built, &disk.prompt_path).await;
     let (identity, _) = read_agent(&built, "alpha").await;
+    let (entry, db) = open_agent(&built, "alpha").await;
+    let mut expected_roots = roots_before;
+    expected_roots.insert(entry.db_id.clone());
+    assert_eq!(tracked_roots(&built).await, expected_roots);
+
+    // Exercise actual memory tools before provisioning a bank. Both must
+    // refuse the implicit store without creating a bank or writing a row.
+    let (id, session_db) = built
+        .registry
+        .create_session(Some("memory-tools"))
+        .await
+        .unwrap();
+    expected_roots.insert(session_db.root_id().clone());
+    let session = crate::session::Session::new(id.clone(), session_db.clone()).await;
+    let mut ctx = crate::test_support::tool_context(
+        std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        std::sync::Arc::new(ToolRegistry::new()),
+    );
+    ctx.agent_name = "alpha".into();
+    ctx.agent_identity = Some(entry.clone());
+    let put = Remember::new(
+        built.registry.clone(),
+        built.server.agent_index().clone(),
+        None,
+    );
+    let get = Recall::new(
+        built.registry.clone(),
+        built.server.agent_index().clone(),
+        None,
+    );
+    let list = ListMemoryBanks::new(built.registry.clone(), built.server.agent_index().clone());
+    let before = db.database().snapshot().await.unwrap();
+    for error in [
+        put.execute(json!({"key":"lighthouse", "value":"amber lens"}), &ctx)
+            .await
+            .unwrap_err(),
+        get.execute(json!({"query":"lighthouse"}), &ctx)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("no self memory"), "{error}");
+    }
+    assert_eq!(
+        list.execute(json!({}), &ctx).await.unwrap(),
+        "No memory banks configured for this agent."
+    );
+    assert_eq!(db.database().snapshot().await.unwrap(), before);
+    assert_eq!(tracked_roots(&built).await, expected_roots);
+
+    let backend = crate::backends::BackendManager::new(&Some(vec![]), built.secret_store.clone());
+    let admin = crate::commands::CommandContext {
+        server: &built.server,
+        secrets: &built.secret_store,
+        backend: &backend,
+        session_db_id: &id.0,
+        session_db: &session_db,
+        current_agent: "alpha",
+        session_name: None,
+    };
+    let parse = |line: &str| {
+        let crate::commands::Parsed::Command(command) = crate::commands::parse(line) else {
+            panic!("expected a command: {line}");
+        };
+        command
+    };
+    let enabled = Box::pin(crate::commands::dispatch(
+        parse("/extensions add memory"),
+        &admin,
+    ))
+    .await;
+    assert!(matches!(enabled, CommandOutcome::Text(_)));
+    let create_bank = format!("/memory new-for {} notes", entry.db_id);
+    let outcome = Box::pin(crate::commands::dispatch(parse(&create_bank), &admin)).await;
+    let created = match outcome {
+        CommandOutcome::Text(text) => text,
+        CommandOutcome::Error(error) => panic!("new-for must create and attach notes: {error}"),
+        _ => panic!("expected a text outcome"),
+    };
+    assert!(
+        created.contains("granted 'alpha' Write access"),
+        "{created}"
+    );
+    let bank = built
+        .server
+        .memory_bank_index()
+        .find_by_name("notes")
+        .unwrap();
+    expected_roots.insert(bank.db_id);
+    assert_eq!(tracked_roots(&built).await, expected_roots);
+    let CommandOutcome::Error(duplicate) =
+        Box::pin(crate::commands::dispatch(parse(&create_bank), &admin)).await
+    else {
+        panic!("repeating new-for must not allocate");
+    };
+    assert!(
+        duplicate.contains("already has a memory bank reference"),
+        "{duplicate}"
+    );
+    assert_eq!(tracked_roots(&built).await, expected_roots);
+    put.execute(
+        json!({"bank":"notes", "key":"lighthouse", "value":"amber lens"}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        get.execute(json!({"bank":"notes", "query":"lighthouse"}), &ctx)
+            .await
+            .unwrap()
+            .contains("amber lens")
+    );
+    drop((put, get, list, ctx, db));
+    drop(session_db);
     assert_eq!(seeded.model.as_deref(), Some("m1"));
     assert!(seeded.autonomous);
     assert_eq!(
@@ -425,6 +533,7 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     std::fs::write(managed.join("agent.yaml"), "invalid pending draft: [").unwrap();
     let pending_prompt = managed.join(&edited.system_prompt_files[0]);
     std::fs::write(&pending_prompt, "PENDING LOCAL FILE").unwrap();
+    let before_restart = tracked_roots(&built).await;
     stop(built, service).await;
 
     // ── Boot 2a: a legacy root `agents:` block refuses with guidance. ──
@@ -451,6 +560,7 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     // ── Boot 2b: restart with only runner settings. ──────────────────────
     let config = disk.config(runner);
     let (built, service) = boot(&disk, config, false).await;
+    assert_eq!(tracked_roots(&built).await, before_restart);
     let (identity2, after) = read_agent(&built, "alpha").await;
     assert_eq!(identity2, identity, "identity and key unchanged");
     assert_eq!(after, edited, "existing agent kept its DB config");
@@ -461,9 +571,47 @@ async fn hosted_agents_survive_restart_without_root_definitions() {
     assert_eq!(hydrated.grants, edited.grants);
     assert!(hydrated.workers.contains_key("researcher"));
     assert!(!hydrated.workers.contains_key("writer"));
-    let (_, db) = open_agent(&built, "alpha").await;
+    let (entry, db) = open_agent(&built, "alpha").await;
     assert_eq!(db.list_memory_banks().await.unwrap(), bank_refs);
     drop(db);
+    assert!(
+        open_agent(&built, "beta")
+            .await
+            .1
+            .list_memory_banks()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    {
+        let (_, reopened) = built.registry.open_session(&id.0).await.unwrap();
+        let mut ctx = crate::test_support::tool_context(
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::session::Session::new(id, reopened).await,
+            )),
+            std::sync::Arc::new(ToolRegistry::new()),
+        );
+        ctx.agent_name = "alpha".into();
+        ctx.agent_identity = Some(entry.clone());
+        let get = Recall::new(
+            built.registry.clone(),
+            built.server.agent_index().clone(),
+            None,
+        );
+        assert!(
+            get.execute(json!({"bank":"notes", "query":"lighthouse"}), &ctx)
+                .await
+                .unwrap()
+                .contains("amber lens")
+        );
+        assert!(
+            get.execute(json!({"query":"lighthouse"}), &ctx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no self memory")
+        );
+    }
     let (_, session_db) = built.registry.open_session(&session_id.0).await.unwrap();
     assert_eq!(
         serde_json::to_value(crate::session::read_meta_from_db(&session_db).await).unwrap(),

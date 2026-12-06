@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent::AgentRegistry;
-use crate::agent_db::{AgentDbConfig, AgentMeta, create_agent_db};
+use crate::agent_db::{AgentDbConfig, AgentMeta, create_legacy_agent_fixture};
 use crate::hosted_index::{DbEntry, HostedIndex};
 use crate::session::{Session, SessionRegistry};
 use crate::tool::{ScopedTools, ToolContext, ToolProfile, ToolRegistry};
@@ -49,7 +49,7 @@ async fn fixture_on(
     // Create an Agent DB for the named agent.
     let (agent_db, pubkey) = {
         let mut user = registry.user_for_tests().await;
-        create_agent_db(
+        create_legacy_agent_fixture(
             &mut user,
             agent_name,
             &AgentDbConfig::default(),
@@ -134,7 +134,7 @@ async fn per_agent_memory_is_isolated() {
     let (_instance, registry, index, session) = fixture("alpha").await;
     let (beta_db, beta_pubkey) = {
         let mut user = registry.user_for_tests().await;
-        create_agent_db(
+        create_legacy_agent_fixture(
             &mut user,
             "beta",
             &AgentDbConfig::default(),
@@ -1610,4 +1610,117 @@ async fn session_excerpt_growth() {
     }
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// Sync installs the roots; the peer's acting key, not the synced reference
+/// or the owner key on the source peer, controls each operation.
+#[tokio::test]
+async fn synced_named_memory_has_independent_authority() -> anyhow::Result<()> {
+    use crate::agent_db::{BankPermission, MemoryBankRef};
+    use eidetica::auth::types::AuthKey;
+    use eidetica::sync::{Address, Sync, transports::http::HttpTransport};
+
+    let (owner, reg, _, session) = fixture("legacy").await;
+    let (agent, _) = reg
+        .create_new_agent_db("alpha", &Default::default(), &Default::default())
+        .await?;
+    let (bank, _) = reg
+        .create_new_memory_bank("team", &Default::default())
+        .await?;
+    let root = bank.id();
+    agent
+        .attach_memory_bank(MemoryBankRef {
+            name: "team".into(),
+            db_id: root.to_string(),
+            permission: BankPermission::Write,
+        })
+        .await?;
+    let (peer, mut user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("replica", "test-password"),
+    )
+    .await?;
+    let key = user.add_private_key(Some("alpha replica")).await?;
+    let signing = user.get_signing_key(&key)?;
+    owner.enable_sync().await?;
+    let host = owner.sync().unwrap();
+    host.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+        .await?;
+    host.accept_connections().await?;
+    let addr = Address::http(host.get_server_address().await?);
+    let recv = Sync::new(peer.clone()).await?;
+    recv.register_transport("http", HttpTransport::builder())
+        .await?;
+    for (db, permission) in [
+        (agent.database(), Permission::Read),
+        (bank.database(), Permission::Write(10)),
+    ] {
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&key, AuthKey::active(None, permission))
+            .await?;
+        tx.commit().await?;
+        db.share().await?;
+        let ticket = host.create_ticket(db.root_id()).await?;
+        user.request_database_access(&recv, &ticket, &key, permission, Default::default(), None)
+            .await?;
+    }
+    let (index, _, _) = crate::hosted_index::build_from_user(&user).await?;
+    let actor = index.find_by_id(&agent.id()).unwrap();
+    assert_eq!(actor.pubkey, key);
+    let replica = Arc::new(
+        SessionRegistry::new(peer, user, Arc::new(AgentRegistry::with_default_agent())).await?,
+    );
+    let opened = replica.open_index_agent(&actor).await?;
+    assert_eq!(
+        opened.database().current_permission().await?,
+        Permission::Read
+    );
+    let before = opened.database().snapshot().await?;
+    let mut cfg = opened.read_config().await?;
+    cfg.system_prompt = "not authorized".into();
+    assert!(opened.write_config(&cfg).await.is_err());
+
+    let mut ctx = make_ctx("alpha", session);
+    ctx.agent_identity = Some(actor);
+    let get = Recall::new(replica.clone(), index.clone(), None);
+    let put = Remember::new(replica, index, None);
+    assert!(
+        get.execute(serde_json::json!({"query":"lighthouse"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no self memory")
+    );
+    put.execute(
+        serde_json::json!({"key":"lighthouse", "value":"amber lens", "bank":"team"}),
+        &ctx,
+    )
+    .await?;
+    assert_eq!(opened.database().snapshot().await?, before);
+
+    let query = serde_json::json!({"query":"lighthouse", "bank":"team"});
+    assert!(
+        get.execute(query.clone(), &ctx)
+            .await?
+            .contains("amber lens")
+    );
+    recv.sync_with_peer_as(&addr, Some(&root), Some(&signing))
+        .await?;
+    assert!(
+        search_memory(bank.database(), "lighthouse", &[], 5, None, None)
+            .await
+            .unwrap()
+            .contains("amber lens")
+    );
+    reg.grant_on_memory_bank(&root, &key, "replica", BankPermission::Read)
+        .await?;
+    recv.sync_with_peer_as(&addr, Some(&root), Some(&signing))
+        .await?;
+    let before = get.execute(query.clone(), &ctx).await?;
+    assert!(before.contains("amber lens"));
+    let denied = serde_json::json!({"key":"lighthouse", "value":"must not persist", "bank":"team"});
+    assert!(put.execute(denied, &ctx).await.is_err());
+    assert_eq!(get.execute(query, &ctx).await?, before);
+    Ok(())
 }

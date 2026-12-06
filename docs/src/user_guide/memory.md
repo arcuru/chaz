@@ -1,36 +1,35 @@
 # Memory
 
-Chaz agents have persistent memory that survives restarts and travels across peers via eidetica sync. There are two flavours, but they're the same primitive under the hood: **a `memory` Table inside an eidetica DB**. What changes is _which_ DB, and _who holds the key_.
+Persistent memory is optional. New agents start without a personal bank; neither creating an agent nor calling a memory tool creates one. Existing agents keep their legacy self memory on their Agent DB, without copying or moving any data.
+
+## How an agent gets memory
+
+Use `/memory new-for <agent> <name>` to create a standalone bank and give one agent Write access, or `/memory grant` to let the agent use an existing bank. The bank has its own DB and key. An agent can work with only shared banks, or with no persistent memory at all. Even if it has just one bank, pass that bank's name to `remember` and `recall`.
+
+Facts and embeddings live on the bank; the Agent DB holds the named reference and auto-recall settings. That reference selects a bank, but only the bank's native grant authorizes access. Bank Write lets the agent remember without Agent DB Write; Read permits recall, not remembering. A session attachment only selects a bank for auto-recall and never grants access.
+
+Memory survives restart. To use a standalone bank on another executing peer, sync the bank separately from the Agent DB and authorize the executing Agent's key on the bank. Upgrade executing peers before creating or using new agents: older Chaz binaries ignore the marker and still use the Agent DB for unnamed calls. Existing agents need no migration.
 
 ```mermaid
 graph LR
-    subgraph Self["Self memory"]
+    subgraph Self["Legacy self memory"]
         A[(Agent DB<br/>stores: config, memory, meta, history, memory_banks)]
     end
-    subgraph Shared["Shared memory banks"]
+    subgraph Shared["Standalone memory banks"]
         B[(Bank DB<br/>stores: memory, meta)]
     end
-    Agent((Agent key)) -->|always authorised| A
+    Agent((Agent key)) -->|legacy only| A
     Agent -.->|granted Read/Write<br/>via bank AuthSettings| B
 ```
 
 ## The Two Kinds
 
-| Kind                   | DB                                                | Tool call                                   | Who can read/write                                            |
-| ---------------------- | ------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------- |
-| **Self memory**        | Agent's own DB                                    | `remember` / `recall` (no `bank`)           | Just the agent — it owns the DB key                           |
-| **Shared memory bank** | Standalone `MemoryBankDb` (or another agent's DB) | `remember` / `recall` with `bank: "<name>"` | Anyone granted `Read` or `Write` on the bank's `AuthSettings` |
+| Kind                   | DB                                                | Tool call                                   | Who can read/write                                    |
+| ---------------------- | ------------------------------------------------- | ------------------------------------------- | ----------------------------------------------------- |
+| **Legacy self memory** | Agent's own DB                                    | `remember` / `recall` (no `bank`)           | The agent's key, subject to access on the Agent DB    |
+| **Named memory bank**  | Standalone `MemoryBankDb` (or another agent's DB) | `remember` / `recall` with `bank: "<name>"` | The agent's key, subject to access on the selected DB |
 
-"Another agent's DB" works here because every Agent DB _is_ a memory bank — it has the same `memory` Table. Granting agent B Read on agent A's DB means B can `recall` from A's notes.
-
-## Why It Looks This Way
-
-Earlier iterations had a `MemoryGrant` capability flag and a `global_memory` store in the peer-local group DB. All of that was removed. The current model is **authorisation by key possession**: an agent can read or write a bank iff eidetica's `AuthSettings` on that bank's DB says so. There is no app-level permission flag to forget to check — opening the DB with the wrong key just fails.
-
-Two consequences worth noticing:
-
-- **Self memory is not grant-gated.** If `remember`/`recall` is in the agent's `allowed_tools`, it works on its own memory. An agent always holds its own DB key.
-- **Cross-agent sharing is always a bank grant.** There is no shortcut for "give alpha access to beta's memory" other than granting alpha on beta's DB (or a shared bank).
+Existing references to another Agent DB still work. For new notes, use a standalone bank so granting access to notes doesn't require granting access to an Agent DB.
 
 ## The Tools
 
@@ -42,21 +41,27 @@ The `memory` extension supplies the following tools. An Agent with an `allowed_t
 {
   "key": "project.chaz.deadline",
   "value": "2026-06-01",
-  "tags": ["project", "chaz"]
+  "tags": ["project", "chaz"],
+  "bank": "project-notes"
 }
 ```
 
-Writes to the agent's own memory. Optional `tags: [string]` attach free-form labels for later filtering. Add `"bank": "<name>"` to write to a shared bank where the agent has Write.
+Writes to the named bank where the agent has Write. Omit `bank` only for legacy self memory. Optional `tags: [string]` attach free-form labels for later filtering.
 
 If an [embedding backend](configuration.md#embeddings) is configured, every write also embeds `key + " " + value` and stores the vector in the same DB under `embeddings:<provider>/<model>` — joined to the memory row by the row ID. This happens in one transaction. If the embedding API fails, the memory is still stored; only the vector is missing.
 
 ### `recall`
 
 ```json
-{ "query": "deadline", "tags": ["project"], "limit": 5 }
+{
+  "query": "deadline",
+  "bank": "project-notes",
+  "tags": ["project"],
+  "limit": 5
+}
 ```
 
-Searches the agent's own memory. Add `"bank": "<name>"` to search a bank. All three extra fields are optional:
+Searches a named bank where the agent has Read. Omit `bank` only for legacy self memory. Other controls:
 
 - `tags: [string]` — AND-filter; only entries carrying every listed tag are considered.
 - `limit: integer` — cap on returned entries (default 10).
@@ -70,7 +75,7 @@ See [Searching memory](#searching-memory) below for how ranking works.
 {}
 ```
 
-Lists every bank the agent can see, with the permission level. Always includes `self`. Designed to be called on-demand when the agent needs to discover what's available — same pattern as `describe_tool`.
+Lists named bank references with their recorded permissions. If `self` appears, omit `bank` to use legacy self memory. A listed bank still requires current access.
 
 ### Session excerpt tools
 
@@ -107,6 +112,7 @@ Bank management is shared across transports. TUI uses `/memory <sub>`; Matrix us
 | Command                                                    | What                                                                                                                                                                              |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/memory new <name> [description]`                         | Create a new standalone bank DB on this peer. The peer holds the bank's key.                                                                                                      |
+| `/memory new-for <agent> <name>`                           | Create a standalone bank and grant the agent Write. Specify its hosted name or full DB ID; no session attachment is required.                                                     |
 | `/memory list`                                             | List banks hosted by this peer.                                                                                                                                                   |
 | `/memory delete <ref>`                                     | Unregister the bank from this peer's index. The DB itself is preserved as an archive.                                                                                             |
 | `/memory grant <bank> <agent> <read\|write>`               | Authorise an agent on a bank. Writes bank AuthSettings first, then mirrors a ref into the agent's DB.                                                                             |
@@ -119,6 +125,13 @@ Bank management is shared across transports. TUI uses `/memory <sub>`; Matrix us
 | `/memory config [show\|set\|reset] [--agent <name-or-id>]` | View or change an agent's auto-recall settings. See [Auto-recall config](#auto-recall-configuration).                                                                             |
 
 Refs accept either a display name or an eidetica DB ID.
+
+### Walkthrough: give a new agent its first bank
+
+1. Start with a new agent named `alpha`. It can chat without a bank. Enable the memory extension with `/extensions add memory` if it isn't already active. `list_memory_banks {}` returns `No memory banks configured for this agent.`
+2. As the operator, run `/memory new-for alpha project-notes`. The output is `Created memory bank 'project-notes' (DB <id>) and granted 'alpha' Write access. Use bank 'project-notes' with remember and recall.` Here `<id>` stands for the new bank's ID.
+3. Call `remember {"bank":"project-notes","key":"lighthouse","value":"The spare lens is in cabinet 4."}`, then `recall {"bank":"project-notes","query":"lighthouse"}`. Recall returns the lens note. Omitting `bank` reports ``This agent has no self memory. Specify `bank` to use a named memory bank; use list_memory_banks to see available banks.``
+4. If the command reports it created the bank but couldn't attach it, use the two printed DB IDs. Check the existing alias and permissions, then, if appropriate, run the suggested `/memory grant <bank-id> <agent-id> write`. Do not create another bank. If you want to use a shared bank instead, grant access to the existing bank and use that name.
 
 ## Write to a bank from Rust
 
@@ -177,14 +190,14 @@ Use an ordinary standalone bank, preferably dedicated to one source. Bank Write 
 
 ## Autonomous Memory Auto-recall
 
-When the `memory` extension is active, chaz automatically searches the agent's own memory and the attached banks its key can currently read for facts relevant to the current conversation. The top results are injected at the end of context as a `## Relevant Memories` block — the agent sees them alongside the conversation history, not in its system prompt.
+When the `memory` extension is active, Chaz searches legacy self memory if present and the selected banks its key can currently read. The top results are injected at the end of context as a `## Relevant Memories` block — the agent sees them alongside the conversation history, not in its system prompt.
 
 **No manual `recall` needed.** It fires every turn, before the LLM call. If no relevant memories are found, nothing is injected.
 
 ### How it works
 
 1. Up to 5 recent conversation messages are joined newest-first, tokenized, and stopwords removed. The first 10 remaining tokens form the query, giving the current prompt priority.
-2. The agent's own `memory` store is searched with BM25 + cosine hybrid ranking.
+2. For a legacy agent, its own `memory` store is searched with BM25 + cosine hybrid ranking.
 3. Each selected bank the responding Agent can read is searched the same way.
 4. Up to 3 results per store (configurable) are formatted and appended.
 
@@ -266,9 +279,7 @@ An unknown agent or misplaced/unknown flag is rejected. If a session unexpectedl
 
 The pre-rename keys `max_entries` / `max_entry_chars` are still honored as aliases, both in stored per-agent configs and on `/memory config set` (which saves them under the canonical names). A stored config that sets both spellings of one setting is invalid: chaz logs a warning and uses the defaults.
 
-Disabling auto-recall stops the `## Relevant Memories` block but leaves the `remember`/`recall` tools fully functional. Auto-recall only searches banks listed in `auto_recall_banks` (or all attached banks when unset).
-
-When `auto_recall_banks` is set, only the named banks are searched by auto-recall. Other attached banks remain available for explicit `recall bank="..."` — they're just excluded from the automatic `## Relevant Memories` block.
+Disabling auto-recall stops the `## Relevant Memories` block but doesn't change explicit `remember` or `recall`. When enabled, auto-recall searches legacy self memory if present, plus the granted or attached banks selected by `auto_recall_banks` (all if unset). This setting doesn't change what a named `recall` can search; that tool needs a reference on the Agent DB and current Read on the bank.
 
 ### Trust model
 
@@ -445,5 +456,5 @@ All of it was replaced by key-possession on bank DBs.
 
 ## Limitations
 
-- **Bank writes are signed by the agent's own key, not a bank-scoped key.** Same limitation as Stage 5 session attachment. eidetica's `open_database_with_key` is now available; chaz hasn't adopted it yet. Doesn't affect authorisation correctness — eidetica still enforces which keys are allowed to write.
+- **Bank writes are signed by the acting Agent's key.** The bank's AuthSettings must grant that key Write; a peer's separate bank-admin key is not a fallback.
 - **No per-entry ACLs.** Permissions are at the bank-DB level: Read or Write on the whole thing.

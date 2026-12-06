@@ -298,7 +298,7 @@ pub struct MessageBody {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum MemoryScope {
-    /// The calling agent's own memory bank.
+    /// The calling agent's legacy self memory, if present.
     Agent,
     /// A named shared bank the agent has been granted access to.
     Bank { name: String },

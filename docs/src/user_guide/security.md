@@ -384,7 +384,7 @@ API keys are stored in eidetica's SecretStore and resolved at the HTTP client bo
 - **Worker scoping**: Workers are declared per-Agent under `workers:`. An Agent can only invoke a Worker that's declared under itself — no global Worker registry
 - **Depth limiting**: Spawn depth is capped to prevent infinite recursion
 - **Concurrency**: Global semaphore limits concurrent LLM calls to 10
-- **Memory isolation**: Each agent's own memory lives in its own Living Agent DB (keyed access, enforced by eidetica). Cross-agent sharing requires an explicit `/memory grant` on a shared bank — there is no peer-wide "global" memory
+- **Memory isolation**: New agents have no personal bank by default. Standalone banks require an explicit grant to the Agent's key, enforced by eidetica independently of Agent DB access. Legacy self memory stays on its existing Agent DB. There is no peer-wide "global" memory
 - **Per-session serialization**: Only one agent task runs per session at a time, preventing duplicate responses from concurrent writes
 
 ## End-to-End Walkthrough
