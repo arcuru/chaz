@@ -654,11 +654,12 @@ impl TuiBridge {
                     }
                     Action::ApprovalRequest((id, observation_id, exchange)) => {
                         if let Some(idx) = app.tab_index_for(&id).filter(|&i| {
-                            app.tabs[i]
-                                .live
-                                .observation
-                                .as_ref()
-                                .is_some_and(|o| o.id == observation_id)
+                            app.tabs[i].live.branch.is_none()
+                                && app.tabs[i]
+                                    .live
+                                    .observation
+                                    .as_ref()
+                                    .is_some_and(|o| o.id == observation_id)
                         }) {
                             app.tabs[idx].pending_approval = Some(exchange);
                         } else {
@@ -698,7 +699,11 @@ impl TuiBridge {
                     // A background operation can replace the overlay's caller.
                     if matches!(
                         app.overlay,
-                        Some(Overlay::ContextHelp(_) | Overlay::SessionPreview(_))
+                        Some(
+                            Overlay::ContextHelp(_)
+                                | Overlay::SessionPreview(_)
+                                | Overlay::Branches { .. }
+                        )
                     ) {
                         app.overlay = None;
                     }

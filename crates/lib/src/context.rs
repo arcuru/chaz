@@ -311,8 +311,8 @@ impl<'a> ContextBuilder<'a> {
     }
     /// Standalone fixtures explicitly select the built-in endpoint. Production
     /// must resolve its required configured instance; there is no core fallback.
-    #[cfg(test)]
-    pub async fn build(self) -> AssembledContext {
+    #[cfg(any(test, feature = "tui-path-fixture"))]
+    pub(crate) async fn build(self) -> AssembledContext {
         self.assemble(true).await.unwrap()
     }
     pub async fn try_build(self) -> anyhow::Result<AssembledContext> {

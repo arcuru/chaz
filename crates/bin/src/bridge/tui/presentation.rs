@@ -23,15 +23,22 @@ pub(super) struct Sender {
     wake: Arc<Notify>,
     reads: Arc<Preparations>,
     preparations: Arc<Preparations>,
+    bookmarks: branches::Bookmarks,
 }
 
+#[cfg(test)]
 pub(super) fn channel() -> (Sender, Arc<Notify>) {
+    channel_with_bookmarks(Default::default())
+}
+
+pub(super) fn channel_with_bookmarks(bookmarks: branches::Bookmarks) -> (Sender, Arc<Notify>) {
     let wake = Arc::new(Notify::new());
     (
         Sender {
             wake: wake.clone(),
             reads: Arc::new(Preparations::new(4)),
             preparations: Arc::new(Preparations::new(2)),
+            bookmarks,
         },
         wake,
     )
@@ -201,11 +208,12 @@ impl SessionWatch {
         let (callback, initial) = subscribe(db, latest.clone(), move |tips| {
             let db = source.clone();
             let pool = tx.reads.clone();
+            let bookmarks = tx.bookmarks.clone();
             async move {
                 // This read must finish even if its native callback is retired
                 // mid-verification: promotion can notify other registrations.
                 let result = pool
-                    .prepare(async move { load(&db, tips, job).await })
+                    .prepare(async move { load(&db, tips, job, bookmarks).await })
                     .await;
                 result.unwrap_or_else(|error| Loaded {
                     result: Err(error),
@@ -251,13 +259,18 @@ impl SessionWatch {
     }
 }
 
-async fn load(db: &Database, tips: Snapshot, job: bool) -> Result<Loaded, String> {
+async fn load(
+    db: &Database,
+    tips: Snapshot,
+    job: bool,
+    bookmarks: branches::Bookmarks,
+) -> Result<Loaded, String> {
     let result = if job {
         jobs::snapshot_at(db, tips.clone())
             .await
             .map(|loaded| (loaded.session, Some(loaded.state)))
     } else {
-        refresh::load_session_snapshot_at(db, tips.clone())
+        refresh::load_chat_snapshot_at(db, tips.clone(), bookmarks)
             .await
             .map(|loaded| (loaded, None))
     };
@@ -325,7 +338,9 @@ pub(super) fn apply_latest(app: &mut App, mut derive: impl FnMut(&mut App, usize
         if refresh::apply_watched(app, idx, loaded.result.map(|snapshot| *snapshot)) {
             derive(app, idx);
         }
-        if let Some(partial) = loaded.partial {
+        if let Some(partial) = loaded.partial
+            && app.tabs[idx].live.branch.is_none()
+        {
             refresh::replace_status(&mut app.tabs[idx], partial.status);
             refresh::replace_steering(app, idx, partial.steering);
         }
