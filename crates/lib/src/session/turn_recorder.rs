@@ -1,13 +1,16 @@
 //! Persistence for the runtime's awaited recording seam. The executor still
 //! schedules calls, tool effects and publication; this recorder writes the
 //! selected history format without choosing when to run them.
+use super::scheduled::ScheduledInputState;
 use super::{
     EntryType, Session, SessionEntry, TurnAttempt, TurnCallIdentity, TurnRequestId,
     TurnTranscriptMessage, TurnTranscriptRecord, execution, jobs, steering, usage, wait_resume,
 };
 use crate::runtime;
+use crate::schedule_state::ScheduleReference;
 use chrono::Utc;
 use eidetica::{Database, Snapshot};
+use futures::future::BoxFuture;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,6 +33,8 @@ pub(crate) struct TurnRecorder {
     /// it a wait cannot be reconstructed, so none is checkpointed.
     context_snapshot: Option<Snapshot>,
     can_suspend: bool,
+    schedule_authority: Option<Box<dyn ScheduleInputAuthority>>,
+    scheduled: std::sync::Mutex<Vec<(u64, ScheduleReference)>>,
     #[cfg(test)]
     fail_after: Option<Arc<std::sync::Mutex<Option<usize>>>>,
     fenced: Option<Mutex<fenced::FencedTurn>>,
@@ -43,8 +48,19 @@ pub(crate) struct TurnRecorderOptions {
     pub explicit_bridge_send: bool,
     pub context_snapshot: Option<Snapshot>,
     pub can_suspend: bool,
+    pub schedule_authority: Option<Box<dyn ScheduleInputAuthority>>,
+    pub scheduled: Vec<(u64, ScheduleReference)>,
     #[cfg(test)]
     pub fail_after: Option<Arc<std::sync::Mutex<Option<usize>>>>,
+}
+
+pub(crate) trait ScheduleInputAuthority: Send + Sync {
+    fn input_binding(&self) -> &Mutex<()>;
+    fn resolve<'a>(
+        &'a self,
+        attempt: &'a TurnAttempt,
+        references: &'a [(ScheduleReference, ScheduledInputState)],
+    ) -> BoxFuture<'a, anyhow::Result<runtime::PrivateInputs>>;
 }
 
 impl Session {
@@ -63,6 +79,8 @@ impl Session {
             explicit_bridge_send: AtomicBool::new(options.explicit_bridge_send),
             context_snapshot: options.context_snapshot,
             can_suspend: options.can_suspend,
+            schedule_authority: options.schedule_authority,
+            scheduled: std::sync::Mutex::new(options.scheduled),
             #[cfg(test)]
             fail_after: options.fail_after,
             fenced: None,
@@ -136,9 +154,57 @@ impl TurnRecorder {
             .map_err(|error| format!("runtime persistence failed: writer refresh: {error}"))?;
         Ok(session)
     }
+
+    fn check_record_write(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(counter) = &self.fail_after {
+            let mut remaining = counter.lock().unwrap();
+            if let Some(value) = remaining.as_mut() {
+                if *value == 0 {
+                    return Err("injected transcript failure".into());
+                }
+                *value -= 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl runtime::RuntimeRecorder for TurnRecorder {
+    fn private_inputs(
+        &self,
+        model_sequence: u64,
+    ) -> BoxFuture<'_, Result<runtime::PrivateInputs, String>> {
+        Box::pin(async move {
+            let scheduled: Vec<_> = self
+                .scheduled
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(sequence, reference)| {
+                    let state = match sequence.cmp(&model_sequence) {
+                        std::cmp::Ordering::Equal => ScheduledInputState::Bound,
+                        std::cmp::Ordering::Less => ScheduledInputState::Included(*sequence),
+                        std::cmp::Ordering::Greater => return None,
+                    };
+                    Some((reference.clone(), state))
+                })
+                .collect();
+            if scheduled.is_empty() {
+                return Ok(runtime::PrivateInputs::default());
+            }
+            self.schedule_authority
+                .as_ref()
+                .ok_or("runtime persistence failed: scheduled input authority missing")?
+                .resolve(&self.attempt, &scheduled)
+                .await
+                .map_err(|_| {
+                    "runtime persistence failed: scheduled input authority or binding unavailable"
+                        .into()
+                })
+        })
+    }
+
     fn context_compaction(&self) -> Option<&dyn crate::session::ContextCompaction> {
         self.fenced_compaction.then_some(self)
     }
@@ -212,27 +278,65 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         &'a self,
         model_sequence: u64,
         closing: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<runtime::RuntimeMessage>, String>> + Send + 'a>>
-    {
+    ) -> BoxFuture<'a, Result<runtime::InputBoundary, String>> {
         Box::pin(async move {
             if self.fenced.is_some() {
-                return Ok(Vec::new()); // no steering or job activity on this fixture
+                return Ok(runtime::InputBoundary::default()); // no steering on this surface
             }
+            // Same local boundary as busy binding. Neither a late bind nor
+            // ordinary steering may slip between selection and input close.
+            let binding_guard = match &self.schedule_authority {
+                Some(authority) => Some(authority.input_binding().lock().await),
+                None => None,
+            };
+            let accepts_schedule_input = binding_guard.is_some();
             let session = self.write_session().await?;
-            let mut messages: Vec<runtime::RuntimeMessage> = steering::input_boundary(
-                session.database(),
-                &self.attempt.attempt_id,
-                model_sequence,
-                closing,
-            )
+            let (texts, has_private) = async {
+                let db = session.database();
+                let txn = db.new_transaction().await?;
+                let selected = if accepts_schedule_input
+                    && !steering::input_closed(&txn, &self.attempt.attempt_id).await?
+                {
+                    Session::scheduled_bindings_in(&txn, &self.attempt.attempt_id)
+                        .await?
+                        .into_iter()
+                        .filter(|row| row.state == ScheduledInputState::Bound)
+                        .map(|row| {
+                            anyhow::ensure!(
+                                row.request_id == self.attempt.request_id,
+                                "scheduled binding names another request"
+                            );
+                            Ok(row.reference)
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                let texts = steering::input_boundary_in_txn(
+                    db,
+                    &txn,
+                    &self.attempt.attempt_id,
+                    model_sequence,
+                    closing && selected.is_empty(),
+                )
+                .await?;
+                txn.commit().await?;
+                let has_private = !selected.is_empty();
+                let mut scheduled = self.scheduled.lock().unwrap();
+                for reference in selected {
+                    if !scheduled.iter().any(|(_, existing)| existing == &reference) {
+                        scheduled.push((model_sequence, reference));
+                    }
+                }
+                Ok::<_, anyhow::Error>((texts, has_private))
+            }
             .await
-            .map(|texts| {
-                texts
-                    .into_iter()
-                    .map(runtime::RuntimeMessage::User)
-                    .collect()
-            })
-            .map_err(|error| format!("runtime persistence failed: job input boundary: {error}"))?;
+            .map_err(|error| format!("runtime persistence failed: input boundary: {error}"))?;
+            drop(binding_guard);
+            let mut messages: Vec<_> = texts
+                .into_iter()
+                .map(runtime::RuntimeMessage::User)
+                .collect();
             // Parallel-execution notices join at the same safe boundary;
             // a closing boundary never demands another model call for them.
             if let Some(branch) = &self.identity.execution_id {
@@ -250,7 +354,10 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                         .map(runtime::RuntimeMessage::User),
                 );
             }
-            Ok(messages)
+            Ok(runtime::InputBoundary {
+                messages,
+                has_private,
+            })
         })
     }
 
@@ -280,6 +387,39 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                 })
                 .await?;
             }
+            let references: Vec<_> = self
+                .scheduled
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sequence, _)| *sequence == model_sequence)
+                .map(|(_, reference)| reference.clone())
+                .collect();
+            if !references.is_empty() {
+                self.check_record_write()
+                    .map_err(|error| format!("runtime persistence failed: {error}"))?;
+                self.write_session()
+                    .await?
+                    .append_turn_transcript_for_branch(
+                        TurnTranscriptRecord {
+                            request_id: self.attempt.request_id.clone(),
+                            attempt_id: self.attempt.attempt_id.clone(),
+                            sequence: self.sequence.fetch_add(1, Ordering::SeqCst) as u64,
+                            timestamp: Utc::now(),
+                            identity: Some(self.identity.clone()),
+                            message: TurnTranscriptMessage::ScheduledInput {
+                                model_sequence,
+                                references,
+                            },
+                        },
+                        Vec::new(),
+                        self.identity.execution_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("runtime persistence failed: scheduled dispatch: {error}")
+                    })?;
+            }
             Ok(())
         })
     }
@@ -294,16 +434,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                     .await
                     .map_err(|err| err.to_string());
             }
-            #[cfg(test)]
-            if let Some(counter) = &self.fail_after {
-                let mut remaining = counter.lock().unwrap();
-                if let Some(value) = remaining.as_mut() {
-                    if *value == 0 {
-                        return Err("injected transcript failure".to_string());
-                    }
-                    *value -= 1;
-                }
-            }
+            self.check_record_write()?;
             if let runtime::RuntimeRecord::ModelResponse { model_sequence, .. } = &message {
                 let session = self.write_session().await?;
                 steering::input_call_observed(
@@ -521,6 +652,7 @@ pub(crate) fn display_entries_for_record(
 ) -> Vec<SessionEntry> {
     match &record.message {
         TurnTranscriptMessage::Cancelled
+        | TurnTranscriptMessage::ScheduledInput { .. }
         | TurnTranscriptMessage::Unknown { .. }
         | TurnTranscriptMessage::ToolResult {
             outcome: runtime::ToolResultOutcome::Unknown { .. },

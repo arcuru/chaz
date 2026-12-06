@@ -803,6 +803,7 @@ fn plan(request: &Request, records: &[TurnTranscriptRecord]) -> Result<(u64, Tur
             policy_timeout_seconds: MAX_WAIT_SECONDS as u64,
         },
         records,
+        None, // fixed resource observations cannot carry private scheduled input
     )
     .map_err(anyhow::Error::msg)?;
     let identity = records

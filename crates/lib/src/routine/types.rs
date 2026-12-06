@@ -204,6 +204,13 @@ pub struct AgentSchedulePayload {
     /// dispatch time so a detached turn can verify the entry is still live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// Nominal slot the engine popped for this dispatch. Supplied at
+    /// dispatch time like `generation`; never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<DateTime<Utc>>,
+    /// Executable definition that armed this generation. Runtime-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub prompt: String,
     /// `crate::agent_db::ScheduleTarget`, carried as JSON so this type
     /// doesn't depend on the agent_db module.

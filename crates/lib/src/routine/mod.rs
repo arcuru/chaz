@@ -13,6 +13,7 @@
 //! dispatch goes via `ExtensionHub::dispatch_routine`.
 
 pub mod engine;
+pub mod schedule_load;
 pub mod types;
 
 pub use engine::{GLOBAL_ROUTINES_STORE, LAST_FIRED_STORE, RoutineEngine, SESSION_ROUTINES_STORE};

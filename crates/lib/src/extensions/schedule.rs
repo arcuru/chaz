@@ -14,6 +14,7 @@ use crate::extension::{
     Extension, ExtensionCommand, ExtensionCommandOutcome, ExtensionRef, HookContext, HookKind,
 };
 use crate::routine::Trigger;
+use crate::routine::schedule_load::{self, ScheduleLoad};
 use crate::tools::{ScheduleAdd, ScheduleList, ScheduleModify, ScheduleOnce, ScheduleRemove};
 use cron::Schedule as CronSchedule;
 use std::future::Future;
@@ -171,9 +172,9 @@ async fn open_agent_db_for_cmd(
     Ok((entry, adb))
 }
 
-/// Format one schedule row.
-fn fmt_schedule_line(t: &Schedule) -> String {
-    let state = if t.enabled { "" } else { " (disabled)" };
+/// Format one schedule row with its load classification.
+fn fmt_schedule_line(t: &Schedule, load: &ScheduleLoad) -> String {
+    let state = schedule_load::status_suffix(load);
     let when = match &t.trigger {
         Trigger::Cron { expr } => expr.clone(),
         Trigger::Interval { period } => format!("every {period:?}"),
@@ -211,7 +212,12 @@ fn fmt_schedule_line(t: &Schedule) -> String {
 /// applicable) followed by its schedule rows. A scope denial or open
 /// failure degrades to a single explanatory line so one inaccessible
 /// agent never aborts the whole session-wide listing.
-async fn agent_block(cap: &dyn AgentStateAdmin, name: &str, host: bool) -> String {
+async fn agent_block(
+    cap: &dyn AgentStateAdmin,
+    ctx: &HookContext,
+    name: &str,
+    host: bool,
+) -> String {
     let marker = if host { " *host*" } else { "" };
     let entry = match cap.resolve_agent(name) {
         Ok(e) => e,
@@ -224,7 +230,12 @@ async fn agent_block(cap: &dyn AgentStateAdmin, name: &str, host: bool) -> Strin
     match adb.list_schedules().await {
         Ok(s) if s.is_empty() => format!("{name}{marker}: (no schedules)"),
         Ok(s) => {
-            let lines: Vec<String> = s.iter().map(fmt_schedule_line).collect();
+            let loads = schedule_load::view(&adb, &s, ctx.routine_engine.as_ref()).await;
+            let lines: Vec<String> = s
+                .iter()
+                .zip(&loads)
+                .map(|(t, load)| fmt_schedule_line(t, load))
+                .collect();
             format!("{name}{marker}:\n{}", lines.join("\n"))
         }
         Err(e) => format!("{name}{marker}: failed to list — {e}"),
@@ -242,17 +253,17 @@ async fn list_cmd(
 ) -> ExtensionCommandOutcome {
     let rest = rest.trim();
     if !rest.is_empty() {
-        return ExtensionCommandOutcome::Text(agent_block(cap, rest, false).await);
+        return ExtensionCommandOutcome::Text(agent_block(cap, ctx, rest, false).await);
     }
     let meta = ctx.session.lock().await.read_meta().await;
     if meta.agents.is_empty() {
-        return ExtensionCommandOutcome::Text(agent_block(cap, &ctx.agent_name, false).await);
+        return ExtensionCommandOutcome::Text(agent_block(cap, ctx, &ctx.agent_name, false).await);
     }
     let host = meta.host_agent_db_id.as_deref();
     let mut blocks = Vec::with_capacity(meta.agents.len());
     for a in &meta.agents {
         let is_host = host == Some(a.db_id.as_str());
-        blocks.push(agent_block(cap, &a.display_name, is_host).await);
+        blocks.push(agent_block(cap, ctx, &a.display_name, is_host).await);
     }
     ExtensionCommandOutcome::Text(format!(
         "Schedules across {} agent(s) on this session:\n\n{}",

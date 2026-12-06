@@ -1200,6 +1200,9 @@ pub(super) async fn run_deferred_startup(
             }
         }
 
+        // Committed publications no attempt claimed before a restart.
+        server.discover_scheduled_publications().await;
+
         let engine_clone = engine.clone();
         server.track_task(tokio::spawn(async move {
             engine_clone.run().await;

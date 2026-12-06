@@ -50,7 +50,22 @@ impl Server {
     async fn release_suspended_wait(&self, sid: &str, wait: &SuspendedWait) {
         self.suspended_waits.lock().await.remove(sid);
         self.live_attempts.lock().await.remove(&wait.attempt_id);
-        self.turns.lock().await.remove(sid);
+        let binding = self
+            .turns
+            .lock()
+            .await
+            .get(sid)
+            .map(|turn| turn.input_binding.clone());
+        if let Some(binding) = binding {
+            let _binding = binding.lock().await;
+            let mut turns = self.turns.lock().await;
+            if turns
+                .get(sid)
+                .is_some_and(|turn| turn.attempt.attempt_id == wait.attempt_id)
+            {
+                turns.remove(sid);
+            }
+        }
         self.processing.lock().await.remove(sid);
         let _ = self
             .notify_tx

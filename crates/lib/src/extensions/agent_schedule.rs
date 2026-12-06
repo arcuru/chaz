@@ -13,6 +13,11 @@
 //! engine's fire loop isn't blocked on LLM latency. Recurrence is therefore
 //! anchored after successful handler completion (dispatch), not agent-turn
 //! completion.
+//!
+//! An Agent that selected an owned scheduling Executor uses the handoff
+//! instead: the handler awaits the bounded prepare/publish of the popped slot
+//! and acknowledges only that committed publication. Delivery to the target
+//! Session runs afterwards in the server's processing loop.
 
 use crate::extension::handler::{HandlerFuture, RoutineHandler};
 use crate::extension::instance::{ExtensionInstance, InstantiateFuture, ScopeCtx};
@@ -93,6 +98,10 @@ impl RoutineHandler for AgentScheduleRoutineHandler {
                 .server_slot
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("agent_schedule fired before server initialized"))?;
+
+            if server.schedule_uses_handoff(&payload).await {
+                return server.hand_off_agent_schedule(payload).await;
+            }
 
             // Spawn the actual agent turn — don't block the engine's fire loop.
             let task_server = server.clone();

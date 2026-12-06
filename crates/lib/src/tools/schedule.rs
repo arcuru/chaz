@@ -562,7 +562,7 @@ impl Tool for ScheduleList {
         ToolDescriptor {
             name: "schedule_list".to_string(),
             description:
-                "List schedules owned by an agent — id, schedule, target (pinned/fresh), task, whether enabled, any lifecycle bounds (max_fires/expires_at) and the fire count. Pass agent name to list another agent's schedules."
+                "List schedules owned by an agent — id, schedule, target (pinned/fresh), task, whether it is disabled, retired or held, any lifecycle bounds (max_fires/expires_at) and the fire count. Pass agent name to list another agent's schedules."
                     .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -594,10 +594,13 @@ impl Tool for ScheduleList {
             if schedules.is_empty() {
                 return Ok(format!("No schedules on agent '{}'.", entry.display_name));
             }
+            let loads =
+                crate::routine::schedule_load::view(&adb, &schedules, ctx.routine_engine.as_ref())
+                    .await;
             let mut lines = Vec::with_capacity(schedules.len() + 1);
             lines.push(format!("Schedules on '{}':", entry.display_name));
-            for t in &schedules {
-                let state = if t.enabled { "" } else { " (disabled)" };
+            for (t, load) in schedules.iter().zip(&loads) {
+                let state = crate::routine::schedule_load::status_suffix(load);
                 let schedule = match &t.trigger {
                     Trigger::Cron { expr } => expr.clone(),
                     Trigger::Interval { period } => format!("every {period:?}"),
@@ -1109,6 +1112,34 @@ mod tests {
         assert!(listed.contains("wakeup-"), "schedule id missing: {listed}");
         assert!(listed.contains("check on build"), "task missing: {listed}");
         assert!(listed.contains("[@"), "fire_at marker missing: {listed}");
+    }
+
+    #[tokio::test]
+    async fn list_marks_overdue_one_shot_held_without_an_engine() {
+        let (_i, registry, index, session) = fixture("alpha").await;
+        let cap = scoped(registry, index.clone());
+        let entry = index.find_by_name("alpha").unwrap();
+        let adb = cap.open_agent_db(&entry).await.unwrap();
+        let fire_at = chrono::Utc::now() - chrono::Duration::days(1);
+        adb.upsert_schedule(Schedule::new(
+            "late",
+            Trigger::OneShot { fire_at },
+            "stale",
+            ScheduleTarget::Fresh,
+        ))
+        .await
+        .unwrap();
+
+        let ctx = make_ctx("alpha", session);
+        let listed = ScheduleList::new(cap)
+            .execute(serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            listed.contains("(held: one-shot was already due"),
+            "{listed}"
+        );
+        assert!(adb.find_schedule("late").await.unwrap().unwrap().enabled);
     }
 
     #[tokio::test]

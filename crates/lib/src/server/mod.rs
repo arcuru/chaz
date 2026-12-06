@@ -35,6 +35,7 @@ use crate::tool::{ScopedTools, ToolContext, ToolPolicyRegistry, ToolProfile, Too
 use crate::tool_host::ToolHost;
 use crate::types::ConversationId;
 use chrono::Utc;
+use futures::FutureExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -55,6 +56,9 @@ mod resident_sessions;
 pub use job_monitor::{JobMonitor, JobMonitorNode};
 mod runtime_lease;
 mod schedule;
+mod schedule_handoff;
+pub use schedule_handoff::PinnedHandoff;
+mod scheduled_delivery;
 mod suspended_wait;
 
 pub use build::{BuildOptions, BuiltServer, McpReadiness, build};
@@ -283,6 +287,7 @@ struct SpawnContext {
     /// starts and checkpoint continuations carry none of their own.
     job_retry: Option<String>,
     job_authority: Option<crate::session::jobs::AcceptedAgentJob>,
+    scheduled: Option<crate::schedule_state::ScheduleReference>,
     call_depth: usize,
     max_call_depth: usize,
     parent_tools: Option<ScopedTools>,
@@ -296,6 +301,8 @@ struct SpawnContext {
 struct RunningTurn {
     attempt: TurnAttempt,
     cancel: runtime::TurnCancel,
+    schedule_agent: Option<crate::hosted_index::DbEntry>,
+    input_binding: Arc<Mutex<()>>,
 }
 
 type RunningTurns = Arc<Mutex<HashMap<String, RunningTurn>>>;
@@ -585,6 +592,11 @@ pub struct Server {
     /// Wait checkpoints this process already resumed or found ineligible.
     /// Each is considered for automatic resume at most once per process.
     considered_wait_checkpoints: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// `(Session, owning Agent DB)` pairs that may have a committed Pinned
+    /// schedule publication not yet bound to an attempt. A hint only: the
+    /// processing loop rereads the Executor and Session before delivering,
+    /// and startup rediscovers it from the ledger.
+    scheduled_pending: Mutex<std::collections::BTreeMap<(String, String), uuid::Uuid>>,
     /// Per-schedule accounting locks. Schedule turns deliberately overlap, but
     /// their lifecycle read-modify-write operations must not lose increments:
     /// `max_fires` admission reserves its slot under these locks, so
@@ -747,6 +759,7 @@ impl Server {
             job_incarnation: uuid::Uuid::new_v4().to_string(),
             pending_retry_attempts: Arc::new(Mutex::new(std::collections::HashSet::new())),
             considered_wait_checkpoints: Default::default(),
+            scheduled_pending: Default::default(),
             suspended_waits: Default::default(),
             #[cfg(test)]
             suspended_wait_hints: AtomicBool::new(true),
@@ -1906,6 +1919,20 @@ impl Server {
 
         self.watched.lock().await.insert(session_db_id.clone());
         subscription.detach();
+        // Scheduled Acks are inert to ordinary catch-up. A committed Pinned
+        // wake rediscovered before registration can now be tried.
+        if self.executor_authorized
+            && self
+                .scheduled_pending
+                .lock()
+                .await
+                .keys()
+                .any(|(sid, _)| sid == &session_db_id)
+        {
+            let _ = self
+                .notify_tx
+                .try_send(ProcessingCommand::Wake(session_db_id.clone()));
+        }
         info!(session_db_id = %session_db_id, "Server watching session (transport)");
         Ok(())
     }
@@ -2439,6 +2466,9 @@ impl Server {
                     error!("Error processing session {sid}: {e}");
                 }
             }
+            // A finished turn may free the target or a permit another
+            // Session's scheduled wake is waiting for.
+            server.deliver_pending_schedules().await;
         }
     }
 
@@ -2701,6 +2731,7 @@ impl Server {
                             .as_ref()
                             .map(|_| self.job_incarnation.clone()),
                         job_authority: job_authority.clone(),
+                        scheduled: None,
                         call_depth: m.call_depth,
                         max_call_depth: m.max_call_depth,
                         parent_tools: m.parent_tools.clone(),
@@ -3073,6 +3104,7 @@ impl Server {
                         job_retry: None,
                         job_incarnation: job.map(|_| self.job_incarnation.clone()),
                         job_authority: job.cloned(),
+                        scheduled: None,
                         call_depth: m.call_depth,
                         max_call_depth: m.max_call_depth,
                         parent_tools: m.parent_tools.clone(),
@@ -3662,6 +3694,24 @@ impl Server {
             (None, Some(suffix)) => suffix.to_string(),
             (None, None) => agent.system_prompt.clone(),
         };
+        let private_schedule = spawn.scheduled.is_some();
+        let schedule_agent = if self.executor_authorized
+            && !private_schedule
+            && spawn.job_authority.is_none()
+            && spawn.completion_tx.is_none()
+        {
+            agent_identity.clone()
+        } else {
+            None
+        };
+        // Empty history and an Agent with no system prompt are valid for an
+        // idle wake. Give ordinary projection a non-private baseline; only
+        // the dispatch boundary adds the wake itself.
+        let system_prompt = if private_schedule && system_prompt.trim().is_empty() {
+            "This invocation was triggered by a schedule.".to_string()
+        } else {
+            system_prompt
+        };
         let worker_model = spawn.worker_model.clone();
         let default_model = agent.default_model.clone();
         let allowed_tools = agent.allowed_tools.clone();
@@ -3713,9 +3763,11 @@ impl Server {
         let transcript_fail_after = self.transcript_fail_after.clone();
 
         // A suspended segment keeps the same sticky stop signal.
-        let cancel = match self.turns.lock().await.get(&session_db_id) {
-            Some(turn) if turn.attempt.attempt_id == attempt.attempt_id => turn.cancel.clone(),
-            _ => runtime::TurnCancel::new(),
+        let (cancel, input_binding) = match self.turns.lock().await.get(&session_db_id) {
+            Some(turn) if turn.attempt.attempt_id == attempt.attempt_id => {
+                (turn.cancel.clone(), turn.input_binding.clone())
+            }
+            _ => (runtime::TurnCancel::new(), Arc::new(Mutex::new(()))),
         };
         let server = Arc::downgrade(self);
         let considered_wait_checkpoints = self.considered_wait_checkpoints.clone();
@@ -3724,6 +3776,8 @@ impl Server {
             RunningTurn {
                 attempt: attempt.clone(),
                 cancel: cancel.clone(),
+                schedule_agent: schedule_agent.clone(),
+                input_binding: input_binding.clone(),
             },
         );
         // Re-read after registration so an event between the durable start
@@ -3847,8 +3901,8 @@ impl Server {
             }
             let session = Arc::new(Mutex::new(session));
 
-            // A resumed attempt already acknowledged its turn.
-            if resume.is_none() {
+            // A resumed attempt or a targeted schedule already has its Ack.
+            if resume.is_none() && !private_schedule {
                 let mut s = session.lock().await;
                 if let Err(e) = s
                     .add_entry(SessionEntry {
@@ -4027,6 +4081,35 @@ impl Server {
             // scheduled fires.
             let effective_model = session_model.or(worker_model).or(default_model);
 
+            let (schedule_owner, scheduled) = if let Some(reference) = &spawn.scheduled {
+                (
+                    tool_ctx.agent_identity.clone().filter(|entry| {
+                        entry.db_id.to_string() == reference.owner_agent_db_id
+                    }),
+                    vec![(0, reference.clone())],
+                )
+            } else {
+                (
+                    schedule_agent,
+                    resume.as_ref().map(|plan| plan.scheduled.clone()).unwrap_or_default(),
+                )
+            };
+            let schedule_authority: Option<Box<dyn crate::session::turn_recorder::ScheduleInputAuthority>> =
+                schedule_owner.map(|owner| Box::new(scheduled_delivery::ScheduledInputs {
+                    server: server.clone(), sid: session_db_id.clone(), owner, input_binding: input_binding.clone(),
+                }) as _);
+            // Refuse before observing the checkpointed child if any retained
+            // reference can no longer be resolved by this exact Agent.
+            if resume.is_some() && !scheduled.is_empty() {
+                let Some(authority) = &schedule_authority else { return };
+                let included: Vec<_> = scheduled.iter().map(|(sequence, reference)|
+                    (reference.clone(), crate::session::scheduled::ScheduledInputState::Included(*sequence))).collect();
+                if authority.resolve(&attempt, &included).await.is_err() {
+                    warn!(session_db_id, "Holding checkpointed wait with unavailable scheduled input");
+                    return;
+                }
+            }
+
             if assembled.truncated {
                 info!(
                     "Context truncated for {}: {} entries, ~{} tokens",
@@ -4046,8 +4129,12 @@ impl Server {
                     // A resumed attempt appends after its own persisted records.
                     next_sequence: resume.as_ref().map_or(0, |plan| plan.next_sequence),
                     explicit_bridge_send: resume.as_ref().is_some_and(|plan| plan.runtime.matrix_send_queued),
-                    context_snapshot,
-                    can_suspend: spawn.completion_tx.is_none(),
+                    // An idle private wake cannot be reconstructed by an
+                    // ordinary checkpoint or a generic retry.
+                    context_snapshot: context_snapshot.filter(|_| !private_schedule),
+                    can_suspend: !private_schedule && spawn.completion_tx.is_none(),
+                    schedule_authority,
+                    scheduled,
                     #[cfg(test)]
                     fail_after: Some(transcript_fail_after),
                 },
@@ -4135,7 +4222,7 @@ impl Server {
                     (None, None)
                 }
                 Ok(outcome) => {
-                    let outbound = if recorder.has_explicit_bridge_send() {
+                    let outbound = if private_schedule || recorder.has_explicit_bridge_send() {
                         None
                     } else {
                         match bridge_reply_for_turn(
@@ -4283,6 +4370,10 @@ impl Server {
                     },
                     () = work => {},
                 }
+            } else if private_schedule {
+                if std::panic::AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                    error!(session_db_id, "Scheduled turn panicked; outcome held");
+                }
             } else { work.await; }
 
             // The work future (and its Session, context and recorder) is
@@ -4295,10 +4386,22 @@ impl Server {
             }
             live_attempts.lock().await.remove(&attempt.attempt_id);
 
-            spawn.turns.lock().await.remove(&session_db_id);
+            {
+                let _binding = input_binding.lock().await;
+                spawn.turns.lock().await.remove(&session_db_id);
+            }
             {
                 let mut proc = spawn.processing.lock().await;
                 proc.remove(&session_db_id);
+            }
+
+            // An idle-started wake can project Session evidence now. The
+            // pending pass also reads back that evidence after a failure.
+            if let Some(reference) = &spawn.scheduled
+                && let Some(server) = server.upgrade()
+                && let Err(error) = server.settle_schedule_occurrence(&session_db_id, reference).await
+            {
+                warn!(%error, session_db_id, "Scheduled occurrence outcome held");
             }
 
             // Start another queued request, if one is waiting. Self-writes
