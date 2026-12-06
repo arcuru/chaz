@@ -2288,6 +2288,18 @@ probe --dir "$STRANGER_DIR" login --homeserver "$HOMESERVER" --user stranger --p
 CHAT_URI="$(jq -rn --arg r "$CHAT_ID" '$r|@uri')"
 mx POST "/_matrix/client/v3/rooms/$CHAT_URI/invite" "$PUPPET_TOKEN" "$(jq -nc --arg u "$STRANGER_MXID" '{user_id:$u}')" >/dev/null
 mx POST "/_matrix/client/v3/rooms/$CHAT_URI/join" "$STRANGER_TOKEN" '{}' >/dev/null
+# The bridge can receive a new member's first encrypted event before its
+# cross-signing keys. Prove the command path is ready without retrying clear.
+stranger_ready=0
+for _ in 1 2 3; do
+    probe --dir "$STRANGER_DIR" send --room "$CHAT_ID" --body '!chaz info' >/dev/null
+    if probe --dir "$SIGNED_DIR" expect --room "$CHAT_ID" --sender "$AGENT_MXID" \
+        --contains "Session: ${replacement[managed]}" --timeout 10 >/dev/null; then
+        stranger_ready=1
+        break
+    fi
+done
+[[ $stranger_ready -eq 1 ]] || fail "bridge could not decrypt the non-manager's command (see $WORKSPACE/probe.log, $BRIDGE_LOG)"
 probe --dir "$STRANGER_DIR" send --room "$CHAT_ID" --body '!chaz clear' >/dev/null
 ws_expect "$CHAT_ID" 'only the configured workspace manager can clear this chat'
 ws_say "$CHAT_ID" '!chaz info'
