@@ -190,6 +190,70 @@ class Handler(BaseHTTPRequestHandler):
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })
 
+    def _history_fixture(self, messages, tools, mode):
+        if "matrix__history" not in tools:
+            raise ValueError("exact direct history tool not advertised")
+        results = {msg.get("tool_call_id"): msg["content"] for msg in messages
+                   if msg.get("role") == "tool"}
+        prefix = '<tool_output tool="matrix__history">\n'
+
+        def page(call_id):
+            content = results[call_id]
+            if not content.startswith(prefix) or not content.endswith("\n</tool_output>"):
+                raise ValueError("history result lost its native wrapping")
+            return json.loads(content[len(prefix):-len("\n</tool_output>")])
+
+        if mode == "cancel":
+            if results:
+                raise ValueError("cancelled history reached the model")
+            self._fixture_reply(name="matrix__history", call_id="matrix-cancel", arguments={})
+        elif mode == "timeout":
+            if "matrix-timeout" not in results:
+                self._fixture_reply(name="matrix__history", call_id="matrix-timeout", arguments={})
+            else:
+                timed_out = page("matrix-timeout")
+                if (timed_out["status"] != "unavailable" or "messages" in timed_out
+                        or "deadline expired" not in timed_out["reason"]):
+                    raise ValueError(f"daemon did not report original deadline: {timed_out}")
+                self._fixture_reply(content="matrix history fixture timeout ok")
+        elif mode == "boundary":
+            if "matrix-unknown-cursor" in results:
+                unavailable = page("matrix-unknown-cursor")
+                if unavailable["status"] != "unavailable" or "messages" in unavailable:
+                    raise ValueError("unknown cursor was reported as an empty page")
+                self._fixture_reply(content="matrix history fixture controls ok")
+            elif "matrix-clear" in results:
+                closed = page("matrix-clear")
+                if closed != {"status": "complete", "messages": []}:
+                    raise ValueError(f"search crossed a clear marker: {closed}")
+                self._fixture_reply(name="matrix__history", call_id="matrix-unknown-cursor",
+                                    arguments={"cursor": "not-issued"})
+            else:
+                self._fixture_reply(name="matrix__history", call_id="matrix-clear",
+                                    arguments={"limit": 12, "query": "fixture-history-needle"})
+        elif "matrix-read" in results:
+            bodies = {row["body"] for row in page("matrix-read")["messages"]}
+            if bodies != {"fixture-history-newer-neighbor", "fixture-history-needle"}:
+                raise ValueError("not the surroundings of the later-page match")
+            self._fixture_reply(content="matrix history fixture ok")
+        elif "matrix-search-2" in results:
+            found = page("matrix-search-2")
+            if not any(row["matched"] and row["body"] == "fixture-history-needle"
+                       for row in found["messages"]):
+                raise ValueError("later-page match was not returned")
+            self._fixture_reply(name="matrix__history", call_id="matrix-read",
+                                arguments={"limit": 2, "cursor": page("matrix-search-1")["cursor"]})
+        elif "matrix-search-1" in results:
+            first = page("matrix-search-1")
+            if first["status"] != "truncated" or first["messages"]:
+                raise ValueError(f"first page must truncate without the later match: {first}")
+            self._fixture_reply(name="matrix__history", call_id="matrix-search-2",
+                                arguments={"limit": 2, "query": "fixture-history-needle",
+                                           "cursor": first["cursor"]})
+        else:
+            self._fixture_reply(name="matrix__history", call_id="matrix-search-1",
+                                arguments={"limit": 2, "query": "fixture-history-needle"})
+
     def _schedule_fixture(self, messages, tools):
         # The scheduler prepends private System input. Historical user prompts
         # and tool results are not a new schedule invocation or ReAct result.
@@ -299,6 +363,24 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._fixture_reply(content=f"{self.server.reply} clear-{kind}")
                 return
+
+        latest_user_index = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"
+                                 and isinstance(msg.get("content"), str)
+                                 and not msg["content"].startswith("## Relevant Memories")), default=-1)
+        latest_history = messages[latest_user_index].get("content", "") if latest_user_index >= 0 else ""
+        if "matrix history fixture " in latest_history:
+            try:
+                if "fixture rotated" in latest_history:
+                    if "matrix__history" in tools or "matrix history fixture search" in user_text:
+                        raise ValueError("fresh session inherited the old fixed root")
+                    self._fixture_reply(content="matrix history fixture rotation ok")
+                else:
+                    mode = next((m for m in ("boundary", "cancel", "timeout") if f"fixture {m}" in latest_history), "search")
+                    self._history_fixture(messages[latest_user_index + 1:], tools, mode)
+            except (KeyError, TypeError, ValueError) as error:
+                sys.stderr.write(f"stub_llm: matrix history fixture rejected: {error}\n")
+                self._send({"error": str(error)}, status=400)
+            return
 
         if "delayed thread response" in user_text and not RELEASE_DELAYED.is_set():
             sys.stderr.write("stub_llm: delaying thread response\n")

@@ -228,7 +228,15 @@ impl Server {
         // checkpoint its next wait before this waiter returns.
         self.suspended_waits.lock().await.remove(sid);
         let resumed = self
-            .resume_checkpointed_wait(sid, &db, job.as_ref(), request, plan, permit, true)
+            .resume_checkpointed_wait(
+                sid,
+                &db,
+                job.as_ref(),
+                request,
+                super::ServerWait::Job(Box::new(plan)),
+                permit,
+                true,
+            )
             .await?;
         Ok(matches!(resumed, Some(Some(_))))
     }

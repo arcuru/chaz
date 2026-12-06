@@ -20,12 +20,15 @@
 #
 # Usage:
 #   dev/matrix-e2e/run.sh [--keep] [--timeout SECONDS] [--verbose]
-#                         [--transport http|iroh] [--real-model | --threaded-only]
+#                         [--transport http|iroh] [--real-model | --threaded-only | --history-only]
 #
 #   --real-model run the opt-in capped smoke instead of the stub suite (see README)
 #   --threaded-only
 #               run only the threaded-sessions phase on a fresh fixture
 #               (a full run invokes it after the main phase)
+#   --history-only
+#               run the opt-in direct-room history proof on loopback, with
+#               the stub model and disposable daemon/bridge peers
 #   --keep      leave the workspace in place and print its path
 #   --timeout   seconds to wait for the reply (default 120)
 #   --verbose   stream component logs to stderr as they are written
@@ -44,9 +47,11 @@ REPLY_TIMEOUT=120
 TRANSPORT="http"
 REAL_MODEL=0
 THREADS=0
+HISTORY=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--threaded-only) THREADS=1 ;;
+	--history-only) HISTORY=1 ;;
 	--) ;; # `just` passes -- to separate its flags from ours; fall through to outer shift
 	--keep) KEEP=1 ;;
 	--real-model) REAL_MODEL=1 ;;
@@ -86,6 +91,11 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
+if [[ $HISTORY -eq 1 ]]; then
+	[[ $THREADS -eq 0 && $REAL_MODEL -eq 0 && $TRANSPORT == http ]] ||
+		{ echo "history probe requires standalone loopback stub mode" >&2; exit 2; }
+fi
+
 if [[ $REAL_MODEL -eq 1 ]]; then
 	[[ $THREADS -eq 0 ]] || { echo "--real-model and --threaded-only are mutually exclusive" >&2; exit 2; }
 	[[ $TRANSPORT == http ]] || { echo "real-model smoke requires loopback http transport" >&2; exit 2; }
@@ -102,9 +112,11 @@ HERE="$REPO_ROOT/dev/matrix-e2e"
 CHAZ_BIN="${CHAZ_BIN:-$REPO_ROOT/target/debug/chaz}"
 CHAZ_MATRIX_BIN="${CHAZ_MATRIX_BIN:-$REPO_ROOT/target/debug/chaz-matrix}"
 E2EE_PROBE_BIN="${E2EE_PROBE_BIN:-$REPO_ROOT/target/debug/examples/e2ee_probe}"
+HISTORY_FIXTURE_BIN="${HISTORY_FIXTURE_BIN:-$REPO_ROOT/target/debug/examples/matrix_history_fixture}"
 
 BINS=("$CHAZ_BIN" "$CHAZ_MATRIX_BIN")
 [[ $REAL_MODEL -eq 1 ]] || BINS+=("$E2EE_PROBE_BIN")
+[[ $HISTORY -eq 0 ]] || BINS+=("$HISTORY_FIXTURE_BIN")
 for bin in "${BINS[@]}"; do
 	if [[ ! -x $bin ]]; then
 		echo "missing binary: $bin (run 'just e2e', or set CHAZ_BIN / CHAZ_MATRIX_BIN / E2EE_PROBE_BIN)" >&2
@@ -409,12 +421,16 @@ wait_for "synapse" 120 curl -sf --max-time "$CURL_MAX_TIME" "$HOMESERVER/_matrix
 # Exercise real SDK redelivery: duplicate thread events, or inject saved
 # pre-clear events once after the bridge has restarted.
 BRIDGE_HOMESERVER="$HOMESERVER"
-if [[ $REAL_MODEL -eq 0 ]]; then
-    BRIDGE_HOMESERVER="http://127.0.0.1:$PROXY_PORT"
-    replay=()
-    [[ $THREADS -eq 1 ]] || replay=("$WORKSPACE/clear-replay.json")
-    spawn duplicate-sync python3 "$HERE/duplicate_sync.py" "$PROXY_PORT" "$SYNAPSE_PORT" "${replay[@]}"
-    wait_for "sync proxy" 30 curl -sf --max-time "$CURL_MAX_TIME" "$BRIDGE_HOMESERVER/_matrix/client/versions"
+if [[ $HISTORY -eq 1 ]]; then
+	BRIDGE_HOMESERVER="http://127.0.0.1:$PROXY_PORT"
+	spawn history-proxy python3 "$HERE/duplicate_sync.py" "$PROXY_PORT" "$SYNAPSE_PORT" --hold-history "$WORKSPACE/hold-history"
+	wait_for "history proxy" 30 curl -sf --max-time "$CURL_MAX_TIME" "$BRIDGE_HOMESERVER/_matrix/client/versions"
+elif [[ $REAL_MODEL -eq 0 ]]; then
+	BRIDGE_HOMESERVER="http://127.0.0.1:$PROXY_PORT"
+	replay=()
+	[[ $THREADS -eq 1 ]] || replay=(--replay "$WORKSPACE/clear-replay.json")
+	spawn duplicate-sync python3 "$HERE/duplicate_sync.py" "$PROXY_PORT" "$SYNAPSE_PORT" "${replay[@]}"
+	wait_for "sync proxy" 30 curl -sf --max-time "$CURL_MAX_TIME" "$BRIDGE_HOMESERVER/_matrix/client/versions"
 fi
 
 log "registering accounts"
@@ -578,6 +594,11 @@ logins:
 EOF
 
 # ------------------------------------------------------------- processes -----
+if [[ $HISTORY -eq 1 ]]; then
+	source "$HERE/history-proof.sh"
+	exit 0
+fi
+
 log "starting daemon"
 spawn daemon "$CHAZ_BIN" --config "$DAEMON_CONFIG" daemon
 DAEMON_PID="$SPAWNED_PID"
@@ -2267,6 +2288,18 @@ probe --dir "$STRANGER_DIR" login --homeserver "$HOMESERVER" --user stranger --p
 CHAT_URI="$(jq -rn --arg r "$CHAT_ID" '$r|@uri')"
 mx POST "/_matrix/client/v3/rooms/$CHAT_URI/invite" "$PUPPET_TOKEN" "$(jq -nc --arg u "$STRANGER_MXID" '{user_id:$u}')" >/dev/null
 mx POST "/_matrix/client/v3/rooms/$CHAT_URI/join" "$STRANGER_TOKEN" '{}' >/dev/null
+# The bridge can receive a new member's first encrypted event before its
+# cross-signing keys. Prove the command path is ready without retrying clear.
+stranger_ready=0
+for _ in 1 2 3; do
+    probe --dir "$STRANGER_DIR" send --room "$CHAT_ID" --body '!chaz info' >/dev/null
+    if probe --dir "$SIGNED_DIR" expect --room "$CHAT_ID" --sender "$AGENT_MXID" \
+        --contains "Session: ${replacement[managed]}" --timeout 10 >/dev/null; then
+        stranger_ready=1
+        break
+    fi
+done
+[[ $stranger_ready -eq 1 ]] || fail "bridge could not decrypt the non-manager's command (see $WORKSPACE/probe.log, $BRIDGE_LOG)"
 probe --dir "$STRANGER_DIR" send --room "$CHAT_ID" --body '!chaz clear' >/dev/null
 ws_expect "$CHAT_ID" 'only the configured workspace manager can clear this chat'
 ws_say "$CHAT_ID" '!chaz info'

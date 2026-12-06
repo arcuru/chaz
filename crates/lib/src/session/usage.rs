@@ -17,7 +17,9 @@ pub(super) use calls::CallEvidence;
 use calls::estimated_cost;
 pub(crate) use calls::reported_fields;
 pub use calls::{CallObservation, EstimatedUsage, UsageCoverage};
-pub(crate) use calls::{SUMMARY_ID, mark_usage_fields, persist as persist_call};
+pub(crate) use calls::{
+    SUMMARY_ID, has_admission_after, mark_usage_fields, persist as persist_call,
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;

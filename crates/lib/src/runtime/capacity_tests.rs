@@ -282,23 +282,25 @@ async fn user_stop_pairs_calls_while_job_wait_yields_or_reacquires_capacity() {
                 None,
                 Some(&cancel),
                 Some(capacity),
-                resumed.then(|| RuntimeResume {
-                    prior_model_sequences: vec![],
-                    prior_messages: Vec::new(),
-                    model_sequence: 0,
-                    call_index: 1,
-                    call: ToolCallRequest {
-                        id: "wait".into(),
-                        name: "job_wait".into(),
-                        arguments: "{}".into(),
-                    },
-                    deadline: now + chrono::Duration::seconds(240),
-                    policy_deadline: now + chrono::Duration::seconds(300),
-                    policy_timeout_seconds: 300,
-                    metadata: Vec::new(),
-                    matrix_send_queued: false,
-                    rate_limited_calls: Vec::new(),
-                }),
+                resumed
+                    .then(|| RuntimeResume {
+                        prior_model_sequences: vec![],
+                        prior_messages: Vec::new(),
+                        model_sequence: 0,
+                        call_index: 1,
+                        call: ToolCallRequest {
+                            id: "wait".into(),
+                            name: "job_wait".into(),
+                            arguments: "{}".into(),
+                        },
+                        deadline: now + chrono::Duration::seconds(240),
+                        policy_deadline: now + chrono::Duration::seconds(300),
+                        policy_timeout_seconds: 300,
+                        metadata: Vec::new(),
+                        matrix_send_queued: false,
+                        rate_limited_calls: Vec::new(),
+                    })
+                    .map(TurnResume::JobWait),
                 ModelCallScope::default(),
             )
             .await
