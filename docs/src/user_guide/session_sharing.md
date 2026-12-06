@@ -53,6 +53,11 @@ Paste the ticket on the receiving instance:
 
 After syncing, the session appears in the session list. Use `/sessions` to find and open it.
 
+An addressed Matrix input can include [counts of reactions on a prior reply](matrix.md#reply-reactions-on-the-next-turn).
+Anyone who can read the session database can read those accepted counts and reply references,
+even without Matrix membership. The bridge does not share reactor identities,
+and a later Matrix redaction cannot remove an already accepted snapshot.
+
 ## Sharing an Agent or Memory Bank
 
 There are two paths to give another peer access to an agent or memory bank: a **request flow** (the receiver asks; the owner approves) and a **preseed flow** (the owner authorizes the receiver's pubkey out-of-band first). The request flow is the new default — fewer steps and read-only sharing works.

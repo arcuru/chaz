@@ -4,6 +4,7 @@ mod bootstrap;
 mod clear;
 pub(crate) mod client;
 mod commands;
+mod feedback;
 mod history;
 mod room_info;
 mod threads;
@@ -36,14 +37,17 @@ use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{
     Request as TypingRequest, Typing, TypingInfo,
 };
 use matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent;
+use matrix_sdk::ruma::events::reaction::RedactedSyncReactionEvent;
 use matrix_sdk::ruma::events::room::encrypted::{
     EncryptedEventScheme, OriginalSyncRoomEncryptedEvent,
 };
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::member::OriginalSyncRoomMemberEvent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+    MessageType, OriginalSyncRoomMessageEvent, RedactedSyncRoomMessageEvent, Relation,
+    RoomMessageEventContent,
 };
+use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::{OwnedEventId, OwnedTransactionId};
 use matrix_sdk::{Room, RoomState};
 use std::collections::{HashMap, HashSet};
@@ -176,6 +180,7 @@ struct ChannelRoute {
     session_db_id: String,
     active: Mutex<bool>,
     stop: tokio::sync::watch::Sender<bool>,
+    feedback: std::sync::Weak<Mutex<feedback::Feedback>>,
 }
 impl ChannelRoute {
     async fn guard(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, bool>> {
@@ -225,6 +230,7 @@ struct Channels {
     bindings: Mutex<Option<HashMap<(String, String), AttachedChannel>>>,
     stopped: tokio::sync::watch::Receiver<bool>,
     observer_tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    feedback: Arc<Mutex<feedback::Feedback>>,
 }
 type AttachedChannels = Arc<Channels>;
 
@@ -310,18 +316,35 @@ async fn send_response_chunk(
             let content = content.clone();
             let txn_id = txn_id.clone();
             let route = route.clone();
+            let reply = chunk.matrix_reply.as_ref();
             async move {
                 // Re-check on each retry as well as each chunk. A sync or
                 // detach during backoff must not send to an obsolete route.
                 let _guard = route.guard().await?;
-                target
+                let cache = route.feedback.upgrade();
+                let reserved = if let (Some(cache), Some(reply)) = (&cache, reply)
+                    && feedback::plaintext(target.room())
+                {
+                    cache.lock().await.reserve(reply, &route)
+                } else {
+                    false
+                };
+                let id = target
                     .send_with_transaction_id(content, &txn_id)
                     .await
-                    .map(|_| ())
-                    .map_err(anyhow::Error::new)
+                    .map_err(anyhow::Error::new)?;
+                if reserved && let (Some(cache), Some(reply)) = (cache, reply) {
+                    let mut cache = cache.lock().await;
+                    if feedback::plaintext(target.room()) {
+                        cache.acknowledge(reply, &route, id);
+                    } else {
+                        cache.reset_room(target.room().room_id());
+                    }
+                }
+                Ok(())
             }
         },
-        |error| {
+        |error: &anyhow::Error| {
             error
                 .downcast_ref::<matrix_sdk::Error>()
                 .is_some_and(is_transient_matrix_send_error)
@@ -1067,6 +1090,9 @@ impl Bridge for MatrixBridge {
             bindings: Mutex::new(Some(HashMap::new())),
             stopped,
             observer_tasks,
+            feedback: Arc::new(Mutex::new(feedback::Feedback::new(
+                mc.client().subscribe_to_all_room_updates(),
+            ))),
         });
 
         // Posted tool-approval prompts awaiting a reaction/command, keyed by the
@@ -1921,14 +1947,46 @@ impl Bridge for MatrixBridge {
                             entry.routing.as_mut().unwrap().matrix_room =
                                 room_info::observe(&room, managed_chat).await;
                         }
+                        let actual_thread = match &event.content.relates_to {
+                            Some(Relation::Thread(thread)) => Some(thread.event_id.as_ref()),
+                            _ => None,
+                        };
+                        let addressed = is_direct || mentions_bot || thread_root.is_some();
+                        let feedback_route = if wake
+                            && (actual_thread == target.thread_root()
+                                || (actual_thread.is_none() && target.thread_root() == Some(event.event_id.as_ref())))
+                            && feedback::plaintext(&room)
+                            && entry.routing.as_ref().and_then(|r| r.matrix_room.as_ref())
+                                .and_then(|room| room.encrypted) == Some(false)
+                        {
+                            attached_channels.bindings.lock().await.as_ref()
+                                .and_then(|bindings| bindings.get(&(channel.clone(), session_db_id.clone())))
+                                .map(|binding| binding.route.clone())
+                        } else { None };
+                        // Sync callbacks run in timeline order. Also serialize
+                        // this cut with send acknowledgements and resets from
+                        // other tasks, so failed writes consume nothing.
+                        let mut sampled = if let Some(route) = feedback_route.as_ref() {
+                            let mut cache = attached_channels.feedback.lock().await;
+                            let sample = if addressed { cache.sample(route, &session, &owning_agent) } else { Vec::new() };
+                            entry.routing.as_mut().unwrap().matrix_reply_feedback = feedback::Feedback::snapshot(&sample);
+                            Some((cache, sample, route))
+                        } else { None };
                         match session.add_bridge_input(entry, wake).await {
                             Ok(request) => {
+                                if let Some((mut cache, sample, route)) = sampled.take()
+                                    && session.entries().last().is_some_and(|entry| entry.entry_type == chaz_core::session::EntryType::Message)
+                                {
+                                    cache.consume(route, sample);
+                                    cache.accept_input(request.clone(), room.room_id(), route);
+                                }
                                 seen_events.lock().await.insert(event.event_id.to_string());
                                 if managed_chat && session.entries().last().is_some_and(|entry| entry.entry_type == chaz_core::session::EntryType::Message) {
                                     workspace.remember_rename_request(event.sender.as_str(), &room_id, &session_db_id, request.as_str());
                                 }
                             }
                             Err(e) => {
+                                drop(sampled.take());
                                 error!("Failed to record inbound message: {e}");
                                 if thread_root.is_some() {
                                     notice(
@@ -1966,6 +2024,7 @@ impl Bridge for MatrixBridge {
             let server = server.clone();
             let login_id = login_id.clone();
             let owning_agent = owning_agent.clone();
+            let feedback = Arc::downgrade(&attached_channels.feedback);
             mc.client()
                 .add_event_handler(move |event: OriginalSyncReactionEvent, room: Room| {
                     let pending_approvals = pending_approvals.clone();
@@ -1975,6 +2034,7 @@ impl Bridge for MatrixBridge {
                     let server = server.clone();
                     let login_id = login_id.clone();
                     let owning_agent = owning_agent.clone();
+                    let feedback = feedback.upgrade();
                     async move {
                         // Same gate as the message path: only an allow-listed
                         // sender (never the bot itself) can resolve an approval.
@@ -2018,6 +2078,32 @@ impl Bridge for MatrixBridge {
                         {
                             return;
                         }
+                        if let Some(feedback) = feedback
+                            && let Some(emoji) = chaz_core::session::MatrixEmoji::from_annotation(
+                                &event.content.relates_to.key,
+                            )
+                            && feedback::plaintext(&room)
+                        {
+                            let target = &event.content.relates_to.event_id;
+                            let route = feedback.lock().await.route_for(room.room_id(), target);
+                            if let Some(route) = route {
+                                if let Ok(_guard) = route.guard().await {
+                                    if feedback::plaintext(&room) {
+                                        feedback.lock().await.react(
+                                            room.room_id(),
+                                            &route,
+                                            target,
+                                            event.event_id,
+                                            event.sender,
+                                            emoji,
+                                        );
+                                    }
+                                } else {
+                                    feedback.lock().await.reset_channel(&route.channel);
+                                }
+                                return; // ordinary reply targets never enter the approval path
+                            }
+                        }
                         if let Some((scope, text)) = handle_approval_reaction(
                             event,
                             pending_approvals,
@@ -2030,6 +2116,62 @@ impl Bridge for MatrixBridge {
                     }
                 });
         }
+        // Removing a contribution or a target needs no Chaz sender grant.
+        // The joined room's original/redacted timeline is the authority.
+        {
+            let feedback = Arc::downgrade(&attached_channels.feedback);
+            let redactions = feedback.clone();
+            mc.client()
+                .add_event_handler(move |event: SyncRoomRedactionEvent, room: Room| {
+                    let feedback = redactions.upgrade();
+                    async move {
+                        if let Some(feedback) = feedback
+                            && feedback::plaintext(&room)
+                        {
+                            let info = room.clone_info();
+                            let mut cache = feedback.lock().await;
+                            if let Some(rules) =
+                                info.room_version().and_then(|version| version.rules())
+                                && let Some(target) = event.redacts(&rules.redaction)
+                            {
+                                cache.invalidate_event(room.room_id(), target);
+                            } else {
+                                cache.reset_room(room.room_id());
+                            }
+                        }
+                    }
+                });
+            let redacted_events = feedback.clone();
+            mc.client()
+                .add_event_handler(move |event: RedactedSyncReactionEvent, room: Room| {
+                    let feedback = redacted_events.upgrade();
+                    async move {
+                        if let Some(feedback) = feedback
+                            && feedback::plaintext(&room)
+                        {
+                            feedback
+                                .lock()
+                                .await
+                                .invalidate_event(room.room_id(), &event.event_id);
+                        }
+                    }
+                });
+            mc.client().add_event_handler(
+                move |event: RedactedSyncRoomMessageEvent, room: Room| {
+                    let feedback = feedback.upgrade();
+                    async move {
+                        if let Some(feedback) = feedback
+                            && feedback::plaintext(&room)
+                        {
+                            feedback
+                                .lock()
+                                .await
+                                .invalidate_event(room.room_id(), &event.event_id);
+                        }
+                    }
+                },
+            );
+        }
 
         // Retry loop for transient sync errors. Returns Ok(()) on a clean
         // shutdown signal so the parent can drain background bridges
@@ -2041,10 +2183,14 @@ impl Bridge for MatrixBridge {
                     info!("Matrix bridge received shutdown signal");
                     break;
                 }
-                res = mc.run_sync_loop() => match res {
+                res = mc.run_sync_loop(|| {
+                    let feedback = attached_channels.feedback.clone();
+                    async move { feedback.lock().await.refresh() }
+                }) => match res {
                     Ok(()) => break,
                     Err(e) => {
                         error!("Matrix sync error (retrying in 5s): {e}");
+                        attached_channels.feedback.lock().await.reset_all();
                         tokio::select! {
                             _ = &mut stopping => {
                                 info!("Matrix bridge received shutdown signal during backoff");
@@ -2188,6 +2334,7 @@ async fn attach_once(
         session_db_id: key.1.clone(),
         active: Mutex::new(true),
         stop,
+        feedback: Arc::downgrade(&attached.feedback),
     });
     drop(route.guard().await?);
     let typing = typing::attach(session_db, target.room().clone(), stopped).await?;

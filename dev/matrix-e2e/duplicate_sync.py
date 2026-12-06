@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 PORT, UPSTREAM_PORT = map(int, sys.argv[1:3])
@@ -16,6 +17,11 @@ REPLAY_LOCK = Lock()
 
 class Handler(BaseHTTPRequestHandler):
     def forward(self):
+        sync = self.path.startswith("/_matrix/client/v3/sync?")
+        if sync:
+            # A request with this token follows dispatch of the previous batch.
+            since = parse_qs(urlsplit(self.path).query).get("since", [""])[0]
+            print("since: " + since, flush=True)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         headers = {
             key: value
@@ -34,16 +40,20 @@ class Handler(BaseHTTPRequestHandler):
             response = error
         with response:
             payload = response.read()
-            if response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
+            if response.status == 200 and sync:
                 data = json.loads(payload)
                 rooms = data.get("rooms", {}).get("join", {})
                 if REPLAY is None:
                     for room in rooms.values():
                         events = room.get("timeline", {}).get("events", [])
-                        duplicates = [e for e in events if e.get("type") == "m.room.message"]
+                        duplicates = [
+                            e for e in events
+                            if e.get("type") in ("m.room.message", "m.reaction", "m.room.redaction")
+                        ]
                         events.extend(duplicates)
                         for event in duplicates:
                             print("redelivered: " + event["event_id"], flush=True)
+                            print(f"batch: {event['event_id']} {data['next_batch']}", flush=True)
                 else:
                     with REPLAY_LOCK:
                         if REPLAY.exists():
