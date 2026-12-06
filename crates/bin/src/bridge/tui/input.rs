@@ -112,6 +112,10 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("# Memory banks", ""),
         ("/memory list", "list memory banks this peer hosts"),
         ("/memory new ", "create a new bank on this peer"),
+        (
+            "/memory new-for ",
+            "create a bank with Write access for one agent: <agent> <name>",
+        ),
         ("/memory delete ", "unregister a bank (DB preserved)"),
         (
             "/memory grant ",

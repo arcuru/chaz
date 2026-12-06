@@ -6,7 +6,7 @@
 //!
 //! Well-known stores inside each Agent DB:
 //! - `config`  (DocStore) — serializable agent definition mirroring `AgentConfig`
-//! - `memory`  (Table<MemoryEntry>) — per-agent facts
+//! - `memory`  (Table<MemoryEntry>) — legacy self memory / existing bank references
 //! - `meta`    (DocStore) — display name, description, capabilities, avatar
 //! - `history` (Table<SessionHistoryEntry>) — sessions this agent participated in
 //!
@@ -32,8 +32,8 @@ use eidetica::AccountSession;
 use eidetica::Database;
 use eidetica::Snapshot;
 use eidetica::auth::crypto::PublicKey;
-use eidetica::crdt::Doc;
 use eidetica::crdt::doc::{List, Value};
+use eidetica::crdt::{Codec, Doc};
 use eidetica::entry::ID;
 use eidetica::instance::InstanceError;
 use eidetica::store::{DocStore, Table};
@@ -46,6 +46,9 @@ pub use chaz_memory_store::{MEMORY_STORE, MemoryEntry};
 pub const META_STORE: &str = "meta";
 pub const HISTORY_STORE: &str = "history";
 pub const MEMORY_BANKS_STORE: &str = "memory_banks";
+const MEMORY_MODE_KEY: &str = "chaz_memory_mode";
+const NO_SELF_MEMORY_V1: &str = "no_self_v1";
+const NO_SELF_MEMORY: &str = "This agent has no self memory. Specify `bank` to use a named memory bank; use list_memory_banks to see available banks.";
 pub const SCHEDULES_STORE: &str = "schedules";
 pub const SCHEDULE_FIRES_STORE: &str = "schedule_fires";
 pub const SKILLS_STORE: &str = "skills";
@@ -1160,9 +1163,25 @@ impl AgentDb {
     // Memory bank references
     // -----------------------------------------------------------------
 
-    /// List every external memory bank this agent has been granted access
-    /// to. The agent's own DB (with its self `memory` subtree) is *not*
-    /// included — self memory is implicit.
+    /// Whether this root predates explicit bank selection. Read the immutable
+    /// genesis settings, so edits or deletion in later settings (or changes to
+    /// editable config/meta) cannot make a new Agent look like a legacy root.
+    pub(crate) async fn has_legacy_self_memory(&self) -> anyhow::Result<bool> {
+        let root = self.database.get_entry(self.database.root_id()).await?;
+        let genesis = Doc::decode(root.data(eidetica::constants::SETTINGS)?)?;
+        match genesis.get_literal(MEMORY_MODE_KEY) {
+            None if !genesis.is_tombstone_literal(MEMORY_MODE_KEY) => Ok(true),
+            Some(Value::Text(mode)) if mode == NO_SELF_MEMORY_V1 => Ok(false),
+            _ => anyhow::bail!("Invalid or unsupported Agent memory mode"),
+        }
+    }
+
+    pub(crate) async fn require_self_memory(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.has_legacy_self_memory().await?, NO_SELF_MEMORY);
+        Ok(())
+    }
+
+    /// List registered bank references, excluding legacy self memory.
     pub async fn list_memory_banks(&self) -> anyhow::Result<Vec<MemoryBankRef>> {
         let txn = self.database.new_transaction().await?;
         let store = txn
@@ -1176,6 +1195,23 @@ impl AgentDb {
     /// `name` exists, it's replaced so the permission / db_id reflect the
     /// latest grant. `name` is the caller-supplied peer-local alias.
     pub async fn attach_memory_bank(&self, bank_ref: MemoryBankRef) -> anyhow::Result<()> {
+        self.write_memory_bank_ref(bank_ref, true).await
+    }
+
+    /// Add a new reference without replacing an alias that appeared after
+    /// the operator's create-and-grant preflight.
+    pub(crate) async fn attach_new_memory_bank(
+        &self,
+        bank_ref: MemoryBankRef,
+    ) -> anyhow::Result<()> {
+        self.write_memory_bank_ref(bank_ref, false).await
+    }
+
+    async fn write_memory_bank_ref(
+        &self,
+        bank_ref: MemoryBankRef,
+        replace: bool,
+    ) -> anyhow::Result<()> {
         let txn = self.database.new_transaction().await?;
         let store = txn
             .get_store::<Table<MemoryBankRef>>(MEMORY_BANKS_STORE)
@@ -1183,6 +1219,11 @@ impl AgentDb {
         let existing = store
             .search(|r: &MemoryBankRef| r.name == bank_ref.name)
             .await?;
+        anyhow::ensure!(
+            replace || existing.is_empty(),
+            "Agent already has a memory bank reference named '{}'",
+            bank_ref.name
+        );
         for (id, _) in existing {
             store.delete(&id).await?;
         }
@@ -1301,12 +1342,35 @@ pub async fn create_agent_db(
     agent_cfg: &AgentDbConfig,
     meta: &AgentMeta,
 ) -> anyhow::Result<(AgentDb, PublicKey)> {
+    create_agent_db_inner(user, display_name, agent_cfg, meta, false).await
+}
+
+#[cfg(test)]
+pub(crate) async fn create_legacy_agent_fixture(
+    user: &mut AccountSession,
+    display_name: &str,
+    agent_cfg: &AgentDbConfig,
+    meta: &AgentMeta,
+) -> anyhow::Result<(AgentDb, PublicKey)> {
+    create_agent_db_inner(user, display_name, agent_cfg, meta, true).await
+}
+
+async fn create_agent_db_inner(
+    user: &mut AccountSession,
+    display_name: &str,
+    agent_cfg: &AgentDbConfig,
+    meta: &AgentMeta,
+    legacy: bool,
+) -> anyhow::Result<(AgentDb, PublicKey)> {
     crate::agent_bundle::validate(agent_cfg)?;
     let key = user
         .add_private_key(Some(&format!("agent:{display_name}")))
         .await?;
     let mut settings = Doc::new();
     settings.set("name", agent_db_name(display_name).as_str());
+    if !legacy {
+        settings.set(MEMORY_MODE_KEY, NO_SELF_MEMORY_V1);
+    }
     let database = user.create_database(settings, &key).await?;
     info!(
         agent = display_name,
@@ -1418,6 +1482,19 @@ mod tests {
         .await
         .unwrap();
         user
+    }
+
+    #[tokio::test]
+    async fn invalid_genesis_memory_mode_is_not_legacy() {
+        let mut user = test_peer_user().await;
+        let key = user.get_default_key().unwrap();
+        for value in [Value::Deleted, Value::Int(1), Value::Text("future".into())] {
+            let mut settings = Doc::new();
+            settings.set(MEMORY_MODE_KEY, value);
+            let db = user.create_database(settings, &key).await.unwrap();
+            let agent = AgentDb::from_database(db);
+            assert!(agent.has_legacy_self_memory().await.is_err());
+        }
     }
 
     #[tokio::test]

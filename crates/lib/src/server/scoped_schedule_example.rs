@@ -1,6 +1,6 @@
 //! Executable example for the scoped-schedules user guide.
 use super::*;
-use crate::agent_db::{MemoryEntry, ScheduleTarget};
+use crate::agent_db::{BankPermission, MemoryBankRef, MemoryEntry, ScheduleTarget};
 use crate::grants::{Allowlist, FsGrant, Grants, JobScope};
 use crate::test_support::MockBackend;
 use crate::tool::{Tool, ToolDescriptor, ToolError};
@@ -239,8 +239,34 @@ async fn scoped_schedule_search_and_todo() {
             .to_vec(),
     );
     adb.write_config(&cfg).await.unwrap();
+    let (bank, pubkey) = registry
+        .create_new_memory_bank("schedule-notes", &Default::default())
+        .await
+        .unwrap();
+    let bank_id = bank.id();
+    registry
+        .grant_on_memory_bank(
+            &bank_id,
+            &owner.pubkey,
+            "schedule owner",
+            BankPermission::Read,
+        )
+        .await
+        .unwrap();
+    adb.attach_memory_bank(MemoryBankRef {
+        name: "schedule-notes".into(),
+        db_id: bank_id.to_string(),
+        permission: BankPermission::Read,
+    })
+    .await
+    .unwrap();
+    server.memory_bank_index().register(DbEntry {
+        db_id: bank_id,
+        display_name: "schedule-notes".into(),
+        pubkey,
+    });
     crate::tools::write_memory_entry(
-        adb.database(),
+        bank.database(),
         MemoryEntry {
             key: "lantern gardening".into(),
             value: RECALL.into(),
