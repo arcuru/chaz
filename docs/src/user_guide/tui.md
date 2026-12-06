@@ -116,6 +116,46 @@ The usual pending-write warning and double-quit confirmation still apply.
    Copy it before using `Ctrl+W` to discard the failed view, then explicitly open
    the existing session or request another new one after resolving the error.
 
+## Fork a chat after a reply
+
+A fork starts a separate chat with a quoted copy of the visible human questions
+and Agent replies through the reply you select. Chaz does not undo the parent
+turn or copy tools, private reasoning, approvals or running jobs. The next
+message you send starts a new turn in the fork. The two chats use the same
+Agent and can still share its memory and tools; only their session histories
+are independent.
+
+`/fork` works in an embedded TUI chat you administer, with one Agent hosted
+on this peer. Chaz checks that the chosen prefix was an unshared sequence of
+completed local turns and that the new chat can keep the same Agent route and
+session tool limits. Bridge sessions, routing or role overrides, compacted or
+ambiguous history, over-limit excerpts and forks of forks are refused.
+
+The new session has its own ID and stores the excerpt. Sharing it later would
+share that text, even if a recipient cannot open the original session. The
+parent link doesn't grant access. Renaming the parent does not break the link;
+if you lose access to it, you can still use the fork.
+
+### Walkthrough: take a different route
+
+1. In a local chat named `outing`, ask `Suggest two ways to get to the park.`
+   Suppose the Agent replies `Take the bus or walk.` Ask `When does the bus
+leave?` and wait for its reply, `At ten.`
+2. Enter `/fork`, select `Reply 1 of 2`, and press `Enter` for the preview.
+   It shows the question about the park and the reply about the bus or walking,
+   not the bus timetable. Press `Esc` to cancel without writing anything, or
+   `Enter` on **Fork into new session** to open the new tab.
+3. In the fork, use `/name walk` if you want a name for it. Send `Which walking
+route has shade?` The answer goes to `walk`, not `outing`.
+4. Use **Open parent** (`Alt+P` or `/parent`) to return to the original reply.
+   The timetable exchange is still there. Use `/join walk` to return, or close
+   the tabs and reopen them from the [session hub](#session-hub).
+5. A request waiting for approval has no reply to fork. If you see
+   `No completed reply here; choose an earlier turn.`, select an earlier reply;
+   the approval stays in the parent. If you see
+   `Creation uncertain; check the session hub before trying again.`, look for
+   the new session there before creating another one.
+
 ## When the backend stops answering
 
 | Status                                     | What it means                                                                                                       |
@@ -448,6 +488,8 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | `/sessions`, `/s`     | Open the session hub (also `Ctrl+P`)                                                              |
 | `/new`                | Create a new session and switch to it (also `Ctrl+N`)                                             |
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
+| `/fork`               | Start a new chat with quoted dialogue through a completed reply                                   |
+| `/parent`             | Open the original reply in a chat fork or the spawning call in a Worker (also `Alt+P`)            |
 | `/groups`             | List the configured agent groups                                                                  |
 | `/join <ref>`         | Switch to a session by name or eidetica DB ID                                                     |
 | `/name <alias>`       | Set a human-friendly alias for the current session (also `/rename`)                               |

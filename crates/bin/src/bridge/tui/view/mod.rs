@@ -46,7 +46,7 @@ use theme::TOOL as COLOR_TOOL;
 use theme::USER as COLOR_USER;
 
 mod composer;
-mod content;
+pub(super) mod content;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
@@ -435,6 +435,10 @@ pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         Some(Overlay::RenamePrompt { .. }) => ui_rename_overlay(f, app),
+        Some(Overlay::Fork(picker)) => {
+            app.click_regions.clear();
+            super::forks::render(f, picker, centered_rect(f.area(), 85, 80));
+        }
         None => {}
     }
 }
@@ -853,6 +857,28 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             observer[0],
         );
         observer[1]
+    } else if let Some(origin) = &app.active().live.fork_origin {
+        let [header, transcript] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(chunks[1]);
+        let parent = origin.parent.to_string();
+        let point = origin.reply.chars().take(8).collect::<String>();
+        f.render_widget(
+            Paragraph::new(format!(
+                "Open parent (Alt+P) · Fork of {} after reply {}",
+                &parent[..parent.len().min(17)],
+                point
+            ))
+            .style(theme::text_on_bar()),
+            header,
+        );
+        app.click_regions.push(ClickRegion {
+            x: header.x,
+            y: header.y,
+            w: header.width.min(19),
+            h: header.height,
+            target: ClickTarget::OpenParent,
+        });
+        transcript
     } else {
         chunks[1]
     };
@@ -871,6 +897,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         inner_width,
     );
     let jump_call = app.active_mut().live.jump_call.take();
+    let jump_reply = app.active_mut().live.jump_reply.take();
     let tab = app.active();
     let activity = tab
         .job
@@ -984,6 +1011,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // the new top. Persist the clamp so down-scroll responds immediately rather
     // than paying off thousands of invisible rows before the viewport moves.
     let max_scroll = content_height.saturating_sub(messages_height);
+    if let Some(reply) = jump_reply
+        && let Some(offset) = cache.message_offsets.get(&reply)
+    {
+        scroll_offset = max_scroll.saturating_sub(*offset).min(u16::MAX as usize) as u16;
+    }
     if let Some(call) = jump_call
         && let Some(index) = tab
             .live
@@ -1437,6 +1469,7 @@ pub(super) struct TranscriptCache {
     /// trailing element holds the total. Mirrors ratatui's word wrap by
     /// probing each line on its own, which is how `Paragraph` wraps.
     offsets: Vec<usize>,
+    message_offsets: std::collections::HashMap<String, usize>,
     pub(super) copy_text: super::selection::CopyText,
 }
 
@@ -1494,8 +1527,15 @@ fn refresh_transcript(
     if tab.live.render.key == Some(key) {
         return;
     }
-    let (lines, clicks, sources) =
-        build_transcript(tab, agent_names, debug_mode, expand_all, width);
+    let mut message_offsets = std::collections::HashMap::new();
+    let (lines, clicks, sources) = build_transcript(
+        tab,
+        agent_names,
+        debug_mode,
+        expand_all,
+        width,
+        &mut message_offsets,
+    );
     let mut offsets = Vec::with_capacity(lines.len() + 1);
     let mut total = 0usize;
     offsets.push(0);
@@ -1507,11 +1547,15 @@ fn refresh_transcript(
     for (line, indent, text) in sources {
         copy_text.add_indented(line, offsets[line], &text, width, indent);
     }
+    for line in message_offsets.values_mut() {
+        *line = offsets[*line];
+    }
     tab.live.render = TranscriptCache {
         key: Some(key),
         lines,
         clicks,
         offsets,
+        message_offsets,
         copy_text,
     };
 }
@@ -1523,6 +1567,7 @@ fn build_transcript(
     debug_mode: bool,
     expand_all: bool,
     inner_width: u16,
+    message_lines: &mut std::collections::HashMap<String, usize>,
 ) -> (
     Vec<Line<'static>>,
     Vec<(usize, ClickTarget)>,
@@ -1629,6 +1674,11 @@ fn build_transcript(
                             lines.push(Line::styled(format!("    {safe}"), dim));
                         }
                     }
+                }
+                if entry.entry_type == EntryType::Message
+                    && let Some(id) = tab.live.entry_ids.get(entry_idx).and_then(Option::as_ref)
+                {
+                    message_lines.insert(id.clone(), lines.len());
                 }
                 lines.push(Line::from(vec![Span::styled(label, sender_style)]));
 
@@ -1817,7 +1867,15 @@ fn build_transcript(
                 lines.push(Line::from(""));
             }
             EntryType::Summary => {
-                let label = format!("{debug_prefix}--- context summary ---");
+                let quotation = tab.live.fork_origin.as_ref().is_some_and(|origin| {
+                    tab.live.entry_ids.get(entry_idx).and_then(Option::as_ref) == Some(&origin.seed)
+                });
+                let kind = if quotation {
+                    "inherited dialogue (quoted)"
+                } else {
+                    "context summary"
+                };
+                let label = format!("{debug_prefix}--- {kind} ---");
                 lines.push(Line::from(vec![Span::styled(
                     label,
                     Style::default()
@@ -1826,7 +1884,7 @@ fn build_transcript(
                 )]));
                 for content_line in entry.content.lines() {
                     lines.push(Line::from(vec![Span::styled(
-                        format!("  {content_line}"),
+                        format!("  {}", content::safe_line(content_line)),
                         Style::default().fg(COLOR_ACCENT),
                     )]));
                 }

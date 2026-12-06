@@ -11,6 +11,8 @@ pub(super) struct TabLive {
     pub(super) worker_observer: bool,
     pub(super) workers: workers::View,
     pub(super) jump_call: Option<tool_activity::CallKey>,
+    pub(super) jump_reply: Option<String>,
+    pub(super) fork_origin: Option<chaz_core::session::forks::Origin>,
     pub(super) covered: Option<eidetica::Snapshot>,
     pub(super) entry_ids: Vec<Option<String>>,
     pub(super) tool_activity: tool_activity::ToolActivity,
@@ -89,6 +91,7 @@ pub(super) struct SessionSnapshot {
     pub(super) inputs: Vec<chaz_core::session::steering::JobInput>,
     pub(super) entries: Vec<SessionEntry>,
     pub(super) entry_ids: Vec<String>,
+    pub(super) fork_origin: Option<chaz_core::session::forks::Origin>,
     pub(super) tool_activity: tool_activity::ToolActivity,
     pub(super) telemetry: chaz_core::session::usage::SessionTelemetry,
     pub(super) meta: SessionMeta,
@@ -227,6 +230,7 @@ pub(super) async fn snapshot_from_session(
     .await?;
     let telemetry = chaz_core::session::usage::telemetry_at_snapshot(db, &tips, &entries).await?;
     let meta = chaz_core::session::try_read_meta_at(db, &tips).await?;
+    let fork_origin = chaz_core::session::forks::read_origin(db, &tips).await?;
     let steering = Session::steering_view_at(db, &tips).await?;
     let writer_keys = chaz_core::session::SessionRegistry::direct_writer_keys_at(db, &tips).await?;
     let status = load_status_at(db, &tips).await;
@@ -244,6 +248,7 @@ pub(super) async fn snapshot_from_session(
         tips,
         entries,
         entry_ids,
+        fork_origin,
         tool_activity,
         telemetry,
         meta,
@@ -526,6 +531,7 @@ fn apply_session_snapshot(app: &mut App, idx: usize, snapshot: SessionSnapshot) 
         inputs,
         entries,
         entry_ids,
+        fork_origin,
         tool_activity,
         telemetry,
         meta,
@@ -540,6 +546,7 @@ fn apply_session_snapshot(app: &mut App, idx: usize, snapshot: SessionSnapshot) 
     tab.live.input_attempt = input_attempt;
     tab.live.inputs = inputs;
     tab.set_identified_entries(entries, entry_ids);
+    tab.live.fork_origin = fork_origin;
     tab.live.tool_activity = tool_activity;
     tab.live.telemetry = Some(telemetry);
     tab.session_name = meta.name.clone();
