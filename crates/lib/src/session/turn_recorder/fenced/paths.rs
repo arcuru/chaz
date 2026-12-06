@@ -10,6 +10,8 @@ use crate::session::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+const SUBMISSIONS_STORE: &str = "path_fixture_submissions_v1";
+
 /// Bind a send to the Store, exact point, and view the caller actually showed.
 /// The point's owning Store can differ from the Store displaying it.
 pub(in crate::session) struct PathSelection {
@@ -83,31 +85,66 @@ impl PathWriter {
             "cannot submit the Agent's own reply"
         );
         let attempt_id = id.to_string();
-        if let Some(existing) = session.read_turn_attempt(&attempt_id).await? {
-            ensure!(
-                existing.request_id == request_id,
-                "submission identity collision"
-            );
-            // No second acceptance, even if the first ack was lost and the
-            // caller's view is now stale. The ID doesn't authorize a retry.
-            return Ok(PathSubmit::AlreadyAccepted(request_id));
+        // The displayed path can differ from the point's owning Store and
+        // the eventual write Store. Bind the original request, not its result.
+        // SessionEntry's audit timestamp is not part of a send's identity.
+        let point = selection.point.as_ref().map(|point| {
+            (
+                &point.path.database,
+                &point.path.store,
+                &point.snapshot,
+                &point.reply,
+            )
+        });
+        let submission = blake3::hash(&serde_json::to_vec(&(
+            &entry.sender,
+            &entry.content,
+            &selection.path.database,
+            &selection.path.store,
+            &selection.displayed_at,
+            point,
+        ))?)
+        .to_hex()
+        .to_string();
+        let history = Session::history(db).await?;
+        let at = history.snapshot();
+        ensure!(
+            db.snapshot().await? == *at,
+            "Session has writes outside the verified view"
+        );
+        let txn = db.new_transaction_at(at).await?;
+        let receipts = txn.get_store::<Table<String>>(SUBMISSIONS_STORE).await?;
+        let attempt = txn
+            .get_store::<Table<TurnAttempt>>(TURN_ATTEMPTS_STORE)
+            .await?
+            .get(&attempt_id)
+            .await;
+        match (attempt, receipts.get(&attempt_id).await) {
+            (Ok(existing), Ok(recorded)) => {
+                ensure!(
+                    existing.attempt_id == attempt_id
+                        && existing.request_id == request_id
+                        && recorded == submission,
+                    "submission identity collision"
+                );
+                // A lost ack does not grant a new execution permit. The exact
+                // old request can be acknowledged even after the view advances.
+                return Ok(PathSubmit::AlreadyAccepted(request_id));
+            }
+            (Err(a), Err(b)) if a.is_not_found() && b.is_not_found() => {}
+            (Err(e), _) if !e.is_not_found() => return Err(e.into()),
+            (_, Err(e)) if !e.is_not_found() => return Err(e.into()),
+            _ => anyhow::bail!("incomplete path submission receipt; reconcile before retrying"),
         }
         let permit = self
             .slot
             .clone()
             .try_acquire_owned()
             .context("path Session is busy")?;
-        let history = Session::history(db).await?;
-        let at = history.snapshot();
         ensure!(
             at == &selection.displayed_at,
             "stale path selection; refresh and reselect"
         );
-        ensure!(
-            db.snapshot().await? == *at,
-            "Session has writes outside the verified view"
-        );
-        let txn = db.new_transaction_at(at).await?;
         // The permit, not TurnActivity's timestamp fallback, proves local
         // liveness. A Started row without it may be dormant immediately.
         // An actual legacy heartbeat shows another execution path was used.
@@ -178,6 +215,7 @@ impl PathWriter {
             completed_at: None,
         };
         stage_attempt(&txn, &attempt).await?;
+        receipts.set(&attempt.attempt_id, submission).await?;
         ensure!(
             db.current_permission().await?.can_write()
                 && db.snapshot().await? == *at

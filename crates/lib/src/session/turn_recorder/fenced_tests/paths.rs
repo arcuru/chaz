@@ -262,6 +262,51 @@ async fn path_turns_keep_sibling_history_out_of_serialized_requests() {
         .unwrap();
     assert_eq!(child_start.settled_turns(), std::slice::from_ref(&a));
     Box::pin(finish(&fx, &c, "C-reply")).await;
+    let after_c = fx.db.snapshot().await.unwrap();
+    assert_ne!(after_c, at_a.displayed_at);
+    let retransmit = async |selection: &PathSelection, sender, text| {
+        Box::pin(writer.submit(c_id, selection, message(sender, text), TurnCancel::new())).await
+    };
+    assert!(matches!(
+        retransmit(&at_a, "user", "C-input").await.unwrap(),
+        PathSubmit::AlreadyAccepted(id) if id == c.attempt.request_id
+    ));
+
+    // The same inherited reply can appear on a different path. Neither that
+    // path, a different point at the same frontier, nor changed input is C's send.
+    for (selection, sender, text) in [
+        (&at_a, "user", "changed input"),
+        (&at_a, "other user", "C-input"),
+        (
+            &PathSelection {
+                path: child.clone(),
+                point: Some(a.clone()),
+                displayed_at: at_a.displayed_at.clone(),
+            },
+            "user",
+            "C-input",
+        ),
+        (
+            &PathSelection {
+                path: root.clone(),
+                point: Some(b_point),
+                displayed_at: at_a.displayed_at.clone(),
+            },
+            "user",
+            "C-input",
+        ),
+        (&select(&fx.db, &root, Some(&a)).await, "user", "C-input"),
+    ] {
+        let error = retransmit(selection, sender, text)
+            .await
+            .err()
+            .expect("changed submission must not acknowledge C");
+        assert!(
+            error.to_string().contains("submission identity collision"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(fx.db.snapshot().await.unwrap(), after_c);
     let wrong_path = select(&fx.db, &child, Some(&b_tip)).await;
     refusal(&writer, &wrong_path, "not on the displayed path").await;
     assert_eq!(fx.db.snapshot().await.unwrap(), wrong_path.displayed_at);
