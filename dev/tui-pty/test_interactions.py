@@ -48,6 +48,74 @@ def evidence(name):
 
 
 class Interactions(unittest.TestCase):
+    def test_copy_command_results_preserves_full_ids_and_source_lines(self):
+        out = evidence("command-copy")
+        with tempfile.TemporaryDirectory(prefix="chaz-command-copy-pty-") as directory:
+            home = Path(directory)
+            env = environment(home)
+            config = home / "config.yaml"
+            config.write_text(f'''execution: executor
+state_dir: "{home}/state"
+unlock_password: fixture-only
+eidetica:
+  connection: "sqlite://{home}/fixture.db"
+  login:
+    username: pty-test
+    password: test-password
+backends: []
+default_agents: [chaz]
+''')
+
+            def run(*args):
+                return subprocess.run(args, env=env, cwd=home, timeout=30,
+                                      check=True, capture_output=True, text=True).stdout
+
+            run(FIXTURE, home / "fixture.db")
+            create_agent(config, env, home, "tools= system_prompt=fixture")
+            command = [BINARY, "--config", config, "--session", "copy-fixture"]
+            process = PtyProcess(command, env, home)
+            clipboard = re.compile(rb"\x1b]52;c;([A-Za-z0-9+/=]*)\x07")
+            copies = {}
+            try:
+                process.resize(120, 25)
+                process.expect_screen("Ctrl+S settings")
+                process.expect_screen("ctx ")
+                offset = len(process.raw)
+                for verb, last_field in [("/agents", "(bafy"), ("/info", "Errors: 0")]:
+                    process.send(verb + "\r")
+                    process.expect_screen(last_field)
+                    transcript = process.screen.display[1:21]
+                    self.assertIn("system:", "\n".join(transcript))
+                    self.assertIsNone(clipboard.search(process.raw[offset:]))
+
+                    process.send("/copy\r")
+                    deadline = time.monotonic() + 5
+                    while not (match := clipboard.search(process.raw[offset:])):
+                        self.assertLess(time.monotonic(), deadline, f"no clipboard request for {verb}")
+                        process.drain(.05)
+                    copies[verb] = base64.b64decode(match[1]).decode()
+                    offset = len(process.raw)
+                    # OSC 52 can arrive before the completion popup is redrawn away.
+                    process.send("draft-check")
+                    process.expect_screen("draft-check")
+                    self.assertEqual(process.screen.display[1:21], transcript)
+                    process.send("\x7f" * len("draft-check"))
+
+                process.send("/clear\r/copy\r")
+                process.expect_screen("No command result to copy in this tab")
+                self.assertIsNone(clipboard.search(process.raw[offset:]))
+                process.send("\x03")
+                self.assertEqual(process.child.wait(timeout=5), 0)
+
+                # The non-TUI command gives the unprojected text for the same DBs.
+                for verb, copied in copies.items():
+                    expected = run(BINARY, "--config", config, "cmd", "--session", "copy-fixture", verb)
+                    self.assertEqual(copied, expected.removesuffix("\n"))
+            finally:
+                process.capture(out)
+                (out / "clipboard.json").write_text(json.dumps(copies, indent=2))
+                process.close()
+
     def test_inspect_highlighted_session_without_opening_it(self):
         out = evidence("hub-inspect")
         with tempfile.TemporaryDirectory(prefix="chaz-inspect-pty-") as directory:

@@ -565,7 +565,7 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
 /// Show a command result in its originating view, or as a notice without one.
 fn show_text(app: &mut App, target: Option<usize>, text: String) {
     if let Some(i) = target {
-        app.tabs[i].add_local(SessionEntry {
+        app.tabs[i].add_command_result(SessionEntry {
             sender: "system".into(),
             content: text,
             timestamp: chrono::Utc::now(),

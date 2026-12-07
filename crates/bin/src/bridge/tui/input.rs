@@ -157,6 +157,10 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
             "open Session Settings (Peer Settings from session list)",
         ),
         ("/clear", "clear display (entries still in DB)"),
+        (
+            "/copy",
+            "copy the last command result in this tab as plain text",
+        ),
         ("/raw", "dump raw entry data for debugging"),
         ("/debug", "toggle debug mode (Ctrl+D)"),
         ("/expand", "toggle expand/collapse tool calls (Ctrl+O)"),
@@ -1156,6 +1160,7 @@ fn parse_chat_line(app: &mut App, text: &str) -> Option<ChatAction> {
         "/parent" => return Some(ChatAction::OpenParent),
         "/models" => return Some(ChatAction::OpenModelsSettings),
         "/settings" => return Some(ChatAction::OpenSettings(SettingsScope::Session)),
+        "/copy" => return Some(ChatAction::CopyCommandResult),
         "/clear" => {
             app.active_mut().clear_view();
             return None;
@@ -2136,6 +2141,7 @@ mod tests {
             "/models",
             "/settings",
             "/clear",
+            "/copy",
             "/raw",
             "/debug",
             "/expand",

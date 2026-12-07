@@ -39,6 +39,7 @@ pub(super) struct TabLive {
     pub(super) telemetry: Option<chaz_core::session::usage::SessionTelemetry>,
     /// View-local command/error output is not stored in the session DB.
     local_entries: Vec<SessionEntry>,
+    last_command_result: Option<usize>,
     pub(super) incarnation: u64,
     pub(super) observation: Option<Observation>,
     pub(super) snapshot_overdue: bool,
@@ -166,6 +167,18 @@ impl Tab {
         self.touch_transcript();
     }
 
+    pub(super) fn add_command_result(&mut self, entry: SessionEntry) {
+        self.live.last_command_result = Some(self.live.local_entries.len());
+        self.add_local(entry);
+    }
+
+    pub(super) fn last_command_result(&self) -> Option<&str> {
+        self.live
+            .last_command_result
+            .and_then(|index| self.live.local_entries.get(index))
+            .map(|entry| entry.content.as_str())
+    }
+
     pub(super) fn clear_view(&mut self) {
         self.entries.clear();
         self.live.entry_ids.clear();
@@ -175,6 +188,7 @@ impl Tab {
         self.live.expanded_thinking.clear();
         self.live.telemetry = None;
         self.live.local_entries.clear();
+        self.live.last_command_result = None;
         self.scroll_offset = 0;
         self.expanded_entries.clear();
         self.touch_transcript();
