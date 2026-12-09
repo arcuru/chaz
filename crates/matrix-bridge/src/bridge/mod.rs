@@ -92,6 +92,7 @@ pub struct MatrixBridge {
     /// credential nor part of any session's LLM context lives here — currently
     /// the per-`(login, room)` [`RoomMode`].
     bridge_db: BridgeDb,
+    history: Option<Arc<history::on_demand::Service>>,
     /// Cooperative shutdown signal. When the parent (typically `main` after
     /// the TUI exits) calls `notify_waiters`, the sync loop returns `Ok(())`
     /// instead of looping on the client sync.
@@ -124,8 +125,22 @@ impl MatrixBridge {
             login_id,
             owning_agent,
             bridge_db,
+            history: None,
             shutdown,
         })
+    }
+
+    pub fn with_history(
+        mut self,
+        endpoint: chaz_core::session::fixed_call::FixedCall,
+        journal: std::path::PathBuf,
+    ) -> anyhow::Result<Self> {
+        self.history = Some(Arc::new(history::on_demand::Service::new(
+            endpoint,
+            journal,
+            &self.login_id,
+        )?));
+        Ok(self)
     }
 }
 
@@ -1032,6 +1047,7 @@ impl Bridge for MatrixBridge {
         let shutdown = self.shutdown;
         let stopping = shutdown.notified();
         tokio::pin!(stopping);
+        let history_service = self.history;
 
         let allow_list = creds
             .allow_list
@@ -1138,14 +1154,21 @@ impl Bridge for MatrixBridge {
         // A quarantined startup room retries without joining the sync future.
         {
             let history = history.clone();
+            let history_service = history_service.clone();
             let startup_rooms = startup_rooms.clone();
             let retries = Arc::downgrade(&history_retries);
             mc.client()
                 .add_event_handler(move |event: OriginalSyncRoomMemberEvent, room: Room| {
                     let history = history.clone();
+                    let history_service = history_service.clone();
                     let startup_rooms = startup_rooms.clone();
                     let retries = retries.clone();
                     async move {
+                        if room.client().user_id() == Some(event.state_key.as_ref())
+                            && let Some(service) = history_service.filter(|service| service.matches(&room))
+                        {
+                            Box::pin(service.invalidate()).await;
+                        }
                         if room.client().user_id() != Some(event.state_key.as_ref())
                             || event.content.membership != MembershipState::Join
                         {
@@ -1205,6 +1228,11 @@ impl Bridge for MatrixBridge {
 
         info!("The client is ready! Listening to new messages…");
 
+        if let Some(service) = &history_service {
+            let service = service.clone();
+            let client = mc.client().clone();
+            startup.spawn(async move { service.run(client).await });
+        }
         // --- Startup: install response callbacks for every room this login
         //     already has a session bound to. This is what makes the daemon's
         //     replies (including scheduler fires) deliver when no user has
@@ -1271,6 +1299,8 @@ impl Bridge for MatrixBridge {
             let workspace = Arc::downgrade(&workspace);
             let workspace_rooms = workspace_rooms.clone();
             let bridge_db = bridge_db.clone();
+            let history_service = history_service.clone();
+
             mc.client().add_event_handler(
                 move |event: OriginalSyncRoomMessageEvent, room: Room| {
                     let server = server.clone();
@@ -1291,6 +1321,7 @@ impl Bridge for MatrixBridge {
                     let workspace = workspace.upgrade();
                     let workspace_rooms = workspace_rooms.clone();
                     let bridge_db = bridge_db.clone();
+                    let history_service = history_service.clone();
                     async move {
                         let (Some(attached_channels), Some(workspace)) = (attached_channels, workspace) else { return; };
                         let handle = async move {
@@ -1300,6 +1331,13 @@ impl Bridge for MatrixBridge {
                         let MessageType::Text(text_content) = &event.content.msgtype else {
                             return;
                         };
+                        // History treats a visible clear marker as a stop
+                        // even if the command itself doesn't get executed.
+                        if history::is_clear_marker(&event.content, &text_content.body)
+                            && let Some(service) = history_service.filter(|service| service.matches(&room))
+                        {
+                            Box::pin(service.invalidate()).await;
+                        }
                         let Some(bot_uid) = room.client().user_id().map(|u| u.to_string()) else {
                             return;
                         };

@@ -26,5 +26,5 @@ pub mod rooms;
 mod store_lock;
 
 pub use bridge::MatrixBridge;
-pub use config::{MatrixBridgeConfig, MatrixLoginConfig};
+pub use config::{MatrixBridgeConfig, MatrixHistoryServing, MatrixLoginConfig};
 pub use credentials::MatrixCredentials;

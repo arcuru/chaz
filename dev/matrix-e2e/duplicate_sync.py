@@ -1,21 +1,49 @@
 #!/usr/bin/env python3
-"""Loopback Synapse proxy for duplicate and historical /sync delivery."""
+"""Loopback Synapse proxy for sync redelivery or a held history fetch."""
 
+import argparse
 import json
-import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-PORT, UPSTREAM_PORT = map(int, sys.argv[1:3])
-REPLAY = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("port", type=int)
+parser.add_argument("upstream_port", type=int)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--replay", type=Path)
+mode.add_argument("--hold-history", type=Path)
+args = parser.parse_args()
+PORT, UPSTREAM_PORT = args.port, args.upstream_port
+REPLAY, HOLD_HISTORY = args.replay, args.hold_history
 REPLAY_LOCK = Lock()
+
+
+def history_hold():
+    if HOLD_HISTORY is not None:
+        try:
+            return HOLD_HISTORY.read_text().strip() or None
+        except FileNotFoundError:
+            pass
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
     def forward(self):
+        hold = history_hold()
+        if (hold and self.command == "GET"
+                and self.path.split("?", 1)[0].endswith("/messages")):
+            print("history request held: " + hold, flush=True)
+            deadline = time.monotonic() + 40
+            while history_hold() == hold and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if history_hold() == hold:
+                self.send_error(503)
+                return
+            print("history request released: " + hold, flush=True)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         headers = {
             key: value
@@ -34,7 +62,7 @@ class Handler(BaseHTTPRequestHandler):
             response = error
         with response:
             payload = response.read()
-            if response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
+            if HOLD_HISTORY is None and response.status == 200 and self.path.startswith("/_matrix/client/v3/sync?"):
                 data = json.loads(payload)
                 rooms = data.get("rooms", {}).get("join", {})
                 if REPLAY is None:

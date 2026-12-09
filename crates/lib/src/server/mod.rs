@@ -23,6 +23,9 @@ use crate::hosted_index::HostedIndex;
 use crate::runtime;
 use crate::security::SecurityContext;
 use crate::session::TurnCallIdentity;
+use crate::session::fixed_call::{
+    Binding as MatrixHistoryBinding, FixedCall, MATRIX_HISTORY_TOOL, MatrixWaitPlan,
+};
 use crate::session::turn_recorder::{EXECUTION_YIELDED, TurnRecorderOptions};
 use crate::session::{
     EntryType, Session, SessionCommand, SessionCommandOutcome, SessionCommandRequest,
@@ -59,6 +62,34 @@ mod suspended_wait;
 
 pub use build::{BuildOptions, BuiltServer, McpReadiness, build};
 pub use runtime_lease::{LeaseError, LocalRuntimeLease, OwnerId, RuntimeLease};
+
+enum ServerWait {
+    Job(Box<crate::session::wait_resume::ResumableWait>),
+    Matrix(Box<MatrixWaitPlan>),
+}
+
+impl ServerWait {
+    fn key(&self) -> String {
+        match self {
+            Self::Job(plan) => plan.checkpoint.key(),
+            Self::Matrix(plan) => plan.key(),
+        }
+    }
+
+    fn attempt_id(&self) -> &str {
+        match self {
+            Self::Job(plan) => &plan.checkpoint.attempt_id,
+            Self::Matrix(plan) => &plan.site.attempt_id,
+        }
+    }
+
+    fn agent(&self) -> &str {
+        match self {
+            Self::Job(plan) => &plan.checkpoint.agent_name,
+            Self::Matrix(plan) => &plan.identity.agent,
+        }
+    }
+}
 
 /// Maximum number of concurrent LLM calls across all conversations.
 const MAX_CONCURRENT_LLM_CALLS: usize = 10;
@@ -585,6 +616,7 @@ pub struct Server {
     /// Wait checkpoints this process already resumed or found ineligible.
     /// Each is considered for automatic resume at most once per process.
     considered_wait_checkpoints: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    matrix_history: OnceLock<MatrixHistoryBinding>,
     /// Per-schedule accounting locks. Schedule turns deliberately overlap, but
     /// their lifecycle read-modify-write operations must not lose increments:
     /// `max_fires` admission reserves its slot under these locks, so
@@ -770,6 +802,7 @@ impl Server {
             approval_timeout: std::sync::RwLock::new(
                 crate::bridge::ApprovalsConfig::default().timeout(),
             ),
+            matrix_history: OnceLock::new(),
             routine_engine: OnceLock::new(),
             mcp_registry,
             // Ready by default: only the deferred fast-start path (build)
@@ -803,6 +836,29 @@ impl Server {
 
     pub fn agent_index(&self) -> &HostedIndex {
         &self.agent_index
+    }
+
+    fn has_matrix_history_binding(&self, db: &eidetica::Database) -> bool {
+        self.matrix_history
+            .get()
+            .and_then(MatrixHistoryBinding::matrix_session)
+            == Some(db.root_id())
+    }
+
+    async fn matrix_history_endpoint(
+        &self,
+        db: &eidetica::Database,
+    ) -> anyhow::Result<Option<FixedCall>> {
+        if !self.has_matrix_history_binding(db) {
+            return Ok(None);
+        }
+        let Some(binding) = self.matrix_history.get() else {
+            return Ok(None);
+        };
+        let user = self.registry.user_lock().await;
+        Ok(Some(
+            FixedCall::open_matrix_requester(&user, binding.clone()).await?,
+        ))
     }
 
     pub fn mark_hosted_indices_complete(&self) {
@@ -1881,7 +1937,7 @@ impl Server {
             .await?;
         // A checkpointed wait left by a previous process is also catch-up
         // work: nothing else will write to announce it.
-        let has_catch_up = has_catch_up || {
+        let has_catch_up = has_catch_up || self.has_matrix_history_binding(session_db) || {
             let live = self.live_attempts.lock().await.clone();
             let interrupted = catch_up_session
                 .turn_requests(|name| self.agents.get(name).is_some(), &live)
@@ -2924,10 +2980,7 @@ impl Server {
         &self,
         session: &Session,
         live_attempts: &std::collections::HashSet<String>,
-    ) -> Option<(
-        crate::session::TurnRequest,
-        crate::session::wait_resume::ResumableWait,
-    )> {
+    ) -> Option<(crate::session::TurnRequest, ServerWait)> {
         let requests = match session
             .turn_requests(|name| self.agents.get(name).is_some(), live_attempts)
             .await
@@ -2938,10 +2991,38 @@ impl Server {
                 return None;
             }
         };
+        let matrix_history = match self.matrix_history_endpoint(session.database()).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                warn!(%error, "Holding configured Matrix history wait: cannot open exact binding");
+                None
+            }
+        };
         for request in requests {
             let TurnRequestState::Interrupted { attempt_id } = &request.state else {
                 continue;
             };
+            if let Some(endpoint) = &matrix_history {
+                match endpoint.matrix_wait_plan(&request.id, attempt_id).await {
+                    Ok(Some(plan)) => {
+                        let plan = ServerWait::Matrix(Box::new(plan));
+                        if !self
+                            .considered_wait_checkpoints
+                            .lock()
+                            .unwrap()
+                            .contains(&plan.key())
+                        {
+                            return Some((request, plan));
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(%error, attempt_id, "Cannot restore exact Matrix history wait; holding attempt");
+                        continue;
+                    }
+                }
+            }
             let checkpoint = match session.latest_job_wait_checkpoint(attempt_id).await {
                 Ok(Some(checkpoint)) => checkpoint,
                 Ok(None) => continue,
@@ -2960,7 +3041,7 @@ impl Server {
                 continue;
             }
             match session.resumable_job_wait(&request.id, checkpoint).await {
-                Ok(Ok(plan)) => return Some((request, plan)),
+                Ok(Ok(plan)) => return Some((request, ServerWait::Job(Box::new(plan)))),
                 Ok(Err(reason)) => {
                     info!(
                         attempt_id,
@@ -2989,16 +3070,16 @@ impl Server {
         session_db: &eidetica::Database,
         job: Option<&crate::session::jobs::AcceptedAgentJob>,
         request: crate::session::TurnRequest,
-        plan: crate::session::wait_resume::ResumableWait,
+        plan: ServerWait,
         reserved_permit: Option<OwnedSemaphorePermit>,
         suspended: bool,
     ) -> anyhow::Result<Option<Option<String>>> {
-        let key = plan.checkpoint.key();
-        let attempt_id = plan.checkpoint.attempt_id.clone();
+        let key = plan.key();
+        let attempt_id = plan.attempt_id().to_owned();
         let hold = |reason: &str| {
             warn!(
                 session_db_id,
-                attempt_id, reason, "Holding checkpointed job wait for explicit retry"
+                attempt_id, reason, "Holding checkpointed tool wait for explicit retry"
             );
             self.considered_wait_checkpoints
                 .lock()
@@ -3006,6 +3087,10 @@ impl Server {
                 .insert(key.clone());
         };
         if let Some(job) = job {
+            if matches!(plan, ServerWait::Matrix(_)) {
+                hold("job sessions cannot resume Matrix history");
+                return Ok(None);
+            }
             if request.id.as_str() != job.directive_id {
                 hold("job session request is not its accepted Directive");
                 return Ok(None);
@@ -3095,7 +3180,7 @@ impl Server {
         ))
         .await
         {
-            Some(agent) if agent.name == plan.checkpoint.agent_name => agent,
+            Some(agent) if agent.name == plan.agent() => agent,
             _ => {
                 release().await;
                 hold("request now resolves to a different Agent");
@@ -3131,7 +3216,7 @@ impl Server {
         )
         .await;
         let live = self.live_attempts.lock().await.clone();
-        let current = match fresh.turn_state_for_entry(&request.id, &live).await {
+        let selected = matches!(fresh.turn_state_for_entry(&request.id, &live).await,
             Ok(
                 TurnRequestState::Interrupted {
                     attempt_id: current,
@@ -3139,21 +3224,43 @@ impl Server {
                 | TurnRequestState::InFlight {
                     attempt_id: current,
                 },
-            ) if current == plan.checkpoint.attempt_id
-                && (suspended || !live.contains(&current)) =>
-            {
-                fresh
-                    .latest_job_wait_checkpoint(&current)
+            ) if current == attempt_id && (suspended || !live.contains(&current)));
+        let plan = match (selected, plan) {
+            (true, ServerWait::Job(plan)) => {
+                let current = fresh
+                    .latest_job_wait_checkpoint(&attempt_id)
                     .await
                     .ok()
                     .flatten()
-                    .filter(|checkpoint| checkpoint == &plan.checkpoint)
+                    .filter(|checkpoint| checkpoint == &plan.checkpoint);
+                match current {
+                    Some(checkpoint) => fresh
+                        .resumable_job_wait(&request.id, checkpoint)
+                        .await
+                        .map(|result| result.map(|plan| ServerWait::Job(Box::new(plan)))),
+                    None => Ok(Err("checkpoint changed before resumption")),
+                }
             }
-            _ => None,
-        };
-        let plan = match current {
-            Some(checkpoint) => fresh.resumable_job_wait(&request.id, checkpoint).await,
-            None => Ok(Err("attempt changed before resumption")),
+            (true, ServerWait::Matrix(plan)) => {
+                async {
+                    let Some(endpoint) = self.matrix_history_endpoint(session_db).await? else {
+                        return Ok(Err("configured Matrix history binding disappeared"));
+                    };
+                    match endpoint.matrix_wait_plan(&request.id, &attempt_id).await? {
+                        Some(current)
+                            if current.site == plan.site
+                                && current.identity == plan.identity
+                                && current.context == plan.context
+                                && current.model_origin == plan.model_origin =>
+                        {
+                            Ok(Ok(ServerWait::Matrix(Box::new(current))))
+                        }
+                        _ => Ok(Err("Matrix checkpoint changed before resumption")),
+                    }
+                }
+                .await
+            }
+            (false, _) => Ok(Err("attempt changed before resumption")),
         };
         let (plan, attempt) = match plan {
             Ok(Ok(plan)) => match fresh.read_turn_attempt(&attempt_id).await {
@@ -3191,13 +3298,7 @@ impl Server {
             .unwrap()
             .insert(key.clone());
         self.live_attempts.lock().await.insert(attempt_id.clone());
-        info!(
-            session_db_id,
-            attempt_id,
-            child = %plan.checkpoint.child_session_db_id,
-            deadline = %plan.checkpoint.deadline,
-            "Resuming checkpointed job wait"
-        );
+        info!(session_db_id, attempt_id, "Resuming checkpointed tool wait");
         self.spawn_agent_task(
             session_db_id.to_string(),
             fresh,
@@ -3638,10 +3739,28 @@ impl Server {
         attempt: TurnAttempt,
         spawn: SpawnContext,
         reserved_permit: Option<OwnedSemaphorePermit>,
-        resume: Option<crate::session::wait_resume::ResumableWait>,
+        resume: Option<ServerWait>,
     ) {
         let agent_name = agent.name.clone();
         let agent_identity = self.agent_index.find_by_name(&agent_name);
+        let matrix_history = if spawn.call_depth == 0
+            && spawn.parent_tools.is_none()
+            && spawn.job_authority.is_none()
+        {
+            match self.matrix_history_endpoint(session.database()).await {
+                Ok(endpoint) => endpoint.filter(|endpoint| {
+                    agent_identity
+                        .as_ref()
+                        .is_some_and(|agent| endpoint.requester_is(&agent.pubkey))
+                }),
+                Err(error) => {
+                    warn!(%error, "Matrix history unavailable: cannot open configured requester");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // A Worker child's system prompt is the template prompt with the
         // preset's `role_suffix` appended (when one was resolved). Spawn is
         // the only producer of `worker_prompt`, and it is always `Some`
@@ -3794,7 +3913,7 @@ impl Server {
                     continuation: predecessor.zip(resume.as_ref()).map(|(predecessor, plan)| {
                         execution::Continuation {
                             predecessor: predecessor.id,
-                            checkpoint: plan.checkpoint.key(),
+                            checkpoint: plan.key(),
                         }
                     }),
                 };
@@ -3880,6 +3999,7 @@ impl Server {
                 Some(parent) => parent.narrow(allowed_tools.as_deref()),
                 None => ScopedTools::new(tools, allowed_tools),
             }
+            .with_matrix_history(matrix_history.is_some())
             .with_active_extensions(Some(active_extensions.clone()));
 
             // Stable for the session, independent of whether this turn came
@@ -3923,15 +4043,19 @@ impl Server {
                 call_cancel: None,
             };
 
-            if resume.is_some() && tool_ctx.tools.get(runtime::JOB_WAIT_TOOL).is_none() {
-                warn!(session_db_id, attempt_id = %attempt.attempt_id, "job_wait is no longer in scope; holding checkpointed attempt");
-                return;
+            if let Some(wait) = &resume {
+                let name = match wait { ServerWait::Job(_) => runtime::JOB_WAIT_TOOL, ServerWait::Matrix(_) => MATRIX_HISTORY_TOOL };
+                if tool_ctx.tools.get(name).is_none() {
+                    warn!(session_db_id, attempt_id = %attempt.attempt_id, name, "Wait is no longer in scope; holding checkpointed attempt");
+                    return;
+                }
             }
             let tool_defs = tool_ctx.definitions();
             let prepared = {
                 let s = session.lock().await;
                 let snapshot = match &resume {
-                    Some(plan) => Ok(plan.checkpoint.context_snapshot.clone()),
+                    Some(ServerWait::Job(plan)) => Ok(plan.checkpoint.context_snapshot.clone()),
+                    Some(ServerWait::Matrix(plan)) => Ok(plan.context.clone()),
                     None => match spawn_extensions.prepare_durable_context(&s, &agent_name, Some(&attempt.request_id), &active_extensions).await {
                         Ok(_) => s.database().snapshot().await.map_err(anyhow::Error::from),
                         Err(error) => Err(error),
@@ -4044,10 +4168,11 @@ impl Server {
                 },
                 TurnRecorderOptions {
                     // A resumed attempt appends after its own persisted records.
-                    next_sequence: resume.as_ref().map_or(0, |plan| plan.next_sequence),
-                    explicit_bridge_send: resume.as_ref().is_some_and(|plan| plan.runtime.matrix_send_queued),
+                    next_sequence: match &resume { Some(ServerWait::Job(plan)) => plan.next_sequence, Some(ServerWait::Matrix(plan)) => plan.next_sequence, None => 0 },
+                    explicit_bridge_send: match &resume { Some(ServerWait::Job(plan)) => plan.runtime.matrix_send_queued, Some(ServerWait::Matrix(plan)) => plan.runtime.matrix_send_queued, None => false },
                     context_snapshot,
                     can_suspend: spawn.completion_tx.is_none(),
+                    matrix_history,
                     #[cfg(test)]
                     fail_after: Some(transcript_fail_after),
                 },
@@ -4067,7 +4192,7 @@ impl Server {
                 branch_id.clone().map(|id| (claim_db.clone(), id)),
             ));
             let result = match resume {
-                Some(plan) => Box::pin(runtime::resume_cancellable_with_recorder(
+                Some(ServerWait::Job(plan)) => Box::pin(runtime::resume_cancellable_with_recorder(
                     effective_model.as_deref(),
                     assembled.messages,
                     &backend,
@@ -4082,6 +4207,11 @@ impl Server {
                     scope,
                 ))
                 .await,
+                Some(ServerWait::Matrix(plan)) => Box::pin(runtime::resume_matrix_with_recorder(
+                    effective_model.as_deref(), assembled.messages, &backend,
+                    &request_security, &tool_ctx, &policies, recorder.clone(),
+                    Some(spawn_extensions.as_ref()), Some(&cancel), capacity, *plan, scope,
+                )).await,
                 None => Box::pin(runtime::execute_cancellable_with_recorder(
                     effective_model.as_deref(),
                     assembled.messages,

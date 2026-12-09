@@ -17,6 +17,8 @@ use crate::error::LlmError;
 use crate::extension::projection::{self, ContextSource, ProjectedRequest};
 use crate::extension::{ExtensionHub, HookContext, ToolCallDecision};
 use crate::security::SecurityContext;
+use crate::session::fixed_call::MatrixRelease;
+use crate::session::fixed_call::{MATRIX_HISTORY_TOOL, PairedMatrixWait};
 use crate::tool::{
     NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolPolicyRegistry,
 };
@@ -159,6 +161,31 @@ pub trait RuntimeRecorder: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// The fixed Matrix carrier owns the atomic pair. A recorder without a
+    /// pinned direct endpoint cannot issue a remote read.
+    #[doc(hidden)]
+    fn observe_matrix_history<'a>(
+        &'a self,
+        _intent: MatrixHistoryIntent<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<MatrixObservation, String>> + Send + 'a>> {
+        Box::pin(async { Ok(MatrixObservation::NotConfigured) })
+    }
+}
+
+#[doc(hidden)]
+pub struct MatrixHistoryIntent<'a> {
+    pub(crate) site: &'a crate::session::worker_links::WorkerCallSite,
+    pub(crate) issue: Option<(&'a serde_json::Value, Duration, String)>,
+    pub(crate) cancel: Option<&'a TurnCancel>,
+    pub(crate) leak_detector: &'a crate::security::LeakDetector,
+}
+
+#[doc(hidden)]
+pub enum MatrixObservation {
+    NotConfigured,
+    Cancelled,
+    Paired(Box<PairedMatrixWait>),
 }
 
 pub struct CallContext {
@@ -213,6 +240,29 @@ pub struct RuntimeResume {
     pub matrix_send_queued: bool,
     /// Calls that already passed the per-turn rate limiter, by tool name.
     pub rate_limited_calls: Vec<(String, chrono::DateTime<chrono::Utc>)>,
+}
+
+enum TurnResume {
+    JobWait(RuntimeResume),
+    MatrixPending {
+        prefix: RuntimeResume,
+        site: crate::session::worker_links::WorkerCallSite,
+    },
+    MatrixPaired {
+        prefix: RuntimeResume,
+        result: RuntimeMessage,
+        release: Box<MatrixRelease>,
+    },
+}
+
+impl TurnResume {
+    fn prefix(&self) -> &RuntimeResume {
+        match self {
+            Self::JobWait(prefix)
+            | Self::MatrixPaired { prefix, .. }
+            | Self::MatrixPending { prefix, .. } => prefix,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -741,24 +791,26 @@ async fn finalize_outcome(
     hub: Option<&ExtensionHub>,
     (ctx, owner): (Option<&HookContext>, Option<&crate::hosted_index::DbEntry>),
     outcome: RuntimeOutcome,
-    request: (&[RuntimeMessage], &[ToolDefinition]),
+    request: Option<(&[RuntimeMessage], &[ToolDefinition])>,
     backend: &BackendManager,
     security: &SecurityContext,
     cancel: Option<&TurnCancel>,
 ) -> RuntimeOutcome {
     if let (Some(hub), Some(ctx)) = (hub, ctx) {
-        until_cancelled(
-            cancel,
-            hub.fire_turn_complete_for(
-                (ctx, owner),
-                || crate::extension::turn::public_messages(request.0, &outcome.body),
-                request.1,
-                backend,
-                security,
+        if let Some((messages, tools)) = request {
+            until_cancelled(
                 cancel,
-            ),
-        )
-        .await;
+                hub.fire_turn_complete_for(
+                    (ctx, owner),
+                    || crate::extension::turn::public_messages(messages, &outcome.body),
+                    tools,
+                    backend,
+                    security,
+                    cancel,
+                ),
+            )
+            .await;
+        }
         hub.fire_agent_end(ctx).await;
     }
     outcome
@@ -929,6 +981,7 @@ struct RoundProjector<'a> {
     last_request: Option<ProjectedRequest>,
     /// Native in-request autocompaction, when the extension enables it.
     compactor: Option<Box<autocompact::Compactor>>,
+    matrix_release: Option<Box<MatrixRelease>>,
 }
 
 impl<'a> RoundProjector<'a> {
@@ -965,6 +1018,7 @@ impl<'a> RoundProjector<'a> {
             rounds: Vec::new(),
             last_request: None,
             compactor: None,
+            matrix_release: None,
         }
     }
 
@@ -1239,7 +1293,20 @@ impl<'a> RoundProjector<'a> {
         model_round: u64,
         max_retries: u32,
         recorder: &Option<Arc<dyn RuntimeRecorder>>,
-    ) -> Result<Result<LLMResponse, LlmError>, String> {
+    ) -> Result<Result<LLMResponse, LlmError>, TurnError> {
+        // A transport retry would send the projected page again without
+        // returning through the current-window admission fence.
+        let max_retries = if self.matrix_release.is_some() {
+            0
+        } else {
+            max_retries
+        };
+        if let Some(release) = &self.matrix_release {
+            release
+                .require_current()
+                .await
+                .map_err(|err| TurnError::ContinuationHeld(err.to_string()))?;
+        }
         let sources = self.sources_for(messages.len());
         let refreshed = if let Some(recorder) = recorder {
             recorder.fresh_call_context(messages, &sources).await?
@@ -1340,7 +1407,8 @@ impl<'a> RoundProjector<'a> {
                 estimated: input_tokens,
                 budget,
             }
-            .to_string());
+            .to_string()
+            .into());
         }
         backend
             .validate_request_replay(model, self.resolved_model, messages)
@@ -1374,6 +1442,16 @@ impl<'a> RoundProjector<'a> {
                 })
                 .await?;
         }
+        // Projection and the awaited recorder may have taken time or
+        // observed a newer replica cut. Admission is not permission to
+        // release an invalidated page; do not send or replay this round.
+        if let Some(release) = &self.matrix_release {
+            release
+                .require_current()
+                .await
+                .map_err(|err| TurnError::ContinuationHeld(err.to_string()))?;
+            require_matrix_origin(backend, model, release.model_origin.as_deref())?;
+        }
         let started = std::time::Instant::now();
         let response = llm_call_with_retry(
             backend,
@@ -1404,6 +1482,18 @@ impl<'a> RoundProjector<'a> {
         }
         self.last_request = projected;
         Ok(response)
+    }
+
+    fn turn_complete_request<'b>(
+        &'b self,
+        messages: &'b [RuntimeMessage],
+        tools: &'b [ToolDefinition],
+    ) -> Option<(&'b [RuntimeMessage], &'b [ToolDefinition])> {
+        // A turn-complete observer can choose a separate model. It has no
+        // authorization to replay this turn's history page.
+        self.matrix_release
+            .is_none()
+            .then(|| self.last_request(messages, tools))
     }
 
     fn last_request<'b>(
@@ -1481,7 +1571,7 @@ pub async fn resume_with_recorder(
         hub,
         None,
         capacity,
-        Some(resume),
+        Some(TurnResume::JobWait(resume)),
         scope,
     )
     .await
@@ -1549,10 +1639,205 @@ pub async fn resume_cancellable_with_recorder(
         hub,
         cancel,
         capacity,
-        Some(resume),
+        Some(TurnResume::JobWait(resume)),
         scope,
     )
     .await
+}
+
+/// Continue a verified Matrix tail without invoking the tool or writing its
+/// already-paired result. The recorder starts just after that commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resume_paired_matrix_with_recorder(
+    model: Option<&str>,
+    initial_messages: Vec<RuntimeMessage>,
+    backend: &BackendManager,
+    security: &SecurityContext,
+    tool_ctx: &ToolContext,
+    policies: &ToolPolicyRegistry,
+    recorder: Arc<dyn RuntimeRecorder>,
+    hub: Option<&ExtensionHub>,
+    cancel: Option<&TurnCancel>,
+    capacity: Option<ExecutionCapacity>,
+    proof: crate::session::fixed_call::PairedMatrixWait,
+    scope: ModelCallScope,
+) -> Result<RuntimeOutcome, TurnError> {
+    let record = proof.record;
+    let Some(identity) = &record.identity else {
+        return Err(TurnError::ContinuationHeld(
+            "missing history recorder identity".into(),
+        ));
+    };
+    if scope.attempt_id.as_deref() != Some(&record.attempt_id)
+        || tool_ctx.agent_name != identity.agent
+        || backend.resolve_model_name(model) != identity.requested_model
+    {
+        return Err(TurnError::ContinuationHeld(
+            "history recorder identity changed".into(),
+        ));
+    }
+    require_matrix_origin(backend, model, proof.release.model_origin.as_deref())?;
+    let result = paired_matrix_message(&record, security)?;
+    Box::pin(run_turn(
+        model,
+        initial_messages,
+        backend,
+        security,
+        tool_ctx,
+        policies,
+        Some(recorder),
+        hub,
+        cancel,
+        capacity,
+        Some(TurnResume::MatrixPaired {
+            prefix: proof.prefix,
+            release: proof.release,
+            result,
+        }),
+        scope,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resume_matrix_with_recorder(
+    model: Option<&str>,
+    initial_messages: Vec<RuntimeMessage>,
+    backend: &BackendManager,
+    security: &SecurityContext,
+    tool_ctx: &ToolContext,
+    policies: &ToolPolicyRegistry,
+    recorder: Arc<dyn RuntimeRecorder>,
+    hub: Option<&ExtensionHub>,
+    cancel: Option<&TurnCancel>,
+    capacity: Option<ExecutionCapacity>,
+    plan: crate::session::fixed_call::MatrixWaitPlan,
+    scope: ModelCallScope,
+) -> Result<RuntimeOutcome, TurnError> {
+    require_matrix_origin(backend, model, plan.model_origin.as_deref())?;
+    let admitted = tool_ctx.tools.permits_matrix_history()
+        && tool_ctx.tools.get(MATRIX_HISTORY_TOOL).is_some_and(|tool| {
+            !security.needs_approval(MATRIX_HISTORY_TOOL, &policies.resolve(&*tool).approval)
+        });
+    if !admitted
+        || tool_ctx.call_depth != 0
+        || scope.attempt_id.as_deref() != Some(&plan.site.attempt_id)
+        || tool_ctx.agent_name != plan.identity.agent
+        || backend.resolve_model_name(model) != plan.identity.requested_model
+        || !matrix_history_restorable(hub, tool_ctx).await
+    {
+        return Err(TurnError::ContinuationHeld(
+            "Matrix history turn authority or runtime identity changed".into(),
+        ));
+    }
+    if let Some(proof) = plan.paired {
+        return Box::pin(resume_paired_matrix_with_recorder(
+            model,
+            initial_messages,
+            backend,
+            security,
+            tool_ctx,
+            policies,
+            recorder,
+            hub,
+            cancel,
+            capacity,
+            proof,
+            scope,
+        ))
+        .await;
+    }
+    Box::pin(run_turn(
+        model,
+        initial_messages,
+        backend,
+        security,
+        tool_ctx,
+        policies,
+        Some(recorder),
+        hub,
+        cancel,
+        capacity,
+        Some(TurnResume::MatrixPending {
+            prefix: plan.runtime,
+            site: plan.site,
+        }),
+        scope,
+    ))
+    .await
+}
+
+fn require_matrix_origin(
+    backend: &BackendManager,
+    model: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), TurnError> {
+    if origin.is_none() || backend.matrix_history_origin(model).as_deref() != origin {
+        return Err(TurnError::ContinuationHeld(
+            "Matrix history model connection changed or is unknown".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn paired_matrix_message(
+    record: &crate::session::TurnTranscriptRecord,
+    security: &SecurityContext,
+) -> Result<RuntimeMessage, TurnError> {
+    let crate::session::TurnTranscriptMessage::ToolResult {
+        name,
+        call_id,
+        output,
+        ..
+    } = &record.message
+    else {
+        return Err(TurnError::ContinuationHeld(
+            "missing paired history result".into(),
+        ));
+    };
+    // This result is already durable. Current screening must accept it
+    // unchanged; never re-run output hooks or overwrite a committed row.
+    if !security
+        .leak_detector
+        .scan(output)
+        .is_ok_and(|scanned| &scanned == output)
+    {
+        return Err(TurnError::ContinuationHeld(
+            "paired history result failed output screening".into(),
+        ));
+    }
+    Ok(RuntimeMessage::ToolResult {
+        call_id: call_id.clone(),
+        content: wrap_tool_output(name, output),
+    })
+}
+
+/// Hold any active hook with live-only state on this disposable route.
+/// Extensions that run projection or compaction aren't permitted to send a
+/// history result to a second backend before the ordinary admission fence.
+pub(crate) async fn matrix_history_restorable(
+    hub: Option<&ExtensionHub>,
+    ctx: &ToolContext,
+) -> bool {
+    let Some(hub) = hub else { return true };
+    if hub.has_context_projection() || hub.has_durable_context() {
+        return false;
+    }
+    let db = ctx.session.lock().await.database().clone();
+    crate::extension::read_active(&db).await.is_ok_and(|_| {
+        !ctx.active_extensions.iter().any(|name| {
+            name == crate::extensions::autocompact::NAME
+                || hub.hooks_for(name).iter().any(|hook| {
+                    matches!(
+                        hook,
+                        crate::extension::HookKind::BeforeAgentStart
+                            | crate::extension::HookKind::ToolCall
+                            | crate::extension::HookKind::ToolResult
+                            | crate::extension::HookKind::AgentEnd
+                    )
+                })
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1567,7 +1852,7 @@ async fn run_turn(
     hub: Option<&ExtensionHub>,
     cancel: Option<&TurnCancel>,
     capacity: Option<ExecutionCapacity>,
-    resume: Option<RuntimeResume>,
+    resume: Option<TurnResume>,
     scope: ModelCallScope,
 ) -> Result<RuntimeOutcome, TurnError> {
     if scope.prompt_only
@@ -1583,7 +1868,7 @@ async fn run_turn(
     if let Some(resume) = &resume {
         // Before capability errors, projector/hooks, approval, observation or retirement.
         backend
-            .validate_pending_replay(model, &resolved_model, &resume.prior_messages)
+            .validate_pending_replay(model, &resolved_model, &resume.prefix().prior_messages)
             .map_err(|error| TurnError::ContinuationHeld(error.to_string()))?;
     }
     let tools = &tool_ctx.tools;
@@ -1658,7 +1943,7 @@ async fn run_prepared_turn(
     hub: Option<&ExtensionHub>,
     cancel: Option<&TurnCancel>,
     mut capacity: Option<ExecutionCapacity>,
-    resume: Option<RuntimeResume>,
+    resume: Option<TurnResume>,
     supports_tools: bool,
     projector: &mut RoundProjector<'_>,
 ) -> Result<RuntimeOutcome, TurnError> {
@@ -1679,7 +1964,7 @@ async fn run_prepared_turn(
     });
 
     if resume.is_some() && ((tools.is_empty() && !tool_ctx.allow_no_reply) || !supports_tools) {
-        return Err("checkpointed job wait requires a tool-capable turn".into());
+        return Err("checkpointed turn requires a tool-capable model and scope".into());
     }
 
     // Tool-free jobs have the same next-call/closing boundary without adding
@@ -1746,7 +2031,7 @@ async fn run_prepared_turn(
                             body: content,
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &[]),
+                        Some(projector.last_request(&messages, &[])),
                         backend,
                         security,
                         cancel,
@@ -1795,6 +2080,22 @@ async fn run_prepared_turn(
 
     let mut iteration: usize = 0;
     if let Some(resume) = resume {
+        let mut waiting = None;
+        let (resume, paired) = match resume {
+            TurnResume::JobWait(prefix) => (prefix, None),
+            TurnResume::MatrixPending { prefix, site } => {
+                waiting = Some(site);
+                (prefix, None)
+            }
+            TurnResume::MatrixPaired {
+                prefix,
+                result,
+                release,
+            } => {
+                projector.matrix_release = Some(release);
+                (prefix, Some(result))
+            }
+        };
         let now = chrono::Utc::now();
         for (name, at) in &resume.rate_limited_calls {
             rate_limiter.record_past(name, (now - *at).to_std().unwrap_or_default());
@@ -1817,77 +2118,115 @@ async fn run_prepared_turn(
             messages.push(message);
         }
         model_sequence = resume.model_sequence;
-        let call = resume.call;
-        let result = match tools.get(&call.name) {
-            Some(tool) => {
-                let tool: &dyn crate::tool::Tool = &*tool;
-                let policy = policies.resolve(tool);
-                let args: serde_json::Value =
-                    serde_json::from_str(&call.arguments).unwrap_or_default();
-                let mut call_ctx = tool_ctx.clone();
-                call_ctx.tool_call_key = Some(format!(
-                    "{model_sequence}:{}:{}",
-                    resume.call_index, call.id
+        if let Some(site) = waiting {
+            let Some(matrix_recorder) = &recorder else {
+                return Err(TurnError::ContinuationHeld(
+                    "missing Matrix recorder".into(),
                 ));
-                call_ctx.set_tool_call_site(model_sequence, resume.call_index, &call.id, None);
-                call_ctx.grants = tool_ctx.resolve_call_grants(&policy.grants, &call.name);
-                call_ctx.observation_deadline = Some(resume.deadline);
-                // The remaining policy budget, not a fresh one: an expired
-                // budget reports the original timeout immediately.
-                let remaining = (resume.policy_deadline - chrono::Utc::now())
-                    .to_std()
-                    .unwrap_or_default();
-                let timeout = Some(
-                    policy
-                        .timeout_duration()
-                        .map_or(remaining, |limit| remaining.min(limit)),
-                );
-                invoke_tool(
-                    tool,
-                    args,
-                    &call_ctx,
-                    timeout,
-                    policy
-                        .timeout
-                        .map_or(resume.policy_timeout_seconds, |limit| {
-                            resume.policy_timeout_seconds.min(limit)
-                        }),
-                    &call.name,
+            };
+            let observation = matrix_recorder
+                .observe_matrix_history(MatrixHistoryIntent {
+                    site: &site,
+                    issue: None,
                     cancel,
-                    &mut capacity,
-                    security,
-                    hub,
-                    hook_ctx.as_ref(),
-                    recorder
-                        .as_deref()
-                        .map(|recorder| (recorder, model_sequence, resume.call_index)),
-                )
-                .await?
+                    leak_detector: &security.leak_detector,
+                })
+                .await
+                .map_err(TurnError::ContinuationHeld)?;
+            match observation {
+                MatrixObservation::Paired(proof) => {
+                    projector.matrix_release = Some(proof.release);
+                    projector.note_exchange(messages.len(), model_sequence);
+                    messages.push(paired_matrix_message(&proof.record, security)?);
+                }
+                MatrixObservation::Cancelled => {
+                    return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
+                }
+                MatrixObservation::NotConfigured => {
+                    return Err(TurnError::ContinuationHeld(
+                        "missing Matrix endpoint".into(),
+                    ));
+                }
             }
-            None => Some(format!("Unknown tool: {}", call.name)),
-        };
-        let Some(result) = result else {
-            record_tool_result(
+        } else if let Some(paired) = paired {
+            if cancel.is_some_and(TurnCancel::is_cancelled) {
+                return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
+            }
+            projector.note_exchange(messages.len(), model_sequence);
+            messages.push(paired);
+        } else {
+            let call = resume.call;
+            let result = match tools.get(&call.name) {
+                Some(tool) => {
+                    let tool: &dyn crate::tool::Tool = &*tool;
+                    let policy = policies.resolve(tool);
+                    let args: serde_json::Value =
+                        serde_json::from_str(&call.arguments).unwrap_or_default();
+                    let mut call_ctx = tool_ctx.clone();
+                    call_ctx.tool_call_key = Some(format!(
+                        "{model_sequence}:{}:{}",
+                        resume.call_index, call.id
+                    ));
+                    call_ctx.set_tool_call_site(model_sequence, resume.call_index, &call.id, None);
+                    call_ctx.grants = tool_ctx.resolve_call_grants(&policy.grants, &call.name);
+                    call_ctx.observation_deadline = Some(resume.deadline);
+                    // The remaining policy budget, not a fresh one: an expired
+                    // budget reports the original timeout immediately.
+                    let remaining = (resume.policy_deadline - chrono::Utc::now())
+                        .to_std()
+                        .unwrap_or_default();
+                    let timeout = Some(
+                        policy
+                            .timeout_duration()
+                            .map_or(remaining, |limit| remaining.min(limit)),
+                    );
+                    invoke_tool(
+                        tool,
+                        args,
+                        &call_ctx,
+                        timeout,
+                        policy
+                            .timeout
+                            .map_or(resume.policy_timeout_seconds, |limit| {
+                                resume.policy_timeout_seconds.min(limit)
+                            }),
+                        &call.name,
+                        cancel,
+                        &mut capacity,
+                        security,
+                        hub,
+                        hook_ctx.as_ref(),
+                        recorder
+                            .as_deref()
+                            .map(|recorder| (recorder, model_sequence, resume.call_index)),
+                    )
+                    .await?
+                }
+                None => Some(format!("Unknown tool: {}", call.name)),
+            };
+            let Some(result) = result else {
+                record_tool_result(
+                    &recorder,
+                    model_sequence,
+                    resume.call_index,
+                    &call,
+                    TOOL_CANCELLED_OUTPUT,
+                    ToolResultOutcome::Cancelled,
+                )
+                .await?;
+                return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
+            };
+            settle_tool_result(
                 &recorder,
+                &mut messages,
                 model_sequence,
                 resume.call_index,
                 &call,
-                TOOL_CANCELLED_OUTPUT,
-                ToolResultOutcome::Cancelled,
+                result,
+                &mut matrix_send_queued,
             )
             .await?;
-            return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
-        };
-        settle_tool_result(
-            &recorder,
-            &mut messages,
-            model_sequence,
-            resume.call_index,
-            &call,
-            result,
-            &mut matrix_send_queued,
-        )
-        .await?;
+        }
         model_sequence += 1;
         iteration = model_sequence as usize;
     }
@@ -1973,7 +2312,7 @@ async fn run_prepared_turn(
                         body: content,
                         metadata: acc.finalize(),
                     },
-                    projector.last_request(&messages, &tool_defs),
+                    projector.turn_complete_request(&messages, &tool_defs),
                     backend,
                     security,
                     cancel,
@@ -2010,6 +2349,11 @@ async fn run_prepared_turn(
                     model_sequence += 1;
                     continue;
                 }
+                if projector.matrix_release.is_some() {
+                    return Err(TurnError::ContinuationHeld(
+                        "empty model reply after Matrix history; raw tool output is not a room reply".into(),
+                    ));
+                }
                 if let Some(RuntimeMessage::ToolResult { content, .. }) = messages.last() {
                     return Ok(finalize_outcome(
                         ambient_hub,
@@ -2018,7 +2362,7 @@ async fn run_prepared_turn(
                             body: content.clone(),
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &tool_defs),
+                        projector.turn_complete_request(&messages, &tool_defs),
                         backend,
                         security,
                         cancel,
@@ -2114,7 +2458,7 @@ async fn run_prepared_turn(
                             body: String::new(),
                             metadata: acc.finalize(),
                         },
-                        projector.last_request(&messages, &tool_defs),
+                        projector.turn_complete_request(&messages, &tool_defs),
                         backend,
                         security,
                         cancel,
@@ -2160,6 +2504,8 @@ async fn run_prepared_turn(
                     let result = match tools.get(&call.name) {
                         Some(tool) => {
                             let tool: &dyn crate::tool::Tool = &*tool;
+                            let native_history =
+                                tools.permits_matrix_history() && call.name == MATRIX_HISTORY_TOOL;
                             let policy = policies.resolve(tool);
                             let mut args: serde_json::Value =
                                 serde_json::from_str(&call.arguments).unwrap_or_default();
@@ -2187,7 +2533,9 @@ async fn run_prepared_turn(
                             }
 
                             // --- Security: approval gate ---
-                            if !approve_all && security.needs_approval(&call.name, &policy.approval)
+                            if !native_history
+                                && !approve_all
+                                && security.needs_approval(&call.name, &policy.approval)
                             {
                                 let sensitive_refs: Vec<&str> =
                                     policy.sensitive_params.iter().map(|s| s.as_str()).collect();
@@ -2347,6 +2695,83 @@ async fn run_prepared_turn(
                                     .and_then(|r| r.standalone_worker_invocation()),
                             );
                             call_ctx.grants = call_grants;
+                            if native_history {
+                                if call_index + 1 == tool_calls.len()
+                                    && !approve_all
+                                    && !security
+                                        .needs_approval(MATRIX_HISTORY_TOOL, &policy.approval)
+                                    && !hooks_injected
+                                    && !boundary_input_seen
+                                    && call_ctx.call_depth == 0
+                                    && let Some(site) = &call_ctx.tool_call_site
+                                    && site.execution_id.is_none()
+                                    && let Some(matrix_recorder) = &recorder
+                                    && timeout.is_none_or(|t| !t.is_zero())
+                                    && args.is_object()
+                                    && let Some(model_origin) = backend.matrix_history_origin(model)
+                                    && Box::pin(matrix_history_restorable(hub, tool_ctx)).await
+                                {
+                                    let observation = matrix_recorder
+                                        .observe_matrix_history(MatrixHistoryIntent {
+                                            site,
+                                            issue: Some((
+                                                &args,
+                                                timeout
+                                                    .unwrap_or(Duration::from_secs(30))
+                                                    .min(Duration::from_secs(30)),
+                                                model_origin,
+                                            )),
+                                            cancel,
+                                            leak_detector: &security.leak_detector,
+                                        })
+                                        .await
+                                        .map_err(TurnError::ContinuationHeld)?;
+                                    match observation {
+                                        MatrixObservation::Paired(proof) => {
+                                            if cancel.is_some_and(TurnCancel::is_cancelled) {
+                                                return Err(cancelled_outcome(
+                                                    &recorder,
+                                                    hub,
+                                                    hook_ctx.as_ref(),
+                                                    acc,
+                                                )
+                                                .await);
+                                            }
+                                            let result =
+                                                paired_matrix_message(&proof.record, security)?;
+                                            projector.matrix_release = Some(proof.release);
+                                            messages.push(result);
+                                            continue;
+                                        }
+                                        MatrixObservation::Cancelled => {
+                                            return Err(cancelled_outcome(
+                                                &recorder,
+                                                hub,
+                                                hook_ctx.as_ref(),
+                                                acc,
+                                            )
+                                            .await);
+                                        }
+                                        MatrixObservation::NotConfigured => {}
+                                    }
+                                }
+                                let output = r#"{"status":"unavailable","reason":"History requires the configured direct room binding and a restorable final call"}"#;
+                                warn!("Matrix history unavailable in this turn scope");
+                                record_tool_result(
+                                    &recorder,
+                                    model_sequence,
+                                    call_index,
+                                    call,
+                                    output,
+                                    ToolResultOutcome::Unavailable,
+                                )
+                                .await?;
+                                messages.push(RuntimeMessage::ToolResult {
+                                    call_id: call.id.clone(),
+                                    content: wrap_tool_output(&call.name, output),
+                                });
+                                continue;
+                            }
                             if call.name == JOB_WAIT_TOOL
                                 && let Ok((child, seconds)) =
                                     crate::tools::jobs::job_wait_arguments(&args)
@@ -2359,6 +2784,7 @@ async fn run_prepared_turn(
                                 // whose state the loader fully restores, is
                                 // resumable. Anything else stays held.
                                 if call_index + 1 == tool_calls.len()
+                                    && projector.matrix_release.is_none()
                                     && !approve_all
                                     && !hooks_injected
                                     && let Some(timeout) = timeout
