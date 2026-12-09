@@ -185,9 +185,7 @@ The standalone path:
 outcome.metadata }` to the owner's `schedule_fires` store. Autonomous
    wake cost lands on the agent's ledger; session usage stays
    Message-only (its tested invariant is untouched).
-6. **One-shot cleanup** — on a successful one-shot fire, delete the
-   `Schedule` row from the owner's `schedules` store (the engine drops the
-   in-memory entry via its existing OneShot path).
+6. **One-shot cleanup** — the clock dequeues the one-shot at its deadline but keeps its generation live until the detached handler returns. After a turn attempt, the handler deletes only the row it ran, not a replacement with the same schedule ID. An already-overdue row is never queued on load, so an unretired row is kept without replay.
 
 Implementation note: the standalone runner is a focused, separate method
 — it deliberately does **not** modify `spawn_agent_task`, to keep the

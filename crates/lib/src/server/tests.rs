@@ -2600,6 +2600,101 @@ async fn schedule_engine_for(
     engine
 }
 
+// Current-thread runtime: the clock returns from dispatch before the
+// spawned handler runs, deterministically exercising the retirement race.
+#[tokio::test]
+async fn due_agent_one_shot_reaches_pinned_session_once() {
+    let slot = crate::instance::ServerSlot::default();
+    let mut hub = crate::test_support::context_hub().await;
+    hub.install_all(vec![Arc::new(
+        crate::extensions::agent_schedule::AgentScheduleExtension::new(slot.clone()),
+    )])
+    .await
+    .unwrap();
+    let hub = Arc::new(hub);
+    let mock = Arc::new(crate::test_support::MockBackend::new());
+    mock.push_text("one-shot delivered");
+    let (_, stub_registry) = crate::test_support::fresh_session_registry().await;
+    let backend = BackendManager::with_mock(
+        mock.clone(),
+        crate::security::SecretStore::new(stub_registry.chaz_peer().clone()).await,
+    );
+    let (_instance, server, registry) = server_fixture_backend(
+        Arc::new(crate::test_support::MockHost::new()),
+        hub.clone(),
+        Some(backend.clone()),
+    )
+    .await;
+    slot.set(server.clone());
+    let (agent, adb) = seed_agent(&server, &registry, "alpha").await;
+    let owner = agent.db_id.to_string();
+    let (_conv, db) = registry.create_session(Some("pinned wake")).await.unwrap();
+    let sid = db.root_id().to_string();
+    registry
+        .attach_agent_to_session(&sid, &agent)
+        .await
+        .unwrap();
+    server
+        .register_session(&db, backend, Some("alpha".into()), None)
+        .await
+        .unwrap();
+    let engine = crate::routine::RoutineEngine::new(registry.chaz_peer().clone(), Some(hub))
+        .await
+        .unwrap();
+    server.set_routine_engine(engine.clone());
+
+    let fire_at = Utc::now() + chrono::Duration::seconds(2);
+    adb.upsert_schedule(Schedule::new(
+        "due-wake",
+        Trigger::OneShot { fire_at },
+        "wake up",
+        crate::agent_db::ScheduleTarget::Pinned {
+            session_db_id: sid.clone(),
+        },
+    ))
+    .await
+    .unwrap();
+    engine.register_agent(&owner, &adb).await.unwrap();
+    let routine_id = crate::routine::RoutineId::new(format!("agent:{owner}:due-wake"));
+    assert!(engine.current_generation(&routine_id).await.is_some());
+
+    let before = server.owned_tasks.lock().unwrap().len();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while server.owned_tasks.lock().unwrap().len() == before {
+            engine.tick().await;
+        }
+        let fires = server.owned_tasks.lock().unwrap().split_off(before);
+        assert_eq!(fires.len(), 1, "one detached handler must be launched");
+        for fire in fires {
+            fire.await.unwrap();
+        }
+    })
+    .await
+    .expect("wait for real-clock dispatch and handler completion");
+    slot.clear();
+
+    let fires = adb.list_schedule_fires().await.unwrap();
+    assert_eq!(fires.len(), 1, "the due handler must reach the turn");
+    assert_eq!(fires[0].session_db_id, sid);
+    assert!(fires[0].fired_at >= fire_at);
+    let session = Session::new(ConversationId(sid), db).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| entry.entry_type == EntryType::Message
+                && entry.content == "one-shot delivered")
+            .count(),
+        1
+    );
+    assert!(adb.find_schedule("due-wake").await.unwrap().is_none());
+    assert!(engine.current_generation(&routine_id).await.is_none());
+    engine.reload_agent(&owner, &adb).await.unwrap();
+    assert!(engine.current_generation(&routine_id).await.is_none());
+    assert_eq!(mock.recorded_calls().len(), 1);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn fire_schedule_skips_dispatched_payload_after_removal() {
     let (_instance, server, registry) = server_fixture().await;

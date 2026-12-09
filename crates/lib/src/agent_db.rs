@@ -672,6 +672,12 @@ impl Schedule {
         }
         None
     }
+
+    /// An agent one-shot may fire from the live clock, but is never replayed
+    /// if its deadline has already passed when loading persisted schedules.
+    pub(crate) fn is_overdue_one_shot(&self, now: DateTime<Utc>) -> bool {
+        matches!(self.trigger, crate::routine::Trigger::OneShot { fire_at } if fire_at <= now)
+    }
 }
 
 /// Audit record of one schedule fire, written to the owning agent's
@@ -1131,10 +1137,32 @@ impl AgentDb {
 
     /// Find a single schedule by `id`.
     pub async fn find_schedule(&self, id: &str) -> anyhow::Result<Option<Schedule>> {
+        Ok(self
+            .find_schedule_row(id)
+            .await?
+            .map(|(_, schedule)| schedule))
+    }
+
+    pub(crate) async fn find_schedule_row(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(String, Schedule)>> {
         let txn = self.database.new_transaction().await?;
         let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
         let mut rows = store.search(|t: &Schedule| t.id == id).await?;
-        Ok(rows.pop().map(|(_, t)| t))
+        Ok(rows.pop())
+    }
+
+    /// Retire only the row the one-shot actually ran. An edit replaces the
+    /// table row even if it reuses the same schedule id.
+    pub(crate) async fn remove_schedule_row(&self, row_id: &str) -> anyhow::Result<bool> {
+        let txn = self.database.new_transaction().await?;
+        let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
+        let removed = store.delete(row_id).await?;
+        if removed {
+            txn.commit().await?;
+        }
+        Ok(removed)
     }
 
     /// Append a fire-audit record. Append-only — one row per fire.
@@ -2755,12 +2783,14 @@ mod tests {
             ScheduleTarget::Fresh,
         );
         db.upsert_schedule(t.clone()).await.unwrap();
+        let (old_row_id, _) = db.find_schedule_row("t1").await.unwrap().unwrap();
 
         // Same id, mutated state (e.g. a failure-tracking update).
         t.prompt = "second".into();
         t.consecutive_failures = 2;
         t.enabled = false;
         db.upsert_schedule(t.clone()).await.unwrap();
+        assert!(!db.remove_schedule_row(&old_row_id).await.unwrap());
 
         let all = db.list_schedules().await.unwrap();
         assert_eq!(all.len(), 1, "upsert must replace, not append");
