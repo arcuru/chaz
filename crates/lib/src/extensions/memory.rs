@@ -2,8 +2,8 @@
 //! plus autonomous memory recall ("auto-recall") via [`ContextTail`] and a
 //! [`MemoryAccess`] cap impl for other extensions.
 //!
-//! The extension manages both per-agent memory (AgentDb::memory) and
-//! shared memory banks (MemoryBankDb::memory). All storage is eidetica.
+//! The extension manages named memory banks and legacy self memory.
+//! All storage is eidetica.
 //!
 //! ## Configuration
 //!
@@ -18,7 +18,7 @@
 //! /memory config reset
 //! ```
 
-use crate::agent_db::MemoryEntry;
+use crate::agent_db::{BankPermission, MemoryBankRef, MemoryEntry};
 use crate::embedding::Embedder;
 use crate::extension::caps::{
     CapFuture, CapabilityKind, CapabilityRequest, ContextTail, MemoryAccess, MemoryHit, MemoryScope,
@@ -27,10 +27,11 @@ use crate::extension::manifest::ExtensionManifest;
 use crate::extension::{
     Extension, ExtensionCommand, ExtensionCommandOutcome, ExtensionRef, HookContext, HookKind,
 };
-use crate::hosted_index::HostedIndex;
+use crate::hosted_index::{DbEntry, HostedIndex};
 use crate::session::SessionRegistry;
 use crate::tools::{
-    ListMemoryBanks, Recall, Remember, search_memory, search_memory_structured, write_memory_entry,
+    ListMemoryBanks, Recall, Remember, memory_agent_entry, search_memory, search_memory_structured,
+    write_memory_entry,
 };
 use eidetica::Database;
 use eidetica::auth::types::Permission;
@@ -341,9 +342,10 @@ impl ContextTail for MemoryContextTail {
                 return Ok(None);
             }
 
-            let entry = match self.agent_index.find_by_name(agent_name) {
-                Some(e) => e,
-                None => return Ok(None),
+            let entry = match memory_agent_entry(agent_name, call.agent_identity, &self.agent_index)
+            {
+                Ok(e) => e,
+                Err(_) => return Ok(None),
             };
 
             let agent_db = match self
@@ -366,17 +368,24 @@ impl ContextTail for MemoryContextTail {
             let max_entries = config.auto_recall_max_entries;
             let entry_cap = Some(config.auto_recall_max_chars);
 
-            // Search own memory
-            let own_results = search_memory(
-                db,
-                &query,
-                &[],
-                max_entries,
-                entry_cap,
-                self.embedder.as_deref(),
-            )
-            .await
-            .unwrap_or_default();
+            // A missing or unreadable self source does not disable named recall.
+            let own_results = match agent_db.has_legacy_self_memory().await {
+                Ok(true) => search_memory(
+                    db,
+                    &query,
+                    &[],
+                    max_entries,
+                    entry_cap,
+                    self.embedder.as_deref(),
+                )
+                .await
+                .unwrap_or_default(),
+                Ok(false) => String::new(),
+                Err(error) => {
+                    tracing::warn!(agent = %entry.db_id, %error, "Skipping unavailable legacy self memory");
+                    String::new()
+                }
+            };
 
             // Collect bank names to search: persistent grants + session-scoped attachments
             let mut bank_names: Vec<String> = Vec::new();
@@ -487,15 +496,23 @@ impl MemoryAccessImpl {
         agent_name: &str,
         scope: MemoryScope,
         minimum: Permission,
-    ) -> anyhow::Result<(crate::hosted_index::DbEntry, Database, Option<String>)> {
+    ) -> anyhow::Result<(DbEntry, Database, Option<String>)> {
         // MemoryAccess is an in-process cap: agent_name is the calling
         // extension's Agent, not an argument from a model tool call.
         let caller = self
             .agent_index
-            .find_by_name(agent_name)
+            .find_unique_by_name(agent_name)?
             .ok_or_else(|| anyhow::anyhow!("agent not found: {agent_name}"))?;
         let (db, bank_label) = match scope {
-            MemoryScope::Agent => (open_agent_memory_db(&self.registry, &caller).await?, None),
+            MemoryScope::Agent => {
+                let db = self
+                    .registry
+                    .open_agent_db(&caller.db_id, Some(&caller.pubkey))
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no key for agent: {agent_name}"))?;
+                db.require_self_memory().await?;
+                (db.database().clone(), None)
+            }
             MemoryScope::Bank { name } => {
                 let entry = self
                     .memory_bank_index
@@ -573,17 +590,6 @@ impl MemoryAccess for MemoryAccessImpl {
     }
 }
 
-async fn open_agent_memory_db(
-    registry: &SessionRegistry,
-    entry: &crate::hosted_index::DbEntry,
-) -> anyhow::Result<Database> {
-    let db = registry
-        .open_agent_db(&entry.db_id, Some(&entry.pubkey))
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no key for agent: {}", entry.display_name))?;
-    Ok(db.database().clone())
-}
-
 // ── Slash command: /memory ────────────────────────────────────────────
 
 struct MemoryCommand {
@@ -594,7 +600,7 @@ struct MemoryCommand {
 
 impl ExtensionCommand for MemoryCommand {
     fn description(&self) -> &'static str {
-        "Manage memory banks: list | new | delete | grant | revoke | share | unshare | import | \
+        "Manage memory banks: list | new | new-for <agent> <name> | delete | grant | revoke | share | unshare | import | \
          attach <name|db_id|ticket> | detach | config"
     }
 
@@ -611,6 +617,11 @@ impl ExtensionCommand for MemoryCommand {
             }
             if let Some(rest) = args.strip_prefix("new ") {
                 return self.new_cmd(rest.trim()).await;
+            }
+            if let Some(rest) = args.strip_prefix("new-for")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                return self.new_for_cmd(rest).await;
             }
             if let Some(rest) = args
                 .strip_prefix("delete ")
@@ -664,7 +675,7 @@ impl ExtensionCommand for MemoryCommand {
                 return ExtensionCommandOutcome::Error("Usage: /memory config [show|set <key> <value>|reset] [--agent <hosted-name-or-id>]".into());
             }
             ExtensionCommandOutcome::Error(format!(
-                "Unknown memory sub-command: '{args}'. Use: list | new <name> [desc] | \
+                "Unknown memory sub-command: '{args}'. Use: list | new <name> [desc] | new-for <agent> <name> | \
                  delete <bank> | grant <bank> <agent> <read|write> | revoke <bank> <agent> | \
                  share <bank> | unshare <bank> | import <ticket> [admin|write|read] | \
                  attach <bank|db_id|ticket> | detach <bank> | \
@@ -682,13 +693,13 @@ impl ExtensionCommand for MemoryCommand {
 // flows through one extension command.
 
 impl MemoryCommand {
-    fn resolve_bank(&self, bank_ref: &str) -> Result<crate::hosted_index::DbEntry, String> {
-        if let Some(entry) = self.memory_bank_index.find_by_name(bank_ref) {
-            return Ok(entry);
-        }
+    fn resolve_bank(&self, bank_ref: &str) -> Result<DbEntry, String> {
         if let Ok(id) = eidetica::entry::ID::parse(bank_ref)
             && let Some(entry) = self.memory_bank_index.find_by_id(&id)
         {
+            return Ok(entry);
+        }
+        if let Some(entry) = self.memory_bank_index.find_by_name(bank_ref) {
             return Ok(entry);
         }
         Err(format!(
@@ -697,12 +708,16 @@ impl MemoryCommand {
         ))
     }
 
-    fn resolve_agent(&self, agent_ref: &str) -> Result<crate::hosted_index::DbEntry, String> {
-        if let Some(entry) = self.agent_index.find_by_name(agent_ref) {
-            return Ok(entry);
-        }
+    fn resolve_agent(&self, agent_ref: &str) -> Result<DbEntry, String> {
         if let Ok(id) = eidetica::entry::ID::parse(agent_ref)
             && let Some(entry) = self.agent_index.find_by_id(&id)
+        {
+            return Ok(entry);
+        }
+        if let Some(entry) = self
+            .agent_index
+            .find_unique_by_name(agent_ref)
+            .map_err(|e| e.to_string())?
         {
             return Ok(entry);
         }
@@ -736,30 +751,76 @@ impl MemoryCommand {
             return ExtensionCommandOutcome::Error("Memory bank name required".into());
         }
 
+        match self.create_bank(name, desc).await {
+            Ok(bank) => ExtensionCommandOutcome::Text(format!(
+                "Created memory bank '{name}' (DB {}). Grant it to an agent with /memory grant.",
+                bank.db_id
+            )),
+            Err(e) => ExtensionCommandOutcome::Error(format!("Failed to create memory bank: {e}")),
+        }
+    }
+
+    async fn create_bank(
+        &self,
+        name: &str,
+        description: Option<String>,
+    ) -> anyhow::Result<DbEntry> {
         let meta = crate::memory_bank_db::MemoryBankMeta {
             display_name: Some(name.to_string()),
-            description: desc,
+            description,
         };
+        let (bank, pubkey) = self.registry.create_new_memory_bank(name, &meta).await?;
+        let entry = DbEntry {
+            db_id: bank.id(),
+            display_name: name.into(),
+            pubkey,
+        };
+        self.memory_bank_index.register(entry.clone());
+        Ok(entry)
+    }
 
-        let (bank, pubkey) = match self.registry.create_new_memory_bank(name, &meta).await {
-            Ok(p) => p,
+    async fn new_for_cmd(&self, rest: &str) -> ExtensionCommandOutcome {
+        let mut words = rest.split_whitespace();
+        let (Some(agent_ref), Some(name), None) = (words.next(), words.next(), words.next()) else {
+            return ExtensionCommandOutcome::Error("Usage: /memory new-for <agent> <name>".into());
+        };
+        let agent = match self.resolve_agent(agent_ref) {
+            Ok(agent) => agent,
+            Err(e) => return ExtensionCommandOutcome::Error(e),
+        };
+        let result = async {
+            let agent_db = self.open_grant_agent(&agent).await?;
+            anyhow::ensure!(
+                agent_db.find_memory_bank(name).await?.is_none(),
+                "Agent '{}' already has a memory bank reference named '{name}'",
+                agent.display_name
+            );
+            self.create_bank(name, None).await
+        }
+        .await;
+        let bank = match result {
+            Ok(bank) => bank,
             Err(e) => {
                 return ExtensionCommandOutcome::Error(format!(
-                    "Failed to create memory bank: {e}"
+                    "Cannot create bank for '{}': {e}",
+                    agent.display_name
                 ));
             }
         };
-
-        self.memory_bank_index
-            .register(crate::hosted_index::DbEntry {
-                db_id: bank.id(),
-                display_name: name.to_string(),
-                pubkey,
-            });
+        if let Err(e) = self
+            .grant_bank(&bank, &agent, BankPermission::Write, false)
+            .await
+        {
+            return ExtensionCommandOutcome::Error(format!(
+                "Created memory bank '{name}' (DB {}) but could not attach it to '{}' (DB {}): {e}. \
+                 Resolve any alias or access issue, then retry attachment with /memory grant {} {} write. Do not create another bank.",
+                bank.db_id, agent.display_name, agent.db_id, bank.db_id, agent.db_id,
+            ));
+        }
 
         ExtensionCommandOutcome::Text(format!(
-            "Created memory bank '{name}' (DB {}). Grant it to an agent with /memory grant.",
-            bank.id()
+            "Created memory bank '{name}' (DB {}) and granted '{}' Write access. Use bank '{name}' with remember and recall.",
+            bank.db_id, agent.display_name,
         ))
     }
 
@@ -782,8 +843,6 @@ impl MemoryCommand {
         ))
     }
 
-    /// Order matters: auth (authoritative) → ref mirror. If the mirror
-    /// fails, best-effort revoke the auth so the two stores stay consistent.
     async fn grant_cmd(&self, rest: &str) -> ExtensionCommandOutcome {
         let mut parts = rest.splitn(3, char::is_whitespace);
         let bank_ref = parts.next().unwrap_or("").trim();
@@ -795,8 +854,8 @@ impl MemoryCommand {
             );
         }
         let permission = match perm_tok.to_ascii_lowercase().as_str() {
-            "read" | "r" => crate::agent_db::BankPermission::Read,
-            "write" | "w" => crate::agent_db::BankPermission::Write,
+            "read" | "r" => BankPermission::Read,
+            "write" | "w" => BankPermission::Write,
             _ => {
                 return ExtensionCommandOutcome::Error(format!(
                     "Unknown permission '{perm_tok}' — use read or write"
@@ -813,63 +872,60 @@ impl MemoryCommand {
             Err(msg) => return ExtensionCommandOutcome::Error(msg),
         };
 
+        match self.grant_bank(&bank, &agent, permission, true).await {
+            Ok(()) => ExtensionCommandOutcome::Text(format!(
+                "Granted agent '{}' {:?} access to memory bank '{}'",
+                agent.display_name, permission, bank.display_name
+            )),
+            Err(e) => ExtensionCommandOutcome::Error(e.to_string()),
+        }
+    }
+
+    async fn open_grant_agent(&self, agent: &DbEntry) -> anyhow::Result<crate::agent_db::AgentDb> {
+        self.registry
+            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Peer holds no key for agent DB {}", agent.db_id))
+    }
+
+    /// Install bank Auth first, then record the selection on the Agent DB.
+    /// If recording fails, attempt to revoke the grant just installed.
+    async fn grant_bank(
+        &self,
+        bank: &DbEntry,
+        agent: &DbEntry,
+        permission: BankPermission,
+        replace: bool,
+    ) -> anyhow::Result<()> {
+        let agent_db = self.open_grant_agent(agent).await?;
         let key_label = format!("memory:{}:{}", bank.display_name, agent.display_name);
-        if let Err(e) = self
-            .registry
+        self.registry
             .grant_on_memory_bank(&bank.db_id, &agent.pubkey, &key_label, permission)
             .await
-        {
-            return ExtensionCommandOutcome::Error(format!(
-                "Failed to authorize agent on bank: {e}"
-            ));
-        }
-
-        let agent_db = match self
-            .registry
-            .open_agent_db(&agent.db_id, Some(&agent.pubkey))
-            .await
-        {
-            Ok(Some(db)) => db,
-            Ok(None) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but can't open agent '{}'s DB to record the ref — rolled back",
-                    agent.display_name
-                ));
-            }
-            Err(e) => {
-                let _ = self
-                    .registry
-                    .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                    .await;
-                return ExtensionCommandOutcome::Error(format!(
-                    "Granted auth but failed to open agent DB — rolled back: {e}"
-                ));
-            }
-        };
-
-        let ref_entry = crate::agent_db::MemoryBankRef {
+            .map_err(|e| anyhow::anyhow!("Failed to authorize agent on bank: {e}"))?;
+        let reference = MemoryBankRef {
             name: bank.display_name.clone(),
             db_id: bank.db_id.to_string(),
             permission,
         };
-        if let Err(e) = agent_db.attach_memory_bank(ref_entry).await {
-            let _ = self
+        let mirror = if replace {
+            agent_db.attach_memory_bank(reference).await
+        } else {
+            agent_db.attach_new_memory_bank(reference).await
+        };
+        if let Err(e) = mirror {
+            match self
                 .registry
                 .revoke_on_memory_bank(&bank.db_id, &agent.pubkey)
-                .await;
-            return ExtensionCommandOutcome::Error(format!(
-                "Granted auth but failed to write ref to agent DB — rolled back: {e}"
-            ));
+                .await
+            {
+                Ok(()) => anyhow::bail!("Failed to write bank reference; revoked the grant: {e}"),
+                Err(rollback) => anyhow::bail!(
+                    "Failed to write bank reference: {e}; could not revoke the grant: {rollback}"
+                ),
+            }
         }
-
-        ExtensionCommandOutcome::Text(format!(
-            "Granted agent '{}' {:?} access to memory bank '{}'",
-            agent.display_name, permission, bank.display_name
-        ))
+        Ok(())
     }
 
     async fn revoke_cmd(&self, rest: &str) -> ExtensionCommandOutcome {
@@ -1592,6 +1648,22 @@ mod tests {
         });
     }
 
+    async fn seed_legacy_agent(registry: &SessionRegistry, cmd: &MemoryCommand, name: &str) {
+        let (db, pubkey) = crate::agent_db::create_legacy_agent_fixture(
+            &mut *registry.user_for_tests().await,
+            name,
+            &AgentDbConfig::default(),
+            &AgentMeta::default(),
+        )
+        .await
+        .unwrap();
+        cmd.agent_index.register(DbEntry {
+            db_id: db.id(),
+            display_name: name.into(),
+            pubkey,
+        });
+    }
+
     fn assert_text(outcome: ExtensionCommandOutcome, needle: &str) {
         match outcome {
             ExtensionCommandOutcome::Text(s) => {
@@ -1624,6 +1696,107 @@ mod tests {
         let (_i, _r, cmd) = fixture().await;
         cmd.new_cmd("patrick").await;
         assert_error(cmd.new_cmd("patrick").await, "already exists");
+    }
+
+    #[tokio::test]
+    async fn new_for_rejects_bad_targets_and_alias_collisions_before_creation() {
+        let (_, registry, cmd) = fixture().await;
+        seed_agent(&registry, &cmd, "alpha").await;
+        seed_agent(&registry, &cmd, "beta").await;
+        let alpha = cmd.agent_index.find_by_name("alpha").unwrap();
+        let beta = cmd.agent_index.find_by_name("beta").unwrap();
+        cmd.agent_index.register(DbEntry {
+            display_name: "alpha".into(),
+            ..beta.clone()
+        });
+        let db = cmd.open_grant_agent(&alpha).await.unwrap();
+        let existing = MemoryBankRef {
+            name: "already-used".into(),
+            db_id: beta.db_id.to_string(),
+            permission: BankPermission::Read,
+        };
+        db.attach_memory_bank(existing.clone()).await.unwrap();
+        let roots = registry.user_lock().await.databases().await.unwrap().len();
+        assert_error(cmd.new_for_cmd("alpha").await, "Usage:");
+        assert_error(cmd.new_for_cmd("missing notes").await, "No hosted agent");
+        assert_error(
+            cmd.new_for_cmd("alpha notes").await,
+            "multiple hosted agent",
+        );
+        assert_error(
+            cmd.new_for_cmd(&format!("{} already-used", alpha.db_id))
+                .await,
+            "already has a memory bank reference",
+        );
+        assert!(cmd.memory_bank_index.is_empty());
+        assert_eq!(
+            registry.user_lock().await.databases().await.unwrap().len(),
+            roots
+        );
+        assert_eq!(
+            db.list_memory_banks().await.unwrap()[0].db_id,
+            existing.db_id
+        );
+    }
+
+    #[tokio::test]
+    async fn new_for_keeps_the_created_bank_when_the_agent_reference_is_read_only() {
+        use eidetica::auth::types::{AuthKey, SigKey};
+
+        let (_, registry, cmd) = fixture().await;
+        seed_agent(&registry, &cmd, "alpha").await;
+        let owner = cmd.agent_index.find_by_name("alpha").unwrap();
+        let db = cmd.open_grant_agent(&owner).await.unwrap();
+        let reader = registry
+            .user_for_tests()
+            .await
+            .add_private_key(Some("reader"))
+            .await
+            .unwrap();
+        let tx = db.database().new_transaction().await.unwrap();
+        tx.get_settings()
+            .unwrap()
+            .set_auth_key(&reader, AuthKey::active(None, Permission::Read))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        registry
+            .user_for_tests()
+            .await
+            .map_key(&reader, &owner.db_id, SigKey::from_pubkey(&reader))
+            .await
+            .unwrap();
+        cmd.agent_index.register(DbEntry {
+            pubkey: reader.clone(),
+            ..owner.clone()
+        });
+
+        let outcome = cmd.new_for_cmd("alpha notes").await;
+        let bank = cmd.memory_bank_index.find_by_name("notes").unwrap();
+        assert_error(
+            outcome,
+            &format!("/memory grant {} {} write", bank.db_id, owner.db_id),
+        );
+        assert!(db.list_memory_banks().await.unwrap().is_empty());
+        let acting_reader = cmd.agent_index.find_by_name("alpha").unwrap();
+        assert!(
+            registry
+                .open_agent_bank(&acting_reader, &bank.db_id, Permission::Read)
+                .await
+                .is_err()
+        );
+        assert_error(cmd.new_for_cmd("alpha notes").await, "already exists");
+
+        cmd.agent_index.register(owner.clone());
+        assert_text(
+            cmd.grant_cmd(&format!("{} {} write", bank.db_id, owner.db_id))
+                .await,
+            "Write",
+        );
+        assert_eq!(
+            db.list_memory_banks().await.unwrap()[0].db_id,
+            bank.db_id.to_string()
+        );
     }
 
     #[tokio::test]
@@ -1794,6 +1967,18 @@ mod tests {
         // path (/memory grant → AgentDb::attach_memory_bank).
         cmd.grant_cmd("granted alpha write").await;
         let access = access_for(&cmd);
+        for error in [
+            access
+                .remember("alpha", "lighthouse", "do not write", MemoryScope::Agent)
+                .await
+                .unwrap_err(),
+            access
+                .search("alpha", "lighthouse", MemoryScope::Agent)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("no self memory"), "{error}");
+        }
         access
             .remember(
                 "alpha",
@@ -1807,6 +1992,29 @@ mod tests {
             .unwrap();
 
         let caller = cmd.agent_index.find_by_name("alpha").unwrap();
+        let agent = cmd.open_grant_agent(&caller).await.unwrap();
+        // A row in the old table (e.g. from an older binary) is not a self
+        // source for a new Agent, even when the query would match it.
+        write_memory_entry(
+            agent.database(),
+            MemoryEntry {
+                key: "lighthouse".into(),
+                value: "never include this legacy row".into(),
+                timestamp: chrono::Utc::now(),
+                tags: vec![],
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let cfg = AutoRecallConfig {
+            auto_recall_banks: Some(vec!["granted".into()]),
+            ..Default::default()
+        };
+        save_auto_recall_config(agent.database(), &cfg)
+            .await
+            .unwrap();
         let tail = MemoryContextTail {
             registry: registry.clone(),
             agent_index: cmd.agent_index.clone(),
@@ -1828,6 +2036,7 @@ mod tests {
         println!("TABLE_GRANT_RECALL {text}");
         assert!(text.contains("zephyr-lantern-sentinel"), "{text}");
         assert!(text.contains("(from bank: granted)"), "{text}");
+        assert!(!text.contains("never include this legacy row"), "{text}");
 
         // Revoked-reference control: after revoke the sentinel content
         // must be absent.
@@ -2095,7 +2304,7 @@ mod tests {
     #[tokio::test]
     async fn typed_native_recall_preserves_budgets_sources_disabled_and_ephemeral_default() {
         let (_i, registry, cmd) = fixture().await;
-        seed_agent(&registry, &cmd, "alpha").await;
+        seed_legacy_agent(&registry, &cmd, "alpha").await;
         let access = access_for(&cmd);
         access
             .remember("alpha", "color", &"teal ".repeat(100), MemoryScope::Agent)
@@ -2222,7 +2431,7 @@ mod tests {
     #[tokio::test]
     async fn memory_access_agent_scope_reads_and_writes_own_memory() {
         let (_i, registry, cmd) = fixture().await;
-        seed_agent(&registry, &cmd, "alpha").await;
+        seed_legacy_agent(&registry, &cmd, "alpha").await;
         let access = access_for(&cmd);
 
         access

@@ -1,9 +1,8 @@
 //! Memory tools — Memory Banks model.
 //!
 //! Two tools: `remember` / `recall`. Each takes an optional `bank`
-//! argument. When absent, operates on the running agent's own
-//! `AgentDb::memory` store (always accessible — the agent owns its own
-//! DB). When present, looks the name up in the agent's `memory_banks`
+//! argument. When absent, only legacy agents use their Agent DB's
+//! `memory` store. When present, looks the name up in the agent's `memory_banks`
 //! subtree and operates on that bank's `memory` store; access is
 //! gated by eidetica AuthSettings on the bank DB, authoritatively.
 //!
@@ -12,7 +11,7 @@
 //! `chaz_group.global_memory` store have been retired — anything
 //! cross-agent is now a shared bank DB.
 
-use crate::agent_db::MemoryEntry;
+use crate::agent_db::{AgentDb, MemoryEntry};
 use crate::embedding::{Embedder, EmbeddingEntry, cosine_similarity, embeddings_store_name};
 use crate::hosted_index::{DbEntry, HostedIndex};
 use crate::session::SessionRegistry;
@@ -27,20 +26,29 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-/// Shared helper: resolve the currently-running agent's `AgentDb` via the
-/// index. Fails with a descriptive error if the agent has no DB on this
-/// peer (e.g. imported without a key, or missing from the registry).
+/// Use the exact actor when supplied; a name is not a fallback for a
+/// mismatched turn identity. Name-only legacy callers need a unique root.
+pub(crate) fn memory_agent_entry(
+    name: &str,
+    identity: Option<&DbEntry>,
+    index: &HostedIndex,
+) -> anyhow::Result<DbEntry> {
+    if let Some(entry) = identity {
+        anyhow::ensure!(entry.display_name == name, "Memory agent identity mismatch");
+        return Ok(entry.clone());
+    }
+    index
+        .find_unique_by_name(name)?
+        .ok_or_else(|| anyhow::anyhow!("Agent '{name}' has no Living Agent DB on this peer"))
+}
+
 async fn open_own_agent_db(
     ctx: &ToolContext,
     registry: &SessionRegistry,
     index: &HostedIndex,
-) -> Result<crate::agent_db::AgentDb, String> {
-    let entry = index.find_by_name(&ctx.agent_name).ok_or_else(|| {
-        format!(
-            "Agent '{}' has no Living Agent DB on this peer",
-            ctx.agent_name
-        )
-    })?;
+) -> Result<AgentDb, String> {
+    let entry = memory_agent_entry(&ctx.agent_name, ctx.agent_identity.as_ref(), index)
+        .map_err(|e| e.to_string())?;
     registry
         .open_agent_db(&entry.db_id, Some(&entry.pubkey))
         .await
@@ -71,7 +79,7 @@ fn write_schema_banks() -> Value {
             "key":   { "type": "string", "description": "A short descriptive label for this fact (e.g. 'user_name', 'project_deadline')" },
             "value": { "type": "string", "description": "The fact to remember" },
             "tags":  { "type": "array", "items": { "type": "string" }, "description": "Optional: free-form labels for later filtering with recall (e.g. ['project', 'urgent'])." },
-            "bank":  { "type": "string", "description": "Optional: name of a shared memory bank this agent has been granted Write access to. Omit to write to your own memory. Use the list_memory_banks tool to discover accessible banks." }
+            "bank":  { "type": "string", "description": "Name of a memory bank this agent has been granted Write access to. May be omitted only for legacy self memory. Use list_memory_banks to discover banks." }
         },
         "required": ["key", "value"]
     })
@@ -87,7 +95,7 @@ fn read_schema_banks() -> Value {
             "query": { "type": "string", "description": "Keywords to search for. Tokenized and ranked against entry keys, values, and tags. Pass an empty string to list entries by recency (useful with tags)." },
             "tags":  { "type": "array", "items": { "type": "string" }, "description": "Optional: only return entries that carry every listed tag." },
             "limit": { "type": "integer", "description": "Optional: cap the number of returned entries (default 10).", "minimum": 1 },
-            "bank":  { "type": "string", "description": "Optional: name of a memory bank this agent has been granted Read access to. Omit to search your own memory. Use the list_memory_banks tool to discover accessible banks." }
+            "bank":  { "type": "string", "description": "Name of a memory bank this agent has been granted Read access to. May be omitted only for legacy self memory. Use list_memory_banks to discover banks." }
         },
         "required": ["query"]
     })
@@ -132,7 +140,7 @@ fn string_array_arg(arguments: &Value, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Store a fact in the running agent's own persistent memory.
+/// Store a fact in a named bank or legacy self memory.
 pub struct Remember {
     registry: Arc<SessionRegistry>,
     agent_index: HostedIndex,
@@ -157,7 +165,7 @@ impl Tool for Remember {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "remember".to_string(),
-            description: "Store a fact in persistent memory. By default writes to this agent's own memory (travels with the agent via sync). Pass `bank` to write to a shared memory bank this agent has been granted Write access to — call list_memory_banks to discover options.".to_string(),
+            description: "Store a fact in a named memory bank with Write access. Omit `bank` only for legacy self memory. Use list_memory_banks to discover options.".to_string(),
             parameters: write_schema_banks(),
         }
     }
@@ -172,7 +180,10 @@ impl Tool for Remember {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let bank = arguments.get("bank").and_then(Value::as_str);
+            let bank = arguments
+                .get("bank")
+                .map(|v| v.as_str().ok_or("'bank' must be a name"))
+                .transpose()?;
             let (db, actor, prefix) = if let Some(name) = bank {
                 let caller = bank_actor(ctx)?;
                 let db = resolve_agent_bank(
@@ -186,6 +197,7 @@ impl Tool for Remember {
                 (db, Some(caller), format!("Remembered in bank '{name}'"))
             } else {
                 let db = open_own_agent_db(ctx, &self.registry, &self.agent_index).await?;
+                db.require_self_memory().await.map_err(|e| e.to_string())?;
                 (db.database().clone(), None, "Remembered".into())
             };
             let key = str_arg(&arguments, "key")?;
@@ -203,7 +215,7 @@ impl Tool for Remember {
     }
 }
 
-/// Search the running agent's own memory for facts.
+/// Search a named bank or legacy self memory for facts.
 pub struct Recall {
     registry: Arc<SessionRegistry>,
     agent_index: HostedIndex,
@@ -228,7 +240,7 @@ impl Tool for Recall {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "recall".to_string(),
-            description: "Search persistent memory for previously stored facts. By default searches this agent's own memory. Pass `bank` to search a shared memory bank this agent has been granted Read access to — call list_memory_banks to discover options."
+            description: "Search a named memory bank with Read access. Omit `bank` only for legacy self memory. Use list_memory_banks to discover options."
                 .to_string(),
             parameters: read_schema_banks(),
         }
@@ -245,10 +257,18 @@ impl Tool for Recall {
     ) -> Pin<Box<dyn Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>> {
         Box::pin(async move {
             let embedder = self.embedder.as_deref();
-            match arguments.get("bank").and_then(|v| v.as_str()) {
+            match arguments
+                .get("bank")
+                .map(|v| v.as_str().ok_or("'bank' must be a name"))
+                .transpose()?
+            {
                 None => {
                     let agent_db =
                         open_own_agent_db(ctx, &self.registry, &self.agent_index).await?;
+                    agent_db
+                        .require_self_memory()
+                        .await
+                        .map_err(|e| e.to_string())?;
                     do_recall(ctx, &arguments, agent_db.database(), "own", embedder)
                         .await
                         .map_err(Into::into)
@@ -331,7 +351,7 @@ async fn unknown_bank_error(
     if banks.is_empty() {
         format!(
             "Agent '{}' has no memory bank named '{bank_name}', and no banks granted. \
-             Pass no `bank` arg to use your own memory.",
+             Only legacy agents can omit `bank` to use self memory.",
             ctx.agent_name
         )
     } else {
@@ -369,7 +389,7 @@ impl Tool for ListMemoryBanks {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "list_memory_banks".to_string(),
-            description: "List every shared memory bank this agent has been granted access to, with permission level. Always shows 'self' (your own memory). Use the names with remember/recall's optional `bank` argument.".to_string(),
+            description: "List this agent's named memory banks and their recorded permissions. `self` appears only for legacy agents; omit `bank` for that source, otherwise pass a bank name to remember/recall.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -397,12 +417,22 @@ impl Tool for ListMemoryBanks {
                 .list_memory_banks()
                 .await
                 .map_err(|e| format!("Failed to list memory banks: {e}"))?;
-            let mut lines = vec!["- **self** (Write) — your own memory".to_string()];
+            let mut lines = Vec::new();
+            if agent_db
+                .has_legacy_self_memory()
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                lines.push("- **self** — legacy self memory (omit `bank`)".into());
+            }
             for b in &banks {
                 lines.push(format!(
                     "- **{}** ({:?}) — DB {}",
                     b.name, b.permission, b.db_id
                 ));
+            }
+            if lines.is_empty() {
+                return Ok("No memory banks configured for this agent.".into());
             }
             Ok(lines.join("\n"))
         })
