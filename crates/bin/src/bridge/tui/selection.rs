@@ -291,9 +291,15 @@ impl Selection {
 
 /// OSC 52 writes the clipboard through the terminal, including over SSH.
 /// Success means the request was written; terminals may refuse clipboard writes.
-pub(super) fn copy_to(writer: &mut impl Write, text: &str) -> io::Result<()> {
+fn copy_to(writer: &mut impl Write, text: &str) -> io::Result<()> {
     write!(writer, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
     writer.flush()
+}
+
+pub(super) fn request_clipboard(text: &str) {
+    if let Err(error) = copy_to(&mut io::stdout(), text) {
+        tracing::warn!(%error, "Terminal clipboard request failed");
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,14 @@ pub(super) fn copy_line(text: &str, safe: &str) -> String {
     }
 }
 
+/// Copy command output before Markdown can join lines or interpret values.
+pub(in crate::bridge::tui) fn plain_command_text(text: &str) -> String {
+    text.split('\n')
+        .map(|line| copy_line(line, &safe_line(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A complete JSON value is a serialization boundary. Decode string values
 /// once; never interpret escapes in plain text or try to repair clipped JSON.
 pub(super) fn tool_output(body: &str) -> String {
@@ -178,6 +186,14 @@ mod tests {
         widgets::{Paragraph, Widget, Wrap},
     };
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn command_copy_preserves_lines_and_quarantines_terminal_controls() {
+        assert_eq!(
+            plain_command_text("Session: literal_*\nName: cafe\u{301}\u{1b}[31m\u{202e}\n"),
+            "Session: literal_*\nName: café�[31m�\n"
+        );
+    }
 
     fn screen(input: &str, width: u16) -> String {
         let text = Text::from(

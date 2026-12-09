@@ -47,6 +47,7 @@ use theme::USER as COLOR_USER;
 
 mod composer;
 mod content;
+pub(super) use content::plain_command_text;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]

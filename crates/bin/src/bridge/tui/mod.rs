@@ -378,6 +378,7 @@ pub(super) struct SessionMetaSnapshot {
 }
 
 pub(super) enum ChatAction {
+    CopyCommandResult,
     OpenJobs,
     OpenWorkers,
     OpenWorker(usize),
@@ -1947,6 +1948,13 @@ fn handle_chat_action(
         return;
     }
     match action {
+        ChatAction::CopyCommandResult => {
+            if let Some(text) = app.current().and_then(Tab::last_command_result) {
+                selection::request_clipboard(&view::plain_command_text(text));
+            } else {
+                app.operations.notice = Some("No command result to copy in this tab".into());
+            }
+        }
         ChatAction::OpenWorkers => workers::open_picker(app),
         ChatAction::OpenWorker(index) => {
             if let Some(spawn) = app

@@ -586,6 +586,7 @@ See [Extensions](extensions.md). Extensions can also register their own slash co
 | Command                | Description                                                                |
 | ---------------------- | -------------------------------------------------------------------------- |
 | `/clear`               | Clear the display (entries remain in the database)                         |
+| `/copy`                | Request clipboard copy of the latest command result in this tab as text    |
 | `/raw`                 | Dump raw entry data (index, timestamp, type, sender, content)              |
 | `/settings`            | Open [Session Settings](#settings) (also `Ctrl+S` in chat)                 |
 | `/debug`               | Toggle debug mode (also `Ctrl+D`)                                          |
@@ -670,6 +671,27 @@ its normal Copy action. That selects screen cells, not Chaz source text: it may
 include borders/indentation and visual wrap newlines, and only covers visible
 text. Chaz does not claim automatic clipboard copy on terminals that reject
 OSC 52.
+
+#### Copy a command result
+
+Use `/copy` for the whole text result of a slash command such as `/agents` or
+`/info`. Unlike a mouse selection, it uses the command's text before Markdown
+rendering, so the original line breaks, indentation and full IDs survive even
+if the visible result wraps. It skips the `system:` label and the frame. The
+result stays in its tab until replaced or cleared; it is not saved to session
+history. `/copy` uses the same OSC 52 request and terminal permissions as drag
+selection.
+
+1. In a conversation, run `/agents` and wait for its result to appear. Run
+   `/copy` and paste. The first line is `Agents on this session:`; the entries
+   below it include the full Agent DB IDs.
+2. Run `/info`, wait for its result, then run `/copy` again. The paste starts
+   with `Session: ` and the full session ID, followed by the other fields on
+   separate lines.
+3. In a new tab or after `/clear`, `/copy` says `No command result to copy in this tab`
+   and leaves the clipboard alone. Run the command there first. If the result
+   is visible but the paste still contains older text, check your terminal's
+   OSC 52 settings as described above.
 
 #### Walkthrough: copy a reply and code from history
 

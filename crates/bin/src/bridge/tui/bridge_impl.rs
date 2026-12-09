@@ -510,10 +510,7 @@ impl TuiBridge {
                                     &models_tx,
                                 ),
                                 input::MouseOutcome::Copy(text) => {
-                                    if let Err(error) = selection::copy_to(&mut io::stdout(), &text)
-                                    {
-                                        tracing::warn!(%error, "Terminal clipboard request failed");
-                                    }
+                                    selection::request_clipboard(&text);
                                 }
                                 input::MouseOutcome::PickerOpenSelected => {
                                     let selected = app.picker_selection();
