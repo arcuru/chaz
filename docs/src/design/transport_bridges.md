@@ -150,8 +150,9 @@ same path: `get_or_create_channel_session` uses the login's owning agent and the
 Discord channel ID. `inbound_user_entry` becomes a session `Message`, not a
 context-only observation.
 
-Matrix's `backfill_joined_room` can bind an ordinary room **at join**, before anyone
-asks a question. The live handler routes workspace traffic and commands separately.
+Matrix join bootstrap can bind an ordinary room **at join**, before anyone
+asks a question, without importing history. The live handler routes workspace
+traffic and commands separately.
 For plain text it uses the room ID, not a thread ID: an eligible DM, structured
 mention or confirmed group participation can wake the agent. Otherwise it looks up an
 existing binding for an observation rather than creating one for that observation.

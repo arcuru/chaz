@@ -147,6 +147,7 @@ async fn matrix_history_search_and_around_cross_the_native_fixed_carrier() -> Re
             EntryType, Session, SessionEntry, TurnCallIdentity, TurnTranscriptMessage,
             TurnTranscriptRecord, bind_conversational_transport,
             fixed_call::{Answer, Binding, FixedCall, Resource, Wait, allocate_root, install},
+            matrix_join,
             worker_links::WorkerCallSite,
         },
         types::ConversationId,
@@ -191,6 +192,8 @@ async fn matrix_history_search_and_around_cross_the_native_fixed_carrier() -> Re
     )?;
     install(&db, &binding).await?;
     bind_conversational_transport(&db, "matrix", &login, &channel).await?;
+    matrix_join::record(&db, &channel, "$previous-join").await?;
+    matrix_join::record(&db, &channel, &current_join(&room).await?).await?;
     for key in [&requester, &fulfiller] {
         account
             .map_key(key, db.root_id(), SigKey::from_pubkey(key))
@@ -225,16 +228,22 @@ async fn matrix_history_search_and_around_cross_the_native_fixed_carrier() -> Re
     serve(&http, HEAD_LIMIT, None, None, vec![recent], 8).await;
     serve(
         &http,
-        4,
+        5,
         Some("server-pos-1"),
-        None,
-        vec![after, hit, before, leave()],
+        Some("behind-previous-join"),
+        vec![
+            after,
+            hit,
+            before,
+            text("$previous-join", "opaque marker"),
+            text("$excluded", "must not cross the saved join"),
+        ],
         2,
     )
     .await;
     let mut cursor = None;
     for n in 0..3 {
-        let args = json!({"limit":if n == 0 {2} else {4}, "cursor":cursor,
+        let args = json!({"limit":if n == 0 {2} else {5}, "cursor":cursor,
             "query": if n < 2 {Some("moss-green")} else {None} });
         let call = WorkerCallSite {
             request_id: request_id.clone(),
@@ -336,6 +345,7 @@ async fn matrix_history_new_clear_closes_a_saved_cursor_without_fetching_it() ->
     let position = &reader.cursors.front().expect("cursor position").1;
     let window = Window {
         join: position.join.clone(),
+        previous_join: position.previous_join.clone(),
         cut: position.cut,
         anchor: Some(position.head.clone()),
     };
@@ -390,6 +400,7 @@ async fn matrix_history_local_close_invalidates_cursor_without_a_visible_marker(
                 query: None,
             },
             window.current().unwrap(),
+            None,
         )
         .await;
     assert!(matches!(page, Page::Unavailable { .. }));

@@ -536,8 +536,8 @@ executor first registers an older session, it atomically records a baseline of
 the rows visible at that point. Those existing transcript rows are consumed;
 the server does not infer that they completed, and it does not replay them.
 Rows committed concurrently after that baseline are not included and remain
-queued. Bridge history backfill is likewise marked consumed rather than made
-into new work.
+queued. Rows imported by older Matrix bridges keep their existing consumed
+baseline; current bridges don't import pre-join history.
 
 #### Execution boundary and limits
 

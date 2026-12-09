@@ -3,7 +3,10 @@
 
 use super::{Room, history_body, is_clear_marker, read_batch};
 use anyhow::{Context as _, Result, ensure};
-use chaz_core::session::fixed_call::{Answer, FixedCall};
+use chaz_core::session::{
+    fixed_call::{Answer, FixedCall},
+    matrix_join::Checkpoint,
+};
 use eidetica::entry::ID;
 use matrix_sdk::{
     RoomState,
@@ -70,11 +73,13 @@ struct Position {
     token: String,
     head: String,
     join: String,
+    previous_join: Option<String>,
     cut: u64,
 }
 
 struct Window {
     join: String,
+    previous_join: Option<String>,
     cut: u64,
     /// No history or cursor was released when an intervening clear closed the window.
     anchor: Option<String>,
@@ -215,7 +220,7 @@ impl Reader {
 
     #[cfg(test)]
     async fn query(&mut self, query: Query) -> Page {
-        self.fetch(query, 0).await.0
+        self.fetch(query, 0, None).await.0
     }
 
     async fn reconcile(
@@ -252,7 +257,7 @@ impl Reader {
                         tracing::warn!("Matrix history unavailable: invalid query");
                         return Answer::Unavailable;
                     };
-                    let (page, window) = reader.fetch(query, cut).await;
+                    let (page, window) = reader.fetch(query, cut, Some(endpoint)).await;
                     let (Some(window), Ok(output)) = (window, serde_json::to_string(&page)) else {
                         return Answer::Unavailable;
                     };
@@ -268,6 +273,13 @@ impl Reader {
                         && window.cut == cut
                         && current()
                         && reader.check_window(window).await.unwrap_or(false)
+                        && endpoint
+                            .matrix_history_join_checkpoint()
+                            .await
+                            .is_ok_and(|checkpoint| {
+                                checkpoint.previous_before(&window.join)
+                                    == window.previous_join.as_deref()
+                            })
                 },
                 current,
             )
@@ -280,7 +292,11 @@ impl Reader {
         }
         if let Some(anchor) = &window.anchor
             && self
-                .check_head(anchor, self.room.own_user_id().as_str())
+                .check_head(
+                    anchor,
+                    self.room.own_user_id().as_str(),
+                    window.previous_join.as_deref(),
+                )
                 .await?
                 .is_none()
         {
@@ -289,8 +305,21 @@ impl Reader {
         Ok(current_join(&self.room).await? == window.join)
     }
 
-    async fn fetch(&mut self, query: Query, cut: u64) -> (Page, Option<Window>) {
-        match tokio::time::timeout(Duration::from_secs(20), self.read(query, cut)).await {
+    async fn fetch(
+        &mut self,
+        query: Query,
+        cut: u64,
+        endpoint: Option<&FixedCall>,
+    ) -> (Page, Option<Window>) {
+        match tokio::time::timeout(Duration::from_secs(20), async {
+            let checkpoint = match endpoint {
+                Some(endpoint) => endpoint.matrix_history_join_checkpoint().await?,
+                None => Checkpoint::default(),
+            };
+            self.read(query, cut, &checkpoint).await
+        })
+        .await
+        {
             Ok(Ok((page, window))) => (page, Some(window)),
             failure => {
                 let reason = if failure.is_err() {
@@ -305,7 +334,12 @@ impl Reader {
         }
     }
 
-    async fn read(&mut self, query: Query, cut: u64) -> Result<(Page, Window)> {
+    async fn read(
+        &mut self,
+        query: Query,
+        cut: u64,
+        checkpoint: &Checkpoint,
+    ) -> Result<(Page, Window)> {
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
         ensure!((1..=MAX_LIMIT).contains(&limit), "bad event limit");
         ensure!(
@@ -328,10 +362,16 @@ impl Reader {
             .transpose()?;
         let bot = self.room.own_user_id().to_owned();
         let join = current_join(&self.room).await?;
+        let previous_join = checkpoint.previous_before(&join).map(str::to_owned);
         let mut head = None;
         let token = if let Some(pos) = &position {
-            ensure!(pos.join == join, "changed membership interval");
-            head = self.check_head(&pos.head, bot.as_str()).await?;
+            ensure!(
+                pos.join == join && pos.previous_join == previous_join,
+                "changed membership interval"
+            );
+            head = self
+                .check_head(&pos.head, bot.as_str(), previous_join.as_deref())
+                .await?;
             if head.is_none() {
                 return Ok((
                     Page::Complete {
@@ -339,6 +379,7 @@ impl Reader {
                     },
                     Window {
                         join,
+                        previous_join,
                         cut,
                         anchor: None,
                     },
@@ -348,13 +389,17 @@ impl Reader {
         } else {
             None
         };
-        let batch = read_batch(&self.room, token, Some(limit)).await?;
+        let batch = read_batch(&self.room, token, limit).await?;
         ensure_count(&batch, limit)?;
         let mut messages = Vec::new();
         let mut boundary = false;
         for event in &batch.chunk {
             let id = event.event_id().context("missing event ID")?;
             head.get_or_insert_with(|| id.to_string());
+            if previous_join.as_deref() == Some(id.as_str()) {
+                boundary = true;
+                break;
+            }
             match classify(event.raw().json().get(), bot.as_str())? {
                 Event::Boundary => {
                     boundary = true;
@@ -375,7 +420,9 @@ impl Reader {
         let head = head.context("no visible history")?;
         // Check again after fetching: a clear or leave can arrive while the
         // requested older page is still in flight. An unexplained gap holds.
-        let latest = self.check_head(&head, bot.as_str()).await?;
+        let latest = self
+            .check_head(&head, bot.as_str(), previous_join.as_deref())
+            .await?;
         ensure!(
             current_join(&self.room).await? == join,
             "changed membership interval"
@@ -387,6 +434,7 @@ impl Reader {
                 },
                 Window {
                     join,
+                    previous_join,
                     cut,
                     anchor: None,
                 },
@@ -430,6 +478,7 @@ impl Reader {
                     token: end,
                     head: latest.clone(),
                     join: join.clone(),
+                    previous_join: previous_join.clone(),
                     cut,
                 },
             ));
@@ -439,6 +488,7 @@ impl Reader {
             page,
             Window {
                 join,
+                previous_join,
                 cut,
                 anchor: Some(latest),
             },
@@ -447,14 +497,23 @@ impl Reader {
 
     // Returns the new head anchor (refresh it at each call), or None if an
     // intervening visible boundary has closed the cursor's window.
-    async fn check_head(&self, anchor: &str, bot: &str) -> Result<Option<String>> {
-        let batch = read_batch(&self.room, None, Some(HEAD_LIMIT)).await?;
+    async fn check_head(
+        &self,
+        anchor: &str,
+        bot: &str,
+        previous_join: Option<&str>,
+    ) -> Result<Option<String>> {
+        let batch = read_batch(&self.room, None, HEAD_LIMIT).await?;
         ensure_count(&batch, HEAD_LIMIT)?;
         let mut head = None;
         for event in &batch.chunk {
             let id = event.event_id().context("missing head event ID")?;
             head.get_or_insert_with(|| id.to_string());
-            let kind = classify(event.raw().json().get(), bot)?;
+            let kind = if previous_join == Some(id.as_str()) {
+                Event::Boundary
+            } else {
+                classify(event.raw().json().get(), bot)?
+            };
             if id.as_str() == anchor {
                 // The first page may itself have started at a visible boundary.
                 return Ok(head);

@@ -122,6 +122,13 @@ cannot recover a record that was lost during reset.
 A third room holds the cases about who the bridge answers, with the puppet, the
 stranger, and the agent all joined:
 
+- **First join (ordinary phase):** the puppet saves a real pre-join mention by
+  event ID. After the room's join cutoff is ready, the loopback sync proxy
+  replays it alongside the live bare message. The harness requires the proxy
+  to log that exact ID and the bridge to observe the bare message before
+  sending the live mention. Only the live mention may start a turn; its
+  context must include the live observation but not the pre-join mention or
+  the text before `!chaz clear`.
 - **Bare message (Case 1a):** unaddressed text in a group room must not become
   a turn. An attached room records it as observation; the next mention
   exposes it in model context. Asserted on the bridge's observation log,
@@ -201,7 +208,9 @@ Both phases are required for the full gate.
 The `chaz-matrix rooms` maintenance command runs against the same throwaway
 homeserver. Plain `leave-all` previews without leaving, `--execute` leaves the
 joined rooms, and a final list reports nothing to do. The bridge then rejoins
-the DM for the history and delivery checks.
+the DM. The harness waits for a new cutoff record for that room, then requires
+one new model turn and the eighth Matrix reply. The turn must contain the live
+prompt, not messages sent during the absence or reimported old live messages.
 
 After those checks, the harness stops the bridge and creates a pending invite.
 `leave-all --reset` must preview both the invite and joined DM without changing
@@ -453,14 +462,11 @@ The barrier's answer has to be distinguishable from the forbidden one, or the
 assertion fires on whichever landed first and passes for the wrong reason.
 Ordinary model replies carry the same fixed string, so those replies cannot be
 told apart in the room. For the model path, wait on `stub-llm.log` — it logs
-one `request:` line per turn with the user messages that turn was given — and
-assert on how many turns ran. For the `!chaz` path, pick two commands whose
-replies differ.
-
-`stub-llm.log` also answers a question the room cannot: whether a message
-became a turn at all. The bridge backfills room history into the session, so an
-ignored message still appears in a later turn's context; the count of `request:`
-lines is what distinguishes context from a turn.
+a `turn:` line with the user messages each new turn was given — and assert on
+how many turns ran. Count `turn:` lines, not `request:` lines, which also include
+tool follow-ups. This distinguishes live observations that become context without
+waking the model from pre-join events that must not become context at all. For
+the `!chaz` path, pick two commands whose replies differ.
 
 ### Pinned schedules in an encrypted room
 

@@ -26,7 +26,7 @@ use eidetica::{Database, Snapshot};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
-use tracing::{error, info, warn};
+use tracing::{error, warn};
 
 #[cfg(test)]
 mod activity_tests;
@@ -44,6 +44,7 @@ mod index_access;
 pub mod jobs;
 mod keys;
 mod matrix_feedback;
+pub mod matrix_join;
 pub mod provider_bootstrap;
 mod registry;
 pub mod roots;
@@ -2159,68 +2160,6 @@ impl Session {
             .collect()
     }
 
-    /// The last join event whose history was imported for this room.
-    pub async fn last_backfilled_join(&self, room_id: &str) -> anyhow::Result<Option<String>> {
-        let txn = self.database.new_transaction().await?;
-        let meta = txn.get_store::<DocStore>(META_STORE).await?;
-        let marker = format!("matrix_join:{room_id}");
-        match meta.get_string(&marker).await {
-            Ok(join) => Ok(Some(join)),
-            Err(eidetica::Error::Store(error))
-                if matches!(error.as_ref(), eidetica::store::StoreError::KeyNotFound { store, key }
-                    if store == META_STORE && key == &marker) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Merge historical context and its consumed-turn baseline in one commit.
-    /// A daemon snapshot can never observe a historical row as a live request.
-    pub async fn backfill(
-        &mut self,
-        history: Vec<SessionEntry>,
-        join_marker: (&str, &str),
-    ) -> anyhow::Result<()> {
-        let txn = Self::legacy_history_transaction(&self.database).await?;
-        let store = txn
-            .get_store::<Table<SessionEntry>>(&self.store_name)
-            .await?;
-        let meta = txn.get_store::<DocStore>(META_STORE).await?;
-        let mut baseline = read_turn_baseline_from(&meta).await?;
-        let mut new_entries = Vec::new();
-        for entry in history {
-            if self
-                .entries
-                .iter()
-                .chain(new_entries.iter().map(|(_, entry)| entry))
-                .any(|existing: &SessionEntry| {
-                    existing.timestamp == entry.timestamp && existing.content == entry.content
-                })
-            {
-                continue;
-            }
-            let row_id = store.insert(entry.clone()).await?;
-            baseline.insert(row_id.clone());
-            new_entries.push((row_id, entry));
-        }
-        if !new_entries.is_empty() {
-            meta.set_string(
-                TURN_BASELINE_KEY,
-                serde_json::to_string(&baseline.into_iter().collect::<Vec<_>>())?,
-            )
-            .await?;
-        }
-        meta.set_string(&format!("matrix_join:{}", join_marker.0), join_marker.1)
-            .await?;
-        txn.commit().await?;
-        let count = new_entries.len();
-        self.load_from_db().await;
-        info!("Backfilled {} entries for {}", count, self.conversation_id);
-        Ok(())
-    }
-
     /// Get the most recent entry, if any
     pub fn latest_entry(&self) -> Option<&SessionEntry> {
         self.entries.last()
@@ -3159,112 +3098,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_is_context_only_and_live_entry_is_single_request() {
+    async fn matrix_join_checkpoint_keeps_the_previous_join_across_restart() {
         let (_instance, _user, db) = test_session_db().await;
-        Session::initialize_turn_schema(&db).await.unwrap();
-        let mut session = Session::new(ConversationId("matrix".into()), db.clone()).await;
-        let older = entry_at("user", 3, None);
-        let newer = entry_at("user", 2, None);
-        session
-            .backfill(vec![older.clone(), newer.clone()], ("!room", "$join"))
+        let room = "!room";
+        let txn = db.new_transaction().await.unwrap();
+        let meta = txn.get_store::<DocStore>(META_STORE).await.unwrap();
+        meta.set_string("matrix_join:!room", "$legacy")
             .await
             .unwrap();
-        // Read from storage, not the in-memory session; a daemon may observe
-        // this commit immediately after the bridge makes it visible.
-        let mut reopened = Session::new(ConversationId("matrix".into()), db.clone()).await;
-        assert_eq!(reopened.entries().len(), 2);
+        txn.commit().await.unwrap();
+
+        for join in ["$join", "$join", "$rejoin", "$rejoin"] {
+            matrix_join::record(&db, room, join).await.unwrap();
+            let checkpoint = matrix_join::Checkpoint::read(&db, room).await.unwrap();
+            let previous = if join == "$join" { "$legacy" } else { "$join" };
+            assert_eq!(checkpoint.previous_before(join), Some(previous));
+            assert_eq!(checkpoint.previous_before("$future"), Some(join));
+        }
         assert_eq!(
-            reopened
-                .last_backfilled_join("!room")
+            db.new_transaction()
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("$join")
-        );
-        assert!(
-            reopened
-                .turn_requests(|_| false, &HashSet::new())
+                .get_store::<DocStore>(META_STORE)
                 .await
                 .unwrap()
-                .is_empty()
-        );
-        reopened
-            .backfill(vec![older, newer], ("!room", "$join"))
-            .await
-            .unwrap();
-        assert_eq!(
-            reopened.entries().len(),
-            2,
-            "restart/rejoin must deduplicate"
-        );
-        let live = reopened.add_entry(entry_at("user", 0, None)).await.unwrap();
-        let after_live = Session::new(ConversationId("matrix".into()), db).await;
-        let requests = after_live
-            .turn_requests(|_| false, &HashSet::new())
-            .await
-            .unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].id, live);
-    }
-
-    #[tokio::test]
-    async fn backfill_on_an_attached_existing_session_keeps_live_requests() {
-        let (_instance, _user, db) = test_session_db().await;
-        Session::initialize_turn_schema(&db).await.unwrap();
-        let mut session = Session::new(ConversationId("attached".into()), db.clone()).await;
-        let live = session.add_entry(entry_at("user", 0, None)).await.unwrap();
-        session
-            .backfill(vec![entry_at("user", 5, None)], ("!room", "$join"))
-            .await
-            .unwrap();
-        let reopened = Session::new(ConversationId("attached".into()), db).await;
-        assert_eq!(reopened.entries().len(), 2);
-        let requests = reopened
-            .turn_requests(|_| false, &HashSet::new())
-            .await
-            .unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].id, live);
-    }
-
-    #[tokio::test]
-    async fn failed_backfill_does_not_claim_uncommitted_history() {
-        let (instance, _user, db) = test_session_db().await;
-        Session::initialize_turn_schema(&db).await.unwrap();
-        let unwritable = Database::open(&instance, db.root_id()).await.unwrap();
-        let mut session = Session::new(ConversationId("matrix".into()), unwritable).await;
-        assert!(
-            session
-                .backfill(vec![entry_at("user", 1, None)], ("!room", "$join"))
+                .get_string("matrix_join:!room")
                 .await
-                .is_err()
+                .unwrap(),
+            "$legacy"
         );
+        let session = Session::new(ConversationId("matrix".into()), db).await;
         assert!(session.entries().is_empty());
-        let reopened = Session::new(ConversationId("matrix".into()), db).await;
-        assert!(reopened.entries().is_empty());
-        assert!(
-            reopened
-                .last_backfilled_join("!room")
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[tokio::test]
     async fn invalid_matrix_join_checkpoint_is_not_treated_as_missing() {
         let (_instance, _user, db) = test_session_db().await;
-        let session = Session::new(ConversationId("matrix".into()), db.clone()).await;
-        assert_eq!(session.last_backfilled_join("!room").await.unwrap(), None);
-
+        assert!(matrix_join::Checkpoint::read(&db, "!room").await.is_ok());
         let txn = db.new_transaction().await.unwrap();
         let meta = txn.get_store::<DocStore>(META_STORE).await.unwrap();
         meta.set("matrix_join:!room", eidetica::crdt::doc::Value::Int(1))
             .await
             .unwrap();
         txn.commit().await.unwrap();
-
-        assert!(session.last_backfilled_join("!room").await.is_err());
+        assert!(matrix_join::record(&db, "!room", "$join").await.is_err());
+        assert!(matrix_join::Checkpoint::read(&db, "!room").await.is_err());
     }
 
     #[tokio::test]

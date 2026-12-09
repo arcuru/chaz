@@ -435,6 +435,14 @@ impl FixedCall {
         self.binding.matrix_resource()
     }
 
+    pub async fn matrix_history_join_checkpoint(&self) -> Result<super::matrix_join::Checkpoint> {
+        self.require_role(Role::Fulfiller)?;
+        let resource = self
+            .matrix_history_resource()
+            .context("not a Matrix history binding")?;
+        super::matrix_join::Checkpoint::read(&self.db, &resource.channel).await
+    }
+
     pub async fn open_matrix_fulfiller(
         user: &AccountSession,
         binding: Binding,

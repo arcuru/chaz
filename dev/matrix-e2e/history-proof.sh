@@ -47,7 +47,7 @@ joined() {
 }
 wait_for 'exact bot room join' 90 joined
 # The stranger is visible to the bot's room-history API but does not pass the
-# live bridge allowlist. Send these after join so pre-join import is irrelevant.
+# live bridge allowlist. Send these after join to exercise live-room history reads.
 say 2 "$stranger" 'fixture-history-older-neighbor'
 say 3 "$stranger" 'fixture-history-needle'
 say 4 "$stranger" 'fixture-history-newer-neighbor'

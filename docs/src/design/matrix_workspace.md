@@ -142,12 +142,12 @@ Future direction, not current scope:
 
 ## Code map
 
-| Concern                               | Where                                                                                                                |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Record, operations, commands, routing | `crates/matrix-bridge/src/bridge/workspace/mod.rs`                                                                   |
-| SDK and registry effects              | `crates/matrix-bridge/src/bridge/workspace/live.rs` (`create_request`, `LiveMatrix`, `LiveSessions`)                 |
-| Marker-based session provisioning     | `session::transport` (`provision_marked_conversational_channel_session`), `SessionRegistry::find_sessions_by_source` |
-| Handler integration and exclusions    | `crates/matrix-bridge/src/bridge/mod.rs` (`backfill_joined_room`, message handler, `spawn_workspace_command`)        |
+| Concern                               | Where                                                                                                                                                  |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Record, operations, commands, routing | `crates/matrix-bridge/src/bridge/workspace/mod.rs`                                                                                                     |
+| SDK and registry effects              | `crates/matrix-bridge/src/bridge/workspace/live.rs` (`create_request`, `LiveMatrix`, `LiveSessions`)                                                   |
+| Marker-based session provisioning     | `session::transport` (`provision_marked_conversational_channel_session`), `SessionRegistry::find_sessions_by_source`                                   |
+| Handler integration and exclusions    | `crates/matrix-bridge/src/bridge/bootstrap.rs` (join bootstrap), `crates/matrix-bridge/src/bridge/mod.rs` (message handler, `spawn_workspace_command`) |
 
 ## Delegated daemon writers
 

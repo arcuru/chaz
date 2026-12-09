@@ -114,7 +114,7 @@ RUST_LOG=chaz_core::runtime=debug,chaz_core::security=warn chaz --config config.
 At the default level you'll see:
 
 - **Startup**: config loaded, agent count, tool registry ready, bridge mode, eidetica sync address
-- **Sessions**: new session creation, backfill, bridge callback registration
+- **Sessions**: new session creation, bridge callback registration
 - **Agent lifecycle**: ReAct loop completion and tool-iteration count
 - **Tool execution**: shell commands run, files written, web fetches initiated
 - **Security**: approval decisions (approve/deny/approve-all), MCP server restarts

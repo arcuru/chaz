@@ -731,7 +731,7 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     let target = RoomTarget::timeline(room.clone());
     let clear_event = matrix_sdk::ruma::EventId::parse("$clear").unwrap();
     Mock::given(method("GET"))
-        .and(path_regex("/_matrix/client/v3/rooms/.*/context/.*"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/context/.*clear$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "end":"after-clear", "event":{"event_id":"$clear"}
         })))
@@ -807,8 +807,8 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     assert!(!cutoff.allows(&room, &complete, "$clear").await.unwrap());
     assert!(store.read(OTHER_ROOM).await.unwrap().is_none());
 
-    // Cold join bootstrap sees a valid pre-join message, but it must not
-    // copy that message into the replacement whose cutoff is after the join.
+    // Cold bootstrap retains at most one bounded page of IDs ordered by the
+    // server, including pre-clear IDs, but doesn't copy any message bodies.
     Mock::given(method("GET"))
         .and(path_regex("/_matrix/client/v3/rooms/.*/state$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
@@ -817,15 +817,19 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
         }])))
         .mount(&http)
         .await;
+    let before: Vec<_> = (0..101).map(|i| json!({
+        "event_id": format!("$prejoin-{i}"), "type": "m.room.message",
+        "sender": "@manager:example.com", "content": {"msgtype":"m.text", "body":"pre-join sentinel"},
+        "origin_server_ts": 999999
+    })).collect();
     Mock::given(method("GET"))
-        .and(path_regex("/_matrix/client/v3/rooms/.*/messages"))
-        .and(query_param("dir", "b"))
+        .and(path_regex(r"/_matrix/client/v3/rooms/.*/context/.*join$"))
+        .and(query_param("limit", "200"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "start":"newest", "chunk":[{"event_id":"$join"}, {
-                "event_id":"$prejoin", "type":"m.room.message", "sender":"@manager:example.com",
-                "content":{"msgtype":"m.text", "body":"pre-join sentinel"}, "origin_server_ts":1
-            }]
+            "start":"older", "event":{"event_id":"$join", "origin_server_ts":20},
+            "events_before":before, "events_after":[{"event_id":"$live", "origin_server_ts":1}]
         })))
+        .expect(1)
         .mount(&http)
         .await;
     let history = JoinHistory::new(
@@ -836,13 +840,17 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
         "default".into(),
         workspace::RoomIndex::default(),
     );
-    assert!(
-        history
-            .backfill(&room, true)
-            .await
-            .unwrap()
-            .contains("$prejoin")
-    );
+    history.bootstrap(&room).await.unwrap();
+    history.bootstrap(&room).await.unwrap();
+    let slot = history.room(ROOM);
+    let window = slot.lock().await;
+    assert!(window.is_prejoin("$prejoin-0"));
+    assert!(window.is_prejoin("$prejoin-99"));
+    assert!(!window.is_prejoin("$prejoin-100"));
+    assert!(!window.is_prejoin("$live"));
+    assert!(!window.is_prejoin("$join"));
+    drop(window);
+    http.verify().await;
     assert!(
         Session::try_new(ConversationId(id), first)
             .await

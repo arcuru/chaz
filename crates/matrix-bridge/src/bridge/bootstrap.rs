@@ -1,4 +1,4 @@
-//! Per-room join cutoff and generation-owned startup/history retries.
+//! Per-room join cutoff and generation-owned startup retries.
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex as StdMutex},
@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use chaz_core::{
     bridge_db::BridgeDb, config::Config, instance::ConnectedInstance, server::Server,
-    session::Session, types::ConversationId,
+    session::matrix_join,
 };
 use matrix_sdk::{
     Room, RoomState,
@@ -19,21 +19,21 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
-use tracing::error;
+use tracing::{error, info};
 
 use super::{
     clear,
-    history::read_room_history,
+    history::prejoin_ids,
     owning_agent_entry,
     threads::{RoomMode, read_room_mode},
     workspace,
 };
 
 // Preserve the normal startup path for rooms that finish quickly, without
-// waiting for all room histories before starting Matrix sync.
+// waiting for every join cutoff before starting Matrix sync.
 pub(super) const STARTUP_GRACE: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_STARTUP_ROOMS: usize = 8;
-const HISTORY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -85,7 +85,7 @@ impl StartupRoom {
         drop(attempt);
         while let Some(result) = jobs.try_join_next() {
             if let Err(error) = result {
-                error!(%error, "Matrix startup history worker failed");
+                error!(%error, "Matrix startup join worker failed");
             }
         }
         let attempt = Running(self.clone());
@@ -96,7 +96,7 @@ impl StartupRoom {
                 .acquire()
                 .await
                 .expect("startup limit is never closed");
-            match history.backfill(&room, true).await {
+            match history.bootstrap(&room).await {
                 Ok(_) if room.state() == RoomState::Joined => {
                     attempt.0.ready.send_replace(true);
                 }
@@ -104,7 +104,7 @@ impl StartupRoom {
                 Err(error) => {
                     attempt.0.attempt.lock().unwrap().binding_unavailable =
                         error.is::<ResolveBinding>();
-                    error!(room_id = %room.room_id(), "Join history backfill failed: {error:#}");
+                    error!(room_id = %room.room_id(), "Matrix join cutoff unavailable: {error:#}");
                 }
             }
         });
@@ -137,8 +137,16 @@ pub(super) struct JoinHistory {
 
 #[derive(Default)]
 pub(super) struct RoomHistory {
-    backfilled: Option<BackfilledRoom>,
+    join: Option<JoinWindow>,
     pub(super) cutoff: clear::Cutoff,
+}
+
+impl RoomHistory {
+    pub(super) fn is_prejoin(&self, event_id: &str) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|window| window.before.contains(event_id))
+    }
 }
 
 #[derive(Debug)]
@@ -150,9 +158,10 @@ impl std::fmt::Display for ResolveBinding {
     }
 }
 
-struct BackfilledRoom {
+struct JoinWindow {
     join_id: String,
-    prejoin_ids: HashSet<String>,
+    before: HashSet<String>,
+    binding_checked: bool,
 }
 
 impl JoinHistory {
@@ -178,7 +187,7 @@ impl JoinHistory {
         }
     }
 
-    /// Serialize live routing and clear with any startup/rejoin import.
+    /// Serialize live routing and clear with startup and rejoin bootstrap.
     pub(super) fn room(&self, id: &str) -> Arc<Mutex<RoomHistory>> {
         self.rooms
             .lock()
@@ -188,28 +197,21 @@ impl JoinHistory {
             .clone()
     }
 
-    /// Bootstrap a joined room before routing live events. Retry failures without
-    /// caching a join cutoff until the whole history boundary has succeeded.
-    pub(super) async fn backfill(
-        &self,
-        room: &Room,
-        import: bool,
-    ) -> anyhow::Result<HashSet<String>> {
+    pub(super) async fn bootstrap(&self, room: &Room) -> anyhow::Result<()> {
         let id = room.room_id().as_str();
         let slot = self.room(id);
         let mut state = slot.lock().await;
         let clear = self.clears.read(id).await?;
-        self.backfill_locked(room, import, clear.as_ref(), &mut state)
+        self.bootstrap_locked(room, !clear.is_some_and(|r| r.is_pending()), &mut state)
             .await
     }
 
-    pub(super) async fn backfill_locked(
+    pub(super) async fn bootstrap_locked(
         &self,
         room: &Room,
-        import: bool,
-        clear: Option<&clear::Record>,
+        allow_binding: bool,
         state: &mut RoomHistory,
-    ) -> anyhow::Result<HashSet<String>> {
+    ) -> anyhow::Result<()> {
         let Self {
             server,
             bridge_db,
@@ -218,119 +220,70 @@ impl JoinHistory {
             workspace_rooms,
             ..
         } = self;
-        if room.state() != RoomState::Joined {
-            return Ok(HashSet::new());
-        }
         // Workspace rooms never get a bootstrapped session: the Space and Lobby
         // have none, and each chat's session is provisioned by its operation.
-        if workspace_rooms.get(room.room_id().as_str()).is_some() {
-            return Ok(HashSet::new());
+        if room.state() != RoomState::Joined
+            || workspace_rooms.get(room.room_id().as_str()).is_some()
+        {
+            state.join = None;
+            return Ok(());
         }
-        let room_id = room.room_id().to_string();
-        let done = &mut state.backfilled;
-        let agent = owning_agent_entry(server, owning_agent)
-            .ok_or_else(|| anyhow::anyhow!("owning agent {owning_agent} not hosted"))?;
-        let client = room.client();
-        let user_id = client
-            .user_id()
-            .ok_or_else(|| anyhow::anyhow!("not logged in"))?;
-        let Some(join_id) = current_join(room, user_id).await? else {
-            return Ok(HashSet::new());
-        };
-        if let Some(value) = done.as_ref().filter(|value| value.join_id == join_id) {
-            return Ok(value.prejoin_ids.clone());
-        }
-        // Binding recovery must remain reachable when ordinary routing is
-        // ambiguous, without creating a session just to run attach/detach. Still
-        // apply the join cutoff so delayed historical commands cannot mutate it.
-        if !import || clear.is_some_and(clear::Record::is_pending) {
-            let (_, prejoin_ids) =
-                read_room_history(room, &join_id, None, user_id.as_str(), login_id, false).await?;
-            confirm_join(room, user_id, &join_id).await?;
-            return Ok(prejoin_ids);
-        }
-        // A `threaded-sessions` room deliberately has no room-wide session: each
-        // thread's session starts from its own root. Keep the join cutoff (delayed
-        // pre-join events must not open threads or run commands), but do not
-        // create or import into a room-wide session the mode detached.
-        if read_room_mode(bridge_db, login_id, &room_id).await? == RoomMode::ThreadedSessions {
-            let (_history, prejoin_ids) =
-                read_room_history(room, &join_id, None, user_id.as_str(), login_id, false).await?;
-            confirm_join(room, user_id, &join_id).await?;
-            *done = Some(BackfilledRoom {
-                join_id,
-                prejoin_ids: prejoin_ids.clone(),
-            });
-            return Ok(prejoin_ids);
-        }
-        // The session is published with no newly imported entries. A transaction
-        // below makes the history, consumed baseline and join checkpoint visible
-        // together, even if this is a rejoin after a previous run.
-        let (conv, db) = server
-            .registry()
-            .get_or_create_conversational_channel_session(
-                &agent, login_id, "matrix", login_id, &room_id,
-            )
-            .await
-            .context(ResolveBinding)?;
-        // On a cache miss the service SDK can fetch the entire transcript in a
-        // single response. A withheld response can strand the whole FIFO, not
-        // just this future. Keep this read (and the ensuing import) off the
-        // generation's live routing connection. Direct owners reuse their DB.
-        let (_connection, mut session, previous) =
-            tokio::time::timeout(HISTORY_READ_TIMEOUT, self.open_history(conv, db, &room_id))
-                .await
-                .context("timed out opening Matrix join history")??;
-        // Reconstruct the cutoff even after restart: the checkpoint alone cannot
-        // distinguish a delayed pre-join command or a message before !chaz clear.
-        let already_imported = previous.as_deref() == Some(join_id.as_str());
-        let (mut history, prejoin_ids) = read_room_history(
-            room,
-            &join_id,
-            if already_imported {
-                None
-            } else {
-                previous.as_deref()
-            },
-            user_id.as_str(),
-            login_id,
-            clear.is_none(),
-        )
-        .await?;
-        if !already_imported && let Some(record) = clear {
-            // A restart can find the current join before the clear event. A
-            // rejoin after clear can import only the now-proven newer entries.
-            if state.cutoff.allows(room, record, &join_id).await? {
-                history.retain(|entry| {
-                    entry
-                        .routing
-                        .as_ref()
-                        .and_then(|r| r.source.as_ref())
-                        .and_then(|source| source.message_id.as_deref())
-                        .is_some_and(|id| state.cutoff.includes(id))
+        let room_id = room.room_id().as_str();
+        let user_id = room.own_user_id();
+        tokio::time::timeout(JOIN_TIMEOUT, async {
+            let Some(join_id) = current_join(room, user_id).await? else {
+                state.join = None;
+                return Ok(());
+            };
+            if state
+                .join
+                .as_ref()
+                .is_none_or(|window| window.join_id != join_id)
+            {
+                let before = prejoin_ids(room, &join_id).await?;
+                confirm_join(room, user_id, &join_id).await?;
+                state.join = Some(JoinWindow {
+                    join_id,
+                    before,
+                    binding_checked: false,
                 });
-            } else {
-                history.clear();
             }
-        }
-        confirm_join(room, user_id, &join_id).await?;
-        if !already_imported {
-            session.backfill(history, (&room_id, &join_id)).await?;
-        }
-        *done = Some(BackfilledRoom {
-            join_id,
-            prejoin_ids: prejoin_ids.clone(),
-        });
-        Ok(prejoin_ids)
+            let window = state.join.as_mut().expect("join window established");
+            // Clear or explicit binding repair can run without creating a
+            // session first, but delayed events still face the join cutoff.
+            if !allow_binding || window.binding_checked {
+                return Ok(());
+            }
+            // Threaded rooms deliberately have no room-wide session.
+            if read_room_mode(bridge_db, login_id, room_id).await? != RoomMode::ThreadedSessions {
+                let agent = owning_agent_entry(server, owning_agent)
+                    .ok_or_else(|| anyhow::anyhow!("owning agent {owning_agent} not hosted"))?;
+                let (_, db) = server
+                    .registry()
+                    .get_or_create_conversational_channel_session(
+                        &agent, login_id, "matrix", login_id, room_id,
+                    )
+                    .await
+                    .context(ResolveBinding)?;
+                let (_connection, db) = self.checkpoint_db(db).await?;
+                confirm_join(room, user_id, &window.join_id).await?;
+                matrix_join::record(&db, room_id, &window.join_id).await?;
+            }
+            window.binding_checked = true;
+            info!(room_id, "Matrix join cutoff ready");
+            Ok(())
+        })
+        .await
+        .context("timed out establishing the Matrix join cutoff")?
     }
 
-    async fn open_history(
+    // Keep startup IO off the live service connection. Opening checkpoint
+    // metadata never loads the session transcript.
+    async fn checkpoint_db(
         &self,
-        conv: ConversationId,
         db: eidetica::Database,
-        room_id: &str,
-    ) -> anyhow::Result<(Option<ConnectedInstance>, Session, Option<String>)> {
-        let isolated = if db.instance()?.remote_connection().is_some() {
+    ) -> anyhow::Result<(Option<ConnectedInstance>, eidetica::Database)> {
+        if db.instance()?.remote_connection().is_some() {
             let connection = chaz_core::instance::connect(&self.config).await?;
             let auth = db
                 .auth_identity()
@@ -348,17 +301,10 @@ impl JoinHistory {
                 opened.auth_identity() == Some(auth),
                 "Matrix session signing identity changed"
             );
-            Some((connection, opened))
+            Ok((Some(connection), opened))
         } else {
-            None
-        };
-        let (connection, db) = match isolated {
-            Some((connection, opened)) => (Some(connection), opened),
-            None => (None, db),
-        };
-        let session = Session::try_new(conv, db).await?;
-        let previous = session.last_backfilled_join(room_id).await?;
-        Ok((connection, session, previous))
+            Ok((None, db))
+        }
     }
 }
 
@@ -408,12 +354,12 @@ async fn current_join(room: &Room, user_id: &UserId) -> anyhow::Result<Option<St
 }
 
 async fn confirm_join(room: &Room, user_id: &UserId, expected: &str) -> anyhow::Result<()> {
-    // Sync can observe a leave or rejoin while a cold startup job is paging.
+    // Sync can observe a leave or rejoin while a cold startup job is fetching.
     // Never publish the older cutoff as ready for that new membership.
     anyhow::ensure!(
         room.state() == RoomState::Joined
             && current_join(room, user_id).await?.as_deref() == Some(expected),
-        "Matrix membership changed during join history backfill"
+        "Matrix membership changed while establishing the join cutoff"
     );
     Ok(())
 }
