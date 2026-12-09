@@ -341,6 +341,11 @@ impl RoutineEngine {
                 );
                 continue;
             }
+            if schedule.is_overdue_one_shot(now) {
+                // An overdue row could be missed, or its delivery could
+                // already have started. Preserve it without replaying it.
+                continue;
+            }
             let last = last_fired.get(routine.id.as_str()).copied();
             if let Some(when) = next_fire_time(&routine.trigger, last) {
                 state.push(RoutineEntry {
@@ -567,10 +572,23 @@ impl RoutineEngine {
     /// entry incarnation, so it cannot collide after an engine restart.
     pub async fn current_generation(&self, id: &RoutineId) -> Option<String> {
         let state = self.state.lock().await;
-        state
-            .routines
-            .get(id)
-            .map(|entry| format!("{}:{}", self.generation_seed, entry.incarnation))
+        state.routines.get(id).map(|entry| self.generation(entry))
+    }
+
+    fn generation(&self, entry: &RoutineEntry) -> String {
+        format!("{}:{}", self.generation_seed, entry.incarnation)
+    }
+
+    /// Finish a dispatched agent one-shot without retiring a replacement.
+    pub(crate) async fn finish_agent_one_shot(&self, id: &RoutineId, generation: &str) {
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.routines.get(id)
+            && matches!(entry.scope, RoutineScope::Agent(_))
+            && matches!(entry.routine.trigger, Trigger::OneShot { .. })
+            && self.generation(entry) == generation
+        {
+            state.remove(id);
+        }
     }
 
     /// Single iteration of the run loop. Public for tests; the
@@ -662,8 +680,7 @@ impl RoutineEngine {
                     (|| -> anyhow::Result<_> {
                         let mut payload: AgentSchedulePayload =
                             serde_json::from_value(entry.routine.target.payload.clone())?;
-                        payload.generation =
-                            Some(format!("{}:{}", self.generation_seed, entry.incarnation));
+                        payload.generation = Some(self.generation(&entry));
                         serde_json::to_value(payload).map_err(Into::into)
                     })()
                 } else {
@@ -719,6 +736,13 @@ impl RoutineEngine {
                         e.routine.enabled = false;
                     }
                 }
+            }
+            Trigger::OneShot { .. }
+                if self.hub.is_some() && matches!(entry.scope, RoutineScope::Agent(_)) =>
+            {
+                // Dispatch only spawned the handler. The slot has left the
+                // heap, but its generation must survive both turn-start
+                // checks. The detached handler retires it when it returns.
             }
             Trigger::OneShot { .. } => {
                 // Drop the routine row + in-memory state.

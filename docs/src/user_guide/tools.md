@@ -453,7 +453,7 @@ Schedules belong to one Agent. Only that Agent's home daemon executes them: Fres
 
 ### schedule_once
 
-One-shot wakeup that fires a directive into this session after a delay, then deletes itself. The directive is routed back to the calling agent — cross-agent scheduling stays in `schedule_add`. Use it for "come back to this in N seconds" cases; for recurring work, use `schedule_add` instead.
+One-shot wakeup that runs the calling Agent in this session after a delay, then deletes the schedule row after the turn attempt. Cross-agent scheduling stays in `schedule_add`. Use it for "come back to this in N seconds" cases; for recurring work, use `schedule_add` instead.
 
 ```json
 {
@@ -465,6 +465,7 @@ One-shot wakeup that fires a directive into this session after a delay, then del
 - `after_seconds` is bounded to `[30, 2_592_000]` (30 seconds to 30 days).
 - The wakeup time has up to 30 s of jitter past the requested delay (poll interval).
 - Generated rule id has the form `wakeup-<epoch_ms>`; it surfaces in `/schedule list` and `schedule_list` with an `@YYYY-MM-DD HH:MM:SSZ` marker in place of a cron expression.
+- If chaz loads the wakeup after its deadline, `schedule_list` shows `(overdue: held on load, not replayed)`. The old row is kept; check the session before deciding whether to create a new wakeup with `schedule_once`.
 
 ## Paged file reads
 

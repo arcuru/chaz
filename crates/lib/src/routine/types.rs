@@ -208,10 +208,18 @@ pub struct AgentSchedulePayload {
     /// `crate::agent_db::ScheduleTarget`, carried as JSON so this type
     /// doesn't depend on the agent_db module.
     pub target: serde_json::Value,
-    /// One-shots are removed from the owning agent's `schedules` store
-    /// after a successful fire (the engine drops the in-memory entry;
-    /// the handler must clear the persisted row).
+    /// After a turn attempt the handler clears the persisted one-shot row;
+    /// the in-memory generation is retired when the detached handler returns.
     pub one_shot: bool,
+}
+
+impl AgentSchedulePayload {
+    pub(crate) fn routine_id(&self) -> RoutineId {
+        RoutineId::new(format!(
+            "agent:{}:{}",
+            self.owner_agent_db_id, self.schedule_id
+        ))
+    }
 }
 
 #[cfg(test)]
