@@ -419,7 +419,7 @@ spawn synapse synapse_homeserver --config-path "$SYNAPSE_DIR/homeserver.yaml"
 wait_for "synapse" 120 curl -sf --max-time "$CURL_MAX_TIME" "$HOMESERVER/_matrix/client/versions"
 
 # Exercise real SDK redelivery: duplicate thread events, or inject saved
-# pre-clear events once after the bridge has restarted.
+# pre-join and pre-clear events in the ordinary phase.
 BRIDGE_HOMESERVER="$HOMESERVER"
 if [[ $HISTORY -eq 1 ]]; then
 	BRIDGE_HOMESERVER="http://127.0.0.1:$PROXY_PORT"
@@ -920,7 +920,19 @@ group_member_joined() {
 }
 wait_for "the stranger to join the group room" 90 group_member_joined "$STRANGER_MXID"
 
-# A pre-join message is imported as context, never as a model request.
+# Count model turns, not the follow-up requests within a tool-using turn.
+stub_requests() { grep -c '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" || true; }
+
+join_cutoff_count() {
+	sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$BRIDGE_LOG" |
+		awk -v room="$1" '/Matrix join cutoff ready/ {
+			for (i=1; i<=NF; i++) if ($i == "room_id=" room || $i == "room_id=\"" room "\"") n++
+		} END { print n+0 }'
+}
+join_cutoff_advanced() { [[ "$(join_cutoff_count "$1")" -gt "$2" ]]; }
+
+# Pre-join messages must not become context or wake the model.
+TURNS_BEFORE="$(stub_requests)"
 PRECLEAR_BODY="history before the clear marker"
 TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/send/m.room.message/$TXN" \
@@ -930,14 +942,24 @@ mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/send/m.room.message/$TXN" \
     "$PUPPET_TOKEN" '{"msgtype":"m.text","body":"!chaz clear"}' >/dev/null
 PREJOIN_BODY="history before the agent joined"
 TXN="e2e-$(date +%s%N)"
-mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/send/m.room.message/$TXN" \
-    "$PUPPET_TOKEN" "$(jq -nc --arg b "$PREJOIN_BODY" '{msgtype:"m.text",body:$b}')" >/dev/null
+PREJOIN_EVENT="$(mx PUT "/_matrix/client/v3/rooms/$GROUP_URI/send/m.room.message/$TXN" \
+	"$PUPPET_TOKEN" "$(jq -nc --arg a "$AGENT_MXID" --arg b "$PREJOIN_BODY" \
+		'{msgtype:"m.text",body:$b} + {"m.mentions":{user_ids:[$a]}}')" | jq -er '.event_id | strings | select(length > 0)')" ||
+	fail "could not send the pre-join mention"
+
+if [[ $THREADS -eq 0 ]]; then
+	# Save the actual server event, but do not arm replay during the join.
+	mx GET "/_matrix/client/v3/rooms/$GROUP_URI/event/$(jq -rn --arg id "$PREJOIN_EVENT" '$id|@uri')" "$PUPPET_TOKEN" |
+		jq -ce --arg id "$PREJOIN_EVENT" --arg room "$GROUP_ROOM_ID" '
+			select(.event_id == $id and .type == "m.room.message") | {room:$room, events:[del(.room_id)]}' \
+		>"$WORKSPACE/prejoin-event.json" || fail "could not save the pre-join mention for replay"
+fi
 
 # The bridge auto-joins when invited by a user in its allow_list.
 mx POST "/_matrix/client/v3/rooms/$GROUP_URI/invite" "$PUPPET_TOKEN" \
 	"$(jq -nc --arg a "$AGENT_MXID" '{user_id:$a}')" >/dev/null
 wait_for "the agent to join the group room" 90 group_member_joined "$AGENT_MXID"
-wait_for "join-time room history backfill" 90 grep -q "Backfilled 1 entries" "$BRIDGE_LOG"
+wait_for "group room join cutoff" 90 join_cutoff_advanced "$GROUP_ROOM_ID" 0
 
 # Count what the agent actually said in the group room. Restricted to
 # `m.room.message`: /messages returns state events too, and the agent's own
@@ -985,10 +1007,6 @@ HELP_MARKER="chaz commands"
 MENTION_BODY="mentioning the agent"
 BARE_BODY="bare message with no prefix and no mention"
 
-# How many turns the model has been asked to run. Join-time history is
-# context only; messages after join that aren't addressed are ignored.
-stub_requests() { grep -c "^stub_llm: turn:" "$WORKSPACE/stub-llm.log" || true; }
-
 # The bridge writes a line for every message it drops for not being addressed
 # to it. That line is the observable for a message that must not wake: the
 # absence of a reply is not, because absence is also what a reply that has not
@@ -1010,10 +1028,14 @@ if [[ $THREADS -eq 0 ]]; then
 # the room is deliberate: every reply this stub sends is the same string, so a
 # wrongly sent first reply reads exactly like the mention's.
 log "Case 1a: bare message in the group room (no wake)"
-TURNS_BEFORE="$(stub_requests)"
 DROPS_BEFORE="$(gate_drops)"
+# The proxy prepends the saved mention to the live bare message's /sync
+# timeline. No other group-room events are sent between readiness and this one.
+mv "$WORKSPACE/prejoin-event.json" "$WORKSPACE/clear-replay.json"
 group_send "$PUPPET_TOKEN" \
 	"$(jq -nc --arg b "$BARE_BODY" '{msgtype:"m.text",body:$b}')"
+wait_for "sync proxy to replay the exact pre-join event $PREJOIN_EVENT" 60 \
+	grep -Fxq -- "replayed: $PREJOIN_EVENT" "$WORKSPACE/duplicate-sync.log"
 wait_for "the bridge to drop the bare group message as unaddressed" 60 \
 	gate_dropped_more_than "$DROPS_BEFORE"
 
@@ -1022,24 +1044,23 @@ group_send "$PUPPET_TOKEN" "$(jq -nc --arg a "$AGENT_MXID" --arg b "$MENTION_BOD
 	'{msgtype:"m.text",body:$b} + {"m.mentions":{user_ids:[$a]}}')"
 
 mention_reached_the_model() {
-	grep "^stub_llm: request:" "$WORKSPACE/stub-llm.log" | grep -qF "$MENTION_BODY"
+	grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -F "$MENTION_BODY" >/dev/null
 }
 wait_for "the mention to reach the model" "$REPLY_TIMEOUT" mention_reached_the_model
+wait_for "the mention reply in the group room" "$REPLY_TIMEOUT" \
+	group_said_at_least "$MARKER" 1
 
 GROUP_TURNS="$(grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" |
 	grep -cF "$BARE_BODY" || true)"
 PREJOIN_TURNS="$(grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" |
-    grep -cF "$PREJOIN_BODY" || true)"
-[[ $PREJOIN_TURNS -eq 1 ]] || fail "pre-join history did not appear exactly once in the mention turn (found $PREJOIN_TURNS)"
+	grep -cF "$PREJOIN_BODY" || true)"
+[[ $PREJOIN_TURNS -eq 0 ]] || fail "the replayed pre-join mention reached the model ($PREJOIN_TURNS turns)"
 if grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -qF "$PRECLEAR_BODY"; then
     fail "history before !chaz clear reached the model"
 fi
 [[ "$(stub_requests)" -eq $((TURNS_BEFORE + 1)) ]] || fail "history triggered an extra model turn"
 
 [[ $GROUP_TURNS -eq 1 ]] || fail "unaddressed observation missing from the mention context (found $GROUP_TURNS)"
-
-wait_for "the mention reply in the group room" "$REPLY_TIMEOUT" \
-	group_said_at_least "$MARKER" 1
 
 # This room is now attached. Unaddressed speech becomes shared context but
 # must not wake a model. A later mention is its causal barrier.
@@ -1913,8 +1934,8 @@ printf '\033[1;32mPASS\033[0m — room reset passed (dry-run lists, --execute le
 # The rejoin and context cases count the ordinary phase's DM replies, so the
 # threaded-only fixture skips them.
 if [[ $THREADS -eq 0 ]]; then
-# Rejoining the same room imports only messages between joins. In particular,
-# the old live prompts and bot replies must not be backfilled a second time.
+# Rejoining the same room must not import messages sent during the absence
+# or reimport old live prompts and bot replies.
 log "rejoin: inviting the bridge back into the DM"
 sleep 3 # Let the running bridge observe the leave before posting absent-period history.
 ROOM_URI="$(jq -rn --arg r "$ROOM_ID" '$r|@uri')"
@@ -1930,14 +1951,11 @@ TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$ROOM_URI/send/m.room.message/$TXN" \
     "$PUPPET_TOKEN" "$(jq -nc --arg b "$REJOIN_HISTORY" '{msgtype:"m.text",body:$b}')" >/dev/null
 TURNS_BEFORE_REJOIN="$(stub_requests)"
-BACKFILLS_BEFORE="$(grep -c 'Backfilled 1 entries' "$BRIDGE_LOG" || true)"
+CUTOFFS_BEFORE_REJOIN="$(join_cutoff_count "$ROOM_ID")"
 mx POST "/_matrix/client/v3/rooms/$ROOM_URI/invite" "$PUPPET_TOKEN" \
     "$(jq -nc --arg a "$AGENT_MXID" '{user_id:$a}')" >/dev/null
 wait_for "bridge to rejoin the DM" 90 agent_joined
-rejoin_backfilled() {
-    [[ "$(grep -c 'Backfilled 1 entries' "$BRIDGE_LOG" || true)" -gt "$BACKFILLS_BEFORE" ]]
-}
-wait_for "rejoin history backfill" 90 rejoin_backfilled
+wait_for "new DM join cutoff after rejoin" 90 join_cutoff_advanced "$ROOM_ID" "$CUTOFFS_BEFORE_REJOIN"
 REJOIN_PROMPT="addressed after rejoin"
 TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$ROOM_URI/send/m.room.message/$TXN" \
@@ -1948,7 +1966,7 @@ wait_for "eighth DM reply after rejoin" "$REPLY_TIMEOUT" replies_at_least 8
 [[ "$(stub_requests)" -eq $((TURNS_BEFORE_REJOIN + 1)) ]] ||
     fail "rejoin history triggered a model turn"
 REJOIN_CONTEXT="$(grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -F "$REJOIN_PROMPT")"
-[[ "$REJOIN_CONTEXT" == *"$REJOIN_HISTORY"* ]] || fail "rejoin history missing from context"
+[[ "$REJOIN_CONTEXT" != *"$REJOIN_HISTORY"* ]] || fail "history during the absence reached the model after rejoin"
 [[ "$REJOIN_CONTEXT" != *"$REJOIN_CLEARED"* ]] || fail "history before clear was imported on rejoin"
 [[ "$REJOIN_CONTEXT" != *"second turn"* ]] || fail "previous live room events were reimported on rejoin"
 # Count real Matrix messages, not model finals or bridge progress rows.

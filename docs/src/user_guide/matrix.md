@@ -103,23 +103,26 @@ regex. If neither sets one, nobody matches. An explicit `allow_list: ""`, by
 contrast, matches every sender except the bot itself. This
 filter is not a promise to exclude other authors from room history.
 
-On joining an ordinary room, the bridge creates or reuses its session and imports only
-messages before the bot's join as context; that history never triggers an agent
-turn. On rejoin it imports only messages from the time the bot was away.
-After `!chaz clear`, the new session never imports messages from before the
-clear, even after a restart or rejoin. Restarting or attaching a room to an
-existing session does not replay history as live input.
-A new addressed message is handled once.
+On joining an ordinary room, the bridge creates or reuses its session without
+importing earlier messages. The transcript reflects what the bridge observed
+while joined; rejoining does not fill in the time it was away. Previously
+stored entries are not removed. A new addressed message is handled once.
+
+To guard against sync replay, the bridge keeps up to 100 event IDs from a
+single Matrix context request anchored at the join. It logs a warning when
+the window reaches that limit. The window covers recent pre-join replay,
+not arbitrary older events, and does not use sender-server timestamps.
+`!chaz clear` still rejects pre-clear events for the fresh session.
 
 ### When one room is still starting
 
-After a restart, a room whose history is slow or unavailable does not keep the
-bridge offline for other rooms. The bridge continues to sync, but does not route
-messages from that room or restore its saved deliveries until its join history
-has been checked. A later allowed message can trigger another check after a
-failure. That message is not submitted as a turn; resend it once the room is
-available again. The bridge does not shorten the history import or reset the
-room's session to get it online.
+After a restart, a room whose join cutoff is slow or unavailable does not keep
+the bridge offline for other rooms. The bridge continues to sync, but does
+not route messages from that room or restore its saved deliveries until its
+join cutoff has been checked. A later allowed message can trigger another
+check after a failure. That message is not submitted as a turn; resend it
+once the room is available again. The bridge does not reset the room's session
+to get it online.
 
 ### Search and read older room messages on demand
 
@@ -143,8 +146,9 @@ fixture program against an existing room or daemon.
 | `cursor`      | Opaque token from a truncated response. Pass it to inspect the next older page; omit `query` to read that page unfiltered.                                                                        |
 
 The bridge reads the one bound room with its own Matrix login. It stops at a
-visible main-timeline `!chaz clear`, the bot's prior leave, or the visible room start. It will
-not guess what an empty server page meant. `complete` means it observed a real
+visible main-timeline `!chaz clear`, the bot's prior leave, the previous join
+checkpoint, or the visible room start. It will not guess what an empty server
+page meant. `complete` means it observed a real
 boundary; `truncated` carries a cursor even if no text matched; `unavailable`
 means it could not safely return the requested page. Cursors can become
 unusable after a clear, membership change, bridge restart, or a gap in the
@@ -155,7 +159,7 @@ An authorized `!chaz clear` also replaces the room's Chaz session. The fresh
 session does not inherit the old fixed history binding.
 
 The result is part of the original turn's native tool exchange, not a new
-user message or a room send. Existing join import works as before. Room text
+user message or a room send. Joining or rejoining doesn't import history. Room text
 can be visible via history even if its sender is not in the live `allow_list`.
 Only enable this in a room whose history the selected agent, backend, and
 session readers may see. The first version needs a restorable turn: no
@@ -770,7 +774,7 @@ Failure modes worth knowing:
 - **`attach`, `detach` and `participation` are refused** inside a thread, and at the top level of a `threaded-sessions` room. All three act on the room-wide session, which is not the session you are looking at (in a thread) or is one the mode deliberately removed (at the top level). Thread-scoped rebinding is not designed yet, so the bot explains instead of guessing. A thread is addressed by definition, so ambient participation has nothing to add there.
 - **A session command at the top level of a `threaded-sessions` room is refused** for the same reason: there is no room-wide session for it to act on, and creating one would quietly undo the detach. Send it inside a thread. `!chaz help` and `!chaz room mode` still work there.
 - **Legacy `send` and `rename` commands are refused in thread contexts.** They use whole-room history rather than the thread's session. Send a plain message or use `!chaz name` inside a thread instead.
-- **No history backfill into a thread.** A room-wide session backfills the room's history when the bot joins; a thread's session starts from its own root message. Importing the main timeline or a neighbouring thread would be exactly the context leak per-thread sessions exist to prevent. A `threaded-sessions` room keeps the join cutoff — messages from before the bot joined still never open a thread or run a command — but imports no history into any session.
+- **No history import.** A thread's session starts from its own root message. A `threaded-sessions` room also checks the bounded pre-join replay window before opening threads or running commands.
 - **`threaded-replies` is not supported.** The bot accepts only `normal` and `threaded-sessions`.
 
 ### Walkthrough: Running Several Conversations in One Room
@@ -1222,7 +1226,7 @@ unreadable binding.
 
 ## Limitations
 
-- **Text only.** The Matrix bridge currently ingests only text messages. Image, file, and other non-text Matrix events are skipped on both the live path and during history backfill. Multimodal models will not see attached images sent in the room. Restoring multimodal ingestion is tracked as a TODO in `crates/matrix-bridge/src/bridge/commands.rs` and `crates/matrix-bridge/src/bridge/history.rs`.
+- **Text only.** The live Matrix bridge and the on-demand history tool do not ingest images, files, or other non-text content. Multimodal models will not see attached images sent in the room.
 
 ## Per-login state directories
 

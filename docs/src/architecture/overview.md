@@ -202,6 +202,14 @@ Each conversation is an eidetica `Database` containing a `Table<SessionEntry>` (
 
 See [Session Model](sessions.md) for details.
 
+The Matrix bridge creates or reuses a room session on join without importing
+the room's history. `bridge/bootstrap.rs` checks membership and stores join
+checkpoints as metadata. `bridge/history.rs` keeps a one-page window of
+pre-join event IDs for sync replay suppression, independent of message
+timestamps. Older text is available through the [opt-in history tool](../user_guide/matrix.md#search-and-read-older-room-messages-on-demand): `bridge/history/on_demand.rs` serves bounded pages up to the visible clear,
+prior leave, previous join checkpoint, or room start. It does not insert the
+returned text into the transcript as messages.
+
 ### Tool System
 
 Tools implement the `Tool` trait (descriptor + execute). `ToolPolicy` controls risk level, approval requirements, and timeouts. `ScopedTools` provides per-agent tool visibility with transitive narrowing.

@@ -1,4 +1,4 @@
-//! A room-local reset, with a durable import boundary and a retryable binding change.
+//! A room-local reset, with a durable replay boundary and a retryable binding change.
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
@@ -90,7 +90,7 @@ pub(super) struct Cutoff {
 }
 
 impl Cutoff {
-    pub(super) fn includes(&self, event_id: &str) -> bool {
+    fn includes(&self, event_id: &str) -> bool {
         self.after.contains(event_id)
     }
 
@@ -144,7 +144,7 @@ pub(super) struct Clear<'a> {
 
 impl Clear<'_> {
     /// The caller holds the room lock shared with message routing and join
-    /// backfill. Interrupted clears only resume through this command.
+    /// bootstrap. Interrupted clears only resume through this command.
     pub(super) async fn run(
         &self,
         target: &RoomTarget,
@@ -231,7 +231,7 @@ impl Clear<'_> {
                 }),
             };
             // Journal first: a crash after detach must not allow ordinary
-            // attach/get-or-create or join backfill to fill the vacant route.
+            // attach/get-or-create or join bootstrap to fill the vacant route.
             self.store.write(room_id, &start).await?;
             *record = Some(start);
         }

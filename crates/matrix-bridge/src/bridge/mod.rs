@@ -1164,12 +1164,12 @@ impl Bridge for MatrixBridge {
                 })
                 .collect(),
         );
-        // Don't move healthy input ahead of its join import on a normal
+        // Don't move healthy input ahead of its join cutoff on a normal
         // restart. A slow room keeps working, but doesn't own readiness.
         let _ = tokio::time::timeout(STARTUP_GRACE, async {
             while let Some(result) = startup.join_next().await {
                 if let Err(error) = result {
-                    error!(%error, "Matrix startup history worker failed");
+                    error!(%error, "Matrix startup join worker failed");
                 }
             }
         })
@@ -1204,8 +1204,8 @@ impl Bridge for MatrixBridge {
                             if let Some(jobs) = retries.upgrade() {
                                 gate.start(&mut jobs.lock().unwrap(), history, room);
                             }
-                        } else if let Err(error) = history.backfill(&room, true).await {
-                            error!(room_id = %room.room_id(), "Join history backfill failed: {error:#}");
+                        } else if let Err(error) = history.bootstrap(&room).await {
+                            error!(room_id = %room.room_id(), "Matrix join cutoff unavailable: {error:#}");
                         }
                     }
                 });
@@ -1419,18 +1419,18 @@ impl Bridge for MatrixBridge {
                         });
                         if let Some(gate) = startup_rooms.get(&room_id).filter(|gate| !gate.ready()) {
                             // Explicit binding repair can resolve legacy ambiguity.
-                            // Don't bypass an actual transcript failure, wait on the
+                            // Don't bypass a cutoff failure, wait on the
                             // startup job, or route the event that triggers its retry.
                             if !binding_command || !gate.can_repair_binding() {
                                 if let Some(jobs) = retries.upgrade() {
                                     gate.start(&mut jobs.lock().unwrap(), history, room);
                                 }
-                                debug!(room_id, "Matrix event ignored while join history is unavailable");
+                                debug!(room_id, "Matrix event ignored while join cutoff is unavailable");
                                 return;
                             }
                         }
                         // Don't wait on a quarantined startup read: this lock
-                        // is also held by the per-room history worker above.
+                        // is also held by the per-room startup worker above.
                         let slot = history.room(&room_id);
                         let mut room_history = slot.lock().await;
                         if seen_events.lock().await.contains(event.event_id.as_str()) {
@@ -1457,16 +1457,13 @@ impl Bridge for MatrixBridge {
                                 return;
                             }
                         }
-                        let prejoin_ids = match history.backfill_locked(
-                            &room, !binding_command && !clear_command, clear_record.as_ref(), &mut room_history,
+                        if let Err(e) = history.bootstrap_locked(
+                            &room, !binding_command && !clear_command && !clear_pending, &mut room_history,
                         ).await {
-                            Ok(ids) => ids,
-                            Err(e) => {
-                                error!(room_id, "Join history backfill failed: {e}");
-                                return;
-                            }
-                        };
-                        if prejoin_ids.contains(event.event_id.as_str()) {
+                            error!(room_id, "Matrix join cutoff unavailable: {e:#}");
+                            return;
+                        }
+                        if room_history.is_prejoin(event.event_id.as_str()) {
                             return;
                         }
 
