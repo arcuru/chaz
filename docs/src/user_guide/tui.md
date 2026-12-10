@@ -450,6 +450,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
 | `/groups`             | List the configured agent groups                                                                  |
 | `/join <ref>`         | Switch to a session by name or eidetica DB ID                                                     |
+| `/branch`             | [View a settled reply in this Session](#choose-a-reply-with-branch); path-format Sessions only    |
 | `/name <alias>`       | Set a human-friendly alias for the current session (also `/rename`)                               |
 | `/name`               | Clear the session alias                                                                           |
 | `/description <text>` | Set a browse-only description (up to 200 characters)                                              |
@@ -1349,6 +1350,22 @@ owns input. Ctrl+C still quits. Resize back to resume before submitting.
 4. Resize back to 40×8 or 80×24. The same owner and selection return; the
    visible reader's offset clamps to the new wrapping. Use Home to start
    reading again, or Esc to cancel/return to the caller.
+
+## Choose a reply with `/branch`
+
+In a path-format Session, `/branch` lists settled assistant replies. `[tip]` marks the latest settled reply in each path and `[viewing]` marks yours. Use ↑ and ↓ to move, Enter to view the selected reply, or Esc to return without switching. The transcript ends at that reply and excludes sibling paths. Browsing does not submit a message or create a branch.
+
+The TUI remembers explicit selections by config profile and Session in its local state directory. Opening the same Session in a different profile does not switch that profile's view. If there is no bookmark, the TUI can pick the only settled tip. It asks instead when there is a choice, or when a bookmark can no longer be read. A local bookmark never grants access to a reply.
+
+The production writer is disabled. You cannot opt a Session into this format from the TUI or send from these views; a draft is retained if you try. Existing Sessions, including bridge Sessions, are still linear. `/branch` never makes a new Session or a quoted copy; see the [separate-chat `/fork` design](../design/chat_paths.md#four-trips-from-the-keyboard) for that distinction.
+
+### Walkthrough: inspect both replies in the same Session
+
+This example uses a disposable path-format fixture. In `outing`, “At ten” and “Take the cedar trail” are two continuations of “Take the bus or walk.”
+
+1. Open `outing` from the hub, then type `/branch`. Look for `At ten [tip]` and `Take the cedar trail [tip]`. Moving the highlight or pressing Esc doesn't change the conversation.
+2. Open the picker again and press Enter on `At ten`. The transcript shows the bus answer, not the trail answer. Close the tab and open the same Session again: the bus answer is still selected in this profile.
+3. If the saved reply is missing, the composer reads `Choose a reply with /branch`. Open the picker and choose one of the available replies; Enter on a draft before selecting reports `Reselect a reply with /branch — draft not submitted`.
 
 ## Named Sessions
 

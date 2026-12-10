@@ -12,6 +12,10 @@ publish.workspace = true
 [lib]
 name = "chaz_core"
 
+[features]
+# Used only by the TUI crate's dev dependency to exercise the disposable writer.
+tui-path-fixture = []
+
 [dependencies]
 anyhow.workspace = true
 async-openai.workspace = true

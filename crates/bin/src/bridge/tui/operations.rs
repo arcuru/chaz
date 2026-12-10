@@ -44,6 +44,7 @@ pub(super) enum Effect {
     Opened(Box<Tab>),
     WorkerNavigation(Box<Tab>),
     Open(Box<Open>),
+    BranchSelected(Box<branches::View>, Vec<SessionEntry>),
     Sent,
     JobSent(String),
     Settings(String),
@@ -446,6 +447,17 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
                 app.operations.uncertainty.push(notice);
             } else {
                 app.operations.notice = Some(notice);
+            }
+        }
+        Ok(Effect::BranchSelected(view, entries)) => {
+            if let Some(i) = target.filter(|_| app.backend_available) {
+                let tab = &mut app.tabs[i];
+                if view.current(tab.session_db.root_id()) {
+                    tab.clear_view();
+                    tab.entries = entries;
+                    tab.live.entry_ids.resize(tab.entries.len(), None);
+                    tab.live.branch = Some(*view);
+                }
             }
         }
         Ok(Effect::Open(open)) => {

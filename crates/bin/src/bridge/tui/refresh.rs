@@ -7,6 +7,7 @@ use chaz_core::session::TurnActivity;
 /// `Tab` literal only needs `live: TabLive::default()`.
 #[derive(Default)]
 pub(super) struct TabLive {
+    pub(super) branch: Option<branches::View>,
     /// Inspection-only Worker: no composer, steering, settings or runtime registration.
     pub(super) worker_observer: bool,
     pub(super) workers: workers::View,
@@ -84,6 +85,7 @@ impl TabLive {
 
 /// What a session reload read from storage.
 pub(super) struct SessionSnapshot {
+    pub(super) branch: Option<branches::View>,
     pub(super) tips: eidetica::Snapshot,
     pub(super) steering: Option<chaz_core::session::steering::SteeringView>,
     pub(super) input_attempt: Option<String>,
@@ -204,17 +206,43 @@ pub(super) async fn load_session_snapshot(
     load_session_snapshot_at(&db, tips).await
 }
 
+#[cfg(test)]
 pub(super) async fn load_session_snapshot_at(
     db: &eidetica::Database,
     tips: eidetica::Snapshot,
 ) -> Result<SessionSnapshot, String> {
+    load_chat_snapshot_at(db, tips, Default::default()).await
+}
+
+pub(super) async fn load_chat_snapshot_at(
+    db: &eidetica::Database,
+    tips: eidetica::Snapshot,
+    bookmarks: branches::Bookmarks,
+) -> Result<SessionSnapshot, String> {
     async {
-        let session = Session::try_new_at(
-            chaz_core::types::ConversationId(db.root_id().to_string()),
-            db.clone(),
-            &tips,
-        )
-        .await?;
+        let history = Session::history_at(db, &tips).await?;
+        if let Some((branch, entries)) =
+            Box::pin(branches::read(&history, db, bookmarks, None)).await?
+        {
+            return Ok(SessionSnapshot {
+                branch: Some(branch),
+                meta: chaz_core::session::try_read_meta_at(db, &tips).await?,
+                tips,
+                entries,
+                entry_ids: Vec::new(),
+                tool_activity: Default::default(),
+                telemetry: Default::default(),
+                writer_keys: Vec::new(),
+                active_turns: Ok(Default::default()),
+                status: Ok(Vec::new()),
+                steering: None,
+                input_attempt: None,
+                inputs: Vec::new(),
+            });
+        }
+        let session = history
+            .linear_session(chaz_core::types::ConversationId(db.root_id().to_string()))
+            .await?;
         snapshot_from_session(&session, db, tips).await
     }
     .await
@@ -247,6 +275,7 @@ pub(super) async fn snapshot_from_session(
     let now = chrono::Utc::now();
     let attempts = steering.attempts_at(now);
     Ok::<_, anyhow::Error>(SessionSnapshot {
+        branch: None,
         input_attempt: match attempts.as_slice() {
             [id] => Some(id.clone()),
             _ => None,
@@ -341,6 +370,15 @@ pub(super) fn apply_watched(
     record_error(&mut app.tabs[idx], kind, snapshot.as_ref().err().cloned());
     match snapshot {
         Ok((snapshot, state)) => {
+            if let Some(view) = &snapshot.branch
+                && !view.current(app.tabs[idx].session_db.root_id())
+            {
+                return false;
+            }
+            if app.tabs[idx].live.branch.is_some() && snapshot.branch.is_none() {
+                invalidate_branch(&mut app.tabs[idx]);
+                return false;
+            }
             apply_session_snapshot(app, idx, snapshot);
             if let Some(state) = state {
                 jobs::apply_state(&mut app.tabs[idx], state);
@@ -348,9 +386,19 @@ pub(super) fn apply_watched(
             return true;
         }
         Err(error) if is_job => jobs::apply_error(&mut app.tabs[idx], error),
-        Err(_) => app.tabs[idx].live.covered = None,
+        Err(_) => {
+            app.tabs[idx].live.covered = None;
+            invalidate_branch(&mut app.tabs[idx]);
+        }
     }
     false
+}
+
+pub(super) fn invalidate_branch(tab: &mut Tab) {
+    if let Some(view) = &mut tab.live.branch {
+        view.invalidate();
+        tab.clear_view();
+    }
 }
 
 fn record_error(tab: &mut Tab, kind: RefreshKind, error: Option<String>) {
@@ -534,6 +582,7 @@ pub(super) fn replace_steering(
 
 fn apply_session_snapshot(app: &mut App, idx: usize, snapshot: SessionSnapshot) {
     let SessionSnapshot {
+        mut branch,
         tips,
         steering,
         input_attempt,
@@ -548,6 +597,13 @@ fn apply_session_snapshot(app: &mut App, idx: usize, snapshot: SessionSnapshot) 
         status,
     } = snapshot;
     let tab = &mut app.tabs[idx];
+    if let (Some(view), Some(old)) = (&mut branch, &tab.live.branch) {
+        view.update_from(old);
+    }
+    if branch.is_some() {
+        tab.pending_approval = None;
+    }
+    tab.live.branch = branch;
     tab.live.covered = (active_turns.is_ok() && status.is_ok()).then_some(tips);
     replace_status(tab, status);
     tab.live.steering = steering;

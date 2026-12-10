@@ -39,6 +39,7 @@ use tokio_stream::StreamExt;
 #[cfg(test)]
 #[path = "../../../../lib/src/test_support/counting_backend.rs"]
 mod activity_backend;
+mod branches;
 mod bridge_impl;
 mod components;
 mod creation;
@@ -383,6 +384,8 @@ pub(super) enum ChatAction {
     OpenWorkers,
     OpenWorker(usize),
     OpenParent,
+    OpenBranches,
+    SelectBranch(chaz_core::session::ConversationPoint),
     Dispatch(Command),
     OpenPicker,
     /// Open the model picker scoped to `scope`. From `/models` and
@@ -404,6 +407,10 @@ pub(super) enum ChatAction {
 }
 
 pub(super) enum Overlay {
+    Branches {
+        cursor: usize,
+        at: eidetica::Snapshot,
+    },
     Help {
         scroll: u16,
     },
@@ -806,6 +813,8 @@ pub(super) struct App {
     pub(super) refresh_ticket: u64,
     pub(super) navigation_generation: u64,
     pub(in crate::bridge::tui) operations: operations::Operations,
+    #[cfg(test)]
+    branch_fixture: Option<Arc<chaz_core::session::PathFixture>>,
     /// Sub-cursor inside the Session → Models row list (row 0 =
     /// Session pin, rows 1..n = each attached agent). Drives which
     /// scope `Enter` opens the picker for. Clamped to live length
@@ -941,6 +950,8 @@ impl App {
             refresh_ticket: 0,
             navigation_generation: 0,
             operations: operations::Operations::default(),
+            #[cfg(test)]
+            branch_fixture: None,
             peer_mcp_cursor: 0,
             session_models_cursor: 0,
             session_agents_cursor: 0,
@@ -1485,6 +1496,19 @@ async fn setup_session(
                 .await?,
         "Worker sessions must be opened as observers"
     );
+    // Never register a path Session with the linear executor/catch-up route.
+    if Session::history(session_db)
+        .await?
+        .has_conversation_paths()
+        .await?
+    {
+        let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
+        return Ok(Observation {
+            id: presentation::next_id(),
+            watch,
+            _forwarder: None,
+        });
+    }
     let executor = server.is_executor_authorized();
     if executor {
         server.load_session_entities(session_db).await?;
@@ -1861,6 +1885,7 @@ fn tab_from_snapshot(
         expand_all: false,
         live: {
             let mut live = refresh::TabLive::with_meta(meta, snapshot.telemetry);
+            live.branch = snapshot.branch;
             live.writer_keys = snapshot.writer_keys;
             live.tool_activity = snapshot.tool_activity;
             live.tool_activity.age(&evidence, chrono::Utc::now());
@@ -1947,6 +1972,21 @@ fn handle_chat_action(
         );
         return;
     }
+    // Path-format views do not inherit a legacy composer or command writer.
+    if app.current().is_some_and(|tab| tab.live.branch.is_some())
+        && !matches!(
+            action,
+            ChatAction::OpenBranches
+                | ChatAction::SelectBranch(_)
+                | ChatAction::SendMessage(_)
+                | ChatAction::OpenPicker
+                | ChatAction::OpenJobs
+                | ChatAction::Dispatch(Command::Quit | Command::SwitchSession(_))
+        )
+    {
+        app.operations.notice = Some("This action is unavailable in a path Session".into());
+        return;
+    }
     match action {
         ChatAction::CopyCommandResult => {
             if let Some(text) = app.current().and_then(Tab::last_command_result) {
@@ -1990,10 +2030,16 @@ fn handle_chat_action(
         ChatAction::OpenJobs => {
             app.mode = TuiMode::Jobs;
         }
+        ChatAction::OpenBranches => branches::open(app),
+        ChatAction::SelectBranch(point) => branches::select(app, point),
         ChatAction::SendMessage(text) => {
             let Some(tab) = app.current() else {
                 return;
             };
+            if tab.live.branch.is_some() {
+                branches::send(app, text);
+                return;
+            }
             let db = tab.session_db.clone();
             let retry = tab.live.input_retry.clone();
             let is_job = tab.job.is_some();

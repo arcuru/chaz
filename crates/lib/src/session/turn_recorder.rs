@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
 mod fenced;
+#[cfg(feature = "tui-path-fixture")]
+pub use fenced::PathFixture;
 #[cfg(test)]
 mod fenced_tests;
 
