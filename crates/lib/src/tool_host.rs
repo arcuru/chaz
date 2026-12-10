@@ -144,14 +144,17 @@ pub trait ToolHost: Send + Sync {
 /// chaz process, subject to the configured grants:
 ///
 /// - **Shell**: allowlist/denylist from [`ShellGrant`]
-/// - **Network**: endpoint patterns, method restrictions, private-IP
-///   blocking from [`NetworkGrant`]. Redirects are never followed; a 3xx
-///   response is returned as-is with its `Location` header.
+/// - **Network**: URL endpoint patterns and method restrictions from
+///   [`NetworkGrant`]. `allow_private: false` filters URL hosts, including
+///   literal private addresses and `localhost`, not resolved addresses.
+///   Redirects are never followed; a 3xx response is returned as-is with any
+///   `Location` header.
 /// - **Filesystem**: read/write path restrictions from [`FsGrant`]
 ///
-/// No sandboxing beyond grant checks — the tool has full access to
-/// whatever the grants permit. For stronger isolation, use a WASM or
-/// bubblewrap host (future).
+/// The hostname allowlist limits which HTTP URLs are allowed, not whether data
+/// can be sent to allowed hosts. Network grants do not govern shell commands
+/// or MCP servers. Isolating tools from internal services requires host or
+/// sandbox network restrictions; this host does not provide them.
 pub struct NativeToolHost;
 
 impl Default for NativeToolHost {

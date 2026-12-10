@@ -113,7 +113,7 @@ An answer that arrives after the expiry does not revive the request. The daemon 
 
 ## Capability Grants
 
-Tools access system resources through the **ToolHost** trait — a sandboxed capability boundary. Grants configure _what_ each tool is allowed to do; the host enforces those grants at execution time. The default `NativeToolHost` enforces grants in-process; future hosts (WASM, bubblewrap) will add stronger sandboxing without changing any tool code.
+Built-in tools request capabilities through the **ToolHost** trait. The default `NativeToolHost` checks grants in-process; it does not sandbox tools. See [ToolHost implementations](../architecture/tools.md#toolhost) for sandboxing status.
 
 ### Capability tiers and attenuation
 
@@ -130,7 +130,7 @@ effective = tool policy  ∩  session ceiling  ∩  agent capabilities  ∩  per
 | **Agent capabilities** | Every tool call this agent makes, across all its tools | `agents[].capabilities` (the agent-wide chokepoint)         |
 | **Per-tool override**  | One tool, for one agent                                | `agents[].grants.<tool>`                                    |
 
-The key property: the **session ceiling** and **agent capabilities** are chokepoints. The filesystem is reachable through both `shell` and `write_file`; the network through `web_fetch`, `web_search` and `shell` (`curl`). Setting `allow_private: false` on a single tool doesn't stop another tool reaching the resource — but a session or agent ceiling binds _every_ tool that can reach it at once. That is how you express "this agent has no network" (a `private` profile) or "this is a confined session."
+The **session ceiling** and **agent capabilities** narrow the grants available to each tool call. They do not extend a grant to operations it doesn't cover: a network ceiling restricts HTTP requests made through `ToolHost`, not the network access of shell commands or MCP servers.
 
 Within each grant, attenuation means: **allowlists intersect**, **denylists union**, and booleans like `allow_private` are AND-ed. A narrower tier clearing a `deny` entry cannot un-deny it — the union keeps it.
 
@@ -142,7 +142,7 @@ Allowlists (`shell.allow`, `network.endpoints`, `fs.allow_read`/`allow_write`) h
 | `allow: ["git", "ls"]`       | only entries matching the list            |
 | `allow: []` (explicit empty) | **deny-all** — nothing matches            |
 
-A permissive (omitted) allowlist narrows to whatever the other tier specifies; an explicit `[]` is the hard floor that lets a ceiling say "no shell at all" or "no network."
+A permissive (omitted) allowlist narrows to whatever the other tier specifies; an explicit `[]` denies all requests covered by that allowlist.
 
 ### Shell grants
 
@@ -190,7 +190,11 @@ security:
           allow_private: false
 ```
 
-Private IP addresses (RFC 1918, loopback, link-local) are always blocked unless `allow_private: true`. Wildcard hosts (`"*.example.com"`) are supported.
+Use an explicit `network.endpoints` hostname allowlist to restrict which URLs `web_fetch` and `web_search` can request. You can also restrict path prefixes and HTTP methods. Wildcard hosts (`"*.example.com"`) are supported.
+
+`allow_private: false` checks the host in the URL, not the destination IP after DNS resolution. It rejects literal private, loopback, and link-local addresses, among other reserved ranges, as well as `localhost` and names ending in `.internal` or `.local`. It does not catch a public hostname that resolves to a private address.
+
+These grants do not prevent data exfiltration to allowed public hosts. Shell commands and MCP servers can still use whatever network access their environments permit. To isolate tools from internal services, enforce network restrictions at the host or sandbox boundary; see [ToolHost implementations](../architecture/tools.md#toolhost).
 
 #### Redirects are never followed
 
@@ -204,20 +208,18 @@ Location: https://api.example.com/admin
 
 The agent can fetch that `Location` with a new `web_fetch` call, which is checked against the grant like any other request. Above, `/admin` is outside the `/v1` prefix and is denied.
 
-Grant checks look at the URL text, not the address the hostname resolves to. A public hostname whose DNS answer is a private address (DNS rebinding) is not caught by `allow_private: false`; that needs the sandboxed host's network boundary.
-
 #### Private SearxNG and network grants
 
-`web_search` sends its query through the host like any other tool request, so configuring a backend under `web_search.backends` is not permission to reach it. Public backends work under the default (absent) grant. A SearxNG instance on `localhost`, a private address or an internal hostname is refused by the private-address check unless the effective `web_search` grant allows private networks:
+`web_search` sends its query through the host like any other tool request, so configuring a backend under `web_search.backends` is not permission to reach it. Public backends work under the default (absent) grant. A SearxNG URL whose host matches the private-host filter above is refused unless the effective `web_search` grant sets `allow_private: true`:
 
-| Setting                                                       | Effect                                                                     |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `tool_policies.web_search.grants.network.allow_private: true` | Lets `web_search` reach private/local backends. `web_fetch` is unaffected. |
-| `tool_policies.web_search.grants.network.endpoints: [...]`    | Restricts which backends `web_search` may reach at all.                    |
-| Session or agent ceiling with `allow_private: false`          | Removes private access again for that session or agent (AND-ed).           |
-| Any tier with `endpoints: []`                                 | Every backend is denied; no search request leaves the process.             |
+| Setting                                                       | Effect                                                                        |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `tool_policies.web_search.grants.network.allow_private: true` | Turns off the private-host filter for `web_search` if no ceiling disables it. |
+| `tool_policies.web_search.grants.network.endpoints: [...]`    | Restricts which backends `web_search` may reach at all.                       |
+| Session or agent ceiling with `allow_private: false`          | Applies the private-host filter for that session or agent (AND-ed).           |
+| Any tier with `endpoints: []`                                 | Every backend is denied; no search request leaves the process.                |
 
-The permission is per tool, so granting it to `web_search` does not open private addresses to `web_fetch` or `shell`. Configs that used a local SearxNG before backend requests went through the host need the `allow_private` line; without it chaz warns at startup and the instance fails over on every search.
+Granting this permission to `web_search` does not change the `web_fetch` grant. Shell commands are not governed by either network grant. Configs that used a local SearxNG before backend requests went through the host need the `allow_private` line; without it chaz warns at startup and the instance fails over on every search.
 
 A worked migration, for a self-hosted instance with no fallback:
 
@@ -285,40 +287,32 @@ Paths are normalized lexically before the check — `.`/`..` are resolved and th
 
 ### Agent and session ceilings
 
-Set an agent-wide ceiling with `capabilities` on the agent — it attenuates every tool the agent uses at once. This is how you build a reusable profile like "no network":
+Set `capabilities` on an agent to narrow the grants available to its tools. For example, this profile denies HTTP requests through the network grant:
 
 ```yaml
 # private's managed agent.yaml — apply with `/agent reload private`
 tools: ["shell", "read_file", "remember", "recall"]
 capabilities:
   network:
-    endpoints: [] # paired with the session/tool layers; see note
+    endpoints: [] # deny HTTP requests through ToolHost
     allow_private: false
   fs:
-    allow_write: ["/work"] # binds shell AND write_file at once
+    allow_write: ["/work"]
 ```
 
 The session ceiling lives on the session itself (`SessionMeta.capabilities`) rather than in `config.yaml`, so it travels with the session and applies to whichever agents run in it.
 
-> **Expressing "no network at all":** set an explicit empty endpoint allowlist on the ceiling:
->
-> ```yaml
-> capabilities:
->   network:
->     endpoints: [] # deny-all egress
-> ```
->
-> This is an in-process check, so it blocks the `web_fetch` and `web_search` capabilities but a determined `shell` tool could still shell out to `curl`. For a hard guarantee that an agent _cannot_ reach the network regardless of tool, the enforcement point has to be the OS boundary (a network namespace with no interface) — that lands with the sandboxed host. Pair the `endpoints: []` ceiling with a `shell` denylist (or no `shell` tool) until then.
+> **Denying tool HTTP requests at the ceiling:** set `network.endpoints: []` on the session or agent ceiling to deny `ToolHost` HTTP requests from both `web_fetch` and `web_search`. This does not block shell or MCP network access. See [Network grants](#network-grants) for isolation guidance.
 
 ### Not an air-gap: what tool grants do not cover
 
-Grants and ceilings govern what **tools** do when a session calls them. Three things sit outside them, and network deny-all on a session or agent is therefore not an air-gap:
+Tool grants and ceilings are not an air-gap. In addition to the limits above, they do not cover:
 
 - **Model and embedding providers.** The daemon sends the conversation to the configured model backend every turn, and `remember`/`recall` and memory recall send text to the configured embedding endpoint. Those connections carry model-chosen text, may be remote, and are not checked against any `network` grant. Choosing where a session's content goes means choosing its providers; a deny-all ceiling does not keep content local.
 - **Operator skill catalog.** Disk skills under `.chaz/skills` and `~/.config/chaz/skills` are read once at startup, before any session exists, and become shared catalog content like prompt files and skill banks. A session `fs.allow_read` ceiling does not hide them, and `skill_list`/`skill_show` do no file reads at call time. Put only content every session may see in those directories.
 - **Daemon infrastructure.** MCP server processes and connections, config and secret files, and bridge transports are operator configuration, not tool requests. MCP tool calls are not routed through the host's network check.
 
-Within tools, the remaining limits are the ones noted above: grants check URL text rather than resolved addresses (DNS rebinding), filesystem confinement is lexical, and `shell` can reach anything its command allowlist permits. A hard boundary needs an OS-level sandbox.
+See [Network grants](#network-grants) and [Filesystem grants](#filesystem-grants) for the limits of the native host.
 
 ## Leak Detection
 
@@ -441,7 +435,7 @@ What just happened, layer by layer:
 1. `shell` calls are throttled to 5/min before anything else fires.
 2. Each `shell` call asks for human approval (`Always` overrides `auto_approved_tools`).
 3. If approved, the `ShellGrant` allow/deny lists run; `rm -rf /` is denied even if the user said yes.
-4. `web_fetch` can only hit `https://api.example.com/v1/*` with `GET`. Private IPs are blocked (the default), so the LLM can't reach `169.254.169.254` to scrape cloud metadata.
+4. The grant accepts `GET` URLs with host `api.example.com` and paths beginning with `/v1`. The URL-host filter also applies; see [Network grants](#network-grants).
 5. Any output is scanned for secret patterns; matches are redacted (set `leak_policy: block` to drop the entire result).
 
 ### 2b. Add an agent-wide ceiling
