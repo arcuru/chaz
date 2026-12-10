@@ -2600,8 +2600,6 @@ async fn schedule_engine_for(
     engine
 }
 
-// Current-thread runtime: the clock returns from dispatch before the
-// spawned handler runs, deterministically exercising the retirement race.
 #[tokio::test]
 async fn due_agent_one_shot_reaches_pinned_session_once() {
     let slot = crate::instance::ServerSlot::default();
@@ -2660,11 +2658,25 @@ async fn due_agent_one_shot_reaches_pinned_session_once() {
 
     let before = server.owned_tasks.lock().unwrap().len();
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        // Hold the turn-start gate across dispatch and reload, even if DB work yields.
+        let processing = server.processing.lock().await;
         while server.owned_tasks.lock().unwrap().len() == before {
             engine.tick().await;
         }
         let fires = server.owned_tasks.lock().unwrap().split_off(before);
         assert_eq!(fires.len(), 1, "one detached handler must be launched");
+        adb.upsert_schedule(Schedule::new(
+            "later-wake",
+            Trigger::OneShot {
+                fire_at: fire_at + chrono::Duration::hours(1),
+            },
+            "unrelated wake",
+            crate::agent_db::ScheduleTarget::Fresh,
+        ))
+        .await
+        .unwrap();
+        engine.reload_agent(&owner, &adb).await.unwrap();
+        drop(processing);
         for fire in fires {
             fire.await.unwrap();
         }
@@ -2673,11 +2685,7 @@ async fn due_agent_one_shot_reaches_pinned_session_once() {
     .expect("wait for real-clock dispatch and handler completion");
     slot.clear();
 
-    let fires = adb.list_schedule_fires().await.unwrap();
-    assert_eq!(fires.len(), 1, "the due handler must reach the turn");
-    assert_eq!(fires[0].session_db_id, sid);
-    assert!(fires[0].fired_at >= fire_at);
-    let session = Session::new(ConversationId(sid), db).await;
+    let session = Session::new(ConversationId(sid.clone()), db).await;
     assert_eq!(
         session
             .entries()
@@ -2685,8 +2693,13 @@ async fn due_agent_one_shot_reaches_pinned_session_once() {
             .filter(|entry| entry.entry_type == EntryType::Message
                 && entry.content == "one-shot delivered")
             .count(),
-        1
+        1,
+        "the due handler must deliver one pinned-session output after reload"
     );
+    let fires = adb.list_schedule_fires().await.unwrap();
+    assert_eq!(fires.len(), 1, "the due handler must record one audit");
+    assert_eq!(fires[0].session_db_id, sid);
+    assert!(fires[0].fired_at >= fire_at);
     assert!(adb.find_schedule("due-wake").await.unwrap().is_none());
     assert!(engine.current_generation(&routine_id).await.is_none());
     engine.reload_agent(&owner, &adb).await.unwrap();

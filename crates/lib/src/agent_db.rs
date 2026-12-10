@@ -1096,10 +1096,18 @@ impl AgentDb {
 
     /// List every schedule owned by this agent.
     pub async fn list_schedules(&self) -> anyhow::Result<Vec<Schedule>> {
+        Ok(self
+            .list_schedule_rows()
+            .await?
+            .into_iter()
+            .map(|(_, schedule)| schedule)
+            .collect())
+    }
+
+    pub(crate) async fn list_schedule_rows(&self) -> anyhow::Result<Vec<(String, Schedule)>> {
         let txn = self.database.new_transaction().await?;
         let store = txn.get_store::<Table<Schedule>>(SCHEDULES_STORE).await?;
-        let rows = store.search(|_: &Schedule| true).await?;
-        Ok(rows.into_iter().map(|(_, t)| t).collect())
+        Ok(store.search(|_: &Schedule| true).await?)
     }
 
     /// Insert a schedule, or replace the existing one with the same `id`.
