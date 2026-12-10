@@ -88,12 +88,6 @@ embedding:
   backend: openai
   api_key: executor-embedding-key
   model: text-embedding-3-small
-schedules:
-  - name: executor-schedule
-    cron: "0 0 0 1 1 *"
-    session: selected-session
-    agent: selected
-    task: executor-only
 "#,
         proxy_socket.display()
     ))
@@ -181,10 +175,9 @@ impl StartupFixture {
 
     async fn build(&self, config: &mut Config, targeted_session: Option<String>) -> BuiltServer {
         let connected = instance::connect(config).await.unwrap();
-        let mut opts = BuildOptions::local_oneshot(
+        let mut opts = BuildOptions::local(
             self.dir.path().join("config.yaml"),
             connected.capabilities,
-            false,
             Vec::new(),
             McpReadiness::Deferred,
         );
@@ -194,7 +187,7 @@ impl StartupFixture {
             .unwrap()
     }
 
-    async fn exercise_client(&self) -> (usize, bool) {
+    async fn exercise_client(&self) -> usize {
         let Self {
             agent_db,
             db,
@@ -221,6 +214,7 @@ impl StartupFixture {
         );
         assert!(!built.server.is_executor_authorized());
         assert!(built.server.is_startup_ready());
+        assert!(built.server.routine_engine().is_none());
         assert!(built.server.extensions().tools_for_registry().is_empty());
         let (_, observed) = built.registry.open_session(sid).await.unwrap();
         let ctx = chaz_core::commands::CommandContext {
@@ -263,7 +257,7 @@ impl StartupFixture {
         );
         let schedule = chaz_core::commands::Command::Extension {
             name: "schedule".into(),
-            args: "add interval client-schedule 60 selected client-command".into(),
+            args: "add interval client-schedule 3600 selected client-command".into(),
         };
         assert!(matches!(
             chaz_core::commands::dispatch(schedule, &ctx).await,
@@ -290,9 +284,7 @@ impl StartupFixture {
         );
         // Tear down this generation before the executor positive control.
         built.shutdown().await;
-        let client_schedule = agent_db.find_schedule("executor-schedule").await.unwrap();
-
-        (client_delays, client_schedule.is_some())
+        client_delays
     }
 
     async fn exercise_executor(&self, client_delays: usize) -> usize {
@@ -300,21 +292,24 @@ impl StartupFixture {
             agent_db, delayed, ..
         } = self;
         // Positive control: the identical executor config reaches both delayed
-        // writes and still materializes schedules. It runs no agent/model loop.
+        // writes and registers the schedule saved by the client. The fixture
+        // queues no turns and the schedule is not due.
         let mut executor_config = self.config.clone();
         executor_config.execution = Some(ExecutionRole::Executor);
         executor_config.web_search.as_mut().unwrap().backends[0].api_key =
             Some("positive-search-key".into());
         executor_config.embedding.as_mut().unwrap().api_key = Some("positive-embedding-key".into());
         let built = self.build(&mut executor_config, None).await;
+        let routine_id =
+            chaz_core::routine::RoutineId::new(format!("agent:{}:client-schedule", agent_db.id()));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while agent_db
-                .find_schedule("executor-schedule")
-                .await
-                .unwrap()
-                .is_none()
-            {
-                tokio::task::yield_now().await;
+            loop {
+                if let Some(engine) = built.server.routine_engine()
+                    && engine.get(&routine_id).await.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -333,10 +328,10 @@ impl StartupFixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_readiness_skips_delayed_executor_credentials_and_schedule_bootstrap() {
+async fn client_readiness_skips_executor_credentials_and_schedule_engine() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let fixture = StartupFixture::new().await;
-    let (client_delays, client_created_executor_schedule) = fixture.exercise_client().await;
+    let client_delays = fixture.exercise_client().await;
     // Keep the positive control in the same scenario, through the same proxy.
     let executor_delays = fixture.exercise_executor(client_delays).await;
     fixture.shutdown().await;
@@ -344,10 +339,6 @@ async fn client_readiness_skips_delayed_executor_credentials_and_schedule_bootst
     assert_eq!(
         client_delays, 0,
         "client readiness waited on executor credentials"
-    );
-    assert!(
-        !client_created_executor_schedule,
-        "client startup materialized an executor schedule"
     );
     assert_eq!(
         executor_delays, 2,

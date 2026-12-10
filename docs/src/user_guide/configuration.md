@@ -57,7 +57,7 @@ Matrix or Discord login.
 
 Client startup loads the session registry, selected agent references, backend
 credentials and command providers. It does not initialize web-search or
-embedding credentials, tool handlers, MCP processes or YAML schedules.
+embedding credentials, tool handlers, MCP processes or the routine engine.
 Backend credentials are still needed for the model picker's catalog requests;
 cached model-window metadata warms in the background. `/memory`, `/skills`
 and `/schedule` commands remain available, with their usual permissions and
@@ -261,21 +261,6 @@ mcp_servers:
 #     tools:
 #       "filesystem__*": summary
 #       shell: full
-
-# Scheduled tasks — imported at executor startup as agent-owned schedules in the
-# owning agent's DB (Pinned to the resolved session), fired by the same
-# RoutineEngine as the /schedule command. Bootstrap YAML schedules are
-# cron-only; runtime /schedule commands and schedule tools also support
-# fixed-delay intervals. Cron is 6 fields:
-# sec min hour day-of-month month day-of-week. Idempotent by `name`
-# within the owning agent.
-schedules:
-  - name: daily-check
-    session: daily-standup # Session name or eidetica DB root ID (Pinned target)
-    agent: researcher # Owning agent (display name or DB id). Omit → peer's default agent.
-    task: "Run the daily status check" # Wake prompt handed to the agent
-    cron: "0 0 9 * * *" # 09:00:00 every day
-    enabled: true
 
 # Context window management
 context:
@@ -840,20 +825,7 @@ External tools via the Model Context Protocol. See [MCP External Tools](mcp.md) 
 
 ## Schedules
 
-Cron-driven agent wakes. Each entry is imported at executor startup as an **agent-owned schedule** (see [Agents — Schedules](agents.md#schedules)) in the owning agent's DB, Pinned to the resolved session. On fire, the owning agent's turn runs directly with `task` as the wake prompt — no `Directive` is written to the session. `agent:` names the owner (display name or DB id); omit it to use the peer's default agent. `session:` is referenced by name or eidetica DB root ID. Responses are delivered to every Matrix room attached to that session (see [Matrix: channel attachment](matrix.md#attached-rooms-and-reply-routing)).
-
-Optional lifecycle bounds mirror the `schedule_add` tool: `max_fires:` (retire after N fires) and `expires_at:` (RFC 3339 instant after which it stops). Whichever is hit first retires the schedule; omit both for an unbounded cron. Example — wake hourly for a day then stop:
-
-```yaml
-schedules:
-  - name: hourly-standup-ping
-    agent: chaz
-    session: ops
-    cron: "0 0 * * * *"
-    task: "Post the hourly status line."
-    max_fires: 24
-    # or: expires_at: "2026-06-01T00:00:00Z"
-```
+Schedules are managed in the owning Agent's database, not in YAML. Use [Agents — Schedules](agents.md#schedules) to list, add, edit, or remove them. A legacy `schedules` key is ignored and reported as unrecognized. Removing it from your config does not remove any saved schedules.
 
 ## Context
 

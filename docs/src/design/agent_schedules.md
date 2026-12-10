@@ -225,21 +225,21 @@ No migration shim was built. The DB starts from scratch (pre-release
 `vibe` branch), so the legacy session-routine path was **deleted
 outright** rather than migrated:
 
-1. YAML `schedules:` now imports as agent-owned `Schedule`s (Pinned to
-   the resolved session), owned by an explicit `agent:` or the peer's
-   default agent.
-2. `HeartbeatPayload`, `HeartbeatRoutineHandler`, the `scheduler`
+1. `HeartbeatPayload`, `HeartbeatRoutineHandler`, the `scheduler`
    extension + `SchedulePayload`, and `crates/lib/src/heartbeat.rs`
    (`sweep_for_agent`) were removed.
-3. Detach/delete cleanup is replaced by the fire-time membership check
+2. Detach/delete cleanup is replaced by the fire-time membership check
    in `fire_agent_schedule`.
+
+Chaz no longer imports legacy YAML schedule declarations. Startup loads
+existing `Schedule` rows from Agent DBs without importing or pruning them.
 
 ## Naming (post-merge reconciliation)
 
 The user-facing vocabulary is unified on one word: **`schedule`**. The
 `Schedule` type, the `schedule_add|modify|remove|list|once` tools, the
-`/schedule` command, the `schedule` extension, and the YAML `schedules:`
-key are all the same word. "Timer"/"heartbeat" are retired (a timer
+`/schedule` command, and the `schedule` extension use the same word.
+"Timer"/"heartbeat" are retired (a timer
 connotes a countdown alarm; this is a recurring or future invocation of
 an agent — a schedule). For current commands, see
 [Schedules](../user_guide/agents.md#schedules).
@@ -269,5 +269,5 @@ an agent — a schedule). For current commands, see
 - ✅ **Standalone fire path** (Stage 3): `Server::fire_agent_schedule` + `agent_schedule` extension. Host check → resolve target → acquire processing lock → run turn → record ScheduleFire → one-shot cleanup.
 - ✅ **Tools/commands repoint** (Stage 5): All schedule tools (`schedule_add`, `schedule_modify`, `schedule_remove`, `schedule_list`, `schedule_once`) and the `/schedule` command now write agent-owned `Schedule`s with `target: Pinned(current session)` by default; `target: fresh` option added. `notify_agent_schedules_changed` bridge syncs the engine after mutations. All tools carry `Arc<SessionRegistry>` to open agent DBs.
 - ✅ **Detach cleanup retired** — fire-time membership check in `fire_agent_schedule` replaces the sweep in `detach_agent_from_session`.
-- ✅ **Legacy path deleted** (no migration — greenfield): `scheduler` extension, `HeartbeatPayload`/`HeartbeatRoutineHandler`, `crates/lib/src/heartbeat.rs`. YAML `schedules:` imports as agent-owned `Schedule`s.
-- ✅ **Naming reconciled**: one word `schedule` end-to-end (type, tools, command, extension, YAML key); `/schedule list` is session-wide across attached agents.
+- ✅ **Legacy path deleted** (no migration — greenfield): `scheduler` extension, `HeartbeatPayload`/`HeartbeatRoutineHandler`, `crates/lib/src/heartbeat.rs`.
+- ✅ **Naming reconciled**: one word `schedule` end-to-end (type, tools, command, extension); `/schedule list` is session-wide across attached agents.

@@ -881,16 +881,13 @@ schedules have no room binding. See the [migration walkthrough](matrix.md#migrat
 
 ### Entry points
 
-Routines are created two ways, both compiling to the same `Routine` rows fired by the one engine:
-
-- **Interactive** — `/schedule add|modify|remove|list` and the `schedule_add|modify|remove|list` / `schedule_once` tools (this section and [Tools](./tools.md)).
-- **Static config** — the `schedules:` block in the chaz config ([Configuration](./configuration.md)), imported as agent-owned schedules at executor startup.
+Manage schedules with `/schedule` in the TUI or `chaz cmd`, or ask an Agent to use the [schedule tools](tools.md#schedule_add--schedule_modify--schedule_remove--schedule_list). Both manage the same records in the owning Agent's eidetica database. Reloading Agent settings or restarting Chaz does not recreate deleted schedules or change saved ones. To recover a schedule that existed only in legacy YAML, add it from its intended session.
 
 ### Prompt-only scoped schedules
 
 A regular pinned schedule runs as its owning Agent and assembles the pinned session's context. A scoped pinned schedule still runs as that Agent and writes its audit and final to the session, but starts the model with only the schedule prompt. It does not replay session history, use the Agent's usual prompt, or add automatic recall or other ambient context. Later calls can see this fire's own tool exchanges. The job does not change what other turns in the session can see or do.
 
-Library callers create it with `AgentDb::upsert_schedule` and `ScheduleTarget::ScopedPinned { session_db_id, scope }`, then register or reload the Agent in the routine engine as for other schedules. Use a regular active session, not a delegated Agent job or Worker session. There is no new `/schedule`, tool, or YAML syntax for creating scoped targets.
+Library callers create it with `AgentDb::upsert_schedule` and `ScheduleTarget::ScopedPinned { session_db_id, scope }`, then register or reload the Agent in the routine engine as for other schedules. Use a regular active session, not a delegated Agent job or Worker session. Neither `/schedule` nor the schedule tools can create scoped targets.
 
 | `JobScope` field | Meaning                                                                                                                                                                                                              |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -927,7 +924,7 @@ The scope restricts model input and runtime tool dispatch, not the process or pe
 
 ### When rules fire
 
-Firing is **server-side and independent of any UI**. A rule fires whenever chaz is running and the session is registered — you do _not_ need the session open or focused in the TUI, and for Matrix no one needs to be in the room. The agent turn runs on the server regardless; a bridge only affects when you _see_ the result. (Agent-owned schedules use the standalone fire path described above — no `Directive` entry is written, the schedule's `prompt` is passed as invocation-scoped input. Static-config session routines still write a `Directive` into their target session.)
+Firing is **server-side and independent of any UI**. You do _not_ need the session open or focused in the TUI, and for Matrix no one needs to be in the room. A bridge only affects when you _see_ the result. The schedule's prompt is passed as invocation-scoped input; no `Directive` entry is written.
 
 - **chaz must be running.** The engine is one per-process task, not a system cron. While chaz is down nothing fires. A missed cron tick is skipped; an interval resumes from its last successful-dispatch anchor, so if its period elapsed during downtime it fires immediately on restart. A one-shot whose `fire_at` passed while down fires once on the next start.
 - **The session must still be registered.** Closing/deregistering a session prunes its routines from the engine, so a closed session stops firing.
@@ -938,22 +935,27 @@ Firing is **server-side and independent of any UI**. A rule fires whenever chaz 
 
 Cron uses 6 fields: `sec min hour day_of_month month day_of_week`. Intervals use whole seconds and are fixed-delay from successful dispatch; they do not wait for the asynchronous agent turn to finish.
 
-| Command                                                                       | What                                                                                                                               |
-| ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `/schedule list` (or bare `/schedule`)                                        | List rules on the current session. Interval rules render as `every 300s`; one-shots render with an `@YYYY-MM-DD HH:MM:SSZ` marker. |
-| `/schedule add <id> <sec> <min> <hour> <dom> <mon> <dow> <agent_ref> <task…>` | Add a cron rule. Duplicate IDs are rejected; use `modify` or remove the old rule first. Task may contain `@mentions`.              |
-| `/schedule add interval <id> <seconds> <agent_ref> <task…>`                   | Add a fixed-delay interval rule. Duplicate IDs are rejected.                                                                       |
-| `/schedule modify <id> cron <6 fields> [agent_ref]`                           | Replace a rule's trigger with a cron expression.                                                                                   |
-| `/schedule modify <id> interval <seconds> [agent_ref]`                        | Replace a rule's trigger with a fixed-delay interval.                                                                              |
-| `/schedule remove <id>`                                                       | Remove a rule by id.                                                                                                               |
+| Command                                                                       | What                                                                                                                                            |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/schedule list [agent]` (or bare `/schedule`)                                | List rules for Agents attached to the session, or for the named Agent. Intervals render as `every 300s`; one-shots use `@YYYY-MM-DD HH:MM:SSZ`. |
+| `/schedule add <id> <sec> <min> <hour> <dom> <mon> <dow> <agent_ref> <task…>` | Add a cron rule. Duplicate IDs are rejected; use `modify` or remove the old rule first. Task may contain `@mentions`.                           |
+| `/schedule add interval <id> <seconds> <agent_ref> <task…>`                   | Add a fixed-delay interval rule. Duplicate IDs are rejected.                                                                                    |
+| `/schedule modify <id> cron <6 fields> [agent_ref]`                           | Replace a rule's trigger with a cron expression.                                                                                                |
+| `/schedule modify <id> interval <seconds> [agent_ref]`                        | Replace a rule's trigger with a fixed-delay interval.                                                                                           |
+| `/schedule remove <id> [agent]`                                               | Remove a rule by id from the named Agent (defaults to the current Agent).                                                                       |
 
 To create a one-shot rule from the TUI, agents call the `schedule_once` tool. There's no slash-command form yet.
 
-Example — make `researcher` post a morning briefing to the current session weekdays at 09:00:
+#### Recover a briefing that existed only in YAML
 
-```text
-/schedule add brief 0 0 9 * * Mon-Fri researcher Summarize overnight activity and surface anything urgent.
-```
+1. Open the session where the briefing should appear and run `/schedule list researcher`. If this is the Agent's only schedule and it was never saved, you'll see `researcher: (no schedules)`. If `brief` is already listed, keep that row; there's nothing to import.
+2. If `brief` is missing, run `/schedule add brief 0 0 9 * * Mon-Fri researcher Summarize overnight activity and surface anything urgent.`
+3. Run `/schedule list researcher` again:
+
+   ```text
+   researcher:
+     brief [0 0 9 * * Mon-Fri] → pinned — Summarize overnight activity and surface anything urgent.
+   ```
 
 Example — make `researcher` check the current session five minutes after each successful handler dispatch:
 

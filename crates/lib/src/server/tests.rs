@@ -924,6 +924,199 @@ use crate::hosted_index::DbEntry;
 use eidetica::backend::database::InMemory;
 use eidetica::{Instance, NewAccount};
 
+#[test]
+fn schedules_use_agent_storage_across_reload_and_restart() {
+    use crate::commands::{CommandContext, CommandOutcome, Parsed, dispatch, parse};
+    use crate::server::build::{BuildOptions, McpReadiness};
+    use eidetica::backend::database::Sqlite;
+    use serde_json::json;
+
+    async fn command(ctx: &CommandContext<'_>, line: &str) -> String {
+        let Parsed::Command(cmd) = parse(line) else {
+            panic!("could not parse {line}");
+        };
+        match dispatch(cmd, ctx).await {
+            CommandOutcome::Text(text) => text,
+            CommandOutcome::Error(error) => panic!("{line}: {error}"),
+            _ => panic!("unexpected outcome for {line}"),
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml");
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("eidetica.db").display()
+    );
+    let yaml = format!(
+        "execution: executor\neidetica:\n  connection: '{url}'\n  login: {{username: test, password: test-password}}\nagent_config_dir: '{}'\nagent_state_allowlist:\n  schedule: [alpha]\n",
+        dir.path().join("agents").display()
+    );
+    std::fs::write(&config_path, &yaml).unwrap();
+
+    // Drop the first runtime (and its background tasks) before reopening the
+    // on-disk peer. No sync or model backend is needed for schedule management.
+    let mut session_id = None;
+    for restart in [false, true] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            if !restart {
+                let db = Sqlite::connect(&url).await.unwrap();
+                let (_instance, mut user) = Instance::create_backend(
+                    Box::new(db),
+                    NewAccount::with_password("test", "test-password"),
+                )
+                .await
+                .unwrap();
+                crate::agent_db::ensure_agent_db(&mut user, "alpha")
+                    .await
+                    .unwrap();
+            }
+            let config_contents = std::fs::read_to_string(&config_path).unwrap();
+            let mut config = serde_yaml::from_str(&config_contents).unwrap();
+            let connected = crate::instance::connect(&config).await.unwrap();
+            let built = super::build::build(
+                &mut config,
+                connected.instance,
+                connected.user,
+                BuildOptions {
+                    config_path: config_path.clone(),
+                    run_routine_engine: true,
+                    run_agent_loop: true,
+                    extra_auto_approved_tools: vec![],
+                    mcp_readiness: McpReadiness::Deferred,
+                    targeted_session: None,
+                },
+            )
+            .await
+            .unwrap();
+            let server = &built.server;
+            let registry = &built.registry;
+            let secret_store = &built.secret_store;
+            // Wait for executor startup, not just the earlier readiness gate.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while server.routine_engine().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("deferred startup did not install the routine engine");
+
+            let (conv, db) = match session_id.as_deref() {
+                Some(id) => registry.open_session(id).await.unwrap(),
+                None => registry.create_session(Some("test")).await.unwrap(),
+            };
+            let id = db.root_id().to_string();
+            let backend = crate::backends::BackendManager::new(&None, secret_store.clone());
+            let ctx = CommandContext {
+                server,
+                secrets: secret_store,
+                backend: &backend,
+                session_db_id: &id,
+                session_db: &db,
+                current_agent: "alpha",
+                session_name: None,
+            };
+            let entry = server.agent_index().find_by_name("alpha").unwrap();
+            let adb = crate::agent_db::AgentDb::from_database(
+                registry
+                    .user_lock()
+                    .await
+                    .open_database(&entry.db_id)
+                    .await
+                    .unwrap(),
+            );
+            if !restart {
+                command(&ctx, "/extensions add schedule").await;
+                // CLI and TUI both dispatch this slash command; tools can
+                // edit its row and write rows that the command can remove.
+                command(
+                    &ctx,
+                    "/schedule add retained 0 0 0 29 2 * alpha original task",
+                )
+                .await;
+                let session = Arc::new(Mutex::new(Session::new(conv, db.clone()).await));
+                let mut tool_ctx = crate::test_support::tool_context(session, server.tools.clone());
+                tool_ctx.agent_name = "alpha".into();
+                tool_ctx.routine_engine = server.routine_engine().cloned();
+                server
+                    .tools
+                    .get("schedule_modify")
+                    .unwrap()
+                    .execute(json!({"id": "retained", "task": "edited task"}), &tool_ctx)
+                    .await
+                    .unwrap();
+                server
+                    .tools
+                    .get("schedule_add")
+                    .unwrap()
+                    .execute(
+                        json!({"id": "removed", "cron": "0 0 0 29 2 *", "task": "delete me"}),
+                        &tool_ctx,
+                    )
+                    .await
+                    .unwrap();
+                command(&ctx, "/schedule remove removed alpha").await;
+
+                let mut legacy_yaml = format!("{yaml}schedules:\n");
+                for name in ["retained", "removed", "yaml-only"] {
+                    legacy_yaml.push_str(&format!(
+                        "  - name: {name}\n    agent: alpha\n    session: '{id}'\n    \
+                             cron: '0 0 0 29 2 *'\n    task: legacy task\n"
+                    ));
+                }
+                std::fs::write(&config_path, legacy_yaml).unwrap();
+                server.initialize_agent_folders().await;
+                let folder = server
+                    .agent_folders()
+                    .unwrap()
+                    .folder("alpha", &entry.db_id.to_string());
+                std::fs::write(
+                    folder.join("agent.yaml"),
+                    format!(
+                        "version: 1\nagent_id: {}\nmodel: replacement\n",
+                        entry.db_id
+                    ),
+                )
+                .unwrap();
+                assert!(
+                    command(&ctx, "/agent reload alpha")
+                        .await
+                        .contains("reloaded scoped settings and sources")
+                );
+            }
+
+            assert_eq!(
+                adb.read_config().await.unwrap().model.as_deref(),
+                Some("replacement")
+            );
+            let rows = adb.list_schedules().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "retained");
+            assert_eq!(rows[0].prompt, "edited task");
+            let listed = command(&ctx, "/schedule list alpha").await;
+            assert!(
+                listed.contains("retained") && listed.contains("edited task"),
+                "{listed}"
+            );
+            for absent in ["removed", "yaml-only", "legacy task"] {
+                assert!(!listed.contains(absent), "unexpected {absent}: {listed}");
+            }
+            if restart {
+                assert_eq!(
+                    crate::config::check_unknown_config_keys(&config_contents),
+                    ["schedules"]
+                );
+            }
+            session_id = Some(id);
+            built.shutdown().await;
+        });
+    }
+}
+
 /// Build a Server with the minimum wiring needed to exercise hydration.
 async fn server_fixture() -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>) {
     server_fixture_with_host(Arc::new(crate::tool_host::NativeToolHost::new())).await

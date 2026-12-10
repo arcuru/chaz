@@ -688,14 +688,10 @@ pub struct Server {
     /// so the install path and the readers see the same data.
     mcp_registry: Arc<crate::mcp::McpRegistry>,
     /// Startup-readiness gate for the fast-start path. `build` returns the
-    /// wired `Server` to the gateway *before* the deferred at-startup work
-    /// (model-window warm, agent reconcile, schedule materialization,
-    /// routine engine) finishes, so the TUI/Matrix surface draws
-    /// immediately. Message *processing* is gated on this flag flipping
-    /// true (set after the agent reconcile lands) so a turn never runs
-    /// against half-reconciled agent config. Defaults to `true` — CLI
-    /// `--print`, tests, and any path that does its setup inline never
-    /// block. See [`Server::mark_startup_pending`] / [`Server::mark_startup_ready`].
+    /// wired `Server` to the gateway before deferred startup finishes.
+    /// One-shot turns wait here until their MCP tools have settled.
+    /// Defaults to `true` for paths that do their setup inline.
+    /// See [`Server::mark_startup_pending`] / [`Server::mark_startup_ready`].
     startup_ready_flag: Arc<AtomicBool>,
     /// Wakes [`Server::await_startup_ready`] waiters when the deferred
     /// startup work releases the gate. Paired with `startup_ready_flag`
