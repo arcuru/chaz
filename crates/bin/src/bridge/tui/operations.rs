@@ -49,6 +49,7 @@ pub(super) enum Effect {
     Settings(String),
     Diff(AgentDiffView),
     Fields(Box<super::field_sheet::Update>),
+    ForkPreview(Box<Result<chaz_core::session::forks::Preview, String>>),
 }
 struct Pending {
     ticket: u64,
@@ -467,6 +468,7 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
                 });
             } else if nav_valid {
                 if let Some(i) = app.tab_index_for(&open.switch.session_db_id) {
+                    app.tabs[i].live.jump_reply = open.jump_reply;
                     app.set_active_tab(i);
                     app.mode = TuiMode::Chat;
                 } else {
@@ -547,6 +549,11 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
                 sheet.complete(*loaded);
             }
         }
+        Ok(Effect::ForkPreview(result)) => {
+            if nav_valid && app.backend_ready() {
+                forks::preview_result(app, pending.ticket, *result);
+            }
+        }
         Ok(Effect::Outcome(outcome)) => match outcome {
             CommandOutcome::Quit => {
                 app.should_quit = app.operations.request_exit();
@@ -605,6 +612,59 @@ pub(super) struct Context {
     pub notify_tx: presentation::Sender,
 }
 impl Context {
+    pub(super) async fn create_fork(
+        self,
+        preview: chaz_core::session::forks::Preview,
+    ) -> Result<Effect, String> {
+        let (_, db) = self
+            .server
+            .registry()
+            .create_chat_fork(preview, self.server.agent_index())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        open_live_tab(
+            self.server,
+            self.backend,
+            db,
+            self.approval_tx,
+            self.notify_tx,
+        )
+        .await
+        .map(|tab| Effect::Opened(Box::new(tab)))
+        .map_err(|e| format!("Fork published; check the session hub before trying again: {e}"))
+    }
+
+    pub(super) async fn open_fork_parent(
+        self,
+        origin: chaz_core::session::forks::Origin,
+    ) -> Result<Effect, String> {
+        let server = self.server.clone();
+        let reply = origin.reply.clone();
+        let db = supervised::read(async move {
+            server
+                .registry()
+                .open_chat_fork_parent(&origin)
+                .await
+                .map_err(|e| format!("Parent unavailable or fork point cannot be verified: {e:#}"))
+        })
+        .await?;
+        let id = db.root_id().to_string();
+        Ok(Effect::Open(Box::new(Open {
+            server: self.server,
+            backend: self.backend,
+            approval_tx: self.approval_tx,
+            notify_tx: self.notify_tx,
+            switch: Box::new(commands::SessionSwitch {
+                conv_id: chaz_core::types::ConversationId(id.clone()),
+                session_db_id: id,
+                db,
+                agent_name: String::new(),
+                session_name: None,
+            }),
+            jump_reply: Some(reply),
+        })))
+    }
+
     pub(super) async fn command(
         self,
         cmd: Command,
@@ -676,6 +736,7 @@ pub(super) struct Open {
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
     switch: Box<chaz_core::commands::SessionSwitch>,
+    jump_reply: Option<String>,
 }
 pub(super) fn resolved_open(
     server: &Arc<Server>,
@@ -690,6 +751,7 @@ pub(super) fn resolved_open(
         approval_tx,
         notify_tx,
         switch,
+        jump_reply: None,
     }))
 }
 impl Open {
@@ -725,7 +787,10 @@ impl Open {
             self.notify_tx,
         )
         .await
-        .map(|tab| Effect::Opened(Box::new(tab)))
+        .map(|mut tab| {
+            tab.live.jump_reply = self.jump_reply;
+            Effect::Opened(Box::new(tab))
+        })
     }
 }
 
