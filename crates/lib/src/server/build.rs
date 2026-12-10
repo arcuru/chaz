@@ -256,7 +256,7 @@ mod build_options_tests {
     }
 
     #[tokio::test]
-    async fn client_deferred_startup_does_not_materialize_executor_schedules() {
+    async fn only_executor_deferred_startup_registers_stored_schedules() {
         let (instance, mut user) = crate::test_support::fresh_eidetica().await;
         let agent_db = agent_db::ensure_agent_db(&mut user, "chaz")
             .await
@@ -264,7 +264,7 @@ mod build_options_tests {
             .db;
         let mut config: Config = serde_yaml::from_str(
             r#"
-execution: client
+execution: executor
 eidetica:
   connection: sqlite:///tmp/unused-fixture.db
   login: { username: test, password: test-password }
@@ -278,7 +278,7 @@ eidetica:
             BuildOptions {
                 config_path: PathBuf::from("config.yaml"),
                 run_routine_engine: false,
-                run_agent_loop: false,
+                run_agent_loop: true,
                 extra_auto_approved_tools: Vec::new(),
                 mcp_readiness: McpReadiness::Deferred,
                 targeted_session: None,
@@ -291,18 +291,21 @@ eidetica:
             .create_session(Some("fixture"))
             .await
             .unwrap();
-        config.schedules = Some(vec![config::ScheduleConfig {
-            name: "executor-schedule".into(),
-            cron: "0 0 0 1 1 *".into(),
-            session: db.root_id().to_string(),
-            agent: Some("chaz".into()),
-            task: "executor-only".into(),
-            enabled: true,
-            max_fires: None,
-            expires_at: None,
-        }]);
-        // Await the actual deferred path, rather than infer completion from
-        // the processing gate (which intentionally opens before schedules).
+        let schedule = agent_db::Schedule::new(
+            "executor-schedule",
+            routine::Trigger::Cron {
+                expr: "0 0 0 1 1 *".into(),
+            },
+            "executor-only",
+            agent_db::ScheduleTarget::Pinned {
+                session_db_id: db.root_id().to_string(),
+            },
+        );
+        agent_db.upsert_schedule(schedule.clone()).await.unwrap();
+        let routine_id =
+            routine::RoutineId::new(format!("agent:{}:{}", agent_db.id(), schedule.id));
+        // Use one executor-capable server to exercise the role guard directly.
+        // Await deferred startup, not the processing gate that opens before schedules.
         for execution in [ExecutionRole::Client, ExecutionRole::Executor] {
             config.execution = Some(execution);
             run_deferred_startup(
@@ -310,20 +313,23 @@ eidetica:
                 built.registry.clone(),
                 config.clone(),
                 backends::BackendManager::new(&None, built.secret_store.clone()),
-                false,
+                true,
                 false,
                 McpReadiness::Deferred,
                 built.server.mcp_registry().clone(),
             )
             .await;
             assert_eq!(
-                agent_db
-                    .find_schedule("executor-schedule")
-                    .await
-                    .unwrap()
-                    .is_some(),
-                execution == ExecutionRole::Executor
+                agent_db.find_schedule(&schedule.id).await.unwrap().as_ref(),
+                Some(&schedule)
             );
+            match execution {
+                ExecutionRole::Client => assert!(built.server.routine_engine().is_none()),
+                ExecutionRole::Executor => {
+                    let engine = built.server.routine_engine().unwrap();
+                    assert!(engine.get(&routine_id).await.is_some());
+                }
+            }
         }
         built.shutdown().await;
     }
@@ -879,8 +885,7 @@ pub async fn build(
         info!(burst_budget = mc.burst_budget, "Applied multi_agent config");
     }
 
-    // Record the config path before anything (the gateway, `/agent reload`,
-    // or the deferred reconcile below) can re-read it.
+    // Retain the global config path separately from managed Agent folders.
     server.set_config_path(opts.config_path.clone());
     if let Some(root) = folder_root {
         server.set_agent_config_root(root);
@@ -935,12 +940,8 @@ pub async fn build(
 
     // Fast-start: the server is now fully constructed and the spawn-tool
     // cell is wired, so the gateway can draw and accept input immediately.
-    // The remaining at-startup work — model-window warm, agent seed completion,
-    // schedule materialization, routine engine — is heavy (per-agent and
-    // per-session DB opens) and does NOT need to block the first render.
-    // Run it in the background; message *processing* is gated on the
-    // reconcile via `mark_startup_pending`/`mark_startup_ready` so a turn
-    // never executes against half-reconciled agent config.
+    // Warm model windows and register stored routines off the render path.
+    // The processing gate gives one-shot runs time to load MCP tools.
     info!(
         elapsed_ms = t.elapsed().as_millis() as u64,
         "Startup: server and frontend settings configured"
@@ -1004,8 +1005,8 @@ pub async fn build(
 /// 2. `mark_startup_ready` — after MCP readiness when a one-shot needs it,
 ///    so held turns release before the (slower) schedule + routine work
 ///    below. Hosted agents were already registered from their Agent DBs.
-/// 3. Schedule materialization + routine engine — long-lived background
-///    services; nothing user-facing waits on them.
+/// 3. Routine engine registration — loads existing schedules from Agent DBs
+///    without blocking the frontend.
 ///
 /// Errors are logged, not propagated: the gateway is already live, so a
 /// failure here degrades a feature rather than aborting the process.
@@ -1032,7 +1033,7 @@ pub(super) async fn run_deferred_startup(
     );
 
     // Model-window metadata is also presentation data. Clients warm it in the
-    // background, but never reconcile agents, materialize schedules or open an
+    // background, but never install routines or open an
     // executor readiness gate. Their command/observation surface is ready now.
     if config.execution == Some(crate::config::ExecutionRole::Client) {
         server.queue_agent_folders().await;
@@ -1067,114 +1068,7 @@ pub(super) async fn run_deferred_startup(
     // each other. They do not import pending edits.
     server.queue_agent_folders().await;
 
-    // 3a. Translate YAML `schedules:` into agent-owned Schedules. Each
-    //     ScheduleConfig becomes one cron Schedule in the owning agent's
-    //     DB, Pinned to the resolved session. Idempotent by schedule id ==
-    //     schedule name within the owning agent.
-    if let Some(schedules) = config.schedules.clone() {
-        for cfg in schedules {
-            if !cfg.enabled {
-                info!(schedule = %cfg.name, "Schedule disabled, skipping");
-                continue;
-            }
-            // Owning agent: explicit `agent:` else the peer's default.
-            let Some(owner_ref) = cfg.agent.clone().or_else(|| {
-                server
-                    .default_agents()
-                    .into_iter()
-                    .next()
-                    .or_else(|| server.agents().default_agent().map(|agent| agent.name))
-            }) else {
-                error!(
-                    schedule = %cfg.name,
-                    "Schedule names no agent and this peer hosts none; skipping"
-                );
-                continue;
-            };
-            let entry = match server.agent_index().find_by_name(&owner_ref).or_else(|| {
-                eidetica::entry::ID::parse(&owner_ref)
-                    .ok()
-                    .and_then(|id| server.agent_index().find_by_id(&id))
-            }) {
-                Some(e) => e,
-                None => {
-                    error!(
-                        schedule = %cfg.name,
-                        agent = %owner_ref,
-                        "Failed to resolve schedule owning agent; skipping"
-                    );
-                    continue;
-                }
-            };
-            // Resolve the Pinned target session.
-            let session_db_id = match registry.resolve_session(&cfg.session).await {
-                Ok((_conv, sdb)) => sdb.root_id().to_string(),
-                Err(e) => {
-                    error!(
-                        schedule = %cfg.name,
-                        session = %cfg.session,
-                        "Failed to resolve schedule target session: {e}"
-                    );
-                    continue;
-                }
-            };
-            // Open the owning agent's DB.
-            let opened = {
-                let user = registry.user_lock().await;
-                user.open_database(&entry.db_id).await
-            };
-            let adb = match opened {
-                Ok(db) => agent_db::AgentDb::from_database(db),
-                Err(e) => {
-                    error!(
-                        schedule = %cfg.name,
-                        agent = %entry.display_name,
-                        "Open agent DB for schedule failed: {e}"
-                    );
-                    continue;
-                }
-            };
-            // Idempotent by schedule id within the owning agent.
-            match adb.find_schedule(&cfg.name).await {
-                Ok(Some(_)) => {
-                    info!(
-                        schedule = %cfg.name,
-                        agent = %entry.display_name,
-                        "Schedule already present on agent; leaving in place"
-                    );
-                    continue;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error!(schedule = %cfg.name, "find_schedule failed: {e}");
-                    continue;
-                }
-            }
-            let mut schedule = agent_db::Schedule::new(
-                cfg.name.clone(),
-                routine::Trigger::Cron {
-                    expr: cfg.cron.clone(),
-                },
-                cfg.task.clone(),
-                agent_db::ScheduleTarget::Pinned { session_db_id },
-            );
-            schedule.max_fires = cfg.max_fires;
-            schedule.expires_at = cfg.expires_at;
-            if let Err(e) = adb.upsert_schedule(schedule).await {
-                error!(schedule = %cfg.name, "Failed to save schedule: {e}");
-            } else {
-                info!(
-                    schedule = %cfg.name,
-                    agent = %entry.display_name,
-                    session = %cfg.session,
-                    cron = %cfg.cron,
-                    "Schedule registered as agent-owned schedule"
-                );
-            }
-        }
-    }
-
-    // 3b. Load global and Agent-owned routines. The resident watcher loads
+    // 3. Load global and Agent-owned routines. The resident watcher loads
     //     legacy session routines from the same frontier it checks for work.
     if run_routine_engine {
         let chaz_peer = registry.chaz_peer().clone();

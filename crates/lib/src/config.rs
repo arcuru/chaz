@@ -55,8 +55,6 @@ pub struct Config {
     /// One independently pinned Matrix history binding for an explicitly
     /// provisioned direct root. Never inferred from a session or login.
     pub matrix_history: Option<crate::session::fixed_call::Binding>,
-    /// Scheduled tasks
-    pub schedules: Option<Vec<ScheduleConfig>>,
     /// MCP (Model Context Protocol) subprocess servers
     pub mcp_servers: Option<Vec<McpServerConfig>>,
     /// Named tool profiles controlling how tool definitions are presented to the LLM
@@ -1015,40 +1013,6 @@ impl ModelApi {
     }
 }
 
-/// Configuration for a scheduled task
-#[derive(Debug, Deserialize, Clone)]
-pub struct ScheduleConfig {
-    /// Unique name for this schedule
-    pub name: String,
-    /// Target session identifier — session name or eidetica DB root ID.
-    /// The owning agent is woken into this session (Pinned) when the
-    /// schedule fires.
-    pub session: String,
-    /// Owning agent (display name or DB id). The schedule lives in this
-    /// agent's DB and that agent is the one woken on fire. Omit to use
-    /// the peer's default agent.
-    #[serde(default)]
-    pub agent: Option<String>,
-    /// Task instructions handed to the agent as the wake prompt
-    pub task: String,
-    /// Cron expression (e.g., "0 9 * * *")
-    pub cron: String,
-    /// Whether this schedule is active (default: true)
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    /// Optional: retire the schedule after this many fires.
-    #[serde(default)]
-    pub max_fires: Option<u32>,
-    /// Optional: RFC 3339 timestamp after which the schedule stops
-    /// firing. Whichever of `max_fires`/`expires_at` is hit first wins.
-    #[serde(default)]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
 /// Security configuration
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct SecurityConfig {
@@ -1251,7 +1215,6 @@ fn known_config_keys() -> HashSet<&'static str> {
         // Group names are user-chosen, so the subtree under them is dynamic.
         "agent_groups.",
         "security",
-        "schedules",
         "mcp_servers",
         "tool_profiles",
         "mcp_server_dir",
@@ -1384,20 +1347,6 @@ fn known_config_keys() -> HashSet<&'static str> {
 
     // ── security.tool_policies.<tool_name> ── (dynamic keys)
     keys.insert("security.tool_policies.");
-
-    // ── schedules[] ──
-    for k in [
-        "schedules[].name",
-        "schedules[].session",
-        "schedules[].agent",
-        "schedules[].task",
-        "schedules[].cron",
-        "schedules[].enabled",
-        "schedules[].max_fires",
-        "schedules[].expires_at",
-    ] {
-        keys.insert(k);
-    }
 
     // ── mcp_servers[] ──
     for k in [
@@ -2065,37 +2014,6 @@ backends:
     }
 
     #[test]
-    fn parse_schedule_defaults_enabled_to_true() {
-        let yaml = r#"
-schedules:
-  - name: daily_report
-    session: "tui"
-    task: "Generate the daily report."
-    cron: "0 9 * * * *"
-"#;
-        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
-        let schedules = cfg.schedules.unwrap();
-        assert_eq!(schedules.len(), 1);
-        assert_eq!(schedules[0].name, "daily_report");
-        // enabled defaults to true
-        assert!(schedules[0].enabled);
-    }
-
-    #[test]
-    fn parse_schedule_explicit_disabled() {
-        let yaml = r#"
-schedules:
-  - name: paused_job
-    session: "tui"
-    task: "noop"
-    cron: "0 0 * * * *"
-    enabled: false
-"#;
-        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
-        assert!(!cfg.schedules.unwrap()[0].enabled);
-    }
-
-    #[test]
     fn parse_mcp_servers_stdio_and_http() {
         let yaml = r#"
 mcp_servers:
@@ -2498,7 +2416,6 @@ security:
             "context",
             "web_search",
             "embedding",
-            "schedules",
         ] {
             assert!(
                 known.contains(field),
