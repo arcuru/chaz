@@ -1,7 +1,11 @@
 //! Exercise Chaz client/executor restarts against a SQLite-backed service.
+use std::{process::Stdio, time::Duration};
+
 use chaz_core::session::roots::{self, RootSetup};
 use eidetica::{Instance, NewAccount, backend::database::Sqlite};
 use serde_json::json;
+use tokio::io::AsyncReadExt;
+use tokio::time::{Instant, timeout, timeout_at};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -59,7 +63,10 @@ async fn live_model_survives_unchanged_config_process_restarts() {
     std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap()).unwrap();
     let binary = std::env::var_os("NEXTEST_BIN_EXE_chaz")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_chaz").into());
-    let run = |args: &[&str]| {
+    let mut launches = 0;
+    let mut run = |args: &[&str]| {
+        launches += 1;
+        let launch = format!("child #{launches} {args:?}");
         let mut child = tokio::process::Command::new(&binary);
         child
             .env_clear()
@@ -77,19 +84,61 @@ async fn live_model_survives_unchanged_config_process_restarts() {
                 &config_path
             })
             .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let model = &model;
         async move {
-            let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
-                .await
-                .expect("child deadline")
-                .unwrap();
+            let before = stub_request_paths(model).await;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut child = child
+                .spawn()
+                .unwrap_or_else(|err| panic!("{launch}: {err}"));
+            let pid = child.id().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut status = None;
+            // Keep bytes already read and keep the child alive for the deadline snapshot.
+            let result = timeout_at(deadline, async {
+                tokio::try_join!(
+                    async {
+                        status = Some(child.wait().await?);
+                        Ok::<_, std::io::Error>(())
+                    },
+                    stdout.read_to_end(&mut out),
+                    stderr.read_to_end(&mut err),
+                )
+            })
+            .await;
+            match result {
+                Ok(result) => result.unwrap_or_else(|err| panic!("{launch} (pid {pid}): {err}")),
+                Err(_) => {
+                    let requests = match (before, stub_request_paths(model).await) {
+                        (Some(before), Some(after)) if after.len() > before.len() => {
+                            format!("{:?}", &after[before.len()..])
+                        }
+                        _ => "unknown (no new requests observed or snapshot unavailable)".into(),
+                    };
+                    let exit = status.map_or_else(|| "unknown".into(), |status| status.to_string());
+                    panic!(
+                        "{launch} (pid {pid}) exceeded 30s deadline\n\
+                         lifecycle: spawned; exit: {exit}\n\
+                         stub requests since pre-launch snapshot: {requests}\n\
+                         session prompt write, executor pickup, and stub response delivery: unknown\n\
+                         stdout: {}\nstderr: {}",
+                        captured_output(&out),
+                        captured_output(&err),
+                    );
+                }
+            };
             assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                status.unwrap().success(),
+                "{launch} (pid {pid})\n{}\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
             );
-            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stdout = String::from_utf8(out).unwrap();
             println!("{stdout}");
             stdout
         }
@@ -131,7 +180,7 @@ async fn live_model_survives_unchanged_config_process_restarts() {
         })
         .collect();
     drop(shutdown);
-    tokio::time::timeout(std::time::Duration::from_secs(10), service_task)
+    timeout(Duration::from_secs(10), service_task)
         .await
         .expect("service shutdown deadline")
         .unwrap()
@@ -154,4 +203,25 @@ async fn live_model_survives_unchanged_config_process_restarts() {
         after_prompt_edit.contains("Current Model: live (agent default)"),
         "{after_prompt_edit}"
     );
+}
+
+async fn stub_request_paths(model: &MockServer) -> Option<Vec<String>> {
+    // Diagnostics must not wait indefinitely on the stub.
+    timeout(Duration::from_millis(100), model.received_requests())
+        .await
+        .ok()?
+        .map(|requests| {
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.url.path()))
+                .collect()
+        })
+}
+
+fn captured_output(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if bytes.is_empty() {
+        "unknown (no bytes captured)".into()
+    } else {
+        String::from_utf8_lossy(bytes)
+    }
 }
