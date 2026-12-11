@@ -82,6 +82,7 @@ pub(super) const STORE_SESSION_NAMES: &str = "session_names";
 /// per-session metadata as a versioned, atomic Doc.
 pub(super) const STORE_SESSION_CATALOG: &str = "session_catalog";
 const CATALOG_VERSION: i64 = 1;
+const CONTENT_ACTIVITY_STORE: &str = "content_activity";
 
 fn local_resident_source(source: &str) -> bool {
     !source.starts_with("spawn:") && !source.starts_with("job-stage:")
@@ -965,6 +966,24 @@ impl SessionRegistry {
         Ok(active && local_resident_source(&source))
     }
 
+    /// Advisory author-clock milliseconds from this session's verified content
+    /// frontier. This does not bind a Database handle or open its history.
+    pub async fn session_content_recency(&self, id: &str) -> anyhow::Result<Option<u64>> {
+        let root = eidetica::entry::ID::parse(id)?;
+        let tips = self
+            .user
+            .lock()
+            .await
+            .try_verified_store_tips(&root, CONTENT_ACTIVITY_STORE)
+            .await?;
+        Ok(tips
+            .into_iter()
+            .flatten()
+            .filter(|tip| tip.has_delta)
+            .filter_map(|tip| tip.committed_at_ms)
+            .max())
+    }
+
     /// List every session known to the registry.
     ///
     /// Joins the routing index (`sessions`) with the catalog
@@ -1385,6 +1404,106 @@ impl SessionRegistry {
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+
+    #[tokio::test]
+    async fn recency_reads_only_the_verified_content_frontier() -> anyhow::Result<()> {
+        use crate::test_support::counting_backend::counting_eidetica;
+        use eidetica::backend::VerificationStatus;
+
+        let (instance, mut user, reads) = counting_eidetica().await;
+        // Seed both stamped and legacy content by forking from before opt-in.
+        let key = user.get_default_key()?;
+        let db = user.create_database(Doc::new(), &key).await?;
+        let id = db.root_id().to_string();
+        let registry = SessionRegistry::new(instance.clone(), user, Arc::default()).await?;
+        assert_eq!(registry.session_content_recency(&id).await?, None);
+
+        let mut history = Vec::new();
+        for step in 0..12 {
+            let txn = db.new_transaction().await?;
+            txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+                .await?
+                .set("latest", step as i64)
+                .await?;
+            history.push(txn.commit().await?);
+        }
+        assert_eq!(registry.session_content_recency(&id).await?, None);
+        let fork = db.snapshot().await?;
+        let txn = db.new_transaction_at(&fork).await?;
+        txn.get_settings()?.set_entry_timestamps(true).await?;
+        txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+            .await?
+            .set("latest", 20_i64)
+            .await?;
+        let stamped_tip = txn.commit().await?;
+        let expected_ms = db.get_entry(&stamped_tip).await?.committed_at_ms().unwrap();
+        let txn = db.new_transaction_at(&fork).await?;
+        txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+            .await?
+            .set("latest", 21_i64)
+            .await?;
+        let unstamped_tip = txn.commit().await?;
+        assert_ne!(stamped_tip, unstamped_tip);
+        assert_eq!(db.get_entry(&unstamped_tip).await?.committed_at_ms(), None);
+
+        let txn = db.new_transaction().await?;
+        txn.get_store::<DocStore>("meta")
+            .await?
+            .set_string("name", "not a conversation write")
+            .await?;
+        txn.commit().await?;
+
+        let probe = async |registry: &SessionRegistry| -> anyhow::Result<()> {
+            let before = (reads.count(), reads.historical_traversals(), reads.tables());
+            assert_eq!(
+                registry.session_content_recency(&id).await?,
+                Some(expected_ms)
+            );
+            assert_eq!(
+                reads.count() - before.0,
+                4,
+                "two tips and two settings Entries"
+            );
+            assert_eq!(reads.historical_traversals(), before.1);
+            assert_eq!(reads.tables(), before.2);
+            Ok(())
+        };
+        probe(&registry).await?;
+
+        // The same observation must work across the actual authenticated service
+        // boundary, not via a raw backend handle in the client.
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("recency.sock");
+        let service = eidetica::service::ServiceServer::bind(instance.clone(), &socket).await?;
+        let (shutdown, closed) = tokio::sync::watch::channel(());
+        let serving = tokio::spawn(service.run(closed));
+        let remote = eidetica::Instance::connect(format!("unix://{}", socket.display())).await?;
+        let remote_user = remote.login_account("test", "test-password").await?;
+        let frontend = SessionRegistry::new(remote, remote_user, Arc::default()).await?;
+        probe(&frontend).await?;
+
+        // Pending old Entries cannot trigger backfill through the reader. The
+        // generic verification below proves the pending history/read detector.
+        instance
+            .demote_to_unverified(db.root_id(), &history[0])
+            .await?;
+        let before = (reads.count(), reads.historical_traversals());
+        assert_eq!(frontend.session_content_recency(&id).await?, None);
+        assert_eq!(registry.session_content_recency(&id).await?, None);
+        assert_eq!((reads.count(), reads.historical_traversals()), before);
+        let engine = instance.backend().local_engine().unwrap();
+        assert_eq!(
+            engine.get_verification_status(&history[0]).await?,
+            VerificationStatus::Unverified
+        );
+        assert!(db.verify().await?.verified >= history.len());
+        assert!(reads.count() > before.0 + history.len());
+        probe(&frontend).await?;
+        drop(frontend);
+        drop(shutdown);
+        serving.await??;
+        Ok(())
+    }
 
     /// Read the delegation entry for a given parent tree ID from the child
     /// session's auth settings. Returns the DelegatedTreeRef if present.
