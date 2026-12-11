@@ -658,13 +658,8 @@ impl TuiBridge {
                                 .is_some_and(|o| o.id == observation_id)
                         }) {
                             app.tabs[idx].pending_approval = Some(exchange);
-                        } else {
-                            // Tab was closed but an approval snuck through — deny
-                            // so the runtime doesn't hang waiting.
-                            let _ = exchange
-                                .decision_tx
-                                .send(chaz_core::bridge::ApprovalDecision::Deny);
                         }
+                        // Otherwise the exchange drops: no tab can answer it.
                     }
                     Action::PeerPage(loaded) => peer_pages::apply(&mut app, loaded),
                     Action::SessionPage(loaded) => session_pages::apply(&mut app, loaded),

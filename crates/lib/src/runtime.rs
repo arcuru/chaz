@@ -298,6 +298,7 @@ crate::session::wire::session_wire_enum! {
         Error,
         Denied,
         ApprovalTimedOut,
+        ApprovalChannelUnavailable,
         RateLimited,
         Blocked,
         TimedOut,
@@ -2566,49 +2567,40 @@ async fn run_prepared_turn(
                                     )
                                     .await);
                                 };
-                                match decision {
-                                    ApprovalDecision::Approve => {} // proceed
-                                    ApprovalDecision::ApproveAll => {
+                                let failure = match decision {
+                                    Ok(ApprovalDecision::Approve) => None,
+                                    Ok(ApprovalDecision::ApproveAll) => {
                                         approve_all = true; // skip approval for rest of turn
+                                        None
                                     }
-                                    ApprovalDecision::Deny => {
-                                        let result = "Tool execution denied by user".to_string();
-                                        record_tool_result(
-                                            &recorder,
-                                            model_sequence,
-                                            call_index,
-                                            call,
-                                            &result,
-                                            ToolResultOutcome::Denied,
-                                        )
-                                        .await?;
-                                        messages.push(RuntimeMessage::ToolResult {
-                                            call_id: call.id.clone(),
-                                            content: result,
-                                        });
-                                        continue;
-                                    }
-                                    ApprovalDecision::TimedOut => {
-                                        // Tell the model nobody answered rather
-                                        // than that it was refused: the two
-                                        // warrant different next moves.
-                                        let result =
-                                            "Tool execution was not approved in time".to_string();
-                                        record_tool_result(
-                                            &recorder,
-                                            model_sequence,
-                                            call_index,
-                                            call,
-                                            &result,
-                                            ToolResultOutcome::ApprovalTimedOut,
-                                        )
-                                        .await?;
-                                        messages.push(RuntimeMessage::ToolResult {
-                                            call_id: call.id.clone(),
-                                            content: result,
-                                        });
-                                        continue;
-                                    }
+                                    Ok(ApprovalDecision::Deny) => Some((
+                                        "Tool execution denied by user",
+                                        ToolResultOutcome::Denied,
+                                    )),
+                                    Ok(ApprovalDecision::TimedOut) => Some((
+                                        "Tool execution was not approved in time",
+                                        ToolResultOutcome::ApprovalTimedOut,
+                                    )),
+                                    Err(crate::security::ApprovalChannelUnavailable) => Some((
+                                        "Tool did not run: no approval channel available",
+                                        ToolResultOutcome::ApprovalChannelUnavailable,
+                                    )),
+                                };
+                                if let Some((result, outcome)) = failure {
+                                    record_tool_result(
+                                        &recorder,
+                                        model_sequence,
+                                        call_index,
+                                        call,
+                                        result,
+                                        outcome,
+                                    )
+                                    .await?;
+                                    messages.push(RuntimeMessage::ToolResult {
+                                        call_id: call.id.clone(),
+                                        content: result.into(),
+                                    });
+                                    continue;
                                 }
                             }
 

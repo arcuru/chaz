@@ -10,9 +10,9 @@
 //! `ApprovalDecision` entry; the proxy matches it back by `request_id` and
 //! unblocks the runtime.
 //!
-//! Fail-closed everywhere: if the DB can't be watched or the request can't be
-//! written, the pending slot is dropped — which closes the oneshot and makes
-//! `request_approval` default to [`ApprovalDecision::Deny`]. If no decision
+//! Fail-closed everywhere: if the request can't be written, the pending slot
+//! is dropped — which closes the oneshot and makes `request_approval` report
+//! an unavailable channel. If no decision
 //! lands within the configured
 //! [`ApprovalsConfig::timeout`](crate::bridge::ApprovalsConfig), the slot
 //! resolves to [`ApprovalDecision::TimedOut`], which is equally not an
@@ -487,7 +487,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(pending.await.unwrap(), ApprovalDecision::Deny);
+        assert_eq!(pending.await.unwrap(), Ok(ApprovalDecision::Deny));
         // A further advancement during the active turn rules out a one-time
         // post-approval refresh. No transcript reload may replace held context.
         for sequence in 0..2 {
@@ -611,7 +611,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            ApprovalDecision::Deny
+            Ok(ApprovalDecision::Deny)
         );
         for task in tasks {
             task.abort();
@@ -636,7 +636,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            ApprovalDecision::TimedOut
+            Ok(ApprovalDecision::TimedOut)
         );
         for _ in 0..200 {
             let session =
@@ -707,8 +707,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), security(tx).request_approval(ask()))
                 .await
                 .expect("expiry must resolve the request, not hang it");
-        assert_eq!(decision, ApprovalDecision::TimedOut);
-        assert!(!decision.is_approval(), "a timeout must never run the tool");
+        assert_eq!(decision, Ok(ApprovalDecision::TimedOut));
     }
 
     /// The daemon records its own expiry in the session, so the tree describes
@@ -736,7 +735,7 @@ mod tests {
                 .await
                 .expect("expiry must resolve the request")
                 .unwrap(),
-            ApprovalDecision::TimedOut
+            Ok(ApprovalDecision::TimedOut)
         );
 
         for _ in 0..200 {
@@ -805,7 +804,7 @@ mod tests {
                 .await
                 .expect("expiry must resolve the request")
                 .unwrap(),
-            ApprovalDecision::TimedOut
+            Ok(ApprovalDecision::TimedOut)
         );
 
         // The late ✅ a bridge had no way to know was pointless.
@@ -860,7 +859,7 @@ mod tests {
             .await
             .expect("decision must unblock the request")
             .unwrap();
-        assert_eq!(decision, ApprovalDecision::Approve);
+        assert_eq!(decision, Ok(ApprovalDecision::Approve));
     }
 
     #[tokio::test]
@@ -899,7 +898,7 @@ mod tests {
                 .await;
         let pending = tokio::spawn(async move { security(tx).request_approval(ask()).await });
         let request = await_request_id(&local_db).await;
-        assert_eq!(pending.await.unwrap(), ApprovalDecision::TimedOut);
+        assert_eq!(pending.await.unwrap(), Ok(ApprovalDecision::TimedOut));
         for _ in 0..200 {
             let session = Session::new(
                 ConversationId(local_db.root_id().to_string()),
@@ -926,7 +925,7 @@ mod tests {
     /// against a 5s guard is the assertion: only a surfaced write error can
     /// get here in time.
     #[tokio::test]
-    async fn a_request_that_cannot_be_written_denies_at_once() {
+    async fn a_request_that_cannot_be_written_reports_unavailable_at_once() {
         let (instance, _user, db) = test_session_db().await;
         // Same tree, opened without a signing key: reads work, commits don't.
         let unwritable = eidetica::Database::open(&instance, db.root_id())
@@ -944,6 +943,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), security(tx).request_approval(ask()))
                 .await
                 .expect("an unwritable request must deny without waiting out the ceiling");
-        assert_eq!(decision, ApprovalDecision::Deny);
+        assert_eq!(decision, Err(crate::security::ApprovalChannelUnavailable));
     }
 }

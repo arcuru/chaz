@@ -128,6 +128,7 @@ async fn hook_case(
         });
     }
     let approve = approval == Some(ApprovalDecision::Approve);
+    let missing_approval_channel = approval.is_none();
     let (security, approval_task) = if let Some(decision) = approval {
         let (s, t) = security_with_decision(decision);
         (s, Some(t))
@@ -203,8 +204,10 @@ async fn hook_case(
                 "{output}"
             );
         }
+    } else if missing_approval_channel {
+        assert!(output.contains("no approval channel available"), "{output}");
     } else if !approve {
-        assert!(output.contains("denied by user"));
+        assert!(output.contains("denied by user"), "{output}");
     } else if !grant {
         assert!(output.contains("outside the allowed paths"));
     }
@@ -274,16 +277,12 @@ async fn inactive_panicking_hook_is_not_called() {
 }
 #[tokio::test]
 async fn approval_denial_and_missing_callback_precede_panicking_hook() {
-    for approval in [None, Some(ApprovalDecision::Deny)] {
+    for (approval, expected) in [
+        (None, ToolResultOutcome::ApprovalChannelUnavailable),
+        (Some(ApprovalDecision::Deny), ToolResultOutcome::Denied),
+    ] {
         for mode in [Mode::ConstructionPanic, Mode::PollingPanic] {
-            hook_case(
-                mode,
-                approval.clone(),
-                true,
-                true,
-                ToolResultOutcome::Denied,
-            )
-            .await;
+            hook_case(mode, approval.clone(), true, true, expected.clone()).await;
         }
     }
 }
