@@ -26,7 +26,7 @@ pub use file::{ReadFile, WriteFile};
 pub use jobs::{JobStatusTool, JobWaitTool};
 pub(crate) use matrix::MatrixHistory;
 pub use matrix::{MatrixRename, MatrixRoomInfo, MatrixSend};
-pub(crate) use matrix::{addressed_send_entry, ensure_agent_owns_login};
+pub(crate) use matrix::{addressed_send_entry, current_matrix_origin, ensure_agent_owns_login};
 pub use memory::{ListMemoryBanks, Recall, Remember};
 pub(crate) use memory::{
     memory_agent_entry, search_memory, search_memory_structured, write_memory_entry,

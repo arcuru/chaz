@@ -431,6 +431,14 @@ class Handler(BaseHTTPRequestHandler):
                             if isinstance(msg, dict) and msg.get("role") == "user"
                             and isinstance(msg.get("content"), str)
                             and not msg["content"].startswith("## Relevant Memories")), "")
+        feedback_probe = re.search(r"\bfeedback-probe-([a-z]+)\b", latest_user)
+        if feedback_probe:
+            marker = feedback_probe[0]
+            sys.stderr.write("stub_llm: feedback request: " + json.dumps({
+                "marker": marker, "messages": messages,
+            }) + "\n")
+            self._fixture_reply(content=self.server.reply + " " + marker)
+            return
         if "beta after daemon restart" in latest_user:
             if "thread beta opener" not in user_text or "thread alpha opener" in user_text:
                 self._send({"error": "wrong thread history after daemon restart"}, status=400)
