@@ -37,6 +37,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
 tiktoken-rs.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -49,7 +50,6 @@ wasmtime.workspace = true
 [dev-dependencies]
 # `testing` lets the history test exercise an unverified entry.
 eidetica = { workspace = true, features = ["testing"] }
-tempfile.workspace = true
 tracing-subscriber.workspace = true
 wat.workspace = true
 wiremock = "0.6"

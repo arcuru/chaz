@@ -135,6 +135,7 @@ python3 "$HERE/test_stub_llm.py"
 
 WORKSPACE="$(mktemp -d -t chaz-matrix-e2e-XXXXXX)"
 PIDS=()
+PAUSED_BRIDGE=""
 
 log() { printf '\033[1;35m==>\033[0m [%ss] %s\n' "$SECONDS" "$*" >&2; }
 fail() {
@@ -148,6 +149,7 @@ fail() {
 
 cleanup() {
 	local status=$?
+	if [[ -n $PAUSED_BRIDGE ]]; then kill -CONT "$PAUSED_BRIDGE" 2>/dev/null || true; fi
 	# Kill children before removing the tree they are writing into, or Synapse
 	# spends its shutdown logging failures against deleted paths.
 	for pid in "${PIDS[@]:-}"; do
@@ -458,6 +460,38 @@ STRANGER_MXID="@stranger:$SERVER_NAME"
 # ------------------------------------------------------------ chaz configs ---
 DAEMON_CONFIG="$WORKSPACE/daemon.yaml"
 BRIDGE_CONFIG="$WORKSPACE/bridge.yaml"
+IMAGE_DAEMON_CONFIG=""
+IMAGE_BRIDGE_CONFIG=""
+if [[ $THREADS -eq 0 && $REAL_MODEL -eq 0 ]]; then
+	# The configured absolute binary is entirely local. An unexpected call or
+	# argument fails rather than reaching a real generator or provider.
+	mkdir -m 700 "$WORKSPACE/image-handoff"
+	printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQWd0HAAI8AVbKoST0AAAAAElFTkSuQmCC' |
+		base64 -d >"$WORKSPACE/sample.png"
+	cat >"$WORKSPACE/generate-png" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$#" -eq 4 ] && [ "$1" = --caller ] && [ "$2" = chaz ] && [ "$3" = -- ] || exit 2
+case "$4" in good|missing|mismatch|stale) ;; *) exit 2 ;; esac
+fixture=${0%/*}
+umask 077
+touch "$fixture/$4.generator-ready"
+if [ "$4" != good ]; then
+    for i in $(seq 1 180); do
+        [ ! -e "$fixture/$4.release" ] || break
+        sleep 1
+    done
+    [ -e "$fixture/$4.release" ] || exit 3
+fi
+cp "$fixture/sample.png" "${AVA_IMAGEGEN_DIR:?}/generated.png"
+# This is deliberately not a usable path. Provenance is the successful
+# invocation and its private output directory, not its stdout.
+echo /do-not-read-this-path.png
+EOF
+	chmod 700 "$WORKSPACE/generate-png"
+	IMAGE_BRIDGE_CONFIG="matrix_image:\n  handoff_dir: \"$WORKSPACE/image-handoff\""
+	IMAGE_DAEMON_CONFIG="$IMAGE_BRIDGE_CONFIG\n  generator: \"$WORKSPACE/generate-png\"\nsecurity:\n  tool_policies:\n    matrix__generate_image:\n      approval: never"
+fi
 
 # The threaded phase exercises in-thread approvals of `calculate`; the
 # ordinary phase's twelve-round case runs it unattended.
@@ -487,6 +521,7 @@ default_agents: [chaz]
 approvals:
   timeout: $APPROVAL_TIMEOUT
 $(printf '%b' "$THREADED_APPROVALS")
+$(printf '%b' "$IMAGE_DAEMON_CONFIG")
 EOF
 
 mkdir -p "$WORKSPACE/state-daemon" "$WORKSPACE/state-bridge"
@@ -581,6 +616,7 @@ unlock_password: e2e-bridge-unlock
 label: e2e-matrix
 state_dir: "$WORKSPACE/state-bridge"
 $BRIDGE_EIDETICA
+$(printf '%b' "$IMAGE_BRIDGE_CONFIG")
 
 logins:
   - agent: chaz
@@ -1370,6 +1406,71 @@ for mode in send silent; do
         fail "scheduled $mode phase expected $expected encrypted posts, found $actual"
 done
 printf '\033[1;32mPASS\033[0m — pinned scheduled E2EE: explicit send posts exactly once; both normal finals local; no-send zero posts after completion/barrier\n' >&2
+
+# Reuse the verified puppet, but keep this room's wire count independent of
+# the text and schedule tests. The image request is a reply, not the root.
+log "native image: exact encrypted thread root and private generator output"
+IMAGE_ROOM="$(probe --dir "$SIGNED_DIR" create-dm --invite "$AGENT_MXID")"
+probe --dir "$SIGNED_DIR" wait-joined --room "$IMAGE_ROOM" --user "$AGENT_MXID" --timeout 90
+probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --body '!chaz room mode threaded-sessions' >/dev/null
+probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
+	--contains 'Room mode set to' --timeout "$REPLY_TIMEOUT" >/dev/null
+IMAGE_ROOT="$(probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --body 'native image thread opener')"
+probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
+	--contains "$MARKER" --timeout "$REPLY_TIMEOUT" >/dev/null
+send_image_prompt() {
+	probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --thread-root "$IMAGE_ROOT" \
+		--body "matrix png fixture $1"
+}
+IMAGE_INPUT="$(send_image_prompt good)"
+[[ $IMAGE_INPUT != "$IMAGE_ROOT" ]] || fail "image fixture did not send a distinct continuation"
+probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
+	--thread-root "$IMAGE_ROOT" --image "$WORKSPACE/sample.png" --timeout "$REPLY_TIMEOUT" |
+	tee "$WORKSPACE/native-image.txt"
+[[ $(probe --dir "$SIGNED_DIR" wire --room "$IMAGE_ROOM" --sender "$AGENT_MXID") -eq 3 ]] ||
+	fail "expected mode notice, root reply, and exactly one encrypted native image"
+
+# Pause only this fixture bridge after it has recorded the inbound turn but
+# before the generator completes. The staged UUID file is complete when the
+# *model* sees the queued tool result. No production hook or arbitrary delay.
+for mode in missing mismatch stale; do
+	log "native image refusal: $mode"
+	find "$WORKSPACE/image-handoff" -maxdepth 1 -type f -delete
+	send_image_prompt "$mode" >/dev/null
+	wait_for "generator reached $mode barrier" "$REPLY_TIMEOUT" test -f "$WORKSPACE/$mode.generator-ready"
+	if [[ $mode == stale ]]; then
+		kill -TERM "$BRIDGE_PID"
+		wait_for "bridge to exit" 30 sh -c "! kill -0 $BRIDGE_PID 2>/dev/null"
+		retire_pid "$BRIDGE_PID"
+		spawn bridge-image-restart env RUST_LOG="$BRIDGE_RUST_LOG" "$CHAZ_MATRIX_BIN" --config "$BRIDGE_CONFIG"
+		BRIDGE_PID="$SPAWNED_PID"
+		BRIDGE_LOG="$WORKSPACE/bridge-image-restart.log"
+		wait_for "bridge replacement route" 120 grep -q 'The client is ready' "$BRIDGE_LOG"
+	else
+		PAUSED_BRIDGE="$BRIDGE_PID"
+		kill -STOP "$PAUSED_BRIDGE"
+	fi
+	touch "$WORKSPACE/$mode.release"
+	wait_for "queued $mode image" "$REPLY_TIMEOUT" grep -qF "stub_llm: queued image $mode" "$WORKSPACE/stub-llm.log"
+	staged=("$WORKSPACE/image-handoff/"*)
+	[[ ${#staged[@]} -eq 1 && -f ${staged[0]} ]] || fail "expected one private staged image"
+	case "$mode" in
+	missing) rm -- "${staged[0]}"; reason='local PNG unavailable or mismatched: No such file' ;;
+	mismatch) printf 'X' >>"${staged[0]}"; reason='image handoff content changed' ;;
+	stale) reason='Matrix image origin is not part of the current live thread binding' ;;
+	esac
+	if [[ -n $PAUSED_BRIDGE ]]; then
+		kill -CONT "$PAUSED_BRIDGE"
+		PAUSED_BRIDGE=""
+	fi
+	wait_for "$mode refusal" "$REPLY_TIMEOUT" grep -qF "$reason" "$BRIDGE_LOG"
+done
+probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --thread-root "$IMAGE_ROOT" --body '!chaz backends' >/dev/null
+probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
+	--contains "$BACKENDS_MARKER" --timeout "$REPLY_TIMEOUT" >/dev/null
+[[ $(probe --dir "$SIGNED_DIR" wire --room "$IMAGE_ROOM" --sender "$AGENT_MXID") -eq 4 ]] ||
+	fail "a refused image or local final was sent (including timeline or another thread)"
+printf '\033[1;32mPASS\033[0m — native m.image decrypted at the exact originating root; missing, mismatched and stale image sends refused without fallback\n' >&2
 
 fi
 

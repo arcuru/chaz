@@ -392,6 +392,9 @@ pub struct EntryRouting {
     /// current room record or permission to query Matrix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix_room: Option<MatrixRoomObservation>,
+    /// Bridge route generation that observed this eligible encrypted thread input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_image_route: Option<uuid::Uuid>,
     /// Adapter-supplied ambient candidate; the core verifies current policy.
     #[serde(
         default,
@@ -1133,6 +1136,7 @@ impl Session {
             let timestamp = entry.timestamp;
             if let Some(routing) = &mut entry.routing {
                 routing.matrix_room = None;
+                routing.matrix_image_route = None;
             }
             entry = SessionEntry::new_bridge_event(
                 entry.sender,

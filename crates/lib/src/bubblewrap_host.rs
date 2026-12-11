@@ -166,6 +166,10 @@ impl ToolHost for BubblewrapToolHost {
                     )
                     .await
                 }
+                #[cfg(unix)]
+                Capability::GeneratePng { .. } => Err(ToolError::Execution(
+                    "Matrix image generation is not supported by this tool host".into(),
+                )),
                 // Shell when bwrap unavailable, plus all other capabilities
                 _ => NativeToolHost.request(capability, grants).await,
             }

@@ -3125,7 +3125,8 @@ async fn settle_tool_result(
     // A shared session syncs full results to its authorized peers.
     // Bound native/custom tools just as MCP tools are bounded.
     let result = bound_tool_output(&result);
-    let queued_this_call = call.name == "matrix__send" && outcome == ToolResultOutcome::Success;
+    let queued_this_call = crate::bridge::matrix_image::queues_matrix_reply(&call.name)
+        && outcome == ToolResultOutcome::Success;
     record_tool_result(recorder, model_sequence, call_index, call, &result, outcome).await?;
     *matrix_send_queued |= queued_this_call;
 
