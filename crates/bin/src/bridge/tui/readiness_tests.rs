@@ -113,6 +113,13 @@ impl BackendImpl for Storage {
         self.probe.record(tree);
         self.inner.store_snapshot(tree, store).await
     }
+    async fn try_verified_store_boundary(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> eidetica::Result<Option<(Snapshot, Snapshot)>> {
+        self.inner.try_verified_store_boundary(tree, store).await
+    }
     async fn store_snapshot_at(
         &self,
         tree: &ID,
@@ -288,9 +295,98 @@ async fn settle(app: &mut App) {
     }
 }
 async fn update(watches: &mut components::Watches) -> components::Update {
-    tokio::time::timeout(std::time::Duration::from_secs(2), watches.next())
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let update = watches.next().await;
+            if !update.is_recency() {
+                return update;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
+    use eidetica::store::DocStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path(), Arc::new(Probe::default())).await;
+    let server = &built.server;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let registry = server.registry();
+    let (older, db) = registry.create_session(Some("tui")).await.unwrap();
+    let (newer, _) = registry.create_session(Some("tui")).await.unwrap();
+    for (id, seconds) in [(&older.0, 1), (&newer.0, 2)] {
+        registry
+            .upsert_session_catalog(id, None, chrono::DateTime::from_timestamp(seconds, 0))
+            .await
+            .unwrap();
+    }
+    // Seed the Store-tip contract independently of which runtime writers opt in.
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .set_entry_timestamps(true)
+        .await
+        .unwrap();
+    txn.get_store::<DocStore>("content_activity")
         .await
         .unwrap()
+        .set("latest", 1_i64)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(
+        registry
+            .session_content_recency(&older.0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let mut app = App::hub(HashSet::new());
+    let mut watches = components::Watches::new();
+    let next_batch = async |watches: &components::Watches| {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), watches.next())
+            .await
+            .unwrap();
+        assert!(next.is_recency());
+        next
+    };
+    watches.sync_picker(&mut app, server);
+    let catalog = update(&mut watches).await;
+    assert!(catalog.is_catalog());
+    watches.apply(&mut app, server, &backend, catalog);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+    app.picker_index = 1;
+    let batch = next_batch(&watches).await;
+    watches.apply(&mut app, server, &backend, batch);
+    assert_eq!(app.session_list[0].session_db_id, older.0);
+    assert_eq!(app.picker_selection(), newer.0);
+    assert_eq!(app.picker_index, 2);
+
+    open_session_picker(&mut app);
+    watches.sync_picker(&mut app, server);
+    let catalog = update(&mut watches).await;
+    watches.apply(&mut app, server, &backend, catalog);
+    let stale = next_batch(&watches).await;
+    registry.mark_session_closed(&older.0).await.unwrap();
+    let catalog = update(&mut watches).await;
+    assert!(catalog.is_catalog());
+    watches.apply(&mut app, server, &backend, catalog);
+    app.picker_index = 1;
+    watches.apply(&mut app, server, &backend, stale);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+    assert_eq!(app.picker_index, 1);
+    assert_eq!(app.picker_selection(), newer.0);
+    let batch = next_batch(&watches).await;
+    watches.apply(&mut app, server, &backend, batch);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+    watches.shutdown().await;
+    drop(app);
+    built.shutdown().await;
 }
 fn frame(app: &mut App, server: &Arc<Server>, backend: &BackendManager) -> String {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
