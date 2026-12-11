@@ -6,7 +6,10 @@ use eidetica::auth::crypto::PublicKey;
 use eidetica::entry::ID;
 use eidetica::{Database, Snapshot};
 use presentation::Latest;
+use std::time::Duration;
 use tokio::sync::Notify;
+
+const RECENCY_TIMEOUT: Duration = Duration::from_millis(750);
 
 struct Watch {
     id: u64,
@@ -28,6 +31,10 @@ impl Update {
     pub(super) fn is_catalog(&self) -> bool {
         matches!(self.result, Ok(Value::Group(..)))
     }
+
+    pub(super) fn is_recency(&self) -> bool {
+        matches!(self.result, Ok(Value::Recency(_)))
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +55,7 @@ enum Value {
     /// No groups means the rows do not depend on ancestry, or must not wait for it.
     Group(Vec<SessionIndex>, Option<workers::Groups>),
     Ancestry(workers::Groups),
+    Recency(HashMap<String, u64>),
     Row(RowFields),
 }
 
@@ -246,6 +254,38 @@ impl Watch {
         }
     }
 
+    fn recency<F: Future<Output = Option<u64>> + Send + 'static>(
+        ids: HashSet<String>,
+        mut probe: impl FnMut(String) -> F + Send + 'static,
+        wake: Arc<Notify>,
+    ) -> Self {
+        let latest = Arc::new(Latest::new(wake));
+        let output = latest.clone();
+        let task = tokio::spawn(async move {
+            let result = supervised::work(async move {
+                let mut stamps = HashMap::new();
+                // The account lock serializes these reads. Keep the timeout
+                // around the probe itself, including lock acquisition.
+                for id in ids {
+                    if let Ok(Some(stamp)) =
+                        tokio::time::timeout(RECENCY_TIMEOUT, probe(id.clone())).await
+                    {
+                        stamps.insert(id, stamp);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok(Value::Recency(stamps))
+            })
+            .await;
+            output.publish(result);
+        });
+        Self {
+            id: presentation::next_id(),
+            latest,
+            _task: supervised::Task(task),
+        }
+    }
+
     fn take(&self) -> Option<Update> {
         self.latest.take().map(|result| Update {
             id: self.id,
@@ -264,6 +304,9 @@ struct GroupWatch {
     watch: Watch,
     /// Retired with the view or connection, and replaced by each catalog.
     ancestry: Option<Watch>,
+    recency: Option<Watch>,
+    /// Keep the last complete ordering during refresh and ancestry updates.
+    stamps: HashMap<String, u64>,
 }
 
 impl GroupWatch {
@@ -328,6 +371,8 @@ impl Watches {
                 view,
                 watch,
                 ancestry: None,
+                recency: None,
+                stamps: HashMap::new(),
             });
             app.session_catalog_loading = app.mode == TuiMode::SessionPicker;
         }
@@ -433,7 +478,13 @@ impl Watches {
     fn active_watches(&self) -> impl Iterator<Item = &Watch> {
         self.group
             .iter()
-            .flat_map(|group| [Some(&group.watch), group.ancestry.as_ref()])
+            .flat_map(|group| {
+                [
+                    Some(&group.watch),
+                    group.ancestry.as_ref(),
+                    group.recency.as_ref(),
+                ]
+            })
             .flatten()
             .chain(self.rows.values().map(|(_, watch)| watch))
             .chain(self.agents.values().map(|(_, watch)| watch))
@@ -490,9 +541,12 @@ impl Watches {
             match (&group.view, update.result) {
                 (GroupView::Picker(_), Ok(Value::Group(indices, Some(groups)))) => {
                     apply_session_catalog(app, indices);
-                    workers::group(app, groups);
+                    workers::group(app, groups, &group.stamps);
                 }
-                (GroupView::Picker(_), Ok(Value::Group(indices, None))) => {
+                (GroupView::Picker(None), Ok(Value::Group(indices, None))) => {
+                    group.recency = None;
+                    let eligible = recency_ids(&indices);
+                    group.stamps.retain(|id, _| eligible.contains(id));
                     let ids = workers::worker_ids(&indices);
                     // Grouping this view already accepted stays until its
                     // replacement settles; another view's is never inherited.
@@ -502,12 +556,30 @@ impl Watches {
                     };
                     workers::mark_pending(&mut groups, &ids);
                     apply_session_catalog(app, indices);
-                    workers::group(app, groups);
+                    workers::group(app, groups, &group.stamps);
                     group.ancestry = (!ids.is_empty()).then(|| {
                         Watch::ancestry(
                             ids,
                             server.clone(),
                             self.ancestry_pool.clone(),
+                            self.wake.clone(),
+                        )
+                    });
+                    group.recency = (!eligible.is_empty()).then(|| {
+                        let server = server.clone();
+                        Watch::recency(
+                            eligible,
+                            move |id| {
+                                let server = server.clone();
+                                async move {
+                                    server
+                                        .registry()
+                                        .session_content_recency(&id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                }
+                            },
                             self.wake.clone(),
                         )
                     });
@@ -529,13 +601,27 @@ impl Watches {
                 }
                 _ => unreachable!(),
             }
-        } else if self.group.as_ref().is_some_and(|group| {
+        } else if let Some(group) = self.group.as_ref().filter(|group| {
             group.ancestry.as_ref().is_some_and(|w| w.id == update.id) && group.is_current(app)
         }) {
             match update.result {
-                Ok(Value::Ancestry(groups)) => workers::group(app, groups),
+                Ok(Value::Ancestry(groups)) => workers::group(app, groups, &group.stamps),
                 _ => unreachable!(),
             }
+        } else if let Some(group) = self.group.as_mut().filter(|group| {
+            group.recency.as_ref().is_some_and(|w| w.id == update.id) && group.is_current(app)
+        }) {
+            group.recency = None;
+            group.stamps = match update.result {
+                Ok(Value::Recency(stamps)) => stamps,
+                Err(error) => {
+                    tracing::warn!(%error, "Session activity observation failed");
+                    HashMap::new()
+                }
+                _ => unreachable!(),
+            };
+            let groups = std::mem::take(&mut app.worker_groups);
+            workers::group(app, groups, &group.stamps);
         } else if let Some((id, (worker, _))) = self
             .rows
             .iter()
@@ -575,6 +661,17 @@ impl Watches {
             }
         }
     }
+}
+
+fn recency_ids(indices: &[SessionIndex]) -> HashSet<String> {
+    indices
+        .iter()
+        .filter(|index| {
+            index.status == chaz_core::session::SessionStatus::Active
+                && row_kind(index) == Some(false)
+        })
+        .map(|index| index.session_db_id.clone())
+        .collect()
 }
 
 fn group_view(app: &App) -> Option<GroupView> {
@@ -647,4 +744,47 @@ pub(super) fn select_agent(
         .unwrap_or_default();
     let entry = index.find_by_name(&name);
     (name, entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn picker_recency_publishes_only_after_serial_probes_settle() {
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let wake = Arc::new(Notify::new());
+        let mut count = 0;
+        let watch = Watch::recency(
+            ["a".into(), "b".into(), "c".into()].into(),
+            move |id| {
+                count += 1;
+                let attempt = count;
+                started.send(id).unwrap();
+                async move {
+                    if attempt == 2 {
+                        std::future::pending().await
+                    } else {
+                        Some(attempt)
+                    }
+                }
+            },
+            wake.clone(),
+        );
+
+        let first = calls.recv().await.unwrap();
+        let timed_out = calls.recv().await.unwrap();
+        assert!(calls.try_recv().is_err(), "probes ran concurrently");
+        assert!(watch.take().is_none(), "published an incomplete ordering");
+        let third = calls.recv().await.unwrap(); // virtual time reaches the timeout
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+        let Ok(Value::Recency(stamps)) = watch.take().unwrap().result else {
+            panic!("missing recency batch");
+        };
+        assert_eq!(stamps, HashMap::from([(first, 1), (third, 3)]));
+        assert!(!stamps.contains_key(&timed_out));
+        assert!(watch.take().is_none());
+    }
 }
