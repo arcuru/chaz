@@ -27,7 +27,7 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `remember`                | `memory`   | Low    | Never              | Stores a key-value fact in the agent's own memory (or a granted bank)  |
 | `recall`                  | `memory`   | Low    | Never              | Searches the agent's own memory (or a granted bank) by keyword         |
 | `list_memory_banks`       | `memory`   | Low    | Never              | Lists the memory banks this agent has been granted access to           |
-| `browse_sessions`         | `memory`   | Low    | Never              | Lists this Agent’s readable session references or pages chat excerpts  |
+| `browse_sessions`         | `memory`   | Low    | Never              | Lists readable sessions with the current ID, or pages chat excerpts    |
 | `import_session_messages` | `memory`   | Medium | UnlessAutoApproved | Copies [selected excerpts to a bank](memory.md#session-excerpt-tools)  |
 | `skill_list`              | `skills`   | Low    | Never              | List the skills available to this agent (progressive disclosure)       |
 | `skill_search`            | `skills`   | Low    | Never              | Search the skill catalog by keyword                                    |

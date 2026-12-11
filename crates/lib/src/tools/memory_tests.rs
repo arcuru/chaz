@@ -1097,6 +1097,86 @@ async fn search_memory_honors_entry_char_cap() {
     assert!(!out.contains(&"y".repeat(21)), "value not truncated: {out}");
 }
 
+#[tokio::test]
+async fn browse_sessions_identifies_unnamed_caller_on_every_listing_page() {
+    use crate::agent_db::{SESSIONS_STORE, SessionRef};
+    use crate::tools::session_memory::BrowseSessions;
+    use serde_json::json;
+
+    let (_instance, registry, index, here) = fixture("alpha").await;
+    let here_id = here.lock().await.database().root_id().to_string();
+    let actor = index.find_by_name("alpha").unwrap();
+    registry
+        .attach_agent_to_session(&here_id, &actor)
+        .await
+        .unwrap();
+    let agent = registry.open_index_agent(&actor).await.unwrap();
+    assert!(agent.deregister_session_ref(&here_id).await.unwrap());
+
+    // Explicit row keys make the first page eight denied candidates and put
+    // the caller on the next page, without depending on generated IDs.
+    let txn = agent.database().new_transaction().await.unwrap();
+    let refs = txn
+        .get_store::<Table<SessionRef>>(SESSIONS_STORE)
+        .await
+        .unwrap();
+    let mut denied = Vec::new();
+    for i in 0..8 {
+        let (id, _) = registry.create_session(None).await.unwrap();
+        let label = format!("restricted-{i}");
+        registry
+            .set_session_name(&id.0, label.clone())
+            .await
+            .unwrap();
+        refs.set(
+            format!("row-{i}"),
+            SessionRef {
+                session_db_id: id.0.clone(),
+                exposed_on: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        denied.push((id.0, label));
+    }
+    refs.set(
+        "row-8",
+        SessionRef {
+            session_db_id: here_id.clone(),
+            exposed_on: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    let mut ctx = make_ctx("alpha", here);
+    ctx.agent_identity = Some(actor);
+    let browse = BrowseSessions::new(registry);
+    let first = browse.execute(json!({}), &ctx).await.unwrap();
+    for (id, label) in denied {
+        assert!(!first.contains(&id) && !first.contains(&label));
+    }
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["current_session_db_id"], here_id);
+    assert_eq!(first["sessions"], json!([]));
+    assert_eq!(first["untrusted_session_names"], json!({}));
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let last = browse
+        .execute(json!({"cursor": cursor}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&last).unwrap(),
+        json!({
+            "current_session_db_id": here_id,
+            "sessions": [here_id],
+            "untrusted_session_names": {},
+            "next_cursor": null,
+        })
+    );
+}
+
 /// No model or embedding provider. Both reads and the copy enter through the
 /// tool boundary; the fixture owner only provisions grants and edits source rows.
 #[tokio::test]
@@ -1238,6 +1318,7 @@ async fn exercise_session_copy(service: bool) {
     let selected = ids[8];
     let listing = browse.execute(json!({}), &ctx).await.unwrap();
     let listed: Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(listed["current_session_db_id"], here_id);
     assert!(!listing.contains(&hidden_id.0) && !listing.contains("lighthouse-restricted"));
     assert!(!listing.contains("human-only-description"));
     assert!(
@@ -1262,6 +1343,7 @@ async fn exercise_session_copy(service: bool) {
     let page_str = browse.execute(page_arg.clone(), &ctx).await.unwrap();
     assert!(!page_str.contains("not-a-chat-excerpt"));
     let page: Value = serde_json::from_str(&page_str).unwrap();
+    assert!(page.get("current_session_db_id").is_none());
     let page_ids: Vec<_> = page["untrusted_message_excerpts"]
         .as_array()
         .unwrap()

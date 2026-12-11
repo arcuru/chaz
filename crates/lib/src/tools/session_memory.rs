@@ -277,7 +277,11 @@ impl BrowseSessions {
                 }
             }
             (
-                json!({"sessions": ids, "untrusted_session_names": names}),
+                json!({
+                    "sessions": ids,
+                    "untrusted_session_names": names,
+                    "current_session_db_id": here.root_id().to_string(),
+                }),
                 page.next.map(BrowseCursor::Registry),
             )
         };
@@ -382,7 +386,7 @@ impl Tool for BrowseSessions {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "browse_sessions".into(),
-            description: "List this Agent's readable sessions with untrusted names, or page through one session's untrusted chat excerpts in conversation order. Results are recorded in this conversation. Use next_cursor even after empty pages; null means end.".into(),
+            description: "Omit session_db_id to list this Agent's readable session IDs in sessions, with optional labels keyed by ID in untrusted_session_names. Every listing page includes current_session_db_id, even if the current session is unnamed or not in that page's sessions. Pass a session_db_id to page through its untrusted chat excerpts in conversation order. Results are recorded in this conversation. Use next_cursor even after empty pages; null means end.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {"session_db_id": {"type": "string"}, "cursor": {"type": "string"}},
