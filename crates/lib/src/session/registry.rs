@@ -465,6 +465,7 @@ impl SessionRegistry {
             })
             .await?;
         crate::output_contract::stage(&txn, &directive_id, contract).await?;
+        super::mark_content_in_txn(&txn).await?;
         txn.commit().await?;
         Ok(PreparedAgentJob { db, source })
     }
