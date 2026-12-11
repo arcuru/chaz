@@ -273,8 +273,11 @@ context:
                 while not entered.wait(0.05):
                     process.drain(0)
                     self.assertLess(time.monotonic(), deadline, "resident job model call did not start")
-                self.assertTrue(any(m.get("role") == "tool" and "session_db_id" in m.get("content", "")
-                    for request in calls for m in request["messages"]), "parent must have published the real child handle")
+                handles = [re.search(r'"session_db_id":"([^"]+)"', message.get("content", ""))
+                           for request in calls for message in request["messages"]
+                           if message.get("role") == "tool"]
+                job_id = next((match.group(1) for match in handles if match), None)
+                self.assertIsNotNone(job_id, "parent must have published the real child handle")
                 process.send("unsent-parent-draft")
                 process.expect("unsent-parent-draft")
                 process.send("\x07")  # Ctrl+G: observe Jobs, not a new turn.
@@ -311,19 +314,35 @@ context:
                 process.open_session_hub()
                 process.expect("New session")
                 process.expect_absent("Loading sessions")
-                process.expect("[other]")  # The job row, before the older parent.
+                job_label = f"…{job_id[-8:]}"
+                process.expect(job_label)
                 process.screen_capture(evidence, "job-hub-before")
-                process.send("\x1b[B\r")
+                # Recency can refresh while the hub is open. Read the cursor
+                # and target from each frame; wait for each arrow to take effect.
+                deadline = time.monotonic() + 5
+                previous_selection = None
+                while time.monotonic() < deadline and process.child.poll() is None:
+                    process.drain(0.05)
+                    rows = process.screen.display
+                    selected = next((i for i, row in enumerate(rows) if row.startswith("│> ")), None)
+                    target = next((i for i, row in enumerate(rows) if job_label in row), None)
+                    if selected is None or target is None:
+                        continue
+                    if selected == target:
+                        break
+                    selection = rows[selected][3:].split()[0]
+                    if selection != previous_selection:
+                        process.send("\x1b[B" if selected < target else "\x1b[A")
+                        previous_selection = selection
+                else:
+                    self.fail(f"could not select job {job_label} in the hub: {process.screen.display}")
+                process.send("\r")
                 process.expect("Job observer", timeout=5)
                 process.expect("next-call input")
                 self.assertNotIn("outcome unknown", "\n".join(process.screen.display))
                 self.assertNotIn("job sessions must be opened as observers", "\n".join(process.screen.display))
                 self.assertNotIn("unsent-parent-draft", "\n".join(process.screen.display))
                 self.assertEqual(len(job_calls), 1, "hub observation executed a job")
-                handles = [re.search(r'"session_db_id":"([^"]+)"', message.get("content", ""))
-                           for request in calls for message in request["messages"]
-                           if message.get("role") == "tool"]
-                job_id = next(match.group(1) for match in handles if match)
                 client_log = "".join(path.read_text() for path in (home / "client-state").glob("chaz-tui*.log*"))
                 self.assertFalse(any("Server watching session" in line and job_id in line
                                      for line in client_log.splitlines()),
