@@ -131,6 +131,7 @@ impl ToolItem {
 pub(super) enum ToolRow {
     Call(usize),
     Result,
+    ApprovalChannelUnavailable(usize),
     Prose { run: usize, sequence: u64 },
 }
 
@@ -360,7 +361,14 @@ impl ToolActivity {
                 arguments: call.arguments,
                 result: response.map(|response| {
                     if by_id.contains_key(response.row.as_str()) {
-                        projection.rows.insert(response.row, ToolRow::Result);
+                        let row = if response.result.outcome
+                            == ToolResultOutcome::ApprovalChannelUnavailable
+                        {
+                            ToolRow::ApprovalChannelUnavailable(item)
+                        } else {
+                            ToolRow::Result
+                        };
+                        projection.rows.insert(response.row, row);
                     }
                     response.result
                 }),

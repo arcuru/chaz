@@ -409,7 +409,9 @@ pub(super) fn plan_exact_wait(
             // The exact content the live runtime appended for this outcome.
             let content = match outcome {
                 ToolResultOutcome::Unknown { .. } => return Err("unknown tool outcome"),
-                ToolResultOutcome::Denied | ToolResultOutcome::ApprovalTimedOut => output.clone(),
+                ToolResultOutcome::Denied
+                | ToolResultOutcome::ApprovalTimedOut
+                | ToolResultOutcome::ApprovalChannelUnavailable => output.clone(),
                 ToolResultOutcome::Success if name == crate::tool::NO_REPLY_TOOL => output.clone(),
                 _ => crate::runtime::wrap_tool_output(name, output),
             };

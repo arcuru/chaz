@@ -322,16 +322,19 @@ Discord `reaction_add`) or the `!chaz approve|deny` verbs look that up and call
 
 Every failure path denies — a bridge-exposed session never auto-_approves_:
 
-- **No channel** (`approval_callback = None`, e.g. a session with no proxy) →
-  `request_approval` returns `Deny`.
-- **Proxy can't watch the DB**, or the **request write fails** → the pending slot
-  is dropped, closing the oneshot → `Deny`.
+- **No callback**, **closed request channel**, or **dropped reply** (for example,
+  when the proxy cannot write the request) → the runtime records that the
+  approval channel was unavailable. Only an explicit denial reports `Deny`.
 - **No decision within the request's ceiling** (default 300s) → the daemon
   resolves the slot as `TimedOut`, which is not an approval. This keeps a down or
   silent bridge from hanging the ReAct loop forever.
 - **No live bridge at all** → the request entry sits unanswered and times out.
   Until 4b, exposed sessions denied _silently_; now the outcome is visible as a
   `TimedOut` decision entry beside its request.
+
+The client TUI reads the unavailable-channel result from the synced transcript;
+it does not route approvals back to the daemon. Provider-owned approvals are a
+future alignment point, not part of this result reporting path.
 
 #### One clock, and it is the daemon's
 

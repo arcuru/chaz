@@ -16,6 +16,10 @@ use std::collections::HashSet;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+/// The approval request could not be delivered or its reply channel closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovalChannelUnavailable;
+
 /// Security context threaded through the runtime.
 #[derive(Clone)]
 pub struct SecurityContext {
@@ -37,9 +41,11 @@ impl SecurityContext {
         }
     }
 
-    /// Request approval for a tool call. Returns the decision.
-    /// If no approval channel is set, defaults to Deny for safety.
-    pub async fn request_approval(&self, info: ToolApprovalInfo) -> ApprovalDecision {
+    /// Request approval for a tool call, failing closed on transport loss.
+    pub async fn request_approval(
+        &self,
+        info: ToolApprovalInfo,
+    ) -> Result<ApprovalDecision, ApprovalChannelUnavailable> {
         let tool_name = info.name.clone();
         debug!(tool = %tool_name, risk = ?info.risk_level, "Requesting approval");
         let decision = match &self.approval_callback {
@@ -48,13 +54,13 @@ impl SecurityContext {
                 let exchange = ApprovalExchange { info, decision_tx };
                 if tx.send(exchange).await.is_err() {
                     warn!(tool = %tool_name, "Approval channel closed, denying");
-                    return ApprovalDecision::Deny;
+                    return Err(ApprovalChannelUnavailable);
                 }
-                decision_rx.await.unwrap_or(ApprovalDecision::Deny)
+                decision_rx.await.map_err(|_| ApprovalChannelUnavailable)
             }
             None => {
                 info!(tool = %tool_name, "No approval channel, denying");
-                ApprovalDecision::Deny
+                return Err(ApprovalChannelUnavailable);
             }
         };
         info!(tool = %tool_name, decision = ?decision, "Approval decision");

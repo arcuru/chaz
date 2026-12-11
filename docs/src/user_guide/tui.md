@@ -1738,7 +1738,7 @@ Matrix acknowledges the command but does not post the local terminal `Error` to 
 
 ## Tool Approval
 
-When an agent calls a tool that requires approval, the TUI shows an inline prompt:
+When the TUI executes an agent turn locally and the agent calls a tool that requires approval, the TUI shows an inline prompt:
 
 ```text
 --- Tool Approval Required ---
@@ -1750,6 +1750,19 @@ When an agent calls a tool that requires approval, the TUI shows an inline promp
 
 Press `y` to approve, `n` to deny, or `a` to approve all remaining tool calls for this turn.
 To stop instead, press `Esc` or send `/stop`; a cancelled approval cannot approve a later tool call.
+
+### Approval from a headless session
+
+With `execution: client`, the TUI reads the executor's session results; it does not become an approval channel for the daemon. If the executor has no approval channel or loses it before a decision arrives, the tool does not run. This is neither a user denial nor a prompt timeout.
+
+1. Open a headless session in the client TUI and ask the agent to run a tool that requires approval, such as `import_session_messages` when it is not auto-approved.
+2. If the session has no approval channel, the transcript shows the failure without opening tool details or waiting for the agent to explain it:
+
+   ```text
+   ✗ import_session_messages: no approval channel available
+   ```
+
+3. If you want to approve that operation, make the request on an approval-capable surface, such as a local-execution TUI session. Its inline prompt lets you approve the new call; the original one did not run.
 
 ## Testing the terminal lifecycle
 
