@@ -861,7 +861,7 @@ Each schedule has a **target**: `Pinned` (fire into a specific existing session)
 
 - **Cron triggers** fire on a calendar schedule (`cron: "0 */5 * * * *"`).
 - **Interval triggers** fire first after their period, then after the same fixed delay from each successful dispatch (`interval_seconds: 300`). The agent turn continues asynchronously, so overlapping turns remain possible. Zero and durations chrono cannot represent are rejected.
-- **One-shot triggers** fire once at an absolute `fire_at`, then the engine drops the schedule. These back the `schedule_once` tool described in [Tools](./tools.md).
+- **One-shot triggers** are due once at an absolute `fire_at`. These back the [`schedule_once` tool](./tools.md#schedule_once).
 
 **Lifecycle bounds.** Cron and interval schedules are infinite by default. Two optional bounds make finite recurring work expressible without inventing a new trigger type:
 
@@ -929,7 +929,8 @@ The scope restricts model input and runtime tool dispatch, not the process or pe
 
 Firing is **server-side and independent of any UI**. A rule fires whenever chaz is running and the session is registered — you do _not_ need the session open or focused in the TUI, and for Matrix no one needs to be in the room. The agent turn runs on the server regardless; a bridge only affects when you _see_ the result. (Agent-owned schedules use the standalone fire path described above — no `Directive` entry is written, the schedule's `prompt` is passed as invocation-scoped input. Static-config session routines still write a `Directive` into their target session.)
 
-- **chaz must be running.** The engine is one per-process task, not a system cron. While chaz is down nothing fires. A missed cron tick is skipped; an interval resumes from its last successful-dispatch anchor, so if its period elapsed during downtime it fires immediately on restart. A one-shot whose `fire_at` passed while down fires once on the next start.
+- **chaz must be running.** The engine is one per-process task, not a system cron. While chaz is down nothing fires. A missed cron tick is skipped; an interval resumes from its last successful-dispatch anchor, so if its period elapsed during downtime it fires immediately on restart.
+- **Overdue one-shots depend on where they are stored.** Global and session routines with a past `fire_at` are due as soon as they register. An Agent-owned one-shot loaded after its deadline stays in the Agent DB without being replayed. Editing or re-enabling an overdue Agent-owned one-shot does not rearm it unless its deadline is moved into the future.
 - **The session must still be registered.** Closing/deregistering a session prunes its routines from the engine, so a closed session stops firing.
 - **The home daemon must be running and host the Agent.** A non-home daemon skips the fire. Rehost the Agent or pinned session explicitly if ownership moves.
 - **Changes are live.** `/schedule add|remove`, `schedule_modify`, and `schedule_once` take effect on the running engine immediately — no restart needed.

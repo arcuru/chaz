@@ -28,7 +28,7 @@ use cron::Schedule as CronSchedule;
 use eidetica::Database;
 use eidetica::store::{DocStore, Table};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +68,8 @@ struct RoutineEntry {
     /// complete only against the same incarnation, never a later routine
     /// which reused its id.
     incarnation: u64,
+    /// Agent one-shots keep their live slot only while this exact row exists.
+    one_shot_row: Option<String>,
 }
 
 /// Mutable engine state guarded by a single mutex. Heap and routine
@@ -175,6 +177,7 @@ impl RoutineEngine {
                     scope: RoutineScope::Global,
                     next_fire: DateTime::<Utc>::MAX_UTC,
                     incarnation: 0,
+                    one_shot_row: None,
                 });
                 continue;
             }
@@ -186,6 +189,7 @@ impl RoutineEngine {
                         scope: RoutineScope::Global,
                         next_fire: when,
                         incarnation: 0,
+                        one_shot_row: None,
                     };
                     state.push(entry);
                 }
@@ -203,6 +207,7 @@ impl RoutineEngine {
                         scope: RoutineScope::Global,
                         next_fire: DateTime::<Utc>::MAX_UTC,
                         incarnation: 0,
+                        one_shot_row: None,
                     });
                 }
             }
@@ -250,6 +255,7 @@ impl RoutineEngine {
                     scope: RoutineScope::Session(session_db_id.to_string()),
                     next_fire: when,
                     incarnation: 0,
+                    one_shot_row: None,
                 });
             }
         }
@@ -306,12 +312,32 @@ impl RoutineEngine {
         agent_db_id: &str,
         agent_db: &AgentDb,
     ) -> anyhow::Result<()> {
-        let schedules = agent_db.list_schedules().await?;
+        self.reload_agent(agent_db_id, agent_db).await
+    }
+
+    /// Resync one agent's schedules after a committed change. Keep a live,
+    /// unchanged one-shot in place even if the clock already dequeued it.
+    pub async fn reload_agent(
+        self: &Arc<Self>,
+        agent_db_id: &str,
+        agent_db: &AgentDb,
+    ) -> anyhow::Result<()> {
+        // Serialize the read and reconciliation with other reloads and with
+        // dispatch/retirement, so a stale snapshot cannot replace a newer one.
+        let mut state = self.state.lock().await;
+        let scope = RoutineScope::Agent(agent_db_id.to_string());
+        let mut to_remove: HashSet<_> = state
+            .routines
+            .iter()
+            .filter(|(_, entry)| entry.scope == scope)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let schedules = agent_db.list_schedule_rows().await?;
         let routines: Vec<_> = schedules
             .into_iter()
-            .filter(|schedule| schedule.enabled)
-            .filter_map(|schedule| match schedule_to_routine(agent_db_id, &schedule) {
-                Ok(routine) => Some((schedule, routine)),
+            .filter(|(_, schedule)| schedule.enabled)
+            .filter_map(|(row_id, schedule)| match schedule_to_routine(agent_db_id, &schedule) {
+                Ok(routine) => Some((row_id, schedule, routine)),
                 Err(e) => {
                     warn!(agent = agent_db_id, schedule = %schedule.id, "skipping unconvertible schedule: {e}");
                     None
@@ -322,13 +348,13 @@ impl RoutineEngine {
             &self.chaz_peer,
             routines
                 .iter()
-                .map(|(_, routine)| routine.id.clone())
+                .filter(|(_, _, routine)| matches!(routine.trigger, Trigger::Interval { .. }))
+                .map(|(_, _, routine)| routine.id.clone())
                 .collect(),
         )
         .await;
-        let mut state = self.state.lock().await;
         let now = Utc::now();
-        for (schedule, routine) in routines {
+        for (row_id, schedule, routine) in routines {
             // A schedule past its expiry / fire-count bound is never
             // seeded — a restart must not resurrect a retired schedule.
             // The authoritative enable=false write happens in the fire
@@ -341,15 +367,57 @@ impl RoutineEngine {
                 );
                 continue;
             }
+            let id = routine.id.clone();
+            let prior = state.routines.get(&id).filter(|entry| entry.scope == scope);
+            let one_shot_row = (!routine.trigger.is_recurring()).then_some(row_id);
+            if let Some(row_id) = &one_shot_row
+                && prior.is_some_and(|entry| entry.one_shot_row.as_ref() == Some(row_id))
+            {
+                // Preserve both the incarnation and heap membership. A due
+                // one-shot may still be queued or already be in the handler.
+                to_remove.remove(&id);
+                continue;
+            }
+            if schedule.is_overdue_one_shot(now) {
+                // An overdue row could be missed, or its delivery could
+                // already have started. Preserve it without replaying it.
+                continue;
+            }
             let last = last_fired.get(routine.id.as_str()).copied();
-            if let Some(when) = next_fire_time(&routine.trigger, last) {
+            // An interval metadata edit keeps its clock slot, but a prompt
+            // or target edit must invalidate already-detached payloads.
+            let prior_interval = prior.filter(|entry| {
+                matches!(routine.trigger, Trigger::Interval { .. })
+                    && entry.routine.trigger == routine.trigger
+            });
+            let when = match prior_interval {
+                Some(entry) => Some(entry.next_fire),
+                None => next_fire_time(&routine.trigger, last),
+            };
+            if let Some(next_fire) = when {
+                let incarnation = prior_interval
+                    .filter(|entry| entry.routine.target.payload == routine.target.payload)
+                    .map(|entry| entry.incarnation);
+                state.remove(&id);
                 state.push(RoutineEntry {
                     routine,
-                    scope: RoutineScope::Agent(agent_db_id.to_string()),
-                    next_fire: when,
+                    scope: scope.clone(),
+                    next_fire,
                     incarnation: 0,
+                    one_shot_row,
                 });
+                if let Some(incarnation) = incarnation {
+                    state
+                        .routines
+                        .get_mut(&id)
+                        .expect("just inserted")
+                        .incarnation = incarnation;
+                }
+                to_remove.remove(&id);
             }
+        }
+        for id in to_remove {
+            state.remove(&id);
         }
         drop(state);
         self.notify.notify_one();
@@ -374,60 +442,6 @@ impl RoutineEngine {
         }
         drop(state);
         self.notify.notify_one();
-    }
-
-    /// Resync one agent's schedules from its DB into the heap: drop the
-    /// in-memory entries for the agent, then reload the enabled rows.
-    /// This is how a schedule add/remove takes effect without a restart —
-    /// same contract as [`Self::reload_session`].
-    pub async fn reload_agent(
-        self: &Arc<Self>,
-        agent_db_id: &str,
-        agent_db: &AgentDb,
-    ) -> anyhow::Result<()> {
-        let scope = RoutineScope::Agent(agent_db_id.to_string());
-        let prior_intervals: HashMap<_, _> = {
-            let state = self.state.lock().await;
-            state
-                .routines
-                .iter()
-                .filter(|(_, entry)| entry.scope == scope)
-                .filter_map(|(id, entry)| match entry.routine.trigger {
-                    Trigger::Interval { .. } => Some((id.clone(), entry.clone())),
-                    _ => None,
-                })
-                .collect()
-        };
-        self.deregister_agent(agent_db_id).await;
-        self.register_agent(agent_db_id, agent_db).await?;
-
-        // A metadata-only interval edit must not move an already scheduled
-        // first fire, but it must invalidate already-detached payloads: the
-        // generation names the executable content (trigger + prompt/target),
-        // not just the slot. Keep the existing slot when the trigger is
-        // unchanged; preserve the incarnation only when the dispatch payload
-        // is also identical (a true no-op reload). A prompt/target edit keeps
-        // its slot yet bumps the generation, so a detached old payload no
-        // longer validates. Creation, enablement, and trigger changes have no
-        // prior live interval and seed from now with a fresh incarnation.
-        let mut state = self.state.lock().await;
-        for (id, prior) in prior_intervals {
-            if let Some(entry) = state.routines.get_mut(&id)
-                && entry.routine.trigger == prior.routine.trigger
-            {
-                entry.next_fire = prior.next_fire;
-                if entry.routine.target.payload == prior.routine.target.payload {
-                    entry.incarnation = prior.incarnation;
-                }
-                state
-                    .heap
-                    .retain(|Reverse((_, queued_id))| queued_id != &id);
-                state.heap.push(Reverse((prior.next_fire, id)));
-            }
-        }
-        drop(state);
-        self.notify.notify_one();
-        Ok(())
     }
 
     /// Forget the successful-dispatch anchor for an agent schedule. Call this
@@ -498,6 +512,7 @@ impl RoutineEngine {
             scope,
             next_fire: when,
             incarnation: 0,
+            one_shot_row: None,
         });
         drop(state);
         self.notify.notify_one();
@@ -567,10 +582,36 @@ impl RoutineEngine {
     /// entry incarnation, so it cannot collide after an engine restart.
     pub async fn current_generation(&self, id: &RoutineId) -> Option<String> {
         let state = self.state.lock().await;
-        state
-            .routines
-            .get(id)
-            .map(|entry| format!("{}:{}", self.generation_seed, entry.incarnation))
+        state.routines.get(id).map(|entry| self.generation(entry))
+    }
+
+    fn generation(&self, entry: &RoutineEntry) -> String {
+        format!("{}:{}", self.generation_seed, entry.incarnation)
+    }
+
+    /// Check the live generation and registered Agent DB row together.
+    pub(crate) async fn matches_agent_one_shot(
+        &self,
+        id: &RoutineId,
+        generation: &str,
+        row: &str,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state.routines.get(id).is_some_and(|entry| {
+            entry.one_shot_row.as_deref() == Some(row) && self.generation(entry) == generation
+        })
+    }
+
+    /// Finish a dispatched agent one-shot without retiring a replacement.
+    pub(crate) async fn finish_agent_one_shot(&self, id: &RoutineId, generation: &str) {
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.routines.get(id)
+            && matches!(entry.scope, RoutineScope::Agent(_))
+            && matches!(entry.routine.trigger, Trigger::OneShot { .. })
+            && self.generation(entry) == generation
+        {
+            state.remove(id);
+        }
     }
 
     /// Single iteration of the run loop. Public for tests; the
@@ -621,7 +662,7 @@ impl RoutineEngine {
     /// either reschedules recurring triggers or removes one-shots.
     async fn fire_due(self: &Arc<Self>) {
         let now = Utc::now();
-        let mut to_fire: Vec<RoutineId> = Vec::new();
+        let mut to_fire = Vec::new();
         {
             let mut state = self.state.lock().await;
             while let Some(Reverse((when, id))) = state.heap.peek() {
@@ -636,21 +677,26 @@ impl RoutineEngine {
                 if let Some(entry) = state.routines.get(&id)
                     && entry.next_fire == when
                 {
-                    to_fire.push(id);
+                    to_fire.push((id, when, entry.incarnation));
                 }
             }
         }
 
-        for id in to_fire {
-            self.fire_one(&id).await;
+        for (id, when, incarnation) in to_fire {
+            self.fire_one(&id, when, incarnation).await;
         }
     }
 
-    async fn fire_one(self: &Arc<Self>, id: &RoutineId) {
-        // Snapshot under lock; release before "dispatching".
+    async fn fire_one(self: &Arc<Self>, id: &RoutineId, when: DateTime<Utc>, incarnation: u64) {
+        // A reload may replace a slot while another due routine dispatches.
+        // Use the incarnation that left the heap, not a replacement with its id.
         let snapshot = {
             let state = self.state.lock().await;
-            state.routines.get(id).cloned()
+            state
+                .routines
+                .get(id)
+                .filter(|entry| entry.incarnation == incarnation && entry.next_fire == when)
+                .cloned()
         };
         let Some(entry) = snapshot else {
             return;
@@ -662,8 +708,7 @@ impl RoutineEngine {
                     (|| -> anyhow::Result<_> {
                         let mut payload: AgentSchedulePayload =
                             serde_json::from_value(entry.routine.target.payload.clone())?;
-                        payload.generation =
-                            Some(format!("{}:{}", self.generation_seed, entry.incarnation));
+                        payload.generation = Some(self.generation(&entry));
                         serde_json::to_value(payload).map_err(Into::into)
                     })()
                 } else {
@@ -719,6 +764,13 @@ impl RoutineEngine {
                         e.routine.enabled = false;
                     }
                 }
+            }
+            Trigger::OneShot { .. }
+                if self.hub.is_some() && matches!(entry.scope, RoutineScope::Agent(_)) =>
+            {
+                // Dispatch only spawned the handler. The slot has left the
+                // heap, but its generation must survive both turn-start
+                // checks. The detached handler retires it when it returns.
             }
             Trigger::OneShot { .. } => {
                 // Drop the routine row + in-memory state.
@@ -1693,6 +1745,64 @@ mod tests {
         .await
         .unwrap();
         (instance, user, peer, adb)
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_only_unchanged_live_overdue_one_shot_without_rearming() {
+        use crate::agent_db::{Schedule, ScheduleTarget};
+        let (_inst, _user, peer, adb) = agent_fixture().await;
+        let owner = adb.id().to_string();
+        let fire_at = Utc::now() - chrono::Duration::seconds(1);
+        let schedule = |id| {
+            Schedule::new(
+                id,
+                Trigger::OneShot { fire_at },
+                "wake",
+                ScheduleTarget::Fresh,
+            )
+        };
+        for id in ["keep", "edit", "disable", "remove"] {
+            adb.upsert_schedule(schedule(id)).await.unwrap();
+        }
+        let engine = RoutineEngine::new(peer, None).await.unwrap();
+        engine.register_agent(&owner, &adb).await.unwrap();
+        assert!(engine.list_routines().await.is_empty());
+        assert_eq!(
+            adb.find_schedule("keep").await.unwrap(),
+            Some(schedule("keep"))
+        );
+
+        // Model the point where the clock has dequeued these live one-shots
+        // but the handler hasn't completed. The server test drives the clock.
+        let rows = adb.list_schedule_rows().await.unwrap();
+        {
+            let mut state = engine.state.lock().await;
+            for (row_id, schedule) in rows {
+                state.insert(RoutineEntry {
+                    routine: schedule_to_routine(&owner, &schedule).unwrap(),
+                    scope: RoutineScope::Agent(owner.clone()),
+                    next_fire: fire_at,
+                    incarnation: 0,
+                    one_shot_row: Some(row_id),
+                });
+            }
+        }
+        let keep = RoutineId::new(format!("agent:{owner}:keep"));
+        let generation = engine.current_generation(&keep).await.unwrap();
+
+        let mut edited = schedule("edit");
+        edited.max_fires = Some(2); // Changes the stored row, not the payload.
+        adb.upsert_schedule(edited).await.unwrap();
+        let mut disabled = schedule("disable");
+        disabled.enabled = false;
+        adb.upsert_schedule(disabled).await.unwrap();
+        assert!(adb.remove_schedule("remove").await.unwrap());
+        engine.reload_agent(&owner, &adb).await.unwrap();
+
+        assert_eq!(engine.current_generation(&keep).await, Some(generation));
+        let state = engine.state.lock().await;
+        assert_eq!(state.routines.len(), 1, "stale generations must be removed");
+        assert!(state.heap.is_empty(), "the in-flight wake must not rearm");
     }
 
     #[tokio::test]

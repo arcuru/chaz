@@ -2601,6 +2601,153 @@ async fn schedule_engine_for(
 }
 
 #[tokio::test]
+async fn due_agent_one_shot_reaches_pinned_session_once() {
+    let slot = crate::instance::ServerSlot::default();
+    let mut hub = crate::test_support::context_hub().await;
+    hub.install_all(vec![Arc::new(
+        crate::extensions::agent_schedule::AgentScheduleExtension::new(slot.clone()),
+    )])
+    .await
+    .unwrap();
+    let hub = Arc::new(hub);
+    let mock = Arc::new(crate::test_support::MockBackend::new());
+    mock.push_text("one-shot delivered");
+    let (_, stub_registry) = crate::test_support::fresh_session_registry().await;
+    let backend = BackendManager::with_mock(
+        mock.clone(),
+        crate::security::SecretStore::new(stub_registry.chaz_peer().clone()).await,
+    );
+    let (_instance, server, registry) = server_fixture_backend(
+        Arc::new(crate::test_support::MockHost::new()),
+        hub.clone(),
+        Some(backend.clone()),
+    )
+    .await;
+    slot.set(server.clone());
+    let (agent, adb) = seed_agent(&server, &registry, "alpha").await;
+    let owner = agent.db_id.to_string();
+    let (_conv, db) = registry.create_session(Some("pinned wake")).await.unwrap();
+    let sid = db.root_id().to_string();
+    registry
+        .attach_agent_to_session(&sid, &agent)
+        .await
+        .unwrap();
+    server
+        .register_session(&db, backend, Some("alpha".into()), None)
+        .await
+        .unwrap();
+    let engine = crate::routine::RoutineEngine::new(registry.chaz_peer().clone(), Some(hub))
+        .await
+        .unwrap();
+    server.set_routine_engine(engine.clone());
+
+    let fire_at = Utc::now() + chrono::Duration::seconds(2);
+    adb.upsert_schedule(Schedule::new(
+        "due-wake",
+        Trigger::OneShot { fire_at },
+        "wake up",
+        crate::agent_db::ScheduleTarget::Pinned {
+            session_db_id: sid.clone(),
+        },
+    ))
+    .await
+    .unwrap();
+    engine.register_agent(&owner, &adb).await.unwrap();
+    let routine_id = crate::routine::RoutineId::new(format!("agent:{owner}:due-wake"));
+    assert!(engine.current_generation(&routine_id).await.is_some());
+
+    let before = server.owned_tasks.lock().unwrap().len();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        // Hold the turn-start gate across dispatch and reload, even if DB work yields.
+        let processing = server.processing.lock().await;
+        while server.owned_tasks.lock().unwrap().len() == before {
+            engine.tick().await;
+        }
+        let fires = server.owned_tasks.lock().unwrap().split_off(before);
+        assert_eq!(fires.len(), 1, "one detached handler must be launched");
+        adb.upsert_schedule(Schedule::new(
+            "later-wake",
+            Trigger::OneShot {
+                fire_at: fire_at + chrono::Duration::hours(1),
+            },
+            "unrelated wake",
+            crate::agent_db::ScheduleTarget::Fresh,
+        ))
+        .await
+        .unwrap();
+        engine.reload_agent(&owner, &adb).await.unwrap();
+        drop(processing);
+        for fire in fires {
+            fire.await.unwrap();
+        }
+    })
+    .await
+    .expect("wait for real-clock dispatch and handler completion");
+    slot.clear();
+
+    let session = Session::new(ConversationId(sid.clone()), db).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| entry.entry_type == EntryType::Message
+                && entry.content == "one-shot delivered")
+            .count(),
+        1,
+        "the due handler must deliver one pinned-session output after reload"
+    );
+    let fires = adb.list_schedule_fires().await.unwrap();
+    assert_eq!(fires.len(), 1, "the due handler must record one audit");
+    assert_eq!(fires[0].session_db_id, sid);
+    assert!(fires[0].fired_at >= fire_at);
+    assert!(adb.find_schedule("due-wake").await.unwrap().is_none());
+    assert!(engine.current_generation(&routine_id).await.is_none());
+    engine.reload_agent(&owner, &adb).await.unwrap();
+    assert!(engine.current_generation(&routine_id).await.is_none());
+    assert_eq!(mock.recorded_calls().len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fire_one_shot_skips_replacement_before_engine_reload() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (entry, adb) = seed_agent(&server, &registry, "alpha").await;
+    let owner = entry.db_id.to_string();
+    let trigger = Trigger::OneShot {
+        fire_at: Utc::now() + chrono::Duration::hours(1),
+    };
+    let mut schedule = Schedule::new(
+        "wake",
+        trigger,
+        "old prompt",
+        crate::agent_db::ScheduleTarget::Fresh,
+    );
+    adb.upsert_schedule(schedule.clone()).await.unwrap();
+    let engine = schedule_engine_for(&server, &registry, &owner, &adb).await;
+    let mut payload = fresh_schedule_payload(&owner, "wake", "old prompt");
+    let generation = engine
+        .current_generation(&payload.routine_id())
+        .await
+        .unwrap();
+    payload.generation = Some(generation.clone());
+
+    // Simulate the detached payload waiting until a same-ID edit is
+    // committed, but before the engine has seen the new row.
+    schedule.prompt = "replacement prompt".into();
+    adb.upsert_schedule(schedule.clone()).await.unwrap();
+    assert_eq!(
+        engine.current_generation(&payload.routine_id()).await,
+        Some(generation)
+    );
+
+    let result = server.fire_agent_schedule(payload).await;
+    assert_eq!(adb.find_schedule("wake").await.unwrap(), Some(schedule));
+    assert!(adb.list_schedule_fires().await.unwrap().is_empty());
+    assert!(registry.list_sessions().await.unwrap().is_empty());
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn fire_schedule_skips_dispatched_payload_after_removal() {
     let (_instance, server, registry) = server_fixture().await;
     let (entry, adb) = seed_agent(&server, &registry, "alpha").await;
@@ -2731,8 +2878,8 @@ async fn fire_schedule_runs_dispatched_payload_for_live_entry() {
     let owner_id = entry.db_id.to_string();
     adb.upsert_schedule(Schedule::new(
         "wake",
-        Trigger::Cron {
-            expr: "0 0 9 * * *".into(),
+        Trigger::OneShot {
+            fire_at: Utc::now() + chrono::Duration::hours(1),
         },
         "wake",
         crate::agent_db::ScheduleTarget::Fresh,
@@ -2762,8 +2909,8 @@ async fn fire_schedule_stale_at_turn_start_tears_down_fresh_session() {
     let owner_id = entry.db_id.to_string();
     adb.upsert_schedule(Schedule::new(
         "wake",
-        Trigger::Cron {
-            expr: "0 0 9 * * *".into(),
+        Trigger::OneShot {
+            fire_at: Utc::now() + chrono::Duration::hours(1),
         },
         "wake",
         crate::agent_db::ScheduleTarget::Fresh,

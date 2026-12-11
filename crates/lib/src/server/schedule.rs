@@ -140,6 +140,21 @@ impl Server {
         &self,
         payload: crate::routine::AgentSchedulePayload,
     ) -> anyhow::Result<()> {
+        let result = self.run_agent_schedule(&payload).await;
+        if payload.one_shot
+            && let (Some(engine), Some(generation)) = (self.routine_engine(), &payload.generation)
+        {
+            engine
+                .finish_agent_one_shot(&payload.routine_id(), generation)
+                .await;
+        }
+        result
+    }
+
+    async fn run_agent_schedule(
+        &self,
+        payload: &crate::routine::AgentSchedulePayload,
+    ) -> anyhow::Result<()> {
         if !self.executor_authorized {
             anyhow::bail!("client server cannot execute agent schedules");
         }
@@ -171,7 +186,7 @@ impl Server {
         // Require a generation-bearing payload to still name the live entry
         // before it can create a session or begin any turn work. Legacy
         // persisted payloads omit this field and retain the prior behavior.
-        if !self.schedule_generation_is_live(&payload).await {
+        if !self.schedule_generation_is_live(payload).await {
             tracing::debug!(
                 agent = %agent_entry.display_name,
                 schedule = %payload.schedule_id,
@@ -197,8 +212,23 @@ impl Server {
             }
             _ => None,
         };
-        if !Self::schedule_scope_is_current(&adb, &payload, &target).await? {
+        let Some(initial_row) = Self::current_schedule_row(&adb, payload, &target).await? else {
             return Ok(());
+        };
+        // Same-ID writes can reach the DB before the engine reloads them.
+        // A live generation alone must not authorize the replacement row.
+        if payload.one_shot
+            && let Some(generation) = &payload.generation
+        {
+            let Some(engine) = self.routine_engine() else {
+                return Ok(());
+            };
+            if !engine
+                .matches_agent_one_shot(&payload.routine_id(), generation, &initial_row)
+                .await
+            {
+                return Ok(());
+            }
         }
 
         let agent_name = agent_entry.display_name.clone();
@@ -427,8 +457,10 @@ impl Server {
         // edit, which now bumps the generation) may have landed between the
         // pre-check above and turn start. Fail closed — release the lock
         // and skip before any LLM work or cost attribution.
-        let current_scope = Self::schedule_scope_is_current(&adb, &payload, &target).await;
-        if !matches!(current_scope, Ok(true)) || !self.schedule_generation_is_live(&payload).await {
+        let current_row = Self::current_schedule_row(&adb, payload, &target).await;
+        let current =
+            matches!(&current_row, Ok(Some(row)) if !payload.one_shot || *row == initial_row);
+        if !current || !self.schedule_generation_is_live(payload).await {
             tracing::debug!(
                 agent = %agent_name,
                 schedule = %payload.schedule_id,
@@ -457,7 +489,7 @@ impl Server {
                 self.refund_schedule_fire_admission(&adb, &payload.schedule_id, Utc::now())
                     .await?;
             }
-            return current_scope.map(|_| ());
+            return current_row.map(|_| ());
         }
 
         // 4. Load the agent + build context + run the turn.
@@ -518,20 +550,21 @@ impl Server {
             }
         }
 
-        // 6. One-shot cleanup: delete the Schedule row after a successful fire.
+        // 6. One-shot cleanup: delete the attempted row, not a newer edit
+        // made while the model or tools were running.
         if payload.one_shot {
-            if let Err(e) = adb.remove_schedule(&payload.schedule_id).await {
-                tracing::error!(
+            match adb.remove_schedule_row(&initial_row).await {
+                Err(e) => tracing::error!(
                     agent = %agent_name,
                     schedule = %payload.schedule_id,
                     "Failed to remove one-shot schedule: {e}"
-                );
-            } else {
-                tracing::info!(
+                ),
+                Ok(true) => tracing::info!(
                     agent = %agent_name,
                     schedule = %payload.schedule_id,
-                    "Removed one-shot schedule after successful fire"
-                );
+                    "Removed one-shot schedule after turn attempt"
+                ),
+                Ok(false) => {}
             }
         }
 
@@ -541,24 +574,24 @@ impl Server {
 
     // A synchronized edit might not have been reloaded by the engine yet.
     // In particular, a queued legacy payload must not run a now-scoped job.
-    async fn schedule_scope_is_current(
+    async fn current_schedule_row(
         adb: &crate::agent_db::AgentDb,
         payload: &crate::routine::AgentSchedulePayload,
         target: &crate::agent_db::ScheduleTarget,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<String>> {
         use crate::agent_db::ScheduleTarget::ScopedPinned;
-        Ok(match adb.find_schedule(&payload.schedule_id).await? {
-            Some(row)
-                if matches!(target, ScopedPinned { .. })
-                    || matches!(row.target, ScopedPinned { .. }) =>
-            {
-                row.target == *target
-                    && row.prompt == payload.prompt
-                    && row.trigger.is_recurring() != payload.one_shot
-            }
-            Some(_) => true,
-            None => false,
-        })
+        Ok(adb
+            .find_schedule_row(&payload.schedule_id)
+            .await?
+            .and_then(|(key, row)| {
+                let scoped = matches!(target, ScopedPinned { .. })
+                    || matches!(row.target, ScopedPinned { .. });
+                (!scoped
+                    || (row.target == *target
+                        && row.prompt == payload.prompt
+                        && row.trigger.is_recurring() != payload.one_shot))
+                    .then_some(key)
+            }))
     }
 
     /// Open a hosted agent's Living Agent DB by display name. `None` if
@@ -602,12 +635,8 @@ impl Server {
         let Some(generation) = &payload.generation else {
             return true;
         };
-        let routine_id = crate::routine::RoutineId::new(format!(
-            "agent:{}:{}",
-            payload.owner_agent_db_id, payload.schedule_id
-        ));
         let current = match self.routine_engine() {
-            Some(engine) => engine.current_generation(&routine_id).await,
+            Some(engine) => engine.current_generation(&payload.routine_id()).await,
             None => None,
         };
         current.as_deref() == Some(generation)
