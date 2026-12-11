@@ -966,8 +966,10 @@ Sessions with a readable activity stamp come first, newest stamp first.
 Equal or unknown stamps fall back to newest creation time first, then session
 ID (missing creation times go last within that group). Old sessions and writers
 that don't stamp activity, sessions not fully synced, and reads that fail or
-time out can all have unknown activity. A rename or other metadata-only update
-doesn't count as conversation activity. The stamps come from writers' clocks,
+time out can all have unknown activity. Messages, replies, and recorded tool
+activity advance the order; opening a conversation, renaming it, or changing
+its settings does not. Older writers may leave the last visible stamp unchanged.
+The stamps come from writers' clocks,
 so clock skew can put one session ahead of another even if it was used earlier.
 The hub checks the current activity tips; it doesn't search old history or
 backfill stamps. This is a sorting hint, not a complete activity log.

@@ -309,8 +309,6 @@ async fn update(watches: &mut components::Watches) -> components::Update {
 
 #[tokio::test]
 async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
-    use eidetica::store::DocStore;
-
     let dir = tempfile::tempdir().unwrap();
     let built = runtime(dir.path(), Arc::new(Probe::default())).await;
     let server = &built.server;
@@ -324,20 +322,18 @@ async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
             .await
             .unwrap();
     }
-    // Seed the Store-tip contract independently of which runtime writers opt in.
-    let txn = db.new_transaction().await.unwrap();
-    txn.get_settings()
-        .unwrap()
-        .set_entry_timestamps(true)
+    Session::new(older.clone(), db)
+        .await
+        .add_entry(SessionEntry {
+            sender: "visitor".into(),
+            content: "recent conversation content".into(),
+            timestamp: chrono::Utc::now(),
+            entry_type: EntryType::Message,
+            metadata: None,
+            routing: None,
+        })
         .await
         .unwrap();
-    txn.get_store::<DocStore>("content_activity")
-        .await
-        .unwrap()
-        .set("latest", 1_i64)
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
     assert!(
         registry
             .session_content_recency(&older.0)
