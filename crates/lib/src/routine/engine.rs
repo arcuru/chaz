@@ -589,6 +589,19 @@ impl RoutineEngine {
         format!("{}:{}", self.generation_seed, entry.incarnation)
     }
 
+    /// Check the live generation and registered Agent DB row together.
+    pub(crate) async fn matches_agent_one_shot(
+        &self,
+        id: &RoutineId,
+        generation: &str,
+        row: &str,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state.routines.get(id).is_some_and(|entry| {
+            entry.one_shot_row.as_deref() == Some(row) && self.generation(entry) == generation
+        })
+    }
+
     /// Finish a dispatched agent one-shot without retiring a replacement.
     pub(crate) async fn finish_agent_one_shot(&self, id: &RoutineId, generation: &str) {
         let mut state = self.state.lock().await;
@@ -1754,6 +1767,10 @@ mod tests {
         let engine = RoutineEngine::new(peer, None).await.unwrap();
         engine.register_agent(&owner, &adb).await.unwrap();
         assert!(engine.list_routines().await.is_empty());
+        assert_eq!(
+            adb.find_schedule("keep").await.unwrap(),
+            Some(schedule("keep"))
+        );
 
         // Model the point where the clock has dequeued these live one-shots
         // but the handler hasn't completed. The server test drives the clock.

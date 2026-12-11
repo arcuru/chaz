@@ -215,6 +215,21 @@ impl Server {
         let Some(initial_row) = Self::current_schedule_row(&adb, payload, &target).await? else {
             return Ok(());
         };
+        // Same-ID writes can reach the DB before the engine reloads them.
+        // A live generation alone must not authorize the replacement row.
+        if payload.one_shot
+            && let Some(generation) = &payload.generation
+        {
+            let Some(engine) = self.routine_engine() else {
+                return Ok(());
+            };
+            if !engine
+                .matches_agent_one_shot(&payload.routine_id(), generation, &initial_row)
+                .await
+            {
+                return Ok(());
+            }
+        }
 
         let agent_name = agent_entry.display_name.clone();
 
