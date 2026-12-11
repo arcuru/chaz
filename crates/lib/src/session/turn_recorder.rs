@@ -238,6 +238,7 @@ impl TurnRecorder {
                 outbound,
                 transcript,
                 self.identity.execution_id.as_deref(),
+                true, // `terminal` is populated only after the transcript commit.
             )
             .await
     }

@@ -549,6 +549,7 @@ async fn branch_receipt_is_never_replaced_and_late_results_stay_evidence() {
                 None,
                 Some(record(&attempt, "winner")),
                 Some("a"),
+                false,
             )
             .await
             .unwrap();
@@ -561,6 +562,7 @@ async fn branch_receipt_is_never_replaced_and_late_results_stay_evidence() {
                 None,
                 Some(record(&attempt, "late")),
                 Some("b"),
+                false,
             )
             .await
             .unwrap_err();

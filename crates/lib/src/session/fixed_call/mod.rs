@@ -1109,6 +1109,9 @@ impl FixedCall {
             .set(turn_transcript_key(&record), record.clone())
             .await?;
         write_record(&observation.txn, &Record::Settled { request: id }).await?;
+        if matches!(wait, Wait::Paired(_)) {
+            super::mark_content_in_txn(&observation.txn).await?;
+        }
         observation.txn.commit().await?;
         Ok((wait, Some(record)))
     }

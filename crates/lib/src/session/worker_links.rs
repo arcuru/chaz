@@ -361,6 +361,7 @@ impl Session {
             )
             .await?;
         }
+        super::mark_content_in_txn(&txn).await?;
         txn.commit().await?;
         Ok(TurnRequestId::parse(id))
     }
