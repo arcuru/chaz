@@ -94,12 +94,17 @@ async fn repeated_catalog_commands_do_not_create_sessions_and_agents_stay_sessio
     let service_task = tokio::spawn(service.run(receiver));
 
     let state_dir = dir.path().join("state");
+    let agent_config_dir = dir.path().join("agents");
+    // Catch any fallback to the user config directory without touching it.
+    let xdg_config_home = dir.path().join("xdg-config");
+    std::fs::create_dir(&xdg_config_home).unwrap();
     let config_path = dir.path().join("config.yaml");
     std::fs::write(
         &config_path,
         format!(
-            "state_dir: {}\nexecution: client\neidetica:\n  connection: unix://{}\n  login:\n    username: targeted-cli\n    password: test-password\ndefault_agents: [selected, overridden]\n",
+            "state_dir: {}\nagent_config_dir: {}\nexecution: client\neidetica:\n  connection: unix://{}\n  login:\n    username: targeted-cli\n    password: test-password\ndefault_agents: [selected, overridden]\n",
             state_dir.display(),
+            agent_config_dir.display(),
             socket.display()
         ),
     )
@@ -111,6 +116,7 @@ async fn repeated_catalog_commands_do_not_create_sessions_and_agents_stay_sessio
     let run = |args: &[&str]| {
         let started = std::time::Instant::now();
         Command::new(&chaz_binary)
+            .env("XDG_CONFIG_HOME", &xdg_config_home)
             .arg("--config")
             .arg(&config_path)
             .args(args)
@@ -216,6 +222,13 @@ async fn repeated_catalog_commands_do_not_create_sessions_and_agents_stay_sessio
     assert!(
         roster.contains("  selected") && roster.contains("  overridden"),
         "{roster}"
+    );
+
+    let fallback_agents = xdg_config_home.join("chaz/agents");
+    assert!(
+        !fallback_agents.try_exists().unwrap(),
+        "CLI wrote agent projections to the XDG fallback: {}",
+        fallback_agents.display()
     );
 
     drop(shutdown);
