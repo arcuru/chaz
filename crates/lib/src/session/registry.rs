@@ -22,8 +22,8 @@ use tracing::{info, warn};
 
 use super::roots::{self, RootSetup};
 use super::{
-    BridgeKind, SessionCatalogEntry, SessionIndex, SessionStatus, read_meta_from_db,
-    update_meta_on_db,
+    BridgeKind, CONTENT_RECENCY_STORE, SessionCatalogEntry, SessionIndex, SessionStatus,
+    read_meta_from_db, update_meta_on_db,
 };
 
 /// Registry over chaz's two peer-local bookkeeping databases. Neither syncs;
@@ -82,7 +82,6 @@ pub(super) const STORE_SESSION_NAMES: &str = "session_names";
 /// per-session metadata as a versioned, atomic Doc.
 pub(super) const STORE_SESSION_CATALOG: &str = "session_catalog";
 const CATALOG_VERSION: i64 = 1;
-const CONTENT_ACTIVITY_STORE: &str = "content_activity";
 
 fn local_resident_source(source: &str) -> bool {
     !source.starts_with("spawn:") && !source.starts_with("job-stage:")
@@ -975,7 +974,7 @@ impl SessionRegistry {
             .user
             .lock()
             .await
-            .try_verified_store_tips(&root, CONTENT_ACTIVITY_STORE)
+            .try_verified_store_tips(&root, CONTENT_RECENCY_STORE)
             .await?;
         Ok(tips
             .into_iter()
@@ -1422,7 +1421,7 @@ mod tests {
         let mut history = Vec::new();
         for step in 0..12 {
             let txn = db.new_transaction().await?;
-            txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+            txn.get_store::<DocStore>(CONTENT_RECENCY_STORE)
                 .await?
                 .set("latest", step as i64)
                 .await?;
@@ -1432,14 +1431,14 @@ mod tests {
         let fork = db.snapshot().await?;
         let txn = db.new_transaction_at(&fork).await?;
         txn.get_settings()?.set_entry_timestamps(true).await?;
-        txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+        txn.get_store::<DocStore>(CONTENT_RECENCY_STORE)
             .await?
             .set("latest", 20_i64)
             .await?;
         let stamped_tip = txn.commit().await?;
         let expected_ms = db.get_entry(&stamped_tip).await?.committed_at_ms().unwrap();
         let txn = db.new_transaction_at(&fork).await?;
-        txn.get_store::<DocStore>(CONTENT_ACTIVITY_STORE)
+        txn.get_store::<DocStore>(CONTENT_RECENCY_STORE)
             .await?
             .set("latest", 21_i64)
             .await?;
@@ -1503,6 +1502,66 @@ mod tests {
         drop(frontend);
         drop(shutdown);
         serving.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn content_recency_is_advisory_across_concurrent_tips_and_reconnect() -> anyhow::Result<()>
+    {
+        use crate::session::{EntryType, Session, SessionEntry, mark_content_in_txn};
+        use eidetica::{Instance, NewAccount, backend::database::InMemory, clock::FixedClock};
+
+        let clock = Arc::new(FixedClock::new(1_000));
+        let _hold = clock.hold();
+        let (instance, user) = Instance::create_backend_with_clock(
+            Box::new(InMemory::new()),
+            clock.clone(),
+            NewAccount::with_password("test", "test-password"),
+        )
+        .await?;
+        let registry = SessionRegistry::new(instance.clone(), user, Arc::default()).await?;
+        let (id, db) = registry.create_session(None).await?;
+        let session_id = db.root_id().to_string();
+        let mut session = Session::new(id, db.clone()).await;
+        let entry = |entry_type| SessionEntry {
+            sender: "visitor".into(),
+            content: "text".into(),
+            timestamp: Utc::now(),
+            entry_type,
+            metadata: None,
+            routing: None,
+        };
+        assert_eq!(registry.session_content_recency(&session_id).await?, None);
+        clock.set(2_000);
+        session.add_entry(entry(EntryType::Message)).await?;
+        let fork = db.snapshot().await?;
+        for time in [10_000, 4_000] {
+            clock.set(time);
+            let txn = db.new_transaction_at(&fork).await?;
+            mark_content_in_txn(&txn).await?;
+            txn.commit().await?;
+        }
+        assert_eq!(
+            registry.session_content_recency(&session_id).await?,
+            Some(10_000)
+        );
+        clock.set(20_000);
+        session.add_entry(entry(EntryType::Ack)).await?;
+        assert_eq!(
+            registry.session_content_recency(&session_id).await?,
+            Some(10_000)
+        );
+        // A newly written content delta joins the older tips: a skewed writer
+        // can move advisory recency backwards, even across a fresh login.
+        clock.set(3_000);
+        session.add_entry(entry(EntryType::ToolResult)).await?;
+        drop(registry);
+        let user = instance.login_account("test", "test-password").await?;
+        let reopened = SessionRegistry::new(instance, user, Arc::default()).await?;
+        assert_eq!(
+            reopened.session_content_recency(&session_id).await?,
+            Some(3_000)
+        );
         Ok(())
     }
 
