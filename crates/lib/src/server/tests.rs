@@ -2709,6 +2709,45 @@ async fn due_agent_one_shot_reaches_pinned_session_once() {
 }
 
 #[tokio::test]
+async fn fire_one_shot_skips_replacement_before_engine_reload() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (entry, adb) = seed_agent(&server, &registry, "alpha").await;
+    let owner = entry.db_id.to_string();
+    let trigger = Trigger::OneShot {
+        fire_at: Utc::now() + chrono::Duration::hours(1),
+    };
+    let mut schedule = Schedule::new(
+        "wake",
+        trigger,
+        "old prompt",
+        crate::agent_db::ScheduleTarget::Fresh,
+    );
+    adb.upsert_schedule(schedule.clone()).await.unwrap();
+    let engine = schedule_engine_for(&server, &registry, &owner, &adb).await;
+    let mut payload = fresh_schedule_payload(&owner, "wake", "old prompt");
+    let generation = engine
+        .current_generation(&payload.routine_id())
+        .await
+        .unwrap();
+    payload.generation = Some(generation.clone());
+
+    // Simulate the detached payload waiting until a same-ID edit is
+    // committed, but before the engine has seen the new row.
+    schedule.prompt = "replacement prompt".into();
+    adb.upsert_schedule(schedule.clone()).await.unwrap();
+    assert_eq!(
+        engine.current_generation(&payload.routine_id()).await,
+        Some(generation)
+    );
+
+    let result = server.fire_agent_schedule(payload).await;
+    assert_eq!(adb.find_schedule("wake").await.unwrap(), Some(schedule));
+    assert!(adb.list_schedule_fires().await.unwrap().is_empty());
+    assert!(registry.list_sessions().await.unwrap().is_empty());
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn fire_schedule_skips_dispatched_payload_after_removal() {
     let (_instance, server, registry) = server_fixture().await;
     let (entry, adb) = seed_agent(&server, &registry, "alpha").await;
@@ -2839,8 +2878,8 @@ async fn fire_schedule_runs_dispatched_payload_for_live_entry() {
     let owner_id = entry.db_id.to_string();
     adb.upsert_schedule(Schedule::new(
         "wake",
-        Trigger::Cron {
-            expr: "0 0 9 * * *".into(),
+        Trigger::OneShot {
+            fire_at: Utc::now() + chrono::Duration::hours(1),
         },
         "wake",
         crate::agent_db::ScheduleTarget::Fresh,
@@ -2870,8 +2909,8 @@ async fn fire_schedule_stale_at_turn_start_tears_down_fresh_session() {
     let owner_id = entry.db_id.to_string();
     adb.upsert_schedule(Schedule::new(
         "wake",
-        Trigger::Cron {
-            expr: "0 0 9 * * *".into(),
+        Trigger::OneShot {
+            fire_at: Utc::now() + chrono::Duration::hours(1),
         },
         "wake",
         crate::agent_db::ScheduleTarget::Fresh,

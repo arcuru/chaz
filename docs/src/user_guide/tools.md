@@ -465,7 +465,7 @@ One-shot wakeup that runs the calling Agent in this session after a delay, then 
 - `after_seconds` is bounded to `[30, 2_592_000]` (30 seconds to 30 days).
 - The wakeup time has up to 30 s of jitter past the requested delay (poll interval).
 - Generated rule id has the form `wakeup-<epoch_ms>`; it surfaces in `/schedule list` and `schedule_list` with an `@YYYY-MM-DD HH:MM:SSZ` marker in place of a cron expression.
-- If chaz loads the wakeup after its deadline, `schedule_list` shows `(overdue: held on load, not replayed)`. The old row is kept; check the session before deciding whether to create a new wakeup with `schedule_once`.
+- If chaz loads the wakeup after its deadline, it keeps the old row without replaying it. Check the session before deciding whether to create a new wakeup with `schedule_once`.
 
 ## Paged file reads
 

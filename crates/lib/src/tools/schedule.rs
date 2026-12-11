@@ -596,15 +596,8 @@ impl Tool for ScheduleList {
             }
             let mut lines = Vec::with_capacity(schedules.len() + 1);
             lines.push(format!("Schedules on '{}':", entry.display_name));
-            let now = chrono::Utc::now();
             for t in &schedules {
-                let state = if !t.enabled {
-                    " (disabled)"
-                } else if t.is_overdue_one_shot(now) {
-                    " (overdue: held on load, not replayed)"
-                } else {
-                    ""
-                };
+                let state = if t.enabled { "" } else { " (disabled)" };
                 let schedule = match &t.trigger {
                     Trigger::Cron { expr } => expr.clone(),
                     Trigger::Interval { period } => format!("every {period:?}"),
@@ -952,45 +945,6 @@ mod tests {
             .await
             .expect_err("unknown agent should fail");
         assert!(format!("{err:?}").contains("No hosted agent"));
-    }
-
-    #[tokio::test]
-    async fn list_explains_why_loaded_overdue_one_shot_does_not_fire() {
-        use crate::routine::{RoutineEngine, RoutineId};
-
-        let (_instance, registry, index, session) = fixture("alpha").await;
-        let entry = index.find_by_name("alpha").unwrap();
-        let state = scoped(registry.clone(), index);
-        let adb = open_agent_db(&*state, &entry).await.unwrap();
-        let wake = Schedule::new(
-            "old-wake",
-            Trigger::OneShot {
-                fire_at: chrono::Utc::now() - chrono::Duration::days(1),
-            },
-            "do not replay",
-            ScheduleTarget::Fresh,
-        );
-        adb.upsert_schedule(wake.clone()).await.unwrap();
-
-        let owner = entry.db_id.to_string();
-        let engine = RoutineEngine::new(registry.chaz_peer().clone(), None)
-            .await
-            .unwrap();
-        engine.register_agent(&owner, &adb).await.unwrap();
-        let id = RoutineId::new(format!("agent:{owner}:old-wake"));
-        assert!(engine.get(&id).await.is_none(), "overdue row was seeded");
-        assert_eq!(adb.find_schedule("old-wake").await.unwrap(), Some(wake));
-
-        let ctx = make_ctx("alpha", session);
-        let out = ScheduleList::new(state)
-            .execute(serde_json::json!({}), &ctx)
-            .await
-            .unwrap();
-        assert!(out.contains("**old-wake** [@"), "{out}");
-        assert!(
-            out.contains("(overdue: held on load, not replayed)"),
-            "{out}"
-        );
     }
 
     #[tokio::test]
