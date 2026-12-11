@@ -277,6 +277,55 @@ async fn stored_thinking_summaries_have_independent_header_and_keyboard_toggles(
 }
 
 #[tokio::test]
+async fn client_transcript_shows_unavailable_approval_with_tool_details_collapsed() {
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    let db = app.active().session_db.clone();
+    let session = Session::new(
+        chaz_core::types::ConversationId(db.root_id().to_string()),
+        db,
+    )
+    .await;
+    let attempt = session
+        .start_turn_attempt(TurnRequestId::parse("remote-approval"))
+        .await
+        .unwrap();
+    append(&session, record(&attempt, 0, model(0, 1, ""))).await;
+    reload(&mut app).await;
+    draw(&mut app, 80, 24);
+    assert!(!text(&app).contains("no approval channel"));
+
+    // The client sees only the daemon's persisted records, not a runtime
+    // event, local approval exchange, or model-authored explanation.
+    append(
+        &session,
+        record(
+            &attempt,
+            1,
+            result(
+                0,
+                0,
+                "Tool did not run: no approval channel available",
+                ToolResultOutcome::ApprovalChannelUnavailable,
+            ),
+        ),
+    )
+    .await;
+    for _ in 0..2 {
+        reload(&mut app).await;
+        let terminal = draw(&mut app, 80, 24);
+        let visible = rows(&terminal, 0, 24).join("\n");
+        assert_eq!(
+            visible
+                .matches("query: no approval channel available")
+                .count(),
+            1
+        );
+        assert!(!visible.contains("file-0-0"));
+        assert!(app.active().pending_approval.is_none());
+    }
+}
+
+#[tokio::test]
 async fn nested_tool_compact_height_is_constant_live_completed_and_reopened() {
     let mut heights = std::collections::BTreeMap::<u16, Vec<usize>>::new();
     let mut settled_heights = std::collections::BTreeMap::<u16, Vec<usize>>::new();

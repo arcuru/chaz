@@ -105,7 +105,10 @@ impl Tool for LeakyTool {
 
 /// Echoes back its `text` argument, but declares `ApprovalRequirement::Always`
 /// so the runtime hits the approval gate before dispatching.
-struct GatedTool;
+#[derive(Default)]
+struct GatedTool {
+    calls: Arc<AtomicUsize>,
+}
 impl Tool for GatedTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
@@ -124,6 +127,7 @@ impl Tool for GatedTool {
         _ctx: &'a ToolContext,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(arguments
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -826,7 +830,7 @@ async fn approval_required_tool_dispatches_when_approved() {
     let (_instance, session) = fresh_session().await;
     let secrets = empty_secrets().await;
     let registry = ToolRegistry::new();
-    registry.register(GatedTool);
+    registry.register(GatedTool::default());
     let ctx = tool_context(session, Arc::new(registry));
     let (security, _approver) = security_with_decision(ApprovalDecision::Approve);
     let policies = ToolPolicyRegistry::empty();
@@ -863,56 +867,70 @@ async fn approval_required_tool_dispatches_when_approved() {
 }
 
 #[tokio::test]
-async fn approval_required_tool_blocked_when_denied() {
+async fn approval_required_tool_blocked_when_no_approval_is_granted() {
     let (_instance, session) = fresh_session().await;
     let secrets = empty_secrets().await;
     let registry = ToolRegistry::new();
-    registry.register(GatedTool);
+    let tool = GatedTool::default();
+    let invocations = tool.calls.clone();
+    registry.register(tool);
     let ctx = tool_context(session, Arc::new(registry));
-    let (security, _denier) = security_with_decision(ApprovalDecision::Deny);
     let policies = ToolPolicyRegistry::empty();
 
-    let mock = Arc::new(MockBackend::new());
-    mock.push_tool_calls(vec![(
-        "c1".into(),
-        "gated".into(),
-        json!({ "text": "secret" }).to_string(),
-    )]);
-    mock.push_text("ok i won't");
-    let backend = BackendManager::with_mock(mock.clone(), secrets);
+    let missing = permissive_security();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(rx);
+    let mut closed = missing.clone();
+    closed.approval_callback = Some(tx);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut dropped = missing.clone();
+    dropped.approval_callback = Some(tx);
+    let drop_reply = tokio::spawn(async move { drop(rx.recv().await.unwrap()) });
+    let (denied, _denier) = security_with_decision(ApprovalDecision::Deny);
+    let (expired, _timer) = security_with_decision(ApprovalDecision::TimedOut);
 
-    let outcome = runtime::execute(
-        Some("mock-model"),
-        vec![RuntimeMessage::User("do the gated thing".into())],
-        &backend,
-        &security,
-        &ctx,
-        &policies,
-        None,
-        None,
-    )
-    .await
-    .expect("ok");
+    let unavailable = "Tool did not run: no approval channel available";
+    for (security, expected) in [
+        (missing, unavailable),
+        (closed, unavailable),
+        (dropped, unavailable),
+        (denied, "Tool execution denied by user"),
+        (expired, "Tool execution was not approved in time"),
+    ] {
+        let mock = Arc::new(MockBackend::new());
+        mock.push_tool_calls(vec![(
+            "c1".into(),
+            "gated".into(),
+            json!({ "text": "must not run" }).to_string(),
+        )]);
+        mock.push_text("neutral reply");
+        let backend = BackendManager::with_mock(mock.clone(), secrets.clone());
 
-    assert_eq!(outcome.body, "ok i won't");
-    let calls = mock.recorded_calls();
-    let saw_denial = calls[1].messages.iter().any(|m| match m {
-        RuntimeMessage::ToolResult { content, .. } => content.contains("denied by user"),
-        _ => false,
-    });
-    assert!(
-        saw_denial,
-        "denied tool produces 'denied by user' ToolResult"
-    );
-    // The tool's actual output "secret" should NOT appear (it never executed).
-    let leaked = calls[1].messages.iter().any(|m| match m {
-        RuntimeMessage::ToolResult { content, .. } => {
-            // Exclude the user-prompt that may quote it back.
-            content.contains("secret") && !content.contains("denied")
-        }
-        _ => false,
-    });
-    assert!(!leaked, "denied tool's output must not reach the LLM");
+        let outcome = runtime::execute(
+            Some("mock-model"),
+            vec![RuntimeMessage::User("do the gated thing".into())],
+            &backend,
+            &security,
+            &ctx,
+            &policies,
+            None,
+            None,
+        )
+        .await
+        .expect("ok");
+
+        assert_eq!(outcome.body, "neutral reply");
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls[1].messages.last(),
+            Some(&RuntimeMessage::ToolResult {
+                call_id: "c1".into(),
+                content: expected.into(),
+            }),
+        );
+    }
+    drop_reply.await.unwrap();
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1496,7 +1514,7 @@ async fn a_stop_ends_a_pending_approval_without_running_the_tool() {
     let (_instance, session) = fresh_session().await;
     let secrets = empty_secrets().await;
     let registry = ToolRegistry::new();
-    registry.register(GatedTool);
+    registry.register(GatedTool::default());
     let ctx = tool_context(session, Arc::new(registry));
     // An approval channel nobody answers.
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(8);

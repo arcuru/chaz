@@ -4669,6 +4669,11 @@ async fn transcript_persists_denied_multi_tool_and_forced_summary_branches() {
         ("limited".into(), "limited".into(), "{}".into()),
         ("failed".into(), "failing".into(), "{}".into()),
         ("missing".into(), "missing".into(), "{\"full\":true}".into()),
+        (
+            "unavailable".into(),
+            "gated".into(),
+            "{\"second\":true}".into(),
+        ),
     ]);
     mock.push_text("summarized");
     let backend = crate::backends::BackendManager::with_mock(
@@ -4680,6 +4685,7 @@ async fn transcript_persists_denied_multi_tool_and_forced_summary_branches() {
     tokio::spawn(async move {
         let exchange = approval_rx.recv().await.unwrap();
         exchange.decision_tx.send(ApprovalDecision::Deny).unwrap();
+        drop(approval_rx.recv().await.unwrap());
     });
     server
         .register_session(&db, backend, Some("alpha".into()), Some(approval_tx))
@@ -4729,6 +4735,19 @@ async fn transcript_persists_denied_multi_tool_and_forced_summary_branches() {
     ));
     assert!(matches!(
         &transcript[5].message,
+        crate::session::TurnTranscriptMessage::ToolResult {
+            outcome: crate::runtime::ToolResultOutcome::ApprovalChannelUnavailable,
+            call_id,
+            output,
+            ..
+        } if call_id == "unavailable" && output == "Tool did not run: no approval channel available"
+    ));
+    assert!(reopened.entries().iter().any(|entry| {
+        entry.entry_type == EntryType::ToolResult
+            && entry.content == "gated: ERROR: Tool did not run: no approval channel available"
+    }));
+    assert!(matches!(
+        &transcript[6].message,
         crate::session::TurnTranscriptMessage::ModelResponse { terminal: true, .. }
     ));
 }

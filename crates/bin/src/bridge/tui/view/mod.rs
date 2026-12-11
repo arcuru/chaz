@@ -1559,6 +1559,14 @@ fn build_transcript(
                 continue;
             }
             Some(ToolRow::Result) => continue,
+            Some(ToolRow::ApprovalChannelUnavailable(index)) => {
+                let name = &tab.live.tool_activity.items[*index].name;
+                lines.push(Line::from(Span::styled(
+                    content::safe_line(&format!("  ✗ {name}: no approval channel available")),
+                    theme::error(),
+                )));
+                continue;
+            }
             _ => {}
         }
         let debug_prefix = if debug_mode {
