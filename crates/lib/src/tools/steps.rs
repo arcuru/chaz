@@ -39,9 +39,23 @@ impl Tool for UpdateSteps {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut checklist: Checklist = serde_json::from_value(arguments).map_err(|_| {
+            let invalid_shape = || {
                 ToolError::InvalidArgument("Expected steps with a title and a valid status".into())
-            })?;
+            };
+            // Serde also accepts positional structs and object-shaped enums, which
+            // are not part of the tool's JSON schema.
+            let steps = arguments
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid_shape)?;
+            if !steps
+                .iter()
+                .all(|step| step.get("status").is_some_and(Value::is_string))
+            {
+                return Err(invalid_shape());
+            }
+            let mut checklist: Checklist =
+                serde_json::from_value(arguments).map_err(|_| invalid_shape())?;
             checklist
                 .validate()
                 .map_err(|e| ToolError::InvalidArgument(e.to_string()))?;
@@ -108,18 +122,32 @@ mod tests {
         tool.execute(update, &ctx).await.unwrap();
         for invalid in [
             json!({}),
+            json!([[]]),
+            json!([[["wrong shape", "done"]]]),
+            json!({"steps": [["wrong shape", "done"]]}),
+            json!({"steps": [{"title": "ok", "status": {"done": null}}]}),
+            json!({"steps": [{"title": "ok", "status": "done"}], "extra": true}),
             json!({"steps": [{"title": "ok", "status": "active"}]}),
             json!({"steps": [{"title": "ok", "status": "done", "extra": true}]}),
             json!({"steps": [{"title": "  ", "status": "done"}]}),
             json!({"steps": [{"title": "界".repeat(MAX_TITLE + 1), "status": "done"}]}),
             json!({"steps": vec![json!({"title": "ok", "status": "done"}); MAX_STEPS + 1]}),
         ] {
-            assert!(matches!(
-                tool.execute(invalid, &ctx).await,
-                Err(ToolError::InvalidArgument(_))
-            ));
+            let result = tool.execute(invalid.clone(), &ctx).await;
+            assert!(
+                matches!(result, Err(ToolError::InvalidArgument(_))),
+                "expected InvalidArgument for {invalid}, got {result:?}"
+            );
+            assert_eq!(
+                db.snapshot().await.unwrap(),
+                published,
+                "invalid update {invalid} mutated session snapshot"
+            );
         }
-        assert_eq!(db.snapshot().await.unwrap(), published);
+        assert_eq!(
+            read_steps_at(&db, &published).await.unwrap(),
+            expected.steps
+        );
         tool.execute(
             json!({"steps": [{"title": "Retry", "status": "in_progress"}]}),
             &ctx,

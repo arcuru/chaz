@@ -1866,7 +1866,8 @@ fn tab_from_snapshot(
             live.tool_activity.age(&evidence, chrono::Utc::now());
             live.entry_ids = snapshot.entry_ids.into_iter().map(Some).collect();
             live.activity_evidence = Some(evidence);
-            live.covered = snapshot.status.is_ok().then_some(snapshot.tips);
+            live.covered =
+                (snapshot.status.is_ok() && snapshot.steps.is_ok()).then_some(snapshot.tips);
             live.steering = snapshot.steering;
             live.inputs = snapshot.inputs;
             live.input_attempt = snapshot.input_attempt;

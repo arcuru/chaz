@@ -368,6 +368,187 @@ async fn hydration_failure_keeps_last_good_but_applies_readable_activity_then_re
 }
 
 #[tokio::test]
+async fn checklist_partial_hydration_tracks_coverage_and_recovers() {
+    use chaz_core::{
+        agent::AgentRegistry,
+        extension::{ExtensionHub, ExtensionOutput, write_extension_outputs},
+        hosted_index::HostedIndex,
+        mcp::McpRegistry,
+        security::{LeakDetector, LeakPolicy, SecretStore, SecurityContext},
+        session::{
+            SessionRegistry,
+            steps::{Step, StepStatus},
+        },
+        tool::{ToolPolicyRegistry, ToolRegistry},
+        tool_host::NativeToolHost,
+    };
+    use eidetica::{Instance, NewAccount, backend::database::InMemory, store::DocStore};
+    use std::collections::BTreeMap;
+
+    let (instance, user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("steps-hydration", "test-password"),
+    )
+    .await
+    .unwrap();
+    let agents = Arc::new(AgentRegistry::default());
+    let registry = Arc::new(
+        SessionRegistry::new(instance.clone(), user, agents.clone())
+            .await
+            .unwrap(),
+    );
+    let backend = BackendManager::new(&None, SecretStore::new(registry.chaz_peer().clone()).await);
+    let mcp = Arc::new(McpRegistry::new());
+    let server = Server::new(
+        registry.clone(),
+        agents,
+        HostedIndex::empty("agent"),
+        HostedIndex::empty("bank"),
+        HostedIndex::empty("skill_bank"),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(ToolPolicyRegistry::empty()),
+        SecurityContext {
+            leak_detector: LeakDetector::new(LeakPolicy::default()),
+            auto_approved_tools: HashSet::new(),
+            approval_callback: None,
+        },
+        HashMap::new(),
+        Default::default(),
+        Arc::new(NativeToolHost::new()),
+        Arc::new(ExtensionHub::new()),
+        backend.clone(),
+        mcp,
+        None,
+    );
+    let (session_id, db) = registry.create_session(Some("steps-test")).await.unwrap();
+    let id = session_id.to_string();
+    let mut session = Session::try_new(session_id, db.clone()).await.unwrap();
+    session
+        .add_entry(SessionEntry {
+            sender: "user".into(),
+            content: "hello".into(),
+            timestamp: chrono::Utc::now(),
+            entry_type: EntryType::Message,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    write_extension_outputs(
+        &db,
+        &BTreeMap::from([(
+            "core".into(),
+            ExtensionOutput {
+                status: BTreeMap::from([("fixture".into(), "healthy".into())]),
+            },
+        )]),
+    )
+    .await
+    .unwrap();
+    let write_steps = async |payload: &str| {
+        let txn = db.new_transaction().await.unwrap();
+        txn.get_store::<DocStore>("step_checklist")
+            .await
+            .unwrap()
+            .set_string("value", payload)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    };
+
+    // Corrupt checklist on initial open: transcript/status still hydrate, but
+    // tab_from_snapshot must not mark a partial initial read as covered.
+    write_steps("malformed-json").await;
+    let initial_tab = build_tab(&server, &backend, db.clone(), id.clone())
+        .await
+        .unwrap();
+    assert_eq!(initial_tab.entries.len(), 1);
+    assert_eq!(initial_tab.live.status_segments, ["healthy"]);
+    assert!(initial_tab.live.steps.is_empty());
+    assert!(initial_tab.live.error.is_some());
+    assert!(
+        initial_tab.live.covered.is_none(),
+        "initial tab with failed checklist read must not be marked covered"
+    );
+
+    // Live refresh agrees on coverage and recovers once the checklist is readable.
+    let mut app = App::new(HashSet::new(), initial_tab);
+    let (tx, inbox) = presentation::channel();
+    install_watch(&mut app, &tx).await;
+    apply_next(&mut app, &inbox).await;
+    assert!(app.active().live.covered.is_none());
+    assert!(app.active().live.error.is_some());
+
+    let in_progress = vec![Step {
+        title: "Verify build".into(),
+        status: StepStatus::InProgress,
+    }];
+    write_steps(r#"{"steps":[{"title":"Verify build","status":"in_progress"}]}"#).await;
+    apply_next(&mut app, &inbox).await;
+    assert!(app.active().live.error.is_none());
+    assert_eq!(
+        app.active().live.covered.as_ref(),
+        Some(&db.snapshot().await.unwrap())
+    );
+    assert_eq!(app.active().live.steps, in_progress);
+
+    // Subsequent checklist corruption drops coverage while retaining last-good steps.
+    write_steps("malformed-json").await;
+    apply_next(&mut app, &inbox).await;
+    assert!(app.active().live.covered.is_none());
+    assert!(app.active().live.error.is_some());
+    assert_eq!(app.active().live.steps, in_progress);
+
+    // Partial hydration updates a readable checklist even when meta/session read fails.
+    let done = vec![Step {
+        title: "Verify build".into(),
+        status: StepStatus::Done,
+    }];
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_store::<DocStore>("meta")
+        .await
+        .unwrap()
+        .set_string("agents", "malformed-json")
+        .await
+        .unwrap();
+    txn.get_store::<DocStore>("step_checklist")
+        .await
+        .unwrap()
+        .set_string(
+            "value",
+            r#"{"steps":[{"title":"Verify build","status":"done"}]}"#,
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    apply_next(&mut app, &inbox).await;
+    assert!(app.active().live.covered.is_none());
+    assert!(app.active().live.error.is_some());
+    assert_eq!(app.active().live.steps, done);
+
+    // Repairing meta restores full coverage and keeps the updated checklist,
+    // including when reopening via build_tab / tab_from_snapshot.
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_store::<DocStore>("meta")
+        .await
+        .unwrap()
+        .set_string("agents", "[]")
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    apply_next(&mut app, &inbox).await;
+    let recovered = db.snapshot().await.unwrap();
+    assert!(app.active().live.error.is_none());
+    assert_eq!(app.active().live.covered.as_ref(), Some(&recovered));
+    assert_eq!(app.active().live.steps, done);
+
+    let reopened = build_tab(&server, &backend, db.clone(), id).await.unwrap();
+    assert!(reopened.live.error.is_none());
+    assert_eq!(reopened.live.covered.as_ref(), Some(&recovered));
+    assert_eq!(reopened.live.steps, done);
+}
+
+#[tokio::test]
 async fn hydration_equal_frontier_is_not_cached_authority() {
     use eidetica::{
         auth::{AuthKey, SigKey, types::Permission},
