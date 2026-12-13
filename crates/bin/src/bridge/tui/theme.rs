@@ -58,6 +58,28 @@ pub(super) fn selected() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Translate the UI palette at the frame boundary. Layout, cached text and
+/// selection styles stay the same when switching to terminal-defined colors.
+pub(super) fn apply_ansi(buffer: &mut ratatui::buffer::Buffer) {
+    fn color(color: Color) -> Color {
+        match color {
+            USER => Color::LightCyan,
+            ASSISTANT => Color::LightMagenta,
+            SYSTEM => Color::LightYellow,
+            TOOL => Color::Cyan,
+            ERROR => Color::LightRed,
+            ACCENT => Color::LightGreen,
+            DIM => Color::Gray,
+            BAR_BG => Color::Black,
+            other => other,
+        }
+    }
+    for cell in &mut buffer.content {
+        cell.fg = color(cell.fg);
+        cell.bg = color(cell.bg);
+    }
+}
+
 /// Bar background only (no foreground set). Use on padding spans.
 pub(super) fn bar() -> Style {
     Style::default().bg(BAR_BG)

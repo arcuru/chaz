@@ -366,7 +366,7 @@ default_agents: [chaz]
                 process.expect("yet — select")
                 process.send("n")
                 # New opens a conversation immediately: its tab bar and composer.
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 process.expect(" > ")
                 prompt = "pty-café-界-e\u0301"
                 process.send(prompt)
@@ -380,9 +380,10 @@ default_agents: [chaz]
 
                 # Two conversation views: real legacy control bytes must cycle
                 # in both directions, wrap, and retain each unsent draft.
-                offset = len(process.raw)
-                process.send("\x10")  # Ctrl+P
-                process.expect("New session", offset=offset)
+                process.send("\x10")  # Ctrl+P: open the command palette.
+                process.expect_screen("Command palette")
+                process.send("\r")  # Switch session, the first action.
+                process.expect_screen("Sessions")
                 offset = len(process.raw)
                 process.send("n")
                 process.expect(" > ", offset=offset)
@@ -555,7 +556,7 @@ default_agents: [chaz]
                 drain_requests()
                 launch("pty-prefill-only")
                 process.expect("pty-prefill-only")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 assert_no_request()
                 quit_cleanly()
                 self.assertEqual(len(sessions()), 3)
@@ -564,7 +565,7 @@ default_agents: [chaz]
                 launch("--session", "pty-work", "pty-named-prefill")
                 process.expect("pty-named-prefill")
                 process.expect("pty-work")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 assert_no_request()
                 quit_cleanly()
                 named = sessions()
@@ -572,7 +573,7 @@ default_agents: [chaz]
                 self.assertEqual(sum("\tpty-work\t" in row for row in named), 1, named)
                 launch("--session", "pty-work")
                 process.expect("pty-work")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 process.send("pty-quit-busy\r")
                 process.request(received)
                 quit_cleanly()

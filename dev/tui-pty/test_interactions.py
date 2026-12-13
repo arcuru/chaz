@@ -153,7 +153,7 @@ backends: []
                 process.resize(80, 24)
                 process.expect_screen("ctx ", timeout=10)  # the loading composer also shows the draft
                 process.expect_screen("Ship Friday", timeout=5)
-                process.send("\x1b[D" * 6 + "\x10")  # cursor before Friday; Ctrl+P
+                process.send("\x1b[D" * 6 + "\x10\r")  # cursor before Friday; palette -> Switch session
                 process.expect_screen('"planning"', timeout=5)
                 process.expect_screen('"release"', timeout=5)
                 # The launch/creation order should not be part of this check.

@@ -268,6 +268,7 @@ fn accept_completion(app: &mut App) {
 
 /// Outcome of routing a key through the active overlay.
 pub(super) enum OverlayKey {
+    Palette(super::command_palette::Action),
     /// No overlay is open — let the mode handler see this key.
     NotConsumed,
     /// Overlay handled the key; nothing further to do.
@@ -306,12 +307,21 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
     let Some(overlay) = app.overlay.as_mut() else {
         return OverlayKey::NotConsumed;
     };
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o'))
+    if (key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o')))
+        || (super::command_palette::shortcut(key) && !matches!(overlay, Overlay::CommandPalette(_)))
     {
         return OverlayKey::Consumed;
     }
     match overlay {
+        Overlay::CommandPalette(palette) => {
+            if key.code == KeyCode::Esc || super::command_palette::shortcut(key) {
+                app.overlay = None;
+            } else if let Some(action) = palette.key(key) {
+                app.overlay = None;
+                return OverlayKey::Palette(action);
+            }
+        }
         Overlay::ContextHelp(page) => {
             use super::{HelpAction, HelpPage};
 
@@ -470,6 +480,10 @@ pub(super) fn mouse_is_actionable(m: &MouseEvent) -> bool {
 
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome> {
     if app.settings_too_small() {
+        return None;
+    }
+    if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+        palette.mouse(m);
         return None;
     }
     let selectable = app.mode == TuiMode::Chat
@@ -1423,31 +1437,7 @@ pub(super) fn handle_settings_key(
     {
         match key.code {
             KeyCode::Char('a') => {
-                // Source candidates from the peer-registry list — already
-                // refreshed at the top of every Settings frame in
-                // `view::ui`. Filter out anything attached to this session
-                // so the picker only shows actionable adds.
-                let attached: std::collections::HashSet<String> = app
-                    .session_settings_snapshot
-                    .as_ref()
-                    .map(|s| s.agents.iter().map(|a| a.display_name.clone()).collect())
-                    .unwrap_or_default();
-                let candidates: Vec<String> = app
-                    .peer_agents_names
-                    .iter()
-                    .filter(|n| !attached.contains(*n))
-                    .cloned()
-                    .collect();
-                app.settings_prompt = None;
-                app.settings_picker = Some(SettingsPicker {
-                    label: "add agent".to_string(),
-                    filter: String::new(),
-                    cursor: 0,
-                    candidates,
-                    selected: 0,
-                    intent: SettingsPickerIntent::AddSessionAgent,
-                    viewport: ratatui::layout::Rect::default(),
-                });
+                open_add_session_agent(app);
                 return SettingsKey::None;
             }
             KeyCode::Char('d') => {
@@ -1791,6 +1781,31 @@ fn handle_agent_diff_key(app: &mut App, key: KeyEvent) -> SettingsKey {
 /// Route a key to the active `settings_picker`. Returns
 /// `SettingsKey::PromptSubmit` on Enter with a selected candidate (reusing
 /// the existing prompt-submit dispatch path), `None` for all other keys.
+pub(super) fn open_add_session_agent(app: &mut App) {
+    // Peer names come from the current registry; omit agents already attached.
+    let attached: std::collections::HashSet<&str> = app
+        .session_settings_snapshot
+        .iter()
+        .flat_map(|s| s.agents.iter().map(|a| a.display_name.as_str()))
+        .collect();
+    let candidates = app
+        .peer_agents_names
+        .iter()
+        .filter(|name| !attached.contains(name.as_str()))
+        .cloned()
+        .collect();
+    app.settings_prompt = None;
+    app.settings_picker = Some(SettingsPicker {
+        label: "add agent".into(),
+        filter: String::new(),
+        cursor: 0,
+        candidates,
+        selected: 0,
+        intent: SettingsPickerIntent::AddSessionAgent,
+        viewport: ratatui::layout::Rect::default(),
+    });
+}
+
 fn handle_settings_picker_key(app: &mut App, key: KeyEvent) -> SettingsKey {
     let backend_ready = app.backend_ready();
     let Some(picker) = app.settings_picker.as_mut() else {

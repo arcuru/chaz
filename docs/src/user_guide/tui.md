@@ -468,7 +468,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | Command               | Description                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------- |
 | `/help`, `/?`         | Open the slash command catalog                                                                    |
-| `/sessions`, `/s`     | Open the session hub (also `Ctrl+P`)                                                              |
+| `/sessions`, `/s`     | Open the session hub                                                                              |
 | `/new`                | Create a new session and switch to it (also `Ctrl+N`)                                             |
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
 | `/groups`             | List the configured agent groups                                                                  |
@@ -630,7 +630,7 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Alt+Enter`           | Insert a line break in the draft instead of sending                   |
 | `Esc`                 | Dismiss overlay/completion first; otherwise stop busy turn, quit idle |
 | `F1`                  | Show contextual Help in a conversation or on the main Settings page   |
-| `Ctrl+P`              | Open the session hub (in the hub: back to the open conversation)      |
+| `Ctrl+P` / `Ctrl+K`   | Open the [command palette](#command-palette)                          |
 | `Ctrl+N`              | Open and focus a new session tab (chat or session hub)                |
 | `Ctrl+T`              | Toggle thinking summaries (chat only)                                 |
 | `Ctrl+O`              | Toggle expanded tool calls/results and directives (chat only)         |
@@ -641,6 +641,53 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Ctrl+C`              | Quit                                                                  |
 
 Approval prompts accept `y` to approve, `n` to deny, and `a` to approve all remaining tool calls for this turn. `Esc` and slash commands remain available to stop the turn; `Ctrl+C` still quits.
+
+### Command palette
+
+Open the palette with `Ctrl+P` or `Ctrl+K` in chat, the session hub, Jobs,
+or a Settings page. Type part of an action name or hint: separate words can
+match in any order, and letters need not be consecutive. Use `↑` / `↓`, the
+wheel over the results, or a click to highlight a match. `Enter` runs it,
+`Ctrl+U` clears the query, and `Esc` or either shortcut closes the palette.
+
+| Search for                                | What opens or changes                                                    |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| **Switch session** / **Refresh sessions** | Open the session hub or reload it from inside the hub                    |
+| **New session**                           | Start the usual new-session flow                                         |
+| **Open model picker**                     | Pick a model for the current session's session-wide pin                  |
+| **Open agent picker**                     | Open the add-agent picker for the current session                        |
+| **Open workers**, **Open jobs**           | Browse workers or open the Jobs monitor                                  |
+| **Expand tools** / **Collapse tools**     | Toggle expansion for the current tab                                     |
+| **Toggle debug mode**                     | Switch the current TUI's debug display                                   |
+| **Toggle theme**                          | Switch between the built-in RGB and terminal ANSI UI colors for this run |
+| **Session Settings**, **Peer Settings**   | Open Settings; add a page name to jump there                             |
+
+The palette lists actions for the current view, not the contents of your
+sessions or pickers. **Switch session** hands off to the hub; select the session
+there. For an agent-specific model override, pick **Session Settings: Models**
+then choose the agent's row. Inside Settings, page results stay in the current
+scope. Observer tabs do not offer session edits. Opening or searching the
+palette never replaces or submits the composer draft.
+
+If a completion, approval, picker, or editor already owns input, finish or
+cancel it first. An approval arriving while the palette is open dismisses it.
+`Ctrl+C` still follows the normal quit path. `Ctrl+P` keeps its existing
+back/cancel behavior during session creation and in the model picker, and
+still retries a failed hub load; use `Ctrl+K` to open the palette on a failed hub.
+
+#### Walkthrough: find a page and recover from a bad search
+
+1. Type `Ship Friday` in chat without sending it. Press `Ctrl+K` and type
+   `zxqv`. The palette shows `(no matches)`; `Enter` does nothing.
+2. Press `Ctrl+U` and type `peer backnds`. The selected row reads:
+
+   ```text
+   > Peer Settings: Backends
+   ```
+
+3. Press `Enter` to open Backends, then `Esc` to return to the same unsent
+   draft. If you open the palette again and change your mind, `Esc` closes
+   only the palette.
 
 ### Open Settings without replacing a draft
 
@@ -817,17 +864,17 @@ The session hub is the TUI's home: the list of this peer's sessions plus a pinne
  ↑↓ select · Enter open · i inspect · n new · r rename · s settings
 ```
 
-| Key / action     | In the hub                                                                                      |
-| ---------------- | ----------------------------------------------------------------------------------------------- |
-| `↑` / `↓`, wheel | Move the selection (the wheel moves three rows)                                                 |
-| `Enter`, click   | Open the selected session, or create one on **New session** (click selects, second click opens) |
-| `i`              | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
-| `n`              | Create a session and open it; repeated requests while creation is pending are not accepted      |
-| `r`              | Rename the selected session                                                                     |
-| `s` / `Ctrl+S`   | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
-| `Esc`            | Back to the open conversation; stays in the hub when none is open                               |
-| `Ctrl+P`         | Back to the open conversation; reload when the list failed or no conversation is open           |
-| `Ctrl+C`         | Quit                                                                                            |
+| Key / action        | In the hub                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `↑` / `↓`, wheel    | Move the selection (the wheel moves three rows)                                                 |
+| `Enter`, click      | Open the selected session, or create one on **New session** (click selects, second click opens) |
+| `i`                 | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
+| `n`                 | Create a session and open it; repeated requests while creation is pending are not accepted      |
+| `r`                 | Rename the selected session                                                                     |
+| `s` / `Ctrl+S`      | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
+| `Esc`               | Back to the open conversation; stays in the hub when none is open                               |
+| `Ctrl+P` / `Ctrl+K` | Open the command palette; `Ctrl+P` retries when the list failed                                 |
+| `Ctrl+C`            | Quit                                                                                            |
 
 The footer shows the subset of these keys that fits the terminal, and `Esc back` only when there is a conversation to return to.
 
@@ -868,7 +915,7 @@ agent. A pin of `Not set` means there is no session-wide override. Use Session
 Settings after opening the session to see or change its model scopes.
 
 1. With two saved sessions, open `planning`. Type `Ship Friday`, put the cursor
-   before `Friday`, press `Ctrl+P`, and highlight the other session, `release`.
+   before `Friday`, press `Ctrl+P` and `Enter` (**Switch session**), then highlight the other session, `release`.
 2. Press `i`. The heading reads `Inspect session: release`. If the terminal is
    short, use `↑` / `↓` to read any rows that do not fit.
 3. Press `Esc` to return to the hub with `release` still highlighted. Press
@@ -882,8 +929,8 @@ Settings after opening the session to see or change its model scopes.
 ### Walkthrough: from the hub and back
 
 1. On a fresh install, run `chaz --config config.yaml`. The hub shows only **New session**, followed by `No saved sessions yet — select "New session" above.` Nothing has been stored.
-2. Press `n`. A conversation opens with an empty composer. Its tab bar reads ` …3f9a1c0d ×  Ctrl+P sessions · Ctrl+S settings · Ctrl+W close`. Send a message and leave a half-typed reply in the composer.
-3. Press `Ctrl+P`. The hub lists the new session marked `*`. Press `Esc` to return; the half-typed reply and cursor are where you left them. To open another tab, press `Ctrl+P` then `n`. Use `Ctrl+H` to return to the first draft and `Ctrl+L` to switch right again; close the second view with `Ctrl+W` to return to the first.
+2. Press `n`. A conversation opens with an empty composer. Its tab bar reads ` …3f9a1c0d ×  Ctrl+P palette · Ctrl+S settings · Ctrl+W close`. Send a message and leave a half-typed reply in the composer.
+3. Press `Ctrl+P` then `Enter` (**Switch session**). The hub lists the new session marked `*`. Press `Esc` to return; the half-typed reply and cursor are where you left them. To open another tab, press `Ctrl+N`. Use `Ctrl+H` to return to the first draft and `Ctrl+L` to switch right again; close the second view with `Ctrl+W` to return to the first.
 4. Press `Ctrl+W`. The view closes and the hub returns, still listing the session; its history is intact. Select it and press `Enter` to reopen it.
 5. Press `s` in the hub, read a Peer Settings page, and press `Esc` to come back to the hub. No conversation needed to be open.
 6. Quit with `Ctrl+C` and run `chaz --config config.yaml --session work "draft the agenda"`. A session named `work` is created and opened, with `draft the agenda` waiting unsent. Run the same command again: `work` reopens, and no second session appears.
@@ -904,7 +951,7 @@ Settings after opening the session to see or change its model scopes.
    `Session creation already pending — not accepted again` instead of queuing
    another session. Once the composer appears, type a draft; its agent is the
    first current peer default.
-3. Return with `Ctrl+P`. The reloaded catalog contains the new session once.
+3. Return with **Switch session** from the palette. The reloaded catalog contains the new session once.
    If it reports `Failed to load sessions: … — Ctrl+P retries.`, New still works;
    `Ctrl+P` retries the catalog without repeating the creation.
 4. If you visited Peer Settings while creation was pending, it stays in front
@@ -923,7 +970,7 @@ Settings after opening the session to see or change its model scopes.
 | **Open child** in an expanded tool run                  | Inspect the exact child's initial Directive and full transcript                                |
 | **Parent**, `/parent`, or `Alt+P` in a child            | Return to its exact spawning call when available                                               |
 | `Worker transcript · inspection only`                   | No message composer, stop, retry, approval or session-settings controls                        |
-| `Esc` or `Ctrl+P` in the inspector                      | Open the session hub                                                                           |
+| `Esc` in the inspector                                  | Open the session hub                                                                           |
 | `Ctrl+H` / `Ctrl+L`, `Ctrl+W`                           | Switch tabs, or close this local view                                                          |
 | Arrows, PageUp/PageDown, `Ctrl+O`, mouse selection      | Read, expand and copy the original transcript                                                  |
 
@@ -1212,7 +1259,7 @@ switching sessions discards old responses. These are not atomic cross-peer views
 
 1. In chat, type `/models`. The Models page opens with `Session` selected. Press `↓` to select an attached agent's row, then `Enter`; the picker title names that agent's scope.
 2. Type to filter models and press `Enter` to apply one. You return to Models with a per-agent override for **this session only**. To back out instead, press `Esc` in the picker: you return to Models with no model change. Press `Esc` on Models to return to chat.
-3. Open the session hub with `Ctrl+P`, then press `s` (or `Ctrl+S`). This opens **Peer**, not the highlighted session's Settings. Select Backends (key `2`) to inspect configured backends without editing them. Press `Esc` to return to the session hub, then `Esc` to return to chat. Merely browsing either scope does not write settings.
+3. Open the session hub with `Ctrl+P` then `Enter` (**Switch session**), then press `s` (or `Ctrl+S`). This opens **Peer**, not the highlighted session's Settings. Select Backends (key `2`) to inspect configured backends without editing them. Press `Esc` to return to the session hub, then `Esc` to return to chat. Merely browsing either scope does not write settings.
 
 ### Reading Settings details
 
@@ -1445,7 +1492,7 @@ It is set by hand today. Extensions may set it through the same validated, permi
    Agent: chaz
    ```
 
-3. Press `Ctrl+P`. The hub row shows the description on its second line, dimmed, and cut short with `…` when the pane is narrow:
+3. Open **Switch session** from the palette. The hub row shows the description on its second line, dimmed, and cut short with `…` when the pane is narrow:
 
    ```text
    +--[ Sessions ]-------------------------------------------+
@@ -1641,7 +1688,7 @@ all history for each keystroke.
 
 1. In a conversation, submit a message and keep typing a second draft. The
    first action may remain pending while the second draft and local scrolling
-   stay usable. Open Settings with Ctrl+S, or the hub with Ctrl+P; browsing cached
+   stay usable. Open Settings with Ctrl+S, or the hub with **Switch session** in the palette; browsing cached
    data does not wait for the first write. If the write remains slow, the status
    reports:
 

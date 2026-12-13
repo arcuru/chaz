@@ -263,7 +263,7 @@ context:
                 process.expect("New session")
                 process.send("\x07")
                 process.expect("Tasks")
-                process.send("\x10")  # Ctrl+P from Jobs opens the hub.
+                process.send("\x10\r")  # Ctrl+P, Enter: Switch session from Jobs.
                 process.expect("New session")
                 process.send("n")
                 process.expect_absent("New session")

@@ -40,6 +40,7 @@ use tokio_stream::StreamExt;
 #[path = "../../../../lib/src/test_support/counting_backend.rs"]
 mod activity_backend;
 mod bridge_impl;
+mod command_palette;
 mod components;
 mod creation;
 mod field_sheet;
@@ -408,6 +409,7 @@ pub(super) enum Overlay {
         scroll: u16,
     },
     ContextHelp(HelpPage),
+    CommandPalette(command_palette::Palette),
     SessionPreview(Box<session_preview::Preview>),
     /// Modal input for renaming a session. Submitting an empty string clears
     /// the alias (matches `/name` with no arg).
@@ -687,6 +689,7 @@ pub(super) struct App {
     pub(super) backend_available: bool,
     pub(super) backend_notice: Option<String>,
     pub(super) debug_mode: bool,
+    ansi_theme: bool,
     /// Mirror of `Server::is_startup_ready`, refreshed each frame in `ui`.
     /// Drives the "⟳ reconciling agents…" status indicator on the fast-start
     /// path; the deferred at-startup work clears it once the gate opens.
@@ -897,6 +900,7 @@ impl App {
             backend_available: true,
             backend_notice: None,
             debug_mode: false,
+            ansi_theme: false,
             startup_ready: true,
             session_list: Vec::new(),
             worker_groups: Default::default(),

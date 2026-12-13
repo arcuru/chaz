@@ -45,6 +45,8 @@ use theme::SYSTEM as COLOR_SYSTEM;
 use theme::TOOL as COLOR_TOOL;
 use theme::USER as COLOR_USER;
 
+#[cfg(test)]
+mod command_palette_tests;
 mod composer;
 mod content;
 pub(super) use content::plain_command_text;
@@ -316,6 +318,9 @@ pub(super) fn ui(
     app.settings_layout = super::SettingsLayout::for_size(f.area().width, f.area().height);
     if app.settings_too_small() {
         settings::ui_too_small(f, app);
+        if app.ansi_theme {
+            theme::apply_ansi(f.buffer_mut());
+        }
         return;
     }
 
@@ -390,6 +395,9 @@ pub(super) fn ui(
         widgets::status_strip(f, area, &warning);
         app.click_regions.retain(|r| r.y >= area.bottom());
     }
+    if app.ansi_theme {
+        theme::apply_ansi(f.buffer_mut());
+    }
 }
 
 fn backend_status(app: &App) -> Option<String> {
@@ -418,6 +426,11 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 }
 
 pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
+    if let Some(Overlay::CommandPalette(palette)) = &mut app.overlay {
+        app.click_regions.clear();
+        palette.draw(f);
+        return;
+    }
     match &app.overlay {
         Some(Overlay::Help { scroll }) => {
             let scroll = *scroll;
@@ -436,7 +449,7 @@ pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         Some(Overlay::RenamePrompt { .. }) => ui_rename_overlay(f, app),
-        None => {}
+        Some(Overlay::CommandPalette(_)) | None => {}
     }
 }
 
@@ -608,7 +621,7 @@ fn render_context_help(f: &mut ratatui::Frame, app: &App, page: &HelpPage) {
             lines.push(Line::from("[Keys here]   Actions"));
             lines.push(Line::from("Enter     Submit composer"));
             lines.push(Line::from("Ctrl+S    Open Session Settings"));
-            lines.push(Line::from("Ctrl+P    Open session hub"));
+            lines.push(Line::from("Ctrl+P/K  Open command palette"));
             lines.push(Line::from(if app.completion.is_some() {
                 "Esc       Dismiss completion"
             } else if app.current().is_some_and(|tab| tab.active_turns > 0) {
@@ -1970,13 +1983,13 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let used = x.saturating_sub(area.x);
     let remaining = area.width.saturating_sub(used) as usize;
     if let Some(hint) = [
-        " Ctrl+N new · Ctrl+T thinking · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions",
-        " Ctrl+P sessions",
+        " Ctrl+N new · Ctrl+T thinking · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette",
+        " Ctrl+P palette",
     ]
     .into_iter()
     .find(|hint| hint.chars().count() <= remaining)
@@ -2347,7 +2360,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(list, chunks[0]);
 
     // Footer: a one-shot notice (failed open/create), else the keys the hub
-    // actually owns. Esc/Ctrl+P lead back only when a conversation is open.
+    // actually owns. Esc leads back only when a conversation is open.
     let bar = Style::default()
         .bg(Color::Rgb(0x1a, 0x1d, 0x26))
         .fg(Color::White);
@@ -2387,11 +2400,13 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         let width = chunks[1].width as usize;
         let hint = [
             format!(
-                " ↑↓ select · Enter open{inspect} · n new / Ctrl+N · r rename · s peer settings{back} · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
             ),
+            format!(" Enter open{inspect} · n new · s peer settings{back} · Ctrl+K · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
             format!(" Enter open{inspect} · n new · s settings{back}"),
+            format!(" Enter open · n new{back} · Ctrl+K palette"),
             format!(" Enter open{inspect} · n new{back}"),
         ]
         .into_iter()

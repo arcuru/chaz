@@ -299,6 +299,18 @@ impl TuiBridge {
                             continue;
                         } else if app.overlay.is_some() {
                             match input::handle_overlay_key(&mut app, key) {
+                                input::OverlayKey::Palette(action) => {
+                                    command_palette::dispatch(
+                                        action,
+                                        &mut app,
+                                        server,
+                                        &backend,
+                                        &self.secrets,
+                                        approval_tx,
+                                        notify_tx,
+                                        &models_tx,
+                                    );
+                                }
                                 input::OverlayKey::Chat(action) => {
                                     handle_chat_action(
                                         action,
@@ -322,6 +334,8 @@ impl TuiBridge {
                                 }
                                 _ => continue,
                             }
+                        } else if command_palette::handle_shortcut(&mut app, key) {
+                            // Palette shortcut consumed (including underneath modal input).
                         } else if app.field_sheet.is_some()
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -383,44 +397,6 @@ impl TuiBridge {
                                 | TuiMode::Jobs
                                 | TuiMode::ModelPicker
                                 | TuiMode::Settings(_) => {}
-                            }
-                        } else if key.code == KeyCode::Char('p')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            // Ctrl+P toggles the session hub. In chat mode it
-                            // opens it; in the hub it returns to the open
-                            // conversation, or reloads a hub that has none (or
-                            // whose catalog failed to load).
-                            match app.mode {
-                                TuiMode::NewSession | TuiMode::Jobs => {
-                                    open_session_picker(&mut app)
-                                }
-                                TuiMode::Chat => {
-                                    handle_chat_action(
-                                        ChatAction::OpenPicker,
-                                        &mut app,
-                                        server,
-                                        &backend,
-                                        &self.secrets,
-                                        approval_tx,
-                                        notify_tx,
-                                        &models_tx,
-                                    );
-                                }
-                                TuiMode::SessionPicker => {
-                                    if app.tabs.is_empty() || app.session_picker_error.is_some() {
-                                        open_session_picker(&mut app);
-                                    } else {
-                                        app.mode = TuiMode::Chat;
-                                    }
-                                }
-                                TuiMode::ModelPicker => {
-                                    app.mode = app.model_picker_caller;
-                                }
-                                // Settings users get out via Esc; Ctrl+P is a
-                                // no-op here so it doesn't compete with the
-                                // category navigation flow.
-                                TuiMode::Settings(_) => {}
                             }
                         } else if key.code == KeyCode::Char('h')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -672,6 +648,11 @@ impl TuiBridge {
                                 .is_some_and(|o| o.id == observation_id)
                         }) {
                             app.tabs[idx].pending_approval = Some(exchange);
+                            if idx == app.active_tab
+                                && matches!(app.overlay, Some(Overlay::CommandPalette(_)))
+                            {
+                                app.overlay = None;
+                            }
                         } else {
                             // Tab was closed but an approval snuck through — deny
                             // so the runtime doesn't hang waiting.
@@ -709,7 +690,11 @@ impl TuiBridge {
                     // A background operation can replace the overlay's caller.
                     if matches!(
                         app.overlay,
-                        Some(Overlay::ContextHelp(_) | Overlay::SessionPreview(_))
+                        Some(
+                            Overlay::ContextHelp(_)
+                                | Overlay::SessionPreview(_)
+                                | Overlay::CommandPalette(_)
+                        )
                     ) {
                         app.overlay = None;
                     }
