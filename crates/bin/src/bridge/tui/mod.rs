@@ -1456,6 +1456,7 @@ fn restore_terminal() {
 
 pub(super) struct Observation {
     pub id: u64,
+    preview: Option<tokio::sync::watch::Receiver<Option<chaz_core::backends::TurnPreview>>>,
     watch: presentation::SessionWatch,
     _forwarder: Option<supervised::Task<()>>,
 }
@@ -1494,6 +1495,8 @@ async fn setup_session(
             .await?;
     }
     let observation_id = presentation::next_id();
+    let mut backend = backend;
+    let preview = executor.then(|| backend.observe_turns(session_db_id.clone()));
     let forwarder = if executor {
         // Per-session raw approval channel → tagged forward to shared channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<ApprovalExchange>(8);
@@ -1524,6 +1527,7 @@ async fn setup_session(
     let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
     Ok(Observation {
         id: observation_id,
+        preview,
         watch,
         _forwarder: forwarder,
     })

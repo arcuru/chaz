@@ -184,6 +184,11 @@ impl TuiBridge {
             // Inputs and operation results remain separate from projections.
             for batch_slot in 0..MAX_ACTIONS_PER_FRAME {
                 let overdue = presentation::next_overdue(&app);
+                let preview = app
+                    .tabs
+                    .get_mut(app.active_tab)
+                    .and_then(|tab| tab.live.observation.as_mut())
+                    .and_then(|obs| obs.preview.as_mut());
                 let action = tokio::select! {
                     event = events.next() => {
                         let Some(event) = event else { break 'run };
@@ -212,6 +217,15 @@ impl TuiBridge {
                     }
                     Some(msg) = connection_rx.recv() => Action::Connection(msg),
                     Some(msg) = app.operations.recv() => Action::Operation(msg),
+                    Ok(()) = async {
+                        match preview {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        needs_draw = true;
+                        break;
+                    },
                     _ = notify_rx.notified() => {
                         needs_draw = true;
                         break;

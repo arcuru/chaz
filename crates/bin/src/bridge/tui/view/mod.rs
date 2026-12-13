@@ -873,11 +873,20 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     );
     let jump_call = app.active_mut().live.jump_call.take();
     let tab = app.active();
-    let activity = tab
-        .job
-        .is_none()
-        .then(|| turn_activity_line(tab.active_turns))
-        .flatten();
+    // Keep previews out of the cached, selectable transcript. The watch
+    // belongs to this registration and disappears on close or rebind.
+    let preview = tab
+        .live
+        .observation
+        .as_ref()
+        .and_then(|obs| obs.preview.as_ref())
+        .and_then(|rx| rx.borrow().clone());
+    let activity = preview_lines(preview).unwrap_or_else(|| {
+        turn_activity_line(tab.active_turns)
+            .filter(|_| tab.job.is_none())
+            .into_iter()
+            .collect()
+    });
 
     // Snapshot what we need from `tab` before releasing the borrow so the
     // approval panel can take a &mut borrow of app.click_regions.
@@ -976,9 +985,10 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // whole transcript and scrolling to `scroll`.
     let cache = &tab.live.render;
     let transcript_height = *cache.offsets.last().unwrap_or(&0);
-    let activity_height = activity
-        .as_ref()
-        .map_or(0, |l| wrapped_height(l, inner_width));
+    let activity_height: usize = activity
+        .iter()
+        .map(|line| wrapped_height(line, inner_width))
+        .sum();
     let content_height = transcript_height + activity_height;
     let messages_height = messages_height as usize;
     // Collapsing output or resizing can leave a bottom-relative offset beyond
@@ -1012,10 +1022,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .take_while(|(_, start)| **start < view_end)
         .map(|(l, _)| l.clone())
         .collect();
-    if transcript_height < view_end
-        && let Some(line) = activity
-    {
-        visible.push(line);
+    if transcript_height < view_end {
+        visible.extend(activity);
     }
     let head_skip = scroll.saturating_sub(cache.offsets.get(first).copied().unwrap_or(0));
     let head_skip = head_skip.min(u16::MAX as usize) as u16;
@@ -1863,6 +1871,25 @@ fn build_transcript(
     (lines, pending_clicks, sources)
 }
 
+fn preview_lines(preview: Option<chaz_core::backends::TurnPreview>) -> Option<Vec<Line<'static>>> {
+    use chaz_core::{backends::TurnPreview, security::approval_display::quarantine_capped};
+    let dim = Style::default().fg(COLOR_DIM);
+    Some(match preview? {
+        TurnPreview::Tool(name) => vec![Line::styled(
+            format!("  Tool · {} · Esc stop", quarantine_capped(&name, 128).text),
+            dim,
+        )],
+        TurnPreview::Prose(text) => {
+            let mut lines = vec![Line::styled("  Draft · Esc stop", dim)];
+            lines.extend(
+                text.lines()
+                    .map(|s| Line::from(quarantine_capped(s, 4096).text)),
+            );
+            lines
+        }
+    })
+}
+
 /// Render the tab bar: one line across the top showing each tab's title,
 /// active tab highlighted, with a clickable × close marker on each tab when
 /// there's more than one tab. Also records click regions for tab-activate
@@ -2708,6 +2735,40 @@ mod chat_frame_tests {
             })
             .collect();
         (rows, (cursor.x, cursor.y))
+    }
+
+    #[tokio::test]
+    async fn live_preview_is_transient_and_not_transcript_history() {
+        use crate::bridge::tui::{Observation, presentation};
+        use chaz_core::backends::TurnPreview;
+        let (_instance, mut app) = super::transcript_tests::app_with(vec![]).await;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (sender, _) = presentation::channel();
+        let watch =
+            presentation::SessionWatch::open(&app.active().session_db, sender.clone(), false)
+                .await
+                .unwrap();
+        app.active_mut().live.observation = Some(Observation {
+            id: presentation::next_id(),
+            watch,
+            preview: Some(rx),
+            _forwarder: None,
+        });
+        let rev = app.active().live.transcript_rev;
+        for (preview, expected) in [
+            (TurnPreview::Prose("partial".into()), "partial"),
+            (TurnPreview::Prose("partial reply".into()), "partial reply"),
+            (TurnPreview::Tool("get_time".into()), "Tool · get_time"),
+        ] {
+            tx.send_replace(Some(preview));
+            assert!(draw(&mut app, 70, 20).0.join("\n").contains(expected));
+            assert!(app.active().entries.is_empty());
+            assert_eq!(app.active().live.transcript_rev, rev);
+        }
+        tx.send_replace(None);
+        assert!(!draw(&mut app, 70, 20).0.join("\n").contains("get_time"));
+        drop(app);
+        sender.drain().await;
     }
 
     #[tokio::test]

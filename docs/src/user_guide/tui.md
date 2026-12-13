@@ -186,6 +186,29 @@ The TUI has four main pieces:
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
 
+## Watch a local turn as it runs
+
+| In the conversation          | Meaning                                                               |
+| ---------------------------- | --------------------------------------------------------------------- |
+| `Draft · Esc stop`           | The latest part of a streaming Chat Completions answer, in plain text |
+| `Tool · get_time · Esc stop` | The tool being handled, including time waiting for approval           |
+| `Esc`                        | Request a stop during a running turn, outside a modal                 |
+
+The draft is a rolling preview (up to 4 KiB), not a message. It belongs to
+one open session on the executing peer. It disappears when the call ends;
+only the normal session refresh adds the recorded response to history.
+Remote observers see recorded updates, not local drafts. Anthropic Messages
+and Responses still display their prose on completion. Tool status does not
+stream tool output.
+
+1. In a locally executing tab using Chat Completions, ask for a long explanation.
+   While the provider sends text, look for `Draft · Esc stop` below the history.
+2. Press `Esc` before the answer finishes. The preview disappears without
+   adding a half-written answer to the transcript. Wait for the stop to settle.
+3. Ask again and let the turn finish. The recorded answer replaces the draft.
+   If the connection drops instead, the preview is discarded. Check the turn
+   outcome before resubmitting: earlier tools may already have run.
+
 ## Reading messages and tool output
 
 | Content / control              | Display or action                                                                                 |

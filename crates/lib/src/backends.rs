@@ -272,6 +272,7 @@ pub struct BackendManager {
     backends: Vec<Backend>,
     secrets: SecretStore,
     session_scope: Option<(String, String)>,
+    preview: Option<(String, tokio::sync::watch::Sender<Option<TurnPreview>>)>,
     /// Optional override used by integration tests to bypass the OpenAI dispatch
     /// path. When set, `chat_with_tools_for_model` and `supports_tools_for_model`
     /// route through this trait object instead of constructing an `OpenAI` from
@@ -340,13 +341,63 @@ impl ChatContext {
     }
 }
 
+/// Ephemeral feedback for a locally executing turn, never a transcript record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnPreview {
+    Prose(String),
+    Tool(String),
+}
+
+/// Clearing on drop also covers cancelled futures and failed retries.
+pub(crate) struct PreviewGuard(tokio::sync::watch::Sender<Option<TurnPreview>>);
+
+impl PreviewGuard {
+    pub(crate) fn prose(&self, text: &str) {
+        // Retain only a rolling tail; neither slow frames nor long completions
+        // should queue a growing series of copies of the response.
+        let start = text.ceil_char_boundary(text.len().saturating_sub(4096));
+        self.0
+            .send_replace(Some(TurnPreview::Prose(text[start..].into())));
+    }
+}
+
+impl Drop for PreviewGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
 impl BackendManager {
+    /// Attach to this registration only. Spawned sessions may inherit a
+    /// backend clone, but must never publish into the parent's tab.
+    pub fn observe_turns(
+        &mut self,
+        session: String,
+    ) -> tokio::sync::watch::Receiver<Option<TurnPreview>> {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        self.preview = Some((session, tx));
+        rx
+    }
+
+    fn preview_guard(&self) -> Option<PreviewGuard> {
+        let (id, tx) = self.preview.as_ref()?;
+        let (session, _) = self.session_scope.as_ref()?;
+        (session == id && !tx.is_closed()).then(|| PreviewGuard(tx.clone()))
+    }
+
+    pub(crate) fn preview_tool(&self, name: &str) -> Option<PreviewGuard> {
+        let guard = self.preview_guard()?;
+        guard.0.send_replace(Some(TurnPreview::Tool(name.into())));
+        Some(guard)
+    }
+
     /// Create a new backend manager
     pub fn new(backends: &Option<Vec<Backend>>, secrets: SecretStore) -> Self {
         Self {
             backends: backends.as_ref().cloned().unwrap_or_default(),
             secrets,
             session_scope: None,
+            preview: None,
             mock: None,
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -369,6 +420,7 @@ impl BackendManager {
             backends: Vec::new(),
             secrets,
             session_scope: None,
+            preview: None,
             mock: Some(mock),
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -831,6 +883,19 @@ impl BackendManager {
         resolved_model: &str,
         cache: &crate::cache::CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
+        self.chat_round(model, messages, tools, resolved_model, cache, false)
+            .await
+    }
+
+    pub(crate) async fn chat_round(
+        &self,
+        model: Option<&str>,
+        messages: &[RuntimeMessage],
+        tools: &[ToolDefinition],
+        resolved_model: &str,
+        cache: &crate::cache::CacheOptions,
+        interactive: bool,
+    ) -> Result<LLMResponse, LlmError> {
         if let Some(mock) = &self.mock {
             return mock
                 .chat_with_cache(messages, tools, resolved_model, cache)
@@ -846,7 +911,10 @@ impl BackendManager {
             .session_scope
             .as_ref()
             .map(|(session, caller)| self.secrets.session_cache_key(session, caller, backend));
-        let client = BackendClient::for_model(backend, &self.secrets, resolved_model)?;
+        let mut client = BackendClient::for_model(backend, &self.secrets, resolved_model)?;
+        if interactive && let BackendClient::OpenAI(chat) = &mut client {
+            chat.preview = self.preview_guard();
+        }
         if backend.api_for_model(resolved_model) != ModelApi::Responses {
             crate::responses::validate_foreign_history(messages)?;
         }
@@ -1021,6 +1089,58 @@ mod tests {
     // ================================================================
     // BackendManager construction + listing
     // ================================================================
+
+    #[tokio::test]
+    async fn local_turn_previews_before_completion_and_clears_on_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = backend("local", &["test"]);
+        config.api_base = Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.api_key = Some("test-key".into());
+        let mut mgr = BackendManager::new(&Some(vec![config]), empty_secrets().await);
+        let mut rx = mgr.observe_turns("tab".into());
+        assert!(
+            mgr.for_session("child", "agent")
+                .preview_tool("other")
+                .is_none()
+        );
+        let mgr = mgr.for_session("tab", "agent");
+        let tool = mgr.preview_tool("get_time").unwrap();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            Some(TurnPreview::Tool("get_time".into()))
+        );
+        drop(tool);
+        assert_eq!(*rx.borrow_and_update(), None);
+
+        let provider = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !String::from_utf8_lossy(&request).contains("\"stream\":true") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                assert!(request.len() < 16384);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n").await.unwrap();
+            // The final event cannot be sent until the consumer sees the draft.
+            rx.changed().await.unwrap();
+            assert_eq!(
+                *rx.borrow_and_update(),
+                Some(TurnPreview::Prose("hello".into()))
+            );
+            socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await.unwrap();
+        };
+        let cache = crate::cache::CacheOptions::default();
+        let call = mgr.chat_round(Some("test"), &[], &[], "test", &cache, true);
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(call, provider)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(response.unwrap(), LLMResponse::Text { content, .. } if content == "hello world")
+        );
+        assert_eq!(*rx.borrow(), None);
+    }
 
     #[tokio::test]
     async fn empty_backend_manager_reports_nothing() {
