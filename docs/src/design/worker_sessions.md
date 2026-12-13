@@ -57,6 +57,7 @@ versioned link and outcome formats do not change.
 | Record               | Owner  | What it identifies                                                                           |
 | -------------------- | ------ | -------------------------------------------------------------------------------------------- |
 | `worker_spawns_v1`   | Parent | Spawn ID → call site, child DB ID and Directive row ID                                       |
+| `worker_sends_v1`    | Parent | Spawn ID and sequence → follow-up call site, child DB ID and new Directive row ID            |
 | `worker_origin_v1`   | Child  | Parent DB ID and spawn ID                                                                    |
 | `worker_outcomes_v1` | Child  | Directive, attempt, optional execution branch, terminal kind and optional final entry row ID |
 
@@ -77,6 +78,12 @@ not an acknowledged cancellation. Even a completed attempt with a missing
 result reference cannot supply a result preview. Conversely, a parent tool
 timeout does not prove the child stopped: its eventual reply can still appear
 in the child. Inspect the existing records before considering another spawn.
+
+## Following up without restoring authority
+
+`worker_send` serializes submission against the live child runtime. It checks the parent session and Agent, current participation and writer, reciprocal spawn and native call, and the previous Directive's terminal outcome. The parent records the new call and Directive ID before the child transaction commits and wakes execution. A partial write can leave a reference without a Directive; it does not authorize replay. Each answer uses the existing per-Directive outcome protocol. Waits select the newest request for that child in the caller's invocation, not an arbitrary later message.
+
+The runtime captures concrete tool names and effective grant ceilings at spawn. Each turn still applies current restrictions. Neither the stored references nor a new template lookup can recreate this runtime.
 
 ## Reopening is not resuming
 

@@ -1087,8 +1087,12 @@ async fn nested_tool_wrapped_scrolled_header_hits_exclude_provenance_and_bodies(
 }
 
 #[tokio::test]
-async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions() {
-    use chaz_core::session::worker_links::{WorkerCallSite, WorkerEvidence, WorkerSpawn};
+async fn worker_followups_keep_chronology_and_directive_scoped_evidence() {
+    use crate::bridge::tui::workers;
+    use chaz_core::session::{
+        BridgeKind, SessionIndex, SessionStatus,
+        worker_links::{WorkerCallSite, WorkerEvidence, WorkerSpawn},
+    };
     let (_instance, mut app) = app_with(vec![]).await;
     let db = app.active().session_db.clone();
     let session = Session::new(
@@ -1115,6 +1119,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         terminal: false,
     };
     append(&session, record(&attempt, 0, message)).await;
+    let followup_calls = TurnTranscriptMessage::ModelResponse {
+        model_sequence: 2,
+        content: None,
+        tool_calls: (0..2)
+            .map(|i| ToolCallRequest {
+                id: format!("worker-{i}"), // provider IDs can repeat across responses
+                name: "worker_send".into(),
+                arguments: serde_json::json!({
+                    "session_db_id": "unavailable-target",
+                    "message": format!("follow-up {i}"),
+                    "async": true,
+                    "output_schema": {"type": "integer"},
+                })
+                .to_string(),
+            })
+            .collect(),
+        provider_extra: Default::default(),
+        metadata: None,
+        terminal: false,
+    };
+    append(&session, record(&attempt, 1, followup_calls)).await;
     let spawn = WorkerSpawn {
         version: 1,
         spawn_id: "one".into(),
@@ -1141,6 +1166,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
     reload(&mut app).await;
     assert!(app.active().live.tool_activity.items[0].worker.is_some());
     assert!(app.active().live.tool_activity.items[1].worker.is_none());
+    // Supply the projected library values without depending on follow-up table layout.
+    let followup = |i| WorkerSpawn {
+        directive_id: TurnRequestId::parse(format!("follow-{i}")),
+        call: WorkerCallSite {
+            model_sequence: 2,
+            call_index: i,
+            call_id: format!("worker-{i}"),
+            ..spawn.call.clone()
+        },
+        ..spawn.clone()
+    };
+    let first = followup(0);
+    let second = followup(1);
+    app.active_mut().live.tool_activity.link_worker_turns(&[
+        second.clone(),
+        spawn.clone(),
+        first.clone(),
+    ]);
+    let items = &app.active().live.tool_activity.items;
+    assert_eq!(items[2].worker.as_ref(), Some(&first));
+    assert_eq!(items[3].worker.as_ref(), Some(&second));
     let key = app.active().live.tool_activity.items[0].key.clone();
     let mut bad = spawn.call.clone();
     bad.model_sequence += 1;
@@ -1149,16 +1195,24 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
     bad.execution_id = Some("other".into());
     assert!(!key.matches_worker(&bad));
     app.active_mut().live.workers.data.evidence.insert(
-        "one".into(),
+        workers::evidence_key(&spawn),
         Ok(WorkerEvidence {
             state: "failed",
             result: Some(entry("system", "CHILD-FAILURE", EntryType::Error)),
             activity_at: None,
         }),
     );
+    app.active_mut().live.workers.data.evidence.insert(
+        workers::evidence_key(&first),
+        Ok(WorkerEvidence {
+            state: "completed",
+            result: Some(entry("helper", "FOLLOWUP-REPLY", EntryType::Message)),
+            activity_at: None,
+        }),
+    );
     draw(&mut app, 120, 35);
     let compact = text(&app);
-    assert!(compact.contains("1 linked Workers · Open workers"));
+    assert!(compact.contains("3 linked Worker turns · Open workers"));
     assert!(compact.contains("Parent prose survives."));
     assert!(!compact.contains("CHILD-FAILURE"));
     app.active_mut().live.expanded_runs.insert(key.run.clone());
@@ -1170,7 +1224,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         "{expanded}"
     );
     assert!(expanded.contains("Open child · failed"));
-    assert!(expanded.contains("Child result: CHILD-FAILURE"));
+    let original_result = expanded.find("Child result: CHILD-FAILURE").unwrap();
+    let first_request = expanded
+        .find("Worker follow-up (async) · requested: follow-up 0")
+        .unwrap();
+    let first_result = expanded.find("Child result: FOLLOWUP-REPLY").unwrap();
+    let second_request = expanded
+        .find("Worker follow-up (async) · requested: follow-up 1")
+        .unwrap();
+    assert!(
+        original_result < first_request
+            && first_request < first_result
+            && first_result < second_request
+    );
+    assert!(expanded[second_request..].contains("Open child · child evidence not loaded"));
+    for index in [2, 3] {
+        assert!(
+            app.click_regions
+                .iter()
+                .any(|region| matches!(region.target, ClickTarget::OpenWorker(i) if i == index))
+        );
+    }
     assert!(expanded.contains("Parent prose survives."));
     assert!(!expanded.contains('\x1b'));
     let hit = app
@@ -1202,7 +1276,7 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         .workers
         .data
         .evidence
-        .get_mut("one")
+        .get_mut(&workers::evidence_key(&spawn))
         .unwrap()
         .as_mut()
         .unwrap()
@@ -1219,4 +1293,45 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
             assert!(child.width() <= width as usize);
         }
     }
+
+    workers::open_picker(&mut app);
+    let catalog = |app: &mut App| {
+        workers::apply_linked_catalog(
+            app,
+            vec![SessionIndex {
+                session_db_id: spawn.child_session_id.clone(),
+                source: Some("spawn:reference".into()),
+                bridge: BridgeKind::Spawn,
+                created_at: None,
+                status: SessionStatus::Active,
+                name: Some("same child".into()),
+            }],
+            workers::Groups {
+                turns: vec![spawn.clone(), first.clone(), second.clone()],
+                ..Default::default()
+            },
+        )
+    };
+    catalog(&mut app);
+    app.picker_index = 3;
+    catalog(&mut app);
+    assert_eq!(workers::picker_turn(&app), Some(&second));
+    assert_eq!(app.picker_selection(), spawn.child_session_id);
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal.draw(|f| ui_picker(f, &mut app)).unwrap();
+    let shown = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(shown.contains("Worker turn #1 · \"same child\""));
+    let first_line = shown
+        .find("completed · Worker follow-up (async) · requested: follow-up 0")
+        .unwrap();
+    let second_line = shown
+        .find("child evidence not loaded · Worker follow-up (async) · requested: follow-up 1")
+        .unwrap();
+    assert!(first_line < second_line);
 }

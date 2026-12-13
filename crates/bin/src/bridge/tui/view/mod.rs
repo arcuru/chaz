@@ -2188,6 +2188,10 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         let current_session_db_id = app.current().map(|tab| tab.session_db_id.clone());
         let now = Utc::now();
+        let parent = app
+            .workers_filter
+            .as_deref()
+            .and_then(|id| app.tab_index_for(id));
         for i in window.rows() {
             let info = &app.session_list[i];
             let is_selected = i + 1 == app.picker_index;
@@ -2223,7 +2227,13 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
             // loaded only for rows visible in the picker viewport.
             let row_error = app.session_row_errors.contains_key(&info.session_db_id);
             let stale_suffix = if row_error { " ⚠ metadata stale" } else { "" };
-            let header = if info.loaded {
+            let turn = app.worker_groups.turns.get(i);
+            let header = if turn.is_some() {
+                format!(
+                    "{marker}Worker turn #{} · {title}{current_marker}{closed_suffix}{stale_suffix}",
+                    i + 1
+                )
+            } else if info.loaded {
                 format!(
                     "{marker}{branch}{title}{current_marker} [{bridge}] {agent_str} • {age}{closed_suffix}{stale_suffix}"
                 )
@@ -2270,7 +2280,10 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
             // The row's second line carries the browse-only description, if
             // any; it stays blank otherwise so row height is unchanged.
             let note = app.worker_groups.notes.get(&info.session_db_id);
-            match note.or(info.description.as_ref()) {
+            let summary = turn
+                .zip(parent)
+                .map(|(turn, parent)| tool_activity::picker_turn_summary(&app.tabs[parent], turn));
+            match summary.as_ref().or(note).or(info.description.as_ref()) {
                 Some(description) => {
                     // Clip by terminal cells after the indent so wide text
                     // still ends in an ellipsis instead of being cut silently.

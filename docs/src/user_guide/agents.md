@@ -2,7 +2,7 @@
 
 Chaz Agents have persistent identity as _Living Agents_ — each Agent is its own eidetica database signed by a per-Agent key. Whoever holds the key hosts the Agent. Sessions declare participating Agents by listing their pubkeys in the session's AuthSettings; routing follows key possession.
 
-An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a configured one-shot LLM call with no keys and no persistent identity, invocable from that Agent only via `spawn_worker`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
+An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a child session with no keys or persistent identity of its own, created by `spawn_worker` and continued with `worker_send`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
 
 Agents are created through administration, not root configuration: `/agent new` creates an Agent DB on this peer and `/agent import` joins one shared from another peer. Root `config.yaml` holds only local runner settings (backends, connections, paths, bridges) plus runner preferences such as `default_agents` that _name_ hosted agents. Worker templates declared under an Agent travel with that Agent's DB as part of its config. See [Startup and the first agent](#startup-and-the-first-agent) and [The Agent DB decides](#the-agent-db-decides).
 
@@ -1155,11 +1155,19 @@ For a declared `researcher` Worker:
 
 ## Joining background Workers
 
-`worker_wait` observes the exact submitted Directive's outcome, not the latest message in the child transcript. The join belongs to the invocation that created the Worker: either one recorded interactive turn or one schedule fire. Knowing the ID does not let a later turn, another fire, or another Agent join it. Both tools must be available in the Agent's scope. A scheduled fire cannot obtain interactive tool approval and does not take over the routing of a pinned chat.
+`worker_wait` observes the exact submitted Directive's outcome, not the latest message in the child transcript. The join targets the last request for that child submitted by the current invocation (`spawn_worker` or `worker_send`): either one recorded interactive turn or one schedule fire. Knowing the ID does not let a later turn, another fire, or another Agent join it. Both tools must be available in the Agent's scope. A scheduled fire cannot obtain interactive tool approval and does not take over the routing of a pinned chat.
 
 1. Call `spawn_worker` with `{"name":"researcher","task":"Find the canonical reference","async":true}`. Save the child DB ID and submit any other independent Workers before waiting.
 2. Pass that ID to `worker_wait`, for example `{"session_db_id":"<child DB ID>","timeout_seconds":30}`. The parent yields its slot if it holds one. A successful response is `{"result":"Canonical reference found","state":"completed"}`.
 3. A short wait can return `{"state":"pending"}`. Wait again in the same turn; it did not cancel or resubmit anything. If a later turn tries the same handle, it gets `Tool error: Worker result unavailable for this invocation`. Inspect the Worker in the session UI if you have access rather than submitting it again on the basis of that error.
+
+## Following up with a Worker
+
+Only the original Agent in the original parent session can ask a follow-up, including on a later turn. The executor keeps the Worker's prompt, model selection, depth, concrete tool list and per-tool grant ceilings in memory. A new turn uses the same child transcript, subject to context limits. Current restrictions can narrow access but editing the parent cannot raise those ceilings. A restart leaves the transcript available for inspection, not execution.
+
+1. Spawn `{"name":"researcher","task":"Check the two references","async":true}` and save the returned child ID as `A`.
+2. If `worker_send` with `{"session_db_id":"A","message":"How many were current?","output_schema":{"type":"integer"}}` arrives before the first result commits, it returns `Tool error: Worker unavailable: check ownership, executor and prior completion`. Inspect `/workers` or call `worker_wait` in the spawning turn. Check the transcript before retrying a submission after an interruption.
+3. Once the first request completes, send the question. A possible inline result is `2`. For another question, send `{"session_db_id":"A","message":"Which was newer?","async":true}`. The response is `Worker follow-up submitted asynchronously in session A`. Wait in this invocation for the new answer. `/workers` lists separate requests that open the same child transcript.
 
 ## Joining structured answers
 

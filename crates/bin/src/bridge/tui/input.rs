@@ -33,7 +33,7 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
         ("# Session", ""),
         ("/sessions", "open session picker"),
         ("/jobs", "open Jobs ancestry and wait monitor"),
-        ("/workers", "inspect this session's linked Workers"),
+        ("/workers", "inspect this session's linked Worker turns"),
         ("/parent", "return to the exact spawning call (Alt+P)"),
         ("/new", "create a new session [agent group] (Ctrl+N)"),
         ("/groups", "list configured agent groups"),

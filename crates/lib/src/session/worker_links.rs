@@ -7,6 +7,7 @@ use eidetica::{Database, store::Table, transaction::Transaction};
 use serde::{Deserialize, Serialize};
 
 const SPAWNS: &str = "worker_spawns_v1";
+const SENDS: &str = "worker_sends_v1";
 const ORIGIN: &str = "worker_origin_v1";
 const OUTCOMES: &str = "worker_outcomes_v1";
 const VERSION: u32 = 1;
@@ -80,6 +81,49 @@ pub async fn worker_spawns(db: &Database) -> anyhow::Result<Vec<WorkerSpawn>> {
     spawns_in_txn(&db.new_transaction().await?).await
 }
 
+/// Original links followed by sends in submission order for each child.
+pub async fn worker_turns(db: &Database) -> anyhow::Result<Vec<WorkerSpawn>> {
+    turns_in_txn(&db.new_transaction().await?).await
+}
+
+pub async fn worker_turns_at(
+    db: &Database,
+    tips: &eidetica::Snapshot,
+) -> anyhow::Result<Vec<WorkerSpawn>> {
+    turns_in_txn(&db.new_transaction_at(tips).await?).await
+}
+
+async fn turns_in_txn(txn: &Transaction) -> anyhow::Result<Vec<WorkerSpawn>> {
+    let mut turns = spawns_in_txn(txn).await?;
+    let mut sends = txn
+        .get_store::<Table<WorkerSpawn>>(SENDS)
+        .await?
+        .search(|_| true)
+        .await?;
+    sends.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, send) in sends {
+        require_version(send.version)?;
+        let mut chain = turns.iter().filter(|t| t.spawn_id == send.spawn_id);
+        let original = chain
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Missing Worker spawn"))?;
+        anyhow::ensure!(
+            original.child_session_id == send.child_session_id
+                && original.call.agent == send.call.agent
+                && key == send_key(&send.spawn_id, chain.count() + 1)
+                && !turns.iter().any(|old| old.call == send.call
+                    || (old.spawn_id == send.spawn_id && old.directive_id == send.directive_id)),
+            "Invalid Worker send chain"
+        );
+        turns.push(send);
+    }
+    Ok(turns)
+}
+
+fn send_key(spawn: &str, sequence: usize) -> String {
+    format!("{spawn}:{sequence:020}")
+}
+
 /// Gate a model observation before opening the supplied child ID. Even a
 /// locally readable child is not available to a different invocation.
 pub(crate) async fn joinable_worker_spawn(
@@ -103,6 +147,32 @@ pub(crate) async fn joinable_worker_spawn(
         "Worker invocation does not match or the link is ambiguous"
     );
     Ok(spawn.clone())
+}
+
+pub(crate) async fn joinable_worker_turn(
+    parent: &Database,
+    child: &str,
+    caller: &WorkerCallSite,
+) -> anyhow::Result<WorkerSpawn> {
+    let turns = worker_turns(parent).await?;
+    if let Some(send) = turns
+        .iter()
+        .rev()
+        .find(|t| t.child_session_id == child && t.call.same_invocation(caller))
+    {
+        joinable_worker_spawn(
+            parent,
+            child,
+            &turns
+                .iter()
+                .find(|t| t.spawn_id == send.spawn_id)
+                .unwrap()
+                .call,
+        )
+        .await?;
+        return Ok(send.clone());
+    }
+    anyhow::bail!("No Worker request in this invocation")
 }
 
 /// Read display references from the same snapshot as the parent transcript.
@@ -377,11 +447,29 @@ pub async fn verify_worker_spawn(
 ) -> anyhow::Result<SessionEntry> {
     let txn = parent.new_transaction().await?;
     let recorded: Option<WorkerSpawn> = optional_row(&txn, SPAWNS, &spawn.spawn_id).await?;
+    let original =
+        recorded.ok_or_else(|| anyhow::anyhow!("Worker relation not recorded in parent"))?;
+    if original == *spawn {
+        return check_worker_spawn(parent, &txn, child, spawn).await;
+    }
     anyhow::ensure!(
-        recorded.as_ref() == Some(spawn),
-        "Worker relation not recorded in parent"
+        turns_in_txn(&txn).await?.contains(spawn),
+        "Unknown Worker send"
     );
-    check_worker_spawn(parent, &txn, child, spawn).await
+    check_worker_spawn(parent, &txn, child, &original).await?;
+    check_native_call(&txn, spawn, "worker_send").await?;
+    let directive = child
+        .new_transaction()
+        .await?
+        .get_store::<Table<SessionEntry>>("entries")
+        .await?
+        .get(spawn.directive_id.as_str())
+        .await?;
+    anyhow::ensure!(
+        directive.entry_type == EntryType::Directive && directive.sender == spawn.call.agent,
+        "Invalid Worker follow-up"
+    );
+    Ok(directive)
 }
 
 async fn check_worker_spawn(
@@ -417,6 +505,15 @@ async fn check_worker_spawn(
         directive.entry_type == EntryType::Directive,
         "Worker target is not a Directive"
     );
+    check_native_call(parent_txn, spawn, "spawn_worker").await?;
+    Ok(directive)
+}
+
+async fn check_native_call(
+    parent_txn: &Transaction,
+    spawn: &WorkerSpawn,
+    tool: &str,
+) -> anyhow::Result<()> {
     let records = parent_txn
         .get_store::<Table<TurnTranscriptRecord>>(super::TURN_TRANSCRIPT_STORE)
         .await?
@@ -426,13 +523,38 @@ async fn check_worker_spawn(
         r.identity.as_ref().is_some_and(|identity| identity.agent == spawn.call.agent && identity.execution_id == spawn.call.execution_id)
             && matches!(&r.message, TurnTranscriptMessage::ModelResponse { model_sequence, tool_calls, .. }
                 if *model_sequence == spawn.call.model_sequence
-                && tool_calls.get(spawn.call.call_index).is_some_and(|call| call.id == spawn.call.call_id && call.name == "spawn_worker"))
+                && tool_calls.get(spawn.call.call_index).is_some_and(|call| call.id == spawn.call.call_id && call.name == tool))
     }).count();
     anyhow::ensure!(
         matches == 1,
         "Worker requires one exact native spawning call"
     );
-    Ok(directive)
+    Ok(())
+}
+
+/// Publish before committing the child transaction: its subscription may wake immediately.
+pub(crate) async fn publish_send(
+    parent: &Database,
+    previous: &WorkerSpawn,
+    send: &WorkerSpawn,
+) -> anyhow::Result<()> {
+    let txn = parent.new_transaction().await?;
+    let turns = turns_in_txn(&txn).await?;
+    let chain = turns.iter().filter(|t| t.spawn_id == previous.spawn_id);
+    anyhow::ensure!(
+        chain.clone().next_back() == Some(previous) && !turns.iter().any(|t| t.call == send.call),
+        "Stale or repeated Worker send"
+    );
+    check_native_call(&txn, send, "worker_send").await?;
+    insert_once(
+        &txn,
+        SENDS,
+        &send_key(&send.spawn_id, chain.count()),
+        send.clone(),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 fn outcome_key(attempt: &str, execution: Option<&str>) -> String {
