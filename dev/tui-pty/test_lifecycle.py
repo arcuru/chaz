@@ -408,10 +408,10 @@ default_agents: [chaz]
                     process.send(shortcut + "\x1b")
                     process.expect(other, offset=offset)
                     offset = len(process.raw)
-                    process.send("\x10")
-                    process.expect("New session", offset=offset)
+                    process.send("\x10\r")
+                    process.expect_screen("+ New session")
                     offset = len(process.raw)
-                    process.send(shortcut + "\x10")
+                    process.send(shortcut + "\x1b")
                     process.expect(other, offset=offset)
 
                 server.reply = "pty-tabs-ok"
@@ -832,8 +832,8 @@ eidetica:
                 process.expect_screen("> Overview", timeout=1)
                 offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("SERVICE-CACHED-TRANSCRIPT", timeout=1)
-                offset = len(process.raw); process.send("\x10")
-                process.expect_screen("New session", timeout=1)
+                offset = len(process.raw); process.send("\x10\r")
+                process.expect_screen("+ New session", timeout=1)
                 process.send("n")  # queues create/open behind the accepted write
                 process.expect_screen("Draft not submitted", timeout=1)
                 process.send("\x10")  # loading composer → hub, without cancelling creation
@@ -842,7 +842,7 @@ eidetica:
                 process.expect_screen("Backends", timeout=1)
                 offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("New session", timeout=1)
-                offset = len(process.raw); process.send("\x10")
+                offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("SERVICE-CACHED-TRANSCRIPT", timeout=1)
                 visible_input("界NAV-LIVE")
                 # Leave the real service paused long enough that even a

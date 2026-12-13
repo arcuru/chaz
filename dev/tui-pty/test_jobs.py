@@ -308,7 +308,7 @@ context:
                 # Close first so the hub cannot just focus an existing tab.
                 process.send("\x17")
                 process.expect("unsent-parent-draft")
-                process.send("\x10")
+                process.send("\x10\r")
                 process.expect("New session")
                 process.expect_absent("Loading sessions")
                 process.expect("[other]")  # The job row, before the older parent.

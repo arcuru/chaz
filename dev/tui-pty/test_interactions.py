@@ -185,7 +185,7 @@ backends: []
                 process.send("X")
                 process.expect_screen("Ship XFriday", timeout=5)
                 capture("draft-restored-40x8")
-                process.send("\x10")
+                process.send("\x10\r")
                 process.expect_screen("> + New session", timeout=5)
                 process.send("i")
                 process.expect_screen("Select a saved session to inspect", timeout=5)
@@ -596,7 +596,7 @@ eidetica:
                     process.send("accepted-held-write\r")
                     process.expect_screen("action(s) pending")
                     if mode == "inline":
-                        process.send("\x10")
+                        process.send("\x10\r")
                         process.expect_screen("Sessions")
                         process.send("s")
                         process.expect_screen("Peer Settings")

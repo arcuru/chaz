@@ -168,11 +168,11 @@ context:
             assert time.monotonic() < deadline, "composer operation not settled"
         p.drain(.2)
         # Prime catalog while only the parent exists, then resume it.
-        p.send("\x10")
+        p.send("\x10\r")
         p.expect("[tui]")
         assert "[spawn]" not in "\n".join(p.screen.display)
         p.screen_capture(OUT, "before-spawn")
-        p.send("\x10")
+        p.send("\x1b")
         p.expect("agent: chaz")
         # Keep another already-connected client in Chat while the daemon
         # creates the child, so its account snapshot lacks that child's hint.
@@ -182,7 +182,7 @@ context:
         old.expect("agent: chaz")
         p.send("PARENT-REQUEST\r")
         assert parent_entered.wait(20), "parent model not entered"
-        p.send("\x10")
+        p.send("\x10\r")
         p.expect("[tui]")
         p.expect_absent("Loading sessions")
         assert "[spawn]" not in "\n".join(p.screen.display)
@@ -263,7 +263,7 @@ context:
         old.expect("PARENT-RESULT")
         old.send("unsent-parent-draft")
         old.expect("unsent-parent-draft")
-        old.send("\x10")
+        old.send("\x10\r")
         old.expect("[tui]")  # Wait for the unfiltered catalog, not cached /workers rows.
         old.expect("[spawn]")
         click_text(old, "[spawn]")
@@ -378,7 +378,7 @@ context:
         old.screen_capture(OUT, "unavailable-child-reference")
         old.send("\x1b")
         old.expect("Worker transcript")
-        old.send("\x10")
+        old.send("\x10\r")
         old.expect("independent-root")
         old.expect("legacy-worker")
         old.expect("legacy ancestry unknown")
@@ -394,7 +394,7 @@ context:
         while "chaz daemon ready" not in (OUT / "executor-cases-restart.log").read_text():
             assert last.poll() is None and time.monotonic() < deadline
             time.sleep(.05)
-        old.send("\x10")
+        old.send("\x1b")  # Leave the hub and return to the inspected parent.
         old.expect("outcome unknown")
         old.expect("completed attempt; result unavailable")
         old.screen_capture(OUT, "interrupted-after-executor-restart")

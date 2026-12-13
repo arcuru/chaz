@@ -2314,7 +2314,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             " · i inspect"
         };
-        let width = chunks[1].width as usize;
+        let width = (chunks[1].width as usize).saturating_sub(operation.chars().count());
         let hint = [
             format!(
                 " ↑↓ select · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
