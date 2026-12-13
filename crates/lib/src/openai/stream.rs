@@ -136,7 +136,7 @@ struct Tool {
     id: String,
     function: bool,
     name: String,
-    arguments: String,
+    arguments: Option<String>,
 }
 
 impl Tool {
@@ -151,8 +151,9 @@ impl Tool {
         if let Some(function) = delta.function {
             self.name
                 .push_str(function.name.as_deref().unwrap_or_default());
-            self.arguments
-                .push_str(function.arguments.as_deref().unwrap_or_default());
+            if let Some(arguments) = function.arguments {
+                self.arguments.get_or_insert_default().push_str(&arguments);
+            }
         }
         Ok(())
     }
@@ -161,15 +162,19 @@ impl Tool {
         if !self.function || self.id.trim().is_empty() || self.name.trim().is_empty() {
             return Err(invalid("incomplete tool call"));
         }
-        // The runtime expects a JSON object and can otherwise coerce bad JSON to
-        // a default value. Never let a partial argument string get that far.
-        if serde_json::from_str::<Map<String, Value>>(&self.arguments).is_err() {
+        let arguments = self
+            .arguments
+            .ok_or_else(|| invalid("missing tool arguments"))?;
+        // Some providers explicitly send an empty string for zero arguments.
+        // Every nonempty string must still be a complete JSON object.
+        if !arguments.is_empty() && serde_json::from_str::<Map<String, Value>>(&arguments).is_err()
+        {
             return Err(invalid("tool arguments must be a complete JSON object"));
         }
         Ok(json!({
             "id": self.id,
             "type": "function",
-            "function": {"name": self.name, "arguments": self.arguments},
+            "function": {"name": self.name, "arguments": arguments},
         }))
     }
 }
@@ -208,11 +213,12 @@ async fn assemble(
                 return Err(invalid("unexpected choice"));
             }
             if let Some(reason) = choice.finish_reason {
-                match reason.as_str() {
-                    "" | "error" | "function_call" => return Err(invalid("invalid finish reason")),
-                    "length" => return Err(LlmError::TruncatedOutput { reason }),
-                    _ => finish_reason = Some(reason),
+                if matches!(reason.as_str(), "" | "error" | "function_call") {
+                    return Err(invalid("invalid finish reason"));
                 }
+                // The shared decoder handles output limits for bounded prose.
+                // Tool calls still require a non-truncated finish below.
+                finish_reason = Some(reason);
             } else if choice.delta.is_none() {
                 return Err(invalid("missing delta"));
             }
@@ -453,7 +459,7 @@ mod tests {
         assert_eq!(previews, ["partial"]);
         assert!(matches!(result, Err(LlmError::TruncatedOutput { .. })));
 
-        for arguments in ["{", "null", "[]"] {
+        for arguments in [json!("{"), json!("null"), json!("[]"), Value::Null] {
             let tool = json!({"tool_calls": [{"index": 0, "id": "a", "type": "function",
                 "function": {"name": "f", "arguments": arguments}}]});
             let result = assemble(iter([Ok(chunk(tool, Some("tool_calls")))]), |_| {}).await;
@@ -465,7 +471,11 @@ mod tests {
         let result = assemble(iter([Ok(chunk(json!({}), Some("tool_calls")))]), |_| {}).await;
         assert!(matches!(result, Err(LlmError::InvalidRequest { .. })));
         let result = assemble(
-            iter([Ok(chunk(json!({"content": "partial"}), Some("length")))]),
+            iter([Ok(chunk(
+                json!({"content": "partial", "tool_calls": [{"index": 0, "id": "a",
+                    "type": "function", "function": {"name": "f", "arguments": ""}}]}),
+                Some("length"),
+            ))]),
             |_| {},
         )
         .await;
@@ -497,6 +507,75 @@ mod tests {
         assert!(matches!(result, Err(LlmError::InvalidRequest { .. })));
     }
 
+    fn request() -> ChatRequest<'static> {
+        ChatRequest {
+            model: "test",
+            messages: vec![],
+            tools: None,
+            reasoning: None,
+            reasoning_effort: None,
+            usage: UsageOpts { include: true },
+            max_completion_tokens: None,
+            max_tokens: None,
+        }
+    }
+
+    async fn mock_completion(body: ResponseTemplate) -> Result<Value, LlmError> {
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/chat/completions"))
+            .respond_with(body)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::with_config(
+            OpenAIConfig::new()
+                .with_api_base(server.uri())
+                .with_api_key("test"),
+        );
+        complete(&client, request(), |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn completed_sse_matches_json_for_length_limited_prose_and_zero_argument_calls() {
+        for (reason, message, delta) in [
+            (
+                "length",
+                json!({"content": "partial prose"}),
+                json!({"content": "partial prose"}),
+            ),
+            (
+                "tool_calls",
+                json!({"tool_calls": [{"id": "a", "type": "function",
+                "function": {"name": "get_time", "arguments": ""}}]}),
+                json!({"tool_calls": [{"index": 0, "id": "a", "type": "function",
+                "function": {"name": "get_time", "arguments": ""}}]}),
+            ),
+        ] {
+            let mut message = message;
+            message["role"] = json!("assistant");
+            let expected = mock_completion(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"index": 0, "message": message, "finish_reason": reason}]
+            })))
+            .await
+            .unwrap();
+            let frames = format!(
+                "data: {}\n\ndata: {}\n\n",
+                chunk(delta, None),
+                chunk(json!({}), Some(reason))
+            );
+            let response =
+                |frames| ResponseTemplate::new(200).set_body_raw(frames, "text/event-stream");
+            let actual = mock_completion(response(format!("{frames}data: [DONE]\n\n")))
+                .await
+                .unwrap();
+            assert_eq!(actual["choices"], expected["choices"]);
+            ChatResponse::deserialize(actual).unwrap();
+            assert!(matches!(mock_completion(response(frames)).await,
+                Err(LlmError::TruncatedOutput { reason }) if reason == "missing chat stream terminator"));
+        }
+    }
+
     #[tokio::test]
     async fn sends_one_streaming_request() {
         let server = MockServer::start().await;
@@ -516,18 +595,8 @@ mod tests {
                 .with_api_base(server.uri())
                 .with_api_key("test"),
         );
-        let request = ChatRequest {
-            model: "test",
-            messages: vec![],
-            tools: None,
-            reasoning: None,
-            reasoning_effort: None,
-            usage: UsageOpts { include: true },
-            max_completion_tokens: None,
-            max_tokens: None,
-        };
         let mut previews = Vec::new();
-        let result = complete(&client, request, |prose| previews.push(prose.to_owned())).await;
+        let result = complete(&client, request(), |prose| previews.push(prose.to_owned())).await;
         assert_eq!(previews, ["partial"]);
         assert!(matches!(result, Err(LlmError::TruncatedOutput { .. })));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
