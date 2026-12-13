@@ -200,6 +200,152 @@ fn click(app: &mut App, region: ClickRegion, right: bool) {
     );
 }
 
+fn find_fragment(terminal: &Terminal<TestBackend>, fragment: &str) -> Option<(u16, u16)> {
+    rows(terminal, 0, terminal.backend().buffer().area.height)
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(y, row)| {
+            row.find(fragment)
+                .map(|byte| (row[..byte].width() as u16, y as u16))
+        })
+}
+
+fn assert_diff_style(terminal: &Terminal<TestBackend>, fragment: &str, expected: Style) {
+    let position =
+        find_fragment(terminal, fragment).unwrap_or_else(|| panic!("missing {fragment}"));
+    let actual = terminal.backend().buffer()[position].style();
+    if let Some(fg) = expected.fg {
+        assert_eq!(actual.fg, Some(fg), "{fragment}");
+    }
+    if let Some(bg) = expected.bg {
+        assert_eq!(actual.bg, Some(bg), "{fragment}");
+    }
+    assert!(
+        actual.add_modifier.contains(expected.add_modifier),
+        "{fragment}"
+    );
+}
+
+#[tokio::test]
+async fn expanded_file_diff_is_relative_and_keeps_original_copy_and_debug() {
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    let session = Session::new(
+        chaz_core::types::ConversationId("diff".into()),
+        app.active().session_db.clone(),
+    )
+    .await;
+    let attempt = session
+        .start_turn_attempt(TurnRequestId::parse("diff"))
+        .await
+        .unwrap();
+    let mut message = model(0, 1, "Proposing changes");
+    let TurnTranscriptMessage::ModelResponse { tool_calls, .. } = &mut message else {
+        unreachable!()
+    };
+    tool_calls[0].name = "edit_file".into();
+    tool_calls[0].arguments = serde_json::json!({
+        "path": "fixture.txt",
+        "edits": [
+            {"old_text": "old\ncontext\n", "new_text": "new\ncontext\n"},
+            {"old_text": "", "new_text": "\tcopy cafe\u{301} \\n literal"}
+        ],
+    })
+    .to_string();
+    append(&session, record(&attempt, 0, message)).await;
+    reload(&mut app).await;
+    let terminal = draw(&mut app, 120, 50);
+    assert!(find_fragment(&terminal, "Requested diff:").is_none());
+    app.active_mut().expand_all = true;
+    let terminal = draw(&mut app, 120, 50);
+    assert!(find_fragment(&terminal, "lines relative to each snippet").is_some());
+    assert!(find_fragment(&terminal, "@@ -1,2 +1,2 @@").is_some());
+    assert!(find_fragment(&terminal, "@@ -0,0 +1,1 @@").is_some());
+    assert!(find_fragment(&terminal, "\\ No newline at end of preview text").is_some());
+    assert!(find_fragment(&terminal, "1     -old").is_some());
+    assert!(find_fragment(&terminal, "1 +new").is_some());
+    assert_diff_style(&terminal, "-old", theme::diff_del());
+    assert_diff_style(&terminal, "+new", theme::diff_add());
+    assert!(find_fragment(&terminal, "+context").is_none());
+    assert!(find_fragment(&terminal, "-context").is_none());
+    let rendered = "    copy café \\n literal";
+    let (x, y) = find_fragment(&terminal, rendered).unwrap();
+    assert!(y > find_fragment(&terminal, "Arguments:").unwrap().1);
+    input::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+    );
+    let end = x + rendered.width() as u16 - 1;
+    input::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Drag(MouseButton::Left), end, y),
+    );
+    let copied = input::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Up(MouseButton::Left), end, y),
+    );
+    let Some(input::MouseOutcome::Copy(copied)) = copied else {
+        panic!("expanded argument body must remain copyable");
+    };
+    assert_eq!(copied, "\tcopy cafe\u{301} \\n literal");
+    app.debug_mode = true;
+    let terminal = draw(&mut app, 120, 50);
+    assert!(find_fragment(&terminal, "Requested diff:").is_none());
+    // Debug preserves JSON escapes but display text still passes through NFC.
+    assert!(find_fragment(&terminal, r"\tcopy café").is_some());
+}
+
+#[tokio::test]
+async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
+    use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
+    use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.active_mut().pending_approval = Some(ApprovalExchange {
+        info: ToolApprovalInfo {
+            name: "edit_file".into(),
+            risk_level: RiskLevel::Medium,
+            arguments_display: r#"{"path":"fixture","old_text":"was\n","new_text":"now\n"}"#.into(),
+        },
+        decision_tx: tx,
+    });
+    let terminal = draw(&mut app, 100, 24);
+    assert_diff_style(&terminal, "-was", theme::diff_del());
+    assert_diff_style(&terminal, "+now", theme::diff_add());
+    let info = &mut app.active_mut().pending_approval.as_mut().unwrap().info;
+    info.arguments_display =
+        r#"{"path":"fixture","old_text":"[REDACTED]","new_text":"now\n"}"#.into();
+    let terminal = draw(&mut app, 100, 24);
+    assert!(find_fragment(&terminal, "[REDACTED]").is_some());
+    assert!(find_fragment(&terminal, "+now").is_none());
+    let info = &mut app.active_mut().pending_approval.as_mut().unwrap().info;
+    info.name = "write_file".into();
+    info.arguments_display = r#"{"path":"fixture","content":"proposed\u202e\u001b[31m\n"}"#.into();
+    let narrow = draw(&mut app, 44, 24);
+    assert!(find_fragment(&narrow, "@@").is_none());
+    assert!(find_fragment(&narrow, "[31m").is_none());
+    let short = draw(&mut app, 100, 10);
+    assert!(find_fragment(&short, "@@").is_none());
+    let terminal = draw(&mut app, 100, 24);
+    assert!(
+        find_fragment(
+            &terminal,
+            "Partial diff: proposed content only; previous content unknown"
+        )
+        .is_some()
+    );
+    assert!(find_fragment(&terminal, "@@ -0,0 +1,1 @@").is_some());
+    assert_diff_style(&terminal, "+proposed��[31m", theme::diff_add());
+    let deny = *app
+        .click_regions
+        .iter()
+        .find(|r| matches!(r.target, ClickTarget::ApprovalDeny))
+        .unwrap();
+    assert_eq!(deny.y, find_fragment(&terminal, "[n] deny").unwrap().1);
+    click(&mut app, deny, false);
+    assert_eq!(rx.await.unwrap(), ApprovalDecision::Deny);
+}
+
 #[tokio::test]
 async fn stored_thinking_summaries_have_independent_header_and_keyboard_toggles() {
     let (_instance, mut app) = app_with(Vec::new()).await;
@@ -930,8 +1076,8 @@ async fn nested_tool_toggles_refresh_keyboard_mouse_and_copy_keep_identity() {
         for width in [20, 40, 80] {
             let terminal = draw(&mut app, width, 30);
             assert_eq!(
-                rows(&terminal, 1, 26),
-                reference(&app, width, 25),
+                rows(&terminal, 1, 25),
+                reference(&app, width, 24),
                 "width {width} scroll {scroll}"
             );
         }

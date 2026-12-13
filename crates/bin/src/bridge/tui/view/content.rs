@@ -1,9 +1,16 @@
 //! Display-only projections of message Markdown and tool output.
 //! Stored entries and runtime/wire serialization remain untouched.
 
+use std::sync::LazyLock;
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
+use syntect::{
+    easy::HighlightLines,
+    highlighting::{self, StyleModifier, Theme, ThemeItem},
+    parsing::SyntaxSet,
+};
 use tui_markdown::{Options, StyleSheet};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -114,8 +121,11 @@ fn write_value(value: &Value, depth: usize, output: &mut String) {
     }
 }
 
-/// Only Chaz presentation choices live here; Markdown interpretation and table
-/// layout belong to tui-markdown. In particular, highlighting is not enabled.
+// Only the renderer's fence hook can put a literal LF in a code-block span:
+// code bodies are split into lines first. Strip both markers before projection.
+// Avoid tui-markdown's own highlighter, which round-trips untrusted code via ANSI.
+const FENCE_MARKER: &str = "\n";
+
 #[derive(Clone)]
 struct ChazStyles;
 
@@ -127,10 +137,10 @@ impl StyleSheet for ChazStyles {
         ""
     }
     fn code(&self) -> Style {
-        theme::accent().bg(theme::BAR_BG)
+        theme::accent().bg(theme::palette().surface)
     }
     fn code_block_fence(&self) -> &str {
-        ""
+        FENCE_MARKER
     }
     fn link(&self) -> Style {
         theme::accent().add_modifier(Modifier::UNDERLINED)
@@ -152,40 +162,268 @@ impl StyleSheet for ChazStyles {
     }
 }
 
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static CODE_THEME: LazyLock<Theme> = LazyLock::new(|| {
+    let mut code = Theme::default();
+    // Encode semantic slots rather than RGB so ANSI colors survive syntect.
+    code.settings.foreground = Some(highlighting::Color::BLACK);
+    code.scopes = [
+        "keyword, storage",
+        "entity.name",
+        "string",
+        "constant",
+        "comment",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, scope)| ThemeItem {
+        scope: scope.parse().expect("static syntax scope"),
+        style: StyleModifier {
+            foreground: Some(highlighting::Color {
+                r: index as u8 + 1,
+                ..highlighting::Color::BLACK
+            }),
+            ..StyleModifier::default()
+        },
+    })
+    .collect();
+    code
+});
+
+// On a cache miss, bound the total grammar input per message (including empty
+// lines) and the maximum line size. Rendering and copying still keep all text.
+const HIGHLIGHT_BYTES: usize = 16 * 1024;
+const HIGHLIGHT_LINE_BYTES: usize = 1024;
+
+fn fence_info<'a>(line: &'a Line<'_>) -> Option<&'a str> {
+    if line.style != ChazStyles.code() {
+        return None;
+    }
+    line.spans.last()?.content.strip_prefix(FENCE_MARKER)
+}
+
+fn project_line(line: Line<'_>) -> (Line<'static>, String) {
+    let mut copy = String::new();
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    if !line.spans.is_empty() {
+        spans.push(Span::raw("  "));
+    }
+    for span in line.spans {
+        let safe = safe_line(&span.content);
+        copy.push_str(&copy_line(&span.content, &safe));
+        spans.push(Span::styled(safe, span.style));
+    }
+    (Line::from(spans).style(line.style), copy)
+}
+
+fn highlight_code(
+    highlighter: &mut HighlightLines<'_>,
+    span: &Span<'_>,
+) -> Result<Option<Vec<Span<'static>>>, syntect::Error> {
+    let input = format!("{}\n", span.content);
+    let parts = highlighter.highlight_line(&input, &SYNTAXES)?;
+    // Ratatui segments each span independently. If a grammar cuts a grapheme
+    // (e.g. at a combining mark), keep this line in its intact fallback span.
+    let mut boundaries = input.grapheme_indices(true).map(|(i, _)| i).peekable();
+    let mut offset = 0;
+    for (_, part) in &parts {
+        while boundaries.peek().is_some_and(|&i| i < offset) {
+            boundaries.next();
+        }
+        if boundaries.peek() != Some(&offset) {
+            return Ok(None);
+        }
+        offset += part.len();
+    }
+    Ok(Some(
+        parts
+            .into_iter()
+            .filter_map(|(style, part)| {
+                let part = part.strip_suffix('\n').unwrap_or(part);
+                let p = theme::palette();
+                let fg = match style.foreground.r {
+                    1 => p.accent,
+                    2 => p.tool,
+                    3 => p.warn,
+                    4 => p.assistant_gutter,
+                    5 => p.subtle,
+                    _ => p.text,
+                };
+                (!part.is_empty()).then(|| Span::styled(part.to_owned(), span.style.fg(fg)))
+            })
+            .collect(),
+    ))
+}
+
 /// Library output is still untrusted display text: quarantine decoded entities,
 /// link targets and code, then retain safe original spelling for clipboard use.
 /// The caller's width-keyed transcript cache owns resize invalidation.
 pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)> {
     let options = Options::new(ChazStyles).table_width(width.saturating_sub(2));
-    let text = tui_markdown::from_str_with_options(content, &options);
-    text.lines
-        .into_iter()
-        .map(|line| {
-            let mut copy = String::new();
-            let mut spans = Vec::with_capacity(line.spans.len() + 1);
-            if !line.spans.is_empty() {
-                spans.push(Span::raw("  "));
+    let mut lines = tui_markdown::from_str_with_options(content, &options)
+        .lines
+        .into_iter();
+    let mut projected = Vec::with_capacity(lines.len());
+    let mut budget = HIGHLIGHT_BYTES;
+    while let Some(line) = lines.next() {
+        let Some(info) = fence_info(&line) else {
+            projected.push(project_line(line));
+            continue;
+        };
+        let token = info.split_whitespace().next().unwrap_or_default();
+        let mut highlighter = None;
+        if !token.is_empty() && token.len() <= 32 && budget > 0 {
+            // Tabs and quarantine replacements can expand the input up to 4x.
+            let cost = lines
+                .as_slice()
+                .iter()
+                .take_while(|line| fence_info(line).is_none())
+                .try_fold(0usize, |total, line| {
+                    let bytes = line.spans.last()?.content.len();
+                    if bytes >= HIGHLIGHT_LINE_BYTES {
+                        return None;
+                    }
+                    // Charge fixed per-line work as well as input bytes.
+                    let total = total + bytes * 4 + 64;
+                    (total <= budget).then_some(total)
+                });
+            if let Some(cost) = cost.filter(|&bytes| bytes > 0)
+                && let Some(syntax) = SYNTAXES.find_syntax_by_token(token)
+            {
+                budget -= cost;
+                highlighter = Some(HighlightLines::new(syntax, &CODE_THEME));
             }
-            for span in line.spans {
-                let safe = safe_line(&span.content);
-                copy.push_str(&copy_line(&span.content, &safe));
-                spans.push(Span::styled(safe, span.style));
+        }
+        for (index, line) in lines
+            .by_ref()
+            .take_while(|line| fence_info(line).is_none())
+            .enumerate()
+        {
+            let (mut display, copy) = project_line(line);
+            if let Some(active) = &mut highlighter
+                && let Some(code) = display.spans.last()
+            {
+                match highlight_code(active, code) {
+                    Ok(Some(spans)) => {
+                        display.spans.pop();
+                        display.spans.extend(spans);
+                    }
+                    Ok(None) => {}
+                    Err(_) => highlighter = None,
+                }
             }
-            (Line::from(spans).style(line.style), copy)
-        })
-        .collect()
+            // Keep decoration on the same row only when it fits: no extra
+            // wrapped rows or logical clipboard lines, even at narrow widths.
+            if index == 0 && !token.is_empty() {
+                let label = clipped(&token[..token.floor_char_boundary(96)], 24);
+                let badge = format!("[{label}]");
+                if display.width() + 2 + badge.width() <= width as usize {
+                    display.spans.push(Span::raw("  "));
+                    display.spans.push(Span::styled(badge, theme::dim_on_bar()));
+                }
+            }
+            projected.push((display, copy));
+        }
+    }
+    projected
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::tui::selection::{CopyText, Selection};
     use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
+        Terminal,
+        backend::TestBackend,
         text::Text,
-        widgets::{Paragraph, Widget, Wrap},
+        widgets::{Paragraph, Wrap},
     };
     use unicode_width::UnicodeWidthStr;
+
+    fn draw(input: &str, width: u16) -> (Terminal<TestBackend>, CopyText) {
+        let mut sources = CopyText::default();
+        let mut row = 0;
+        let text = Text::from(
+            markdown(input, width)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (line, copy))| {
+                    sources.add(index, row, &copy, width);
+                    row += Paragraph::new(line.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width);
+                    line
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(width, row as u16)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(text).wrap(Wrap { trim: false }),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        (terminal, sources)
+    }
+
+    #[test]
+    fn fenced_rust_styles_and_badge_do_not_change_copy() {
+        let input = "~~~rs extra info\nlet s = \"cafe\u{301}\"; /* open\n\tinside */\nlet n = 42; // \u{1b}[2J\n~~~";
+        for width in [16, 48] {
+            let (terminal, copy) = draw(input, width);
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(2, 0)].symbol(), "l");
+            assert_eq!(buffer[(2, 0)].fg, theme::palette().accent);
+            assert_eq!(buffer[(2, 0)].bg, theme::palette().surface);
+            if width == 48 {
+                assert_eq!(buffer[(10, 0)].symbol(), "\"");
+                assert_eq!(buffer[(10, 0)].fg, theme::palette().warn);
+                assert_eq!(buffer[(6, 1)].symbol(), "i");
+                assert_eq!(buffer[(6, 1)].fg, theme::palette().subtle);
+                assert_eq!(buffer[(27, 0)].symbol(), "[");
+                assert_eq!(buffer[(28, 0)].symbol(), "r");
+                assert_eq!(buffer[(28, 0)].fg, theme::palette().subtle);
+
+                let mut selection = Selection::default();
+                selection.viewport("test", 0, buffer.area, 0);
+                assert!(selection.begin(&copy, 2, 0));
+                assert_eq!(
+                    selection.finish(&copy, 28, 0).as_deref(),
+                    Some("let s = \"cafe\u{301}\"; /* open"),
+                );
+            }
+
+            let mut selection = Selection::default();
+            selection.viewport("test", 0, buffer.area, 0);
+            assert!(selection.begin(&copy, 2, 0));
+            assert_eq!(
+                selection
+                    .finish(&copy, width - 1, buffer.area.height - 1)
+                    .as_deref(),
+                Some("let s = \"cafe\u{301}\"; /* open\n\tinside */\nlet n = 42; // �[2J"),
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_untagged_and_over_budget_fences_keep_plain_code() {
+        let long = "x".repeat(HIGHLIGHT_LINE_BYTES);
+        for (info, tail) in [("not-a-syntax", ""), ("", ""), ("rs", long.as_str())] {
+            let input = format!("```{info}\nlet n = 42;\n{tail}\n```");
+            let (terminal, _) = draw(&input, 40);
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(10, 0)].symbol(), "4");
+            assert_eq!(buffer[(10, 0)].fg, theme::palette().accent);
+            assert_eq!(buffer[(10, 0)].bg, theme::palette().surface);
+            let copies = markdown(&input, 40)
+                .into_iter()
+                .map(|(_, copy)| copy)
+                .collect::<Vec<_>>();
+            assert_eq!(copies, ["let n = 42;", tail]);
+        }
+    }
 
     #[test]
     fn command_copy_preserves_lines_and_quarantines_terminal_controls() {
@@ -196,18 +434,9 @@ mod tests {
     }
 
     fn screen(input: &str, width: u16) -> String {
-        let text = Text::from(
-            markdown(input, width)
-                .into_iter()
-                .map(|(line, _)| line)
-                .collect::<Vec<_>>(),
-        );
-        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
-        let height = paragraph.line_count(width).max(1) as u16;
-        let area = Rect::new(0, 0, width, height);
-        let mut buffer = Buffer::empty(area);
-        paragraph.render(area, &mut buffer);
-        (0..height)
+        let (terminal, _) = draw(input, width);
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
             .map(|y| {
                 let mut row = String::new();
                 let mut x = 0;

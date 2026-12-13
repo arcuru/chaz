@@ -162,7 +162,10 @@ impl TuiBridge {
                 ));
             }
             if needs_draw {
-                terminal.draw(|f| view::ui(f, &mut app, server, &backend, &self.config))?;
+                terminal.draw(|f| {
+                    theme::paint_canvas(f);
+                    view::ui(f, &mut app, server, &backend, &self.config);
+                })?;
                 if first_ready_frame {
                     tracing::info!("TUI ready frame drawn");
                     first_ready_frame = false;
@@ -195,7 +198,8 @@ impl TuiBridge {
                                 // moved anything.
                                 if needs_draw && matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_) | MouseEventKind::Up(_)) {
                                     terminal.draw(|f| {
-                                        view::ui(f, &mut app, server, &backend, &self.config)
+                                        theme::paint_canvas(f);
+                                        view::ui(f, &mut app, server, &backend, &self.config);
                                     })?;
                                 }
                                 Action::Mouse(m)

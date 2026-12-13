@@ -12,6 +12,119 @@ type ToolLines = (
 
 use content::clipped;
 
+const ARGS_LABEL: &str = "args: ";
+
+pub(super) fn approval_diff(name: &str, args: &str, width: u16, rows: u16) -> Vec<Line<'static>> {
+    let budget = width.saturating_sub(ARGS_LABEL.len() as u16);
+    // Decode only complete arguments that fit the existing single-row
+    // approval preview. Never use the transcript's arguments here.
+    if rows == 0
+        || args.len() > usize::from(budget) * 4
+        || args.chars().count() > usize::from(width) * 2
+        || args.replace('\n', " ").width() > usize::from(budget)
+        || content::safe_line(&args.replace(['\n', '\r'], " ")).width() > usize::from(budget)
+    {
+        return Vec::new();
+    }
+    file_diff::preview(name, args, "")
+        .filter(|lines| {
+            lines.len() <= usize::from(rows)
+                && lines.iter().all(|line| line.width() <= usize::from(width))
+        })
+        .unwrap_or_default()
+}
+
+/// Compact approval surface used by Settings, which reserves only four rows.
+pub(super) fn render_approval_panel(
+    f: &mut ratatui::Frame,
+    click_regions: &mut Vec<ClickRegion>,
+    area: Rect,
+    tool_name: &str,
+    risk: &str,
+    args: &str,
+) {
+    render_approval_panel_with_diff(f, click_regions, area, tool_name, risk, args, Vec::new());
+}
+
+pub(super) fn render_approval_panel_with_diff(
+    f: &mut ratatui::Frame,
+    click_regions: &mut Vec<ClickRegion>,
+    area: Rect,
+    tool_name: &str,
+    risk: &str,
+    args: &str,
+    diff: Vec<Line<'static>>,
+) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::warn())
+        .title(format!(
+            " Tool approval — {} ({risk}) ",
+            content::safe_line(tool_name)
+        ))
+        .title_style(
+            Style::default()
+                .fg(theme::palette().warn)
+                .add_modifier(Modifier::BOLD),
+        );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let raw_preview = ellipsize(args, usize::from(inner.width) * 2);
+    let args_preview = clipped(
+        &raw_preview,
+        inner.width.saturating_sub(ARGS_LABEL.len() as u16),
+    );
+    let mut lines = vec![Line::from(vec![
+        Span::styled(ARGS_LABEL, theme::dim()),
+        Span::raw(args_preview),
+    ])];
+    lines.extend(diff);
+
+    let mut buttons = Vec::new();
+    let row_y = inner.y.saturating_add(lines.len() as u16);
+    let mut x = inner.x;
+    for (label, color, target) in [
+        (
+            " [y] approve ",
+            theme::palette().accent,
+            ClickTarget::ApprovalApprove,
+        ),
+        (
+            " [n] deny ",
+            theme::palette().error,
+            ClickTarget::ApprovalDeny,
+        ),
+        (
+            " [a] approve all ",
+            theme::palette().warn,
+            ClickTarget::ApprovalApproveAll,
+        ),
+    ] {
+        let width = label.len() as u16;
+        if row_y < inner.bottom() && x.saturating_add(width) <= inner.right() {
+            click_regions.push(ClickRegion {
+                x,
+                y: row_y,
+                w: width,
+                h: 1,
+                target,
+            });
+        }
+        buttons.push(Span::styled(
+            label,
+            Style::default()
+                .fg(theme::palette().selected_fg)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        ));
+        buttons.push(Span::raw("  "));
+        x = x.saturating_add(width + 2);
+    }
+    lines.push(Line::from(buttons));
+    f.render_widget(Paragraph::new(lines).style(theme::text()), inner);
+}
+
 fn preview(text: &str, arguments: bool) -> String {
     let decoded = serde_json::from_str::<Value>(text);
     let summary = match &decoded {
@@ -146,7 +259,7 @@ pub(super) fn render(
             };
             lines.push(Line::from(Span::styled(
                 text,
-                Style::default().fg(COLOR_TOOL),
+                Style::default().fg(theme::palette().tool),
             )));
         }
         if outer {
@@ -195,7 +308,7 @@ pub(super) fn render(
         if status == "failed" {
             theme::error()
         } else {
-            Style::default().fg(COLOR_TOOL)
+            Style::default().fg(theme::palette().tool)
         },
     )));
     if let Some(spawn) = &item.worker {
@@ -229,7 +342,7 @@ pub(super) fn render(
         clicks.push((lines.len(), ClickTarget::OpenWorker(index)));
         lines.push(Line::from(Span::styled(
             clipped(&format!("    Open child · {status}{stale}"), width),
-            Style::default().fg(COLOR_ACCENT),
+            theme::accent(),
         )));
         if let Some(result) = result {
             lines.push(Line::from(Span::styled(
@@ -266,6 +379,10 @@ pub(super) fn render(
             format!("    Invocation: {}", item.position.timestamp),
             theme::dim(),
         )));
+        // The preview is decoration: leave source-copy and debug arguments intact.
+        if !debug && let Some(diff) = file_diff::preview(&item.name, &item.arguments, "      ") {
+            lines.extend(diff);
+        }
         lines.push(Line::from(Span::styled("    Arguments:", theme::dim())));
         payload(&mut lines, &mut sources, &item.arguments, debug);
         if let Some(result) = &item.result {

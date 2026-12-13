@@ -79,6 +79,9 @@ pub struct Config {
     pub embedding: Option<EmbeddingConfig>,
     /// Print-mode configuration (single-shot `-p` / `--print` mode)
     pub cli: Option<CliConfig>,
+    /// Local terminal palette, chosen once at TUI startup.
+    #[serde(default)]
+    pub tui_theme: TuiTheme,
     /// Per-extension agent allowlists for the `AgentStateAdmin` cap.
     /// Each entry maps an extension name (e.g. `"schedule"`) to the
     /// list of agent display names that extension's tools may access.
@@ -106,6 +109,16 @@ pub struct Config {
     /// [`RuntimeMode::Auto`]. A standalone transport bridge effectively runs
     /// as [`RuntimeMode::Never`] (it owns no runtime; the daemon does).
     pub runtime: Option<RuntimeMode>,
+}
+
+/// Built-in terminal palette presets.
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiTheme {
+    #[default]
+    Dark,
+    Light,
+    Ansi,
 }
 
 /// The process's authority to run agent and routine work.
@@ -1225,6 +1238,7 @@ fn known_config_keys() -> HashSet<&'static str> {
         "sync_listen",
         "embedding",
         "cli",
+        "tui_theme",
         "agent_state_allowlist",
         "context_projection",
         "context_strategy",
@@ -1577,6 +1591,24 @@ mod tests {
         let cfg: Config = serde_yaml::from_str("").unwrap();
         assert!(cfg.allow_list.is_none());
         assert!(cfg.agents.is_none());
+        assert_eq!(cfg.tui_theme, TuiTheme::Dark);
+    }
+
+    #[test]
+    fn tui_theme_accepts_only_named_presets() {
+        for (name, theme) in [
+            ("dark", TuiTheme::Dark),
+            ("light", TuiTheme::Light),
+            ("ansi", TuiTheme::Ansi),
+        ] {
+            let yaml = format!("tui_theme: {name}\n");
+            assert_eq!(
+                serde_yaml::from_str::<Config>(&yaml).unwrap().tui_theme,
+                theme
+            );
+            assert!(check_unknown_config_keys(&yaml).is_empty());
+        }
+        assert!(serde_yaml::from_str::<Config>("tui_theme: solarized\n").is_err());
     }
 
     #[test]
