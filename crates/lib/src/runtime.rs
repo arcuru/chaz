@@ -926,6 +926,8 @@ pub async fn execute_scoped(
 /// What a caller knows about a turn beyond its [`ToolContext`].
 #[derive(Clone, Debug)]
 pub struct ModelCallScope {
+    /// Per-spawn final answer contract. Never inherited by nested Workers.
+    pub worker_output: Option<Arc<jsonschema::Validator>>,
     /// Admit no automatic context sources beyond the caller's explicit input.
     pub prompt_only: bool,
     pub cache: crate::cache::CacheOptions,
@@ -942,6 +944,7 @@ pub struct ModelCallScope {
 impl Default for ModelCallScope {
     fn default() -> Self {
         Self {
+            worker_output: None,
             prompt_only: false,
             cache: crate::extensions::context::default_cache_options(),
             context_strategy: None,
@@ -1969,7 +1972,10 @@ async fn run_prepared_turn(
 
     // Tool-free jobs have the same next-call/closing boundary without adding
     // tool authority or changing standalone callers' single-shot behavior.
-    if (tools.is_empty() && !tool_ctx.allow_no_reply) || !supports_tools {
+    let worker_output = projector.scope.worker_output.clone();
+    let text_only = (tools.is_empty() && !tool_ctx.allow_no_reply) || !supports_tools;
+    // Structured Workers use the same validation loop with or without tools.
+    if text_only && worker_output.is_none() {
         let mut messages = initial_messages;
         loop {
             projector.append_boundary_input(
@@ -2048,7 +2054,12 @@ async fn run_prepared_turn(
         }
     }
 
-    let tool_defs = tool_ctx.definitions();
+    let mut correcting = false;
+    let mut tool_defs = if text_only {
+        Vec::new()
+    } else {
+        tool_ctx.definitions()
+    };
     let mut messages = initial_messages;
     // Pre-turn injections are not persisted. Boundary input is checkpointed
     // by the executor, but arbitrary recorders may not restore it: keep such
@@ -2277,8 +2288,16 @@ async fn run_prepared_turn(
                 content,
                 provider_extra,
                 metadata,
-            } if !content.trim().is_empty() => {
-                let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
+            } if !content.trim().is_empty() || worker_output.is_some() => {
+                let answer = match &worker_output {
+                    Some(schema) => serde_json::from_str::<serde_json::Value>(&content)
+                        .ok()
+                        .filter(|value| schema.is_valid(value))
+                        .map(|value| value.to_string()),
+                    None => Some(content.clone()),
+                };
+                let pending =
+                    input_boundary(&recorder, model_sequence + 1, answer.is_some()).await?;
                 record_runtime(
                     &recorder,
                     RuntimeRecord::ModelResponse {
@@ -2287,18 +2306,27 @@ async fn run_prepared_turn(
                         tool_calls: Vec::new(),
                         provider_extra: provider_extra.clone(),
                         metadata: metadata.clone(),
-                        terminal: pending.is_empty(),
+                        terminal: answer.is_some() && pending.is_empty(),
                     },
                 )
                 .await?;
                 if let Some(m) = metadata {
                     acc.record(m);
                 }
-                if !pending.is_empty() {
+                if !pending.is_empty() || answer.is_none() {
                     projector.note_exchange(messages.len(), model_sequence);
                     messages.push(RuntimeMessage::assistant(content, provider_extra));
                     boundary_input_seen = true;
                     projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
+                    if answer.is_none() {
+                        if correcting {
+                            return Err("Worker output_schema mismatch after correction".into());
+                        }
+                        // Correct only the answer, never repeat a tool effect.
+                        correcting = true;
+                        tool_defs.clear();
+                        messages.push(RuntimeMessage::User("Invalid output. Return only JSON matching the requested schema, without Markdown.".into()));
+                    }
                     model_sequence += 1;
                     continue;
                 }
@@ -2309,7 +2337,7 @@ async fn run_prepared_turn(
                     ambient_hub,
                     (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                     RuntimeOutcome {
-                        body: content,
+                        body: answer.expect("invalid answers continue above"),
                         metadata: acc.finalize(),
                     },
                     projector.turn_complete_request(&messages, &tool_defs),
@@ -2380,6 +2408,9 @@ async fn run_prepared_turn(
                 provider_extra,
                 metadata,
             } => {
+                if correcting || text_only {
+                    return Err("Worker output_schema requires a JSON reply, not tool calls".into());
+                }
                 if tool_ctx.allow_no_reply
                     && tool_calls.iter().any(|call| call.name == NO_REPLY_TOOL)
                 {

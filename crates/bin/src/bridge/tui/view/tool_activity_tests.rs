@@ -1107,7 +1107,7 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
             .map(|i| ToolCallRequest {
                 id: format!("worker-{i}"),
                 name: "spawn_worker".into(),
-                arguments: format!(r#"{{"name":"helper","task":"assignment {i} 界 \\u001b[31m"}}"#),
+                arguments: format!(r#"{{"name":"helper","task":"assignment {i} 界 \\u001b[31m","output_schema":{{"type":"integer"}}}}"#),
             })
             .collect(),
         provider_extra: Default::default(),

@@ -11,19 +11,20 @@ async fn worker_fixture() -> (
     Arc<MockBackend>,
 ) {
     let (owner, server, registry) = server_fixture().await;
-    let (slot, child) = install_worker_fixture(&server, &registry).await;
+    let (slot, child) = install_worker_fixture(&server, &registry, &[]).await;
     (owner, server, slot, child)
 }
 
 async fn install_worker_fixture(
     server: &Arc<Server>,
     registry: &crate::session::SessionRegistry,
+    tools: &[&str],
 ) -> (crate::instance::ServerSlot, Arc<MockBackend>) {
     let (_, adb) = seed_agent(server, registry, "default").await;
     adb.write_config(&AgentDbConfig {
         workers: vec![crate::agent_db::WorkerDbConfig {
             name: "helper".into(),
-            tools: Some(vec![]),
+            tools: Some(tools.iter().map(|name| (*name).to_owned()).collect()),
             max_spawn_depth: Some(2),
             ..Default::default()
         }],
@@ -633,18 +634,26 @@ async fn worker_stop_observation_and_reacquisition(user_stop: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     use crate::session::worker_links::*;
-    let (_owner, server, slot, child) = worker_fixture().await;
+    let (_owner, server, registry) = server_fixture().await;
+    let (slot, child) = install_worker_fixture(&server, &registry, &["worker_wait"]).await;
     child.push_text("first child result");
-    child.push_text("second child result");
+    child.push_text(r#"{"count":"wrong"}"#);
+    child.push_text(r#"{ "count": 2 }"#);
+    child.push_text("not json");
+    child.push_text("{}");
     let gate = child.block_next_call();
     let mock = Arc::new(MockBackend::new());
-    for task in ["first assignment", "second assignment"] {
+    for task in ["first assignment", "second assignment", "failed assignment"] {
+        let mut args = serde_json::json!({"name":"helper","task":task});
+        if task != "first assignment" {
+            args["output_schema"] = serde_json::json!({"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}});
+        }
         // Providers may reuse a call ID in another model response. The full
         // native call site must keep these two creations distinct.
         mock.push_tool_calls([(
             "reused-call".into(),
             "spawn_worker".into(),
-            serde_json::json!({"name":"helper","task":task}).to_string(),
+            args.to_string(),
         )]);
     }
     mock.push_text("parent complete");
@@ -713,7 +722,7 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     await_no_processing(&server, &sid.0).await;
     let mut links = worker_spawns(&db).await.unwrap();
     links.sort_by_key(|link| link.call.model_sequence);
-    assert_eq!(links.len(), 2);
+    assert_eq!(links.len(), 3);
     assert_ne!(links[0].spawn_id, links[1].spawn_id);
     assert_ne!(links[0].child_session_id, links[1].child_session_id);
     for (index, link) in links.iter().enumerate() {
@@ -734,7 +743,14 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(outcome.terminal, WorkerTerminal::Reply);
+        assert_eq!(
+            outcome.terminal,
+            if index == 2 {
+                WorkerTerminal::Failed
+            } else {
+                WorkerTerminal::Reply
+            }
+        );
         let reopened = Session::new(
             ConversationId(link.child_session_id.clone()),
             child_db.clone(),
@@ -757,19 +773,32 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         let [commit] = completion.as_slice() else {
             panic!("expected one Worker outcome commit");
         };
-        for store in ["entries", "turn_attempts", "turn_transcript"] {
+        for store in ["entries", "turn_attempts"] {
             assert!(
                 commit.in_subtree(store),
                 "Worker completion omitted {store}"
             );
         }
+        // Replies commit their terminal model record with the outcome. Rejected
+        // replies are already recorded as nonterminal before error settlement.
+        assert_eq!(commit.in_subtree("turn_transcript"), index != 2);
         assert_eq!(
             result.unwrap().content,
-            ["first child result", "second child result"][index]
+            [
+                "first child result",
+                r#"{"count":2}"#,
+                "Error: Worker output_schema mismatch after correction"
+            ][index]
         );
     }
-    assert_eq!(mock.recorded_calls().len(), 3);
-    assert_eq!(child.recorded_calls().len(), 2);
+    assert_eq!(mock.recorded_calls().len(), 4);
+    let child_calls = child.recorded_calls();
+    assert_eq!(child_calls.len(), 5);
+    for initial in [1, 3] {
+        assert_eq!(child_calls[initial].tools.len(), 1);
+        assert_eq!(child_calls[initial].tools[0].name, "worker_wait");
+        assert!(child_calls[initial + 1].tools.is_empty());
+    }
     let tool_results: Vec<_> = mock
         .recorded_calls()
         .last()
@@ -782,7 +811,8 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         })
         .collect();
     assert!(tool_results[0].contains("first child result"));
-    assert!(tool_results[1].contains("second child result"));
+    assert!(tool_results[1].contains(r#"{"count":2}"#));
+    assert!(tool_results[2].contains("output_schema mismatch"));
     approval_task.abort();
     server.shutdown().await;
     slot.clear();
@@ -916,19 +946,26 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             .await
             .unwrap_or_else(|_| panic!("scripted phase did not start: {phase}"));
     }
-    fn spawn(task: &str) -> (String, String, String) {
+    fn spawn(task: &str, structured: bool) -> (String, String, String) {
+        let mut args = serde_json::json!({"name": "helper", "task": task, "async": true});
+        if structured {
+            args["output_schema"] =
+                serde_json::json!({"type": "array", "items": {"type": "integer"}});
+        }
         (
             "reused-spawn-id".into(),
             "spawn_worker".into(),
-            serde_json::json!({"name": "helper", "task": task, "async": true}).to_string(),
+            args.to_string(),
         )
     }
     fn wait(call: &str, child: &str, seconds: u64) -> (String, String, String) {
-        (
-            call.into(),
-            "worker_wait".into(),
-            serde_json::json!({"session_db_id": child, "timeout_seconds": seconds}).to_string(),
+        wait_args(
+            call,
+            serde_json::json!({"session_db_id": child, "timeout_seconds": seconds}),
         )
+    }
+    fn wait_args(call: &str, args: serde_json::Value) -> (String, String, String) {
+        (call.into(), "worker_wait".into(), args.to_string())
     }
     fn tool_result(model: &MockBackend, id: &str) -> String {
         model
@@ -940,7 +977,8 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             .rev()
             .find_map(|m| match m {
                 runtime::RuntimeMessage::ToolResult { call_id, content } if call_id == id => {
-                    Some(content.clone())
+                    let (_, payload) = content.split_once('\n').unwrap();
+                    Some(payload.strip_suffix("\n</tool_output>").unwrap().to_owned())
                 }
                 _ => None,
             })
@@ -960,7 +998,7 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         &["spawn_worker"],
     )
     .await;
-    let (slot, children_mock) = install_worker_fixture(&server, &registry).await;
+    let (slot, children_mock) = install_worker_fixture(&server, &registry, &[]).await;
     let owner = server.agent_index.find_by_name("default").unwrap();
     let adb = server.open_agent_db_by_name("default").await.unwrap();
     let (sid, db) = registry.create_session(Some("tui")).await.unwrap();
@@ -1012,19 +1050,19 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         let first_reply = if is_schedule {
             "scheduled first result"
         } else {
-            "interactive first result"
+            "[1,2]"
         };
         let final_reply = if is_schedule {
             "scheduled parent final"
         } else {
             "interactive parent final"
         };
-        children_mock.push_text(first_reply);
+        children_mock.push_text(if is_schedule { first_reply } else { "[ 1, 2 ]" });
         children_mock.push_err(crate::error::LlmError::Configuration {
             message: "exact second failure".into(),
         });
-        model.push_tool_calls([spawn("first instruction")]);
-        model.push_tool_calls([spawn("second instruction")]);
+        model.push_tool_calls([spawn("first instruction", !is_schedule)]);
+        model.push_tool_calls([spawn("second instruction", false)]);
         let mut fire = None;
         if is_schedule {
             let server = server.clone();
@@ -1086,8 +1124,37 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         );
         assert!(tool_result(model, "reused-spawn-id").contains(&second.child_session_id));
 
-        let (id, name, arguments) = wait("second", &second.child_session_id, 30);
-        model.push_tool_calls([wait("short", &first.child_session_id, 1)]);
+        let ids = [&first.child_session_id, &second.child_session_id];
+        let (id, name, arguments) = if is_schedule {
+            wait("second", &second.child_session_id, 30)
+        } else {
+            wait_args(
+                "second",
+                serde_json::json!({"session_db_ids": ids, "mode": "any"}),
+            )
+        };
+        if is_schedule {
+            model.push_tool_calls([wait("short", &first.child_session_id, 1)]);
+        } else {
+            model.push_tool_calls([
+                wait_args(
+                    "short",
+                    serde_json::json!({"session_db_ids": ids, "timeout_seconds": 1}),
+                ),
+                wait_args(
+                    "mixed",
+                    serde_json::json!({"session_db_ids": [&second.child_session_id, &sid.0], "mode": "any"}),
+                ),
+                wait_args(
+                    "duplicate",
+                    serde_json::json!({"session_db_ids": [ids[1], ids[1]]}),
+                ),
+                wait_args(
+                    "bad-mode",
+                    serde_json::json!({"session_db_ids": ids, "mode": "first"}),
+                ),
+            ]);
+        }
         after_two.release_with(runtime::LLMResponse::ToolCalls {
             content: None,
             tool_calls: vec![runtime::ToolCallRequest {
@@ -1113,13 +1180,41 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             "{second_result}"
         );
         assert!(!second_result.contains(first_reply));
-        model.push_tool_calls([
+        let mut later = vec![
             wait("first", &first.child_session_id, 30),
             wait("again", &first.child_session_id, 30),
-        ]);
+        ];
+        let mut partial = serde_json::Value::Null;
+        if !is_schedule {
+            partial = serde_json::from_str(&second_result).unwrap();
+            assert_eq!(
+                partial,
+                serde_json::json!({"results": [
+                    {"session_db_id": ids[0], "state": "pending"},
+                    {"session_db_id": ids[1], "state": "failed", "result": partial["results"][1]["result"].as_str().unwrap()}
+                ]})
+            );
+            later.push(wait_args("all", serde_json::json!({"session_db_ids": ids})));
+        }
+        model.push_tool_calls(later);
+        let short_started = tokio::time::Instant::now();
         after_second_join.release();
         entered(&after_pending, "after_pending").await;
-        assert!(tool_result(model, "short").contains("\"state\":\"pending\""));
+        let short: serde_json::Value = serde_json::from_str(&tool_result(model, "short")).unwrap();
+        if is_schedule {
+            assert_eq!(short, serde_json::json!({"state": "pending"}));
+        } else {
+            assert_eq!(short, partial);
+            assert!(short_started.elapsed() >= Duration::from_secs(1));
+            let mixed = tool_result(model, "mixed");
+            assert!(
+                mixed.contains("Worker result unavailable for this invocation"),
+                "{mixed}"
+            );
+            assert!(!mixed.contains("exact second failure"));
+            assert!(tool_result(model, "duplicate").contains("unique, non-empty strings"));
+            assert!(tool_result(model, "bad-mode").contains("mode must be 'all' or 'any'"));
+        }
         assert!(
             latest_worker_outcome(&first_db, &first.directive_id)
                 .await
@@ -1155,6 +1250,16 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         );
         assert!(!first_result.contains("unrelated newer child message"));
         assert_eq!(tool_result(model, "again"), first_result);
+        if !is_schedule {
+            let all: serde_json::Value = serde_json::from_str(&tool_result(model, "all")).unwrap();
+            assert_eq!(
+                all,
+                serde_json::json!({"results": [
+                    {"session_db_id": ids[0], "state": "completed", "result": first_reply},
+                    partial["results"][1]
+                ]})
+            );
+        }
         after_first_join.release();
         if let Some(fire) = fire {
             tokio::time::timeout(Duration::from_secs(10), fire)

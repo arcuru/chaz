@@ -41,9 +41,16 @@ Consider a recorded parent turn that calls `spawn_worker` with
 With `"async":true`, step 4 does not happen: the caller keeps its slot and
 gets the child DB ID in the spawn result, not the Worker's answer. If
 `worker_wait` is in scope, the same invocation can use that ID to wait for the
-exact outcome. A bounded wait can return `{"state":"pending"}` without
-cancelling the child. A later turn cannot join it just because it knows the ID.
+exact outcome, or join several of its handles under one deadline. `any` may
+return as soon as one handle has an outcome. A pending handle is not cancelled,
+and a later turn cannot join it just because it knows the ID.
 See [Joining background Workers](../user_guide/agents.md#joining-background-workers).
+
+An optional `output_schema` becomes part of the submitted Directive. The
+running child validates its answer and can make one tool-free correction.
+A valid reply is stored as compact JSON text in the ordinary final entry;
+a contract failure uses the existing `failed` outcome and error entry. The
+versioned link and outcome formats do not change.
 
 ## What the link stores
 

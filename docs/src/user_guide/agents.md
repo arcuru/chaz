@@ -1161,6 +1161,14 @@ For a declared `researcher` Worker:
 2. Pass that ID to `worker_wait`, for example `{"session_db_id":"<child DB ID>","timeout_seconds":30}`. The parent yields its slot if it holds one. A successful response is `{"result":"Canonical reference found","state":"completed"}`.
 3. A short wait can return `{"state":"pending"}`. Wait again in the same turn; it did not cancel or resubmit anything. If a later turn tries the same handle, it gets `Tool error: Worker result unavailable for this invocation`. Inspect the Worker in the session UI if you have access rather than submitting it again on the basis of that error.
 
+## Joining structured answers
+
+A Worker with an `output_schema` gets the schema in its Directive. Chaz checks the final text inside the child, before committing a reply. If the answer doesn't match, the child gets one chance to correct it without calling tools again. The child transcript retains the attempts. The parent gets the compact JSON text or a failure, not the rejected draft. The schema grants no tools and doesn't change who can inspect the session.
+
+1. Submit `{"name":"researcher","task":"Is the first reference current?","async":true,"output_schema":{"type":"boolean"}}` to `spawn_worker`. Repeat for the second reference. Call the returned IDs `A` and `B` here.
+2. Call `worker_wait` with `{"session_db_ids":["A","B"],"mode":"any"}`. One possible response is `{"results":[{"result":"true","session_db_id":"A","state":"completed"},{"session_db_id":"B","state":"pending"}]}`. Parse `result` as JSON only for completed structured Workers.
+3. In the same turn, wait for `{"session_db_id":"B"}`. If both replies missed the schema, the result is `{"result":"Error: Worker output_schema mismatch after correction","state":"failed"}`. Inspect the child before deciding whether to submit a clearer task. Waiting again cannot repair a failed answer.
+
 ## Resuming a checkpointed wait after restart
 
 A parent that is only waiting on a child job has nothing ambiguous in flight: observing is read-only. Before a `job_wait` starts observing, the executor records a **wait checkpoint** in the parent session DB, naming the exact attempt, model response, call, child handle and absolute deadline. If the executor stops while that wait is pending, the restarted executor resumes the same attempt from that checkpoint instead of holding it for `/retry`:

@@ -278,12 +278,18 @@ pub(crate) fn bridge_home_to_migrate(
         .then(|| home_str.to_string())
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkerPrompt {
+    pub system: String,
+    pub output: Option<Arc<jsonschema::Validator>>,
+}
+
 /// Per-session runtime state needed for agent processing.
 /// Keyed by `session_db_id` in `Server::sessions`.
 struct SessionRuntime {
     backend: BackendManager,
     agent_override: Option<String>,
-    worker_prompt: Option<String>,
+    worker_prompt: Option<WorkerPrompt>,
     /// Resolved spawn-time model override for a Worker child session
     /// (template → preset → inline). `None` keeps the session/agent default.
     worker_model: Option<String>,
@@ -302,7 +308,7 @@ struct SessionRuntime {
 
 /// Context for spawned agent tasks (call depth, tool scope, completion signal).
 struct SpawnContext {
-    worker_prompt: Option<String>,
+    worker_prompt: Option<WorkerPrompt>,
     /// Resolved spawn-time model override for the Worker child
     /// (`register_worker_request` is the only producer).
     worker_model: Option<String>,
@@ -2274,7 +2280,7 @@ impl Server {
         call_depth: usize,
         max_call_depth: usize,
         parent_tools: ScopedTools,
-        worker_prompt: String,
+        worker_prompt: WorkerPrompt,
         worker_model: Option<String>,
         worker_role_suffix: Option<String>,
     ) -> anyhow::Result<(
@@ -2339,7 +2345,7 @@ impl Server {
         call_depth: usize,
         max_call_depth: usize,
         parent_tools: ScopedTools,
-        worker_prompt: Option<String>,
+        worker_prompt: Option<WorkerPrompt>,
         worker_model: Option<String>,
         worker_role_suffix: Option<String>,
     ) -> anyhow::Result<(ConversationId, eidetica::Database, mpsc::Receiver<()>)> {
@@ -3767,7 +3773,7 @@ impl Server {
         // (possibly empty) from `spawn_worker`; a suffix without a prompt
         // still stands on its own rather than pulling the parent's prompt in.
         let system_prompt = match (
-            spawn.worker_prompt.clone(),
+            spawn.worker_prompt.as_ref().map(|p| p.system.clone()),
             spawn.worker_role_suffix.as_deref(),
         ) {
             (Some(prompt), Some(suffix)) if !suffix.trim().is_empty() => {
@@ -4179,6 +4185,7 @@ impl Server {
             ));
 
             let scope = runtime::ModelCallScope {
+                worker_output: spawn.worker_prompt.and_then(|p| p.output),
                 cache: assembled.cache,
                 context_strategy: assembled.strategy,
                 attempt_id: Some(attempt.attempt_id.clone()),
