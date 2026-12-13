@@ -5,6 +5,7 @@ use super::{
 };
 use eidetica::{Database, store::Table, transaction::Transaction};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 const SPAWNS: &str = "worker_spawns_v1";
 const SENDS: &str = "worker_sends_v1";
@@ -13,7 +14,7 @@ const OUTCOMES: &str = "worker_outcomes_v1";
 const VERSION: u32 = 1;
 
 /// Native tool identity scoped by the parent database, not a provider ID alone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkerCallSite {
     pub request_id: TurnRequestId,
     pub attempt_id: String,
@@ -91,6 +92,85 @@ pub async fn worker_turns_at(
     tips: &eidetica::Snapshot,
 ) -> anyhow::Result<Vec<WorkerSpawn>> {
     turns_in_txn(&db.new_transaction_at(tips).await?).await
+}
+
+/// Picker order across children. Storage order still validates each send chain
+/// and drives execution; transcript positions only affect presentation.
+pub async fn worker_turns_in_transcript_order(db: &Database) -> anyhow::Result<Vec<WorkerSpawn>> {
+    let txn = db.new_transaction().await?;
+    let turns = turns_in_txn(&txn).await?;
+    if turns.is_empty() {
+        return Ok(turns);
+    }
+    let records = txn
+        .get_store::<Table<TurnTranscriptRecord>>(super::TURN_TRANSCRIPT_STORE)
+        .await?
+        .search(|r| {
+            matches!(
+                r.message,
+                TurnTranscriptMessage::ModelResponse {
+                    terminal: false,
+                    ..
+                }
+            )
+        })
+        .await?;
+    let mut positions = HashMap::new();
+    for (_, record) in &records {
+        let (
+            Some(identity),
+            TurnTranscriptMessage::ModelResponse {
+                model_sequence,
+                tool_calls,
+                ..
+            },
+        ) = (&record.identity, &record.message)
+        else {
+            continue;
+        };
+        for (call_index, call) in tool_calls.iter().enumerate() {
+            if !matches!(call.name.as_str(), "spawn_worker" | "worker_send") {
+                continue;
+            }
+            let site = WorkerCallSite {
+                request_id: record.request_id.clone(),
+                attempt_id: record.attempt_id.clone(),
+                execution_id: identity.execution_id.clone(),
+                agent: identity.agent.clone(),
+                model_sequence: *model_sequence,
+                call_index,
+                call_id: call.id.clone(),
+            };
+            // Match the transcript's timestamp and native audit row ordering.
+            let position = (
+                record.timestamp,
+                record.attempt_id.as_str(),
+                identity.execution_id.as_deref(),
+                record.sequence,
+                call_index,
+            );
+            positions
+                .entry((site, call.name.as_str()))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(position));
+        }
+    }
+    let mut seen_spawns = HashSet::new();
+    let mut positioned: Vec<_> = turns
+        .into_iter()
+        .map(|turn| {
+            let tool = if seen_spawns.insert(turn.spawn_id.clone()) {
+                "spawn_worker"
+            } else {
+                "worker_send"
+            };
+            let position = positions.get(&(turn.call.clone(), tool)).copied().flatten();
+            (position, turn)
+        })
+        .collect();
+    // Keep links with no unique transcript position visible at the end.
+    positioned.sort_by_key(|(position, _)| (position.is_none(), *position));
+    Ok(positioned.into_iter().map(|(_, turn)| turn).collect())
 }
 
 async fn turns_in_txn(txn: &Transaction) -> anyhow::Result<Vec<WorkerSpawn>> {

@@ -1087,6 +1087,118 @@ async fn nested_tool_wrapped_scrolled_header_hits_exclude_provenance_and_bodies(
 }
 
 #[tokio::test]
+async fn workers_picker_orders_interleaved_children_by_parent_calls() {
+    use crate::bridge::tui::{presentation, workers};
+    use chaz_core::session::worker_links::{WorkerCallSite, WorkerSpawn};
+
+    let (_instance, server, _backend, mut app) = super::list_tests::fixture().await;
+    let db = app.active().session_db.clone();
+    let session = Session::new(
+        chaz_core::types::ConversationId(db.root_id().to_string()),
+        db.clone(),
+    )
+    .await;
+    let mut links = Vec::new();
+    let start = Utc::now();
+    for (offset, (request, batches)) in [
+        (
+            "request-z",
+            &[&[("z", 0)][..], &[("z", 1)], &[("a", 0)]][..],
+        ),
+        (
+            "request-a",
+            &[&[("a", 1), ("z", 2)][..], &[("z", 3), ("a", 2)]][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let attempt = session
+            .start_turn_attempt(TurnRequestId::parse(request))
+            .await
+            .unwrap();
+        for (sequence, batch) in batches.iter().enumerate() {
+            let model_sequence = sequence as u64 + 1;
+            let mut response = model(model_sequence, batch.len(), "Parent prose");
+            let TurnTranscriptMessage::ModelResponse { tool_calls, .. } = &mut response else {
+                unreachable!();
+            };
+            for (call_index, (spawn, send_sequence)) in batch.iter().copied().enumerate() {
+                let is_spawn = send_sequence == 0;
+                let child_session_id = format!("unavailable-{spawn}");
+                let tool = &mut tool_calls[call_index];
+                tool.name = if is_spawn {
+                    "spawn_worker"
+                } else {
+                    "worker_send"
+                }
+                .into();
+                let turn = WorkerSpawn {
+                    version: 1,
+                    spawn_id: spawn.into(),
+                    child_session_id,
+                    directive_id: TurnRequestId::parse(format!("{spawn}-{send_sequence}")),
+                    call: WorkerCallSite {
+                        request_id: attempt.request_id.clone(),
+                        attempt_id: attempt.attempt_id.clone(),
+                        execution_id: None,
+                        agent: "chaz".into(),
+                        model_sequence,
+                        call_index,
+                        call_id: tool.id.clone(),
+                    },
+                };
+                let (store, key) = if is_spawn {
+                    ("worker_spawns_v1", spawn.into())
+                } else {
+                    ("worker_sends_v1", format!("{spawn}:{send_sequence:020}"))
+                };
+                links.push((store, key, turn));
+            }
+            let mut row = record(&attempt, sequence as u64, response);
+            // Equal timestamps within an attempt leave sequence and call index
+            // to determine order, just as in the parent transcript.
+            row.timestamp = start + chrono::Duration::seconds(offset as i64);
+            append(&session, row).await;
+        }
+    }
+    let txn = db.new_transaction().await.unwrap();
+    // Write links out of transcript order. The table keys only encode each child's chain.
+    for (store, key, turn) in links.into_iter().rev() {
+        txn.get_store::<Table<WorkerSpawn>>(store)
+            .await
+            .unwrap()
+            .set(key, turn)
+            .await
+            .unwrap();
+    }
+    txn.commit().await.unwrap();
+    workers::open_picker(&mut app);
+    let (indices, groups) = workers::linked_workers(
+        &server,
+        server.registry().list_sessions().await.unwrap(),
+        &app.active().session_db_id,
+        Arc::new(presentation::Preparations::new(4)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(indices.len(), 2, "unavailable children still get rows");
+    workers::apply_linked_catalog(&mut app, indices, groups);
+    assert_eq!(app.session_list.len(), 7);
+    let actual: Vec<_> = (1..=app.session_list.len())
+        .map(|i| {
+            app.picker_index = i;
+            workers::picker_turn(&app)
+                .unwrap()
+                .directive_id
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(actual, ["z-0", "z-1", "a-0", "a-1", "z-2", "z-3", "a-2"]);
+}
+
+#[tokio::test]
 async fn worker_followups_keep_chronology_and_directive_scoped_evidence() {
     use crate::bridge::tui::workers;
     use chaz_core::session::{

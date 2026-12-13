@@ -341,7 +341,7 @@ pub(super) async fn linked_workers(
         .open_session_for_inspection(parent_id)
         .await
         .map_err(|e| e.to_string())?;
-    let turns = worker_links::worker_turns(&parent)
+    let turns = worker_links::worker_turns_in_transcript_order(&parent)
         .await
         .map_err(|e| e.to_string())?;
     let children: HashSet<_> = turns.iter().map(|s| s.child_session_id.clone()).collect();
@@ -379,8 +379,8 @@ pub(super) fn apply_linked_catalog(app: &mut App, indices: Vec<SessionIndex>, gr
         .into_iter()
         .map(|row| (row.session_db_id.clone(), row))
         .collect();
-    // The library returns chronological turns per child; catalog sorting is
-    // for sessions, not turns. Keep even repeated uses of the same child.
+    // Catalog sorting is for sessions, not parent calls. Keep even repeated
+    // uses of the same child in the parent transcript's order.
     app.session_list = groups
         .turns
         .iter()
