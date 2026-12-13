@@ -1,7 +1,8 @@
 //! Assemble Chat Completions SSE into the non-streaming decoder's wire shape.
 
 use super::*;
-use async_openai::error::OpenAIError;
+use async_openai::config::Config;
+use eventsource_stream::Eventsource;
 use futures::{Stream, StreamExt};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -24,18 +25,72 @@ pub(super) async fn complete(
         include_usage: bool,
     }
 
-    let chunks = client
-        .chat()
-        .create_stream_byot::<_, Value>(StreamRequest {
+    // The SDK's SSE helper detaches its reader, hides [DONE] and discards
+    // JSON from servers that ignore stream=true. Own the same response for
+    // both formats, so dropping the future cancels the read without replay.
+    let config = client.config();
+    let response = reqwest::Client::new()
+        .post(config.url("/chat/completions"))
+        .headers(config.headers())
+        .query(&config.query())
+        .json(&StreamRequest {
             chat: request,
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
             },
         })
+        .send()
         .await
-        .map_err(LlmError::from_openai_error)?;
-    assemble(chunks, preview).await
+        .map_err(|e| LlmError::NetworkError {
+            message: e.without_url().to_string(),
+        })?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Err(LlmError::from_http_status(
+            status,
+            crate::error::provider_excerpt(&body),
+        ));
+    }
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or_default();
+    if !mime.trim().eq_ignore_ascii_case("text/event-stream") {
+        return response
+            .json()
+            .await
+            .map_err(|_| invalid("expected JSON or event stream"));
+    }
+    let mut done = false;
+    let events = response
+        .bytes_stream()
+        .eventsource()
+        .take_while(|event| {
+            done = event.as_ref().is_ok_and(|event| event.data == "[DONE]");
+            std::future::ready(!done)
+        })
+        .filter_map(|event| {
+            std::future::ready(match event {
+                Ok(event) if event.event == "keepalive" => None,
+                Ok(event) => {
+                    Some(serde_json::from_str(&event.data).map_err(|_| invalid("malformed event")))
+                }
+                Err(_) => Some(Err(LlmError::NetworkError {
+                    message: "Interrupted chat stream".into(),
+                })),
+            })
+        });
+    let value = assemble(Box::pin(events), preview).await?;
+    if !done {
+        return Err(LlmError::TruncatedOutput {
+            reason: "missing chat stream terminator".into(),
+        });
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -120,7 +175,7 @@ impl Tool {
 }
 
 async fn assemble(
-    mut chunks: impl Stream<Item = Result<Value, OpenAIError>> + Unpin,
+    mut chunks: impl Stream<Item = Result<Value, LlmError>> + Unpin,
     mut preview: impl FnMut(&str),
 ) -> Result<Value, LlmError> {
     let mut metadata = Map::new();
@@ -130,9 +185,9 @@ async fn assemble(
     let mut finish_reason = None;
 
     // Continue through the terminal usage chunk and fail even on errors after
-    // finish_reason. The SDK consumes [DONE] rather than exposing it as an item.
+    // finish_reason, before accepting the final completion.
     while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(LlmError::from_openai_error)?;
+        let chunk = chunk?;
         if let Some(error) = stream_error(&chunk).or_else(|| {
             chunk
                 .get("choices")?
@@ -420,9 +475,9 @@ mod tests {
     #[tokio::test]
     async fn rejects_late_transport_provider_and_chunk_errors() {
         let end = chunk(json!({"content": "not final"}), Some("stop"));
-        use async_openai::error::StreamError;
-        let transport_error =
-            OpenAIError::StreamError(Box::new(StreamError::EventStream("connection lost".into())));
+        let transport_error = LlmError::NetworkError {
+            message: "connection lost".into(),
+        };
         let result = assemble(iter([Ok(end.clone()), Err(transport_error)]), |_| {}).await;
         assert!(matches!(result, Err(LlmError::NetworkError { .. })));
 

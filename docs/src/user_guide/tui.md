@@ -1887,18 +1887,8 @@ Matrix acknowledges the command but does not post the local terminal `Error` to 
 
 ## Tool Approval
 
-When an agent calls a tool that requires approval, the TUI shows an inline prompt:
-
-```text
---- Tool Approval Required ---
-  Tool: shell
-  Risk: High
-  Args: {"command": "ls -la"}
-  [y]es  [n]o  [a]ll
-```
-
-Press `y` to approve, `n` to deny, or `a` to approve all remaining tool calls for this turn.
-To stop instead, press `Esc` or send `/stop`; a cancelled approval cannot approve a later tool call.
+See [Reviewing tool approvals](#reviewing-tool-approvals) for keyboard controls,
+scrolling and diffs. A cancelled approval cannot approve a later tool call.
 
 ## Testing the terminal lifecycle
 
