@@ -29,6 +29,7 @@ matrix-sdk.workspace = true
 nucleo-matcher.workspace = true
 ratatui.workspace = true
 tui-markdown.workspace = true
+syntect.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

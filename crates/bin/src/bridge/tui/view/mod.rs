@@ -16,9 +16,9 @@ use unicode_width::UnicodeWidthStr;
 use chrono::{DateTime, Utc};
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 use super::AgentDiffMode;
 use super::AgentDiffView;
@@ -35,19 +35,10 @@ use super::theme;
 use super::widgets;
 use super::{HelpAction, HelpPage, SettingsFocus};
 
-// Palette lives in `theme.rs`. Local aliases here keep the existing render
-// code terse (`COLOR_USER` → `theme::USER`) without churn at every call site.
-use theme::ACCENT as COLOR_ACCENT;
-use theme::ASSISTANT as COLOR_ASSISTANT;
-use theme::DIM as COLOR_DIM;
-use theme::ERROR as COLOR_ERROR;
-use theme::SYSTEM as COLOR_SYSTEM;
-use theme::TOOL as COLOR_TOOL;
-use theme::USER as COLOR_USER;
-
 mod composer;
 pub(super) mod content;
 pub(super) use content::plain_command_text;
+mod file_diff;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
@@ -56,6 +47,7 @@ mod settings;
 #[cfg(test)]
 mod settings_tests;
 mod tool_activity;
+use tool_activity::render_approval_panel;
 #[cfg(test)]
 mod tool_activity_tests;
 
@@ -71,21 +63,16 @@ fn model_slug(model: &str) -> &str {
 fn context_segment(
     tab: &super::Tab,
     telemetry: &chaz_core::session::usage::SessionTelemetry,
-) -> String {
+) -> (String, Option<f64>) {
     let call = telemetry
         .last_calls
         .get(&tab.current_agent)
         .filter(|call| call.requested_model == tab.effective_model);
     let used = call.and_then(|call| call.context_tokens);
-    let percentage = match used {
-        Some(n) if tab.context_budget > 0 => {
-            format!(
-                " ({:.1}%)",
-                f64::from(n) / tab.context_budget as f64 * 100.0
-            )
-        }
-        _ => String::new(),
-    };
+    let ratio = used
+        .filter(|_| tab.context_budget > 0)
+        .map(|n| f64::from(n) / tab.context_budget as f64);
+    let percentage = ratio.map_or_else(String::new, |r| format!(" ({:.1}%)", r * 100.0));
     let used = used.map_or_else(
         || "unknown".to_string(),
         |n| {
@@ -105,7 +92,7 @@ fn context_segment(
     } else {
         human_tokens(tab.context_budget as u64)
     };
-    format!(" | ctx {used}/{max}{percentage} tok")
+    (format!(" ctx {used}/{max}{percentage} tok"), ratio)
 }
 
 /// One-line preview of a ToolCall entry's content. Server writes ToolCall
@@ -386,7 +373,7 @@ pub(super) fn ui(
             height: f.area().height.min(1),
             ..f.area()
         };
-        f.render_widget(Clear, area);
+        theme::clear_surface(f, area);
         widgets::status_strip(f, area, &warning);
         app.click_regions.retain(|r| r.y >= area.bottom());
     }
@@ -497,14 +484,14 @@ fn ui_branches(f: &mut ratatui::Frame, app: &App, cursor: usize, at: &eidetica::
             })
             .collect()
     };
-    f.render_widget(Clear, area);
+    theme::clear_surface(f, area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn ui_session_preview(f: &mut ratatui::Frame, preview: &mut super::session_preview::Preview) {
     let area = f.area();
-    f.render_widget(Clear, area);
+    theme::clear_surface(f, area);
     let width = area.width.min(76);
     let area = Rect { width, ..area };
     let parts = Layout::vertical([
@@ -587,7 +574,7 @@ fn render_context_help(f: &mut ratatui::Frame, app: &App, page: &HelpPage) {
     } else {
         area
     };
-    f.render_widget(Clear, popup);
+    theme::clear_surface(f, popup);
     let inner = if popup == area {
         popup
     } else {
@@ -708,11 +695,11 @@ fn ui_help_overlay(f: &mut ratatui::Frame, app: &mut App, scroll: u16, insert: b
         });
     }
 
-    f.render_widget(Clear, popup);
+    theme::clear_surface(f, popup);
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_ACCENT))
+        .border_style(theme::accent())
         .title(if insert {
             " Help — Esc close · ↑↓ scroll · Ctrl+T thinking · click a row to insert "
         } else {
@@ -720,7 +707,7 @@ fn ui_help_overlay(f: &mut ratatui::Frame, app: &mut App, scroll: u16, insert: b
         })
         .title_style(
             Style::default()
-                .fg(COLOR_SYSTEM)
+                .fg(theme::palette().warn)
                 .add_modifier(Modifier::BOLD),
         );
 
@@ -737,7 +724,9 @@ fn ui_help_overlay(f: &mut ratatui::Frame, app: &mut App, scroll: u16, insert: b
             let header = cmd.trim_start_matches('#').trim();
             lines.push(Line::from(vec![Span::styled(
                 format!("  {header}"),
-                Style::default().fg(COLOR_TOOL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::palette().tool)
+                    .add_modifier(Modifier::BOLD),
             )]));
         } else {
             // Only register hit-tests for rows that are visible inside the
@@ -755,9 +744,9 @@ fn ui_help_overlay(f: &mut ratatui::Frame, app: &mut App, scroll: u16, insert: b
                 });
             }
             lines.push(Line::from(vec![
-                Span::styled(format!("  {cmd}"), Style::default().fg(COLOR_ACCENT)),
+                Span::styled(format!("  {cmd}"), theme::accent()),
                 Span::raw(" "),
-                Span::styled(*desc, Style::default().fg(COLOR_DIM)),
+                Span::styled(*desc, theme::dim()),
             ]));
         }
     }
@@ -809,15 +798,15 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
         target: ClickTarget::OverlayDismiss,
     });
 
-    f.render_widget(Clear, popup);
+    theme::clear_surface(f, popup);
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_ACCENT))
+        .border_style(theme::accent())
         .title(format!(" {title} "))
         .title_style(
             Style::default()
-                .fg(COLOR_SYSTEM)
+                .fg(theme::palette().warn)
                 .add_modifier(Modifier::BOLD),
         );
     let inner = block.inner(popup);
@@ -828,8 +817,7 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
     let input_widget = Paragraph::new(input.as_str());
     f.render_widget(input_widget, chunks[0]);
 
-    let help = Paragraph::new(" [Enter] save · empty = clear · [Esc] cancel")
-        .style(Style::default().fg(COLOR_DIM));
+    let help = Paragraph::new(" [Enter] save · empty = clear · [Esc] cancel").style(theme::dim());
     f.render_widget(help, chunks[1]);
 
     let cursor_x = chunks[0].x + cursor as u16;
@@ -838,9 +826,18 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[String]) {
-    // 4-line approval panel when a tool is waiting on the user; 0 otherwise.
-    let has_approval = app.active().pending_approval.is_some();
-    let approval_h: u16 = if has_approval { 4 } else { 0 };
+    let approval = app.active().pending_approval.as_ref().map(|ex| {
+        let info = &ex.info;
+        let width = f.area().width.saturating_sub(2);
+        let extra_rows = f.area().height.saturating_sub(12).min(8);
+        let diff =
+            tool_activity::approval_diff(&info.name, &info.arguments_display, width, extra_rows);
+        (info.clone(), diff)
+    });
+    let has_approval = approval.is_some();
+    let approval_h = approval
+        .as_ref()
+        .map_or(0, |(_, diff)| 4 + diff.len() as u16);
     // Dedicated 1-line strip for extension-contributed status segments,
     // sitting just above the core status bar so it never fights the
     // `agent | model | messages` line. Hidden (height 0) when no
@@ -865,7 +862,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         Constraint::Min(1),
         Constraint::Length(approval_h),
         Constraint::Length(ext_status_h),
-        Constraint::Length(1),
+        Constraint::Length(
+            if composer_h + 4 + approval_h + ext_status_h + backend_status_h > f.area().height {
+                1
+            } else {
+                2
+            },
+        ),
         Constraint::Length(backend_status_h),
         Constraint::Length(if app.active().live.worker_observer {
             1
@@ -942,9 +945,10 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         chunks[1]
     };
     let inner_x = messages_area.x.saturating_add(1);
-    let inner_y = messages_area.y.saturating_add(1);
+    let top_pad = u16::from(messages_area.height > 1);
+    let inner_y = messages_area.y.saturating_add(top_pad);
     let inner_width = messages_area.width.saturating_sub(2);
-    let messages_height = messages_area.height.saturating_sub(2);
+    let messages_height = messages_area.height.saturating_sub(top_pad);
 
     let active_tab = app.active_tab;
     let (debug_mode, expand_all) = (app.debug_mode, app.tabs[active_tab].expand_all);
@@ -984,6 +988,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             &legacy
         }
     };
+    let telemetry_cost = telemetry.totals.cost_text();
     let usage_segment = {
         let totals = &telemetry.totals;
         if totals.calls == 0 {
@@ -1026,7 +1031,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                 human_tokens(completion)
             };
             format!(
-                " | {}{}/{} tok{}{} • {cache} • {}",
+                "{}{}/{} tok{}{} • {cache} • {}",
                 if approximate { "~" } else { "" },
                 prompt,
                 completion,
@@ -1040,20 +1045,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                 } else {
                     String::new()
                 },
-                totals.cost_text()
+                telemetry_cost
             )
         }
     };
     // Only the host's latest call belongs with its effective input budget;
     // aggregate prompt usage sums ReAct calls and is not context occupancy.
-    let ctx_segment = context_segment(tab, telemetry);
-    let approval_info = tab.pending_approval.as_ref().map(|ex| {
-        (
-            ex.info.name.clone(),
-            ex.info.risk_level.to_string(),
-            ex.info.arguments_display.clone(),
-        )
-    });
+    let (ctx_segment, ratio) = context_segment(tab, telemetry);
     // Window the cached transcript: only the logical lines that intersect
     // the viewport are cloned and wrapped this frame. `Paragraph` wraps each
     // `Line` independently, so starting at the first visible logical line and
@@ -1153,10 +1151,10 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .wrap(Wrap { trim: false })
         .scroll((head_skip, 0))
         .block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(COLOR_DIM))
-                .title(Span::styled(" Chaz ", Style::default().fg(COLOR_ACCENT))),
+            Block::new()
+                .borders(ratatui::widgets::Borders::LEFT)
+                .border_style(theme::border())
+                .padding(ratatui::widgets::Padding::new(0, 1, top_pad, 0)),
         );
     f.render_widget(messages, messages_area);
     let tab = &app.tabs[active_tab];
@@ -1169,14 +1167,15 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     app.selection
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
 
-    if let Some((tool_name, risk, args)) = approval_info {
-        render_approval_panel(
+    if let Some((info, diff)) = approval {
+        tool_activity::render_approval_panel_with_diff(
             f,
             &mut app.click_regions,
             chunks[2],
-            &tool_name,
-            &risk,
-            &args,
+            &info.name,
+            &info.risk_level.to_string(),
+            &info.arguments_display,
+            diff,
         );
     }
 
@@ -1195,10 +1194,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         " | ⟳ reconciling agents…"
     };
 
-    // Agent/model segment. Single-agent (or roster-less) sessions render the
-    // original ` | agent: X | model: Y` so their bar stays byte-identical;
-    // multi-agent sessions list the whole roster with the host marked (`*`)
-    // and each agent's effective model.
+    // Keep the host visible when the full roster won't fit beside context.
     let multi_agent = roster.len() > 1;
     let agent_segment = if multi_agent {
         let list = roster
@@ -1213,76 +1209,86 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!(" | agents: {list}")
+        format!("agents: {list}")
     } else {
-        let model_segment = if effective_model.is_empty() {
-            " | model: —".to_string()
+        let model = if effective_model.is_empty() {
+            "—"
         } else {
-            format!(" | model: {}", model_slug(&effective_model))
+            model_slug(&effective_model)
         };
-        format!(" | agent: {current_agent}{model_segment}")
+        format!("agent: {current_agent} · model: {model}")
     };
 
-    // A normal-width toolbar must keep the numeric pair visible even when a
-    // session has a long name. Clip only the label, using terminal-cell widths.
-    let label_width = (chunks[4].width as usize).saturating_sub(ctx_segment.width() + 1);
-    let session_label = if session_label.width() > label_width {
-        let mut cells = 0;
-        let mut label: String = session_label
-            .graphemes(true)
-            .take_while(|g| {
-                cells += g.width();
-                cells <= label_width.saturating_sub(1)
-            })
-            .collect();
-        if label_width > 0 {
-            label.push('…');
-        }
-        label
-    } else {
-        session_label
-    };
-    let make_status = |agent_segment: &str| {
-        format!(
-            " {session_label}{ctx_segment}{agent_segment}{usage_segment}{debug_indicator}{expand_indicator}{startup_indicator}{refresh_indicator}{operation_indicator}"
-        )
-    };
-    let mut status_text = if app.active().job.is_some() || app.active().live.worker_observer {
-        let feedback = if app.active().live.worker_observer
-            && app.operations.notice.is_none()
-            && !app.active().live.input_feedback.is_empty()
-        {
-            format!(" | {}", app.active().live.input_feedback)
+    let width = chunks[4].width as usize;
+    let mut primary = Line::default();
+    if let Some(r) = ratio.filter(|_| width >= ctx_segment.width() + 10) {
+        let filled = (r.min(1.0) * 8.0).ceil() as usize;
+        let style = if r >= 1.0 {
+            theme::error()
+        } else if r >= 0.8 {
+            theme::warn()
         } else {
-            String::new()
+            theme::accent()
         };
-        content::safe_line(&format!(
-            "{operation_indicator}{feedback}{refresh_indicator} | {session_label}"
-        ))
-    } else if let Some(notice) = &app.operations.notice {
-        format!(" ⚠ {notice}{refresh_indicator}")
-    } else {
-        make_status(&agent_segment)
-    };
-
-    // If the full roster would overflow the status line, collapse it to a
-    // count plus the host, leaving the per-agent detail to the Settings page.
-    if app.operations.notice.is_none()
-        && multi_agent
-        && status_text.chars().count() > chunks[4].width as usize
-    {
-        let collapsed = match roster.iter().find(|r| r.is_host) {
-            Some(h) if !h.model.is_empty() => format!(
-                " | agents: {} · host {}→{}",
-                roster.len(),
-                h.name,
-                model_slug(&h.model)
-            ),
-            Some(h) => format!(" | agents: {} · host {}", roster.len(), h.name),
-            None => format!(" | agents: {}", roster.len()),
-        };
-        status_text = make_status(&collapsed);
+        primary.push_span(Span::styled(format!(" {}", "━".repeat(filled)), style));
+        primary.push_span(Span::styled("─".repeat(8 - filled), theme::dim()));
     }
+    primary.push_span(ctx_segment);
+    let available = width.saturating_sub(primary.width() + 2) as u16;
+    let agent_segment = if multi_agent && agent_segment.width() > available as usize {
+        format!("{} agents · host {current_agent}", roster.len())
+    } else {
+        agent_segment
+    };
+    primary.push_span(Span::styled(
+        format!("  {}", content::clipped(&agent_segment, available)),
+        theme::accent_bold(),
+    ));
+
+    let observer = app.active().live.worker_observer || app.active().job.is_some();
+    let feedback = if app.active().live.worker_observer && app.operations.notice.is_none() {
+        &app.active().live.input_feedback[..]
+    } else {
+        ""
+    };
+    let state = format!("{operation_indicator} {feedback}{refresh_indicator}{startup_indicator}");
+    let state = state.trim_start_matches([' ', '|']);
+    let mut secondary = Line::default();
+    if !state.is_empty() {
+        secondary.push_span(Span::styled(
+            format!(" {} ", content::safe_line(state)),
+            theme::warn(),
+        ));
+    }
+    if !observer {
+        secondary.push_span(Span::styled(
+            format!("{debug_indicator}{expand_indicator}"),
+            theme::accent_bold(),
+        ));
+    }
+    if !observer && !usage_segment.is_empty() {
+        let usage = if secondary.width() + usage_segment.width() < width {
+            usage_segment
+        } else {
+            telemetry_cost
+        };
+        secondary.push_span(format!(" {usage}"));
+    }
+    secondary.push_span(Span::styled(
+        format!(
+            "  {}",
+            content::clipped(
+                &session_label,
+                width.saturating_sub(secondary.width() + 2) as u16
+            )
+        ),
+        theme::dim(),
+    ));
+    let status_lines = if observer || (chunks[4].height == 1 && !state.is_empty()) {
+        vec![secondary]
+    } else {
+        vec![primary, secondary]
+    };
     // Extension status strip — only drawn when an extension contributed a
     // segment (otherwise `ext_status_h` is 0 and `chunks[3]` is empty).
     // Segments are already ordered alphabetically by key (BTreeMap on the
@@ -1291,19 +1297,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     if !ext_segments.is_empty() {
         let joined = format!(" {}", ext_segments.join(" │ "));
         let ext_text = truncate_chars(&joined, chunks[3].width as usize);
-        let ext_status = Paragraph::new(ext_text).style(
-            Style::default()
-                .bg(Color::Rgb(0x1a, 0x1d, 0x26))
-                .fg(COLOR_DIM),
-        );
+        let ext_status = Paragraph::new(content::safe_line(ext_text)).style(theme::dim_on_bar());
         f.render_widget(ext_status, chunks[3]);
     }
 
-    let status = Paragraph::new(status_text).style(
-        Style::default()
-            .bg(Color::Rgb(0x1a, 0x1d, 0x26))
-            .fg(Color::White),
-    );
+    let status = Paragraph::new(status_lines).style(theme::text_on_bar());
     f.render_widget(status, chunks[4]);
 
     if app.active().live.worker_observer {
@@ -1358,8 +1356,8 @@ fn render_composer(
         .saturating_sub(visible_h.saturating_sub(1));
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_DIM))
-        .title(Span::styled(title, Style::default().fg(COLOR_ACCENT)));
+        .border_style(theme::border())
+        .title(Span::styled(title, theme::accent()));
     if show_help && area.width as usize >= title.width() + 12 {
         block = block.title_top(Line::styled(" F1 Help ", theme::dim()).right_aligned());
     }
@@ -1465,12 +1463,12 @@ fn render_completion_popup(
         height: h,
     };
 
-    f.render_widget(Clear, popup);
+    theme::clear_surface(f, popup);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_DIM))
+        .border_style(theme::border())
         .title(" commands — ↑↓ select · Tab insert · Esc dismiss ")
-        .title_style(Style::default().fg(COLOR_SYSTEM));
+        .title_style(theme::warn());
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
@@ -1487,16 +1485,18 @@ fn render_completion_popup(
         let marker = if is_sel { "▸ " } else { "  " };
         let cmd_style = if is_sel {
             Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
+                .fg(theme::palette().selected_fg)
+                .bg(theme::palette().accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(COLOR_ACCENT)
+            theme::accent()
         };
         let desc_style = if is_sel {
-            Style::default().fg(Color::Black).bg(COLOR_ACCENT)
+            Style::default()
+                .fg(theme::palette().selected_fg)
+                .bg(theme::palette().accent)
         } else {
-            Style::default().fg(COLOR_DIM)
+            theme::dim()
         };
         lines.push(Line::from(vec![
             Span::styled(marker, cmd_style),
@@ -1691,7 +1691,7 @@ fn build_transcript(
         } else {
             String::new()
         };
-        let dim = Style::default().fg(COLOR_DIM);
+        let dim = theme::dim();
 
         match &entry.entry_type {
             EntryType::Message | EntryType::TurnContext => {
@@ -1699,22 +1699,24 @@ fn build_transcript(
                 let is_system = entry.sender == "system";
                 let sender_style = if is_system {
                     Style::default()
-                        .fg(COLOR_SYSTEM)
+                        .fg(theme::palette().warn)
                         .add_modifier(Modifier::BOLD)
                 } else if is_agent {
                     Style::default()
-                        .fg(COLOR_ASSISTANT)
+                        .fg(theme::palette().assistant_gutter)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(COLOR_USER).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme::palette().user_gutter)
+                        .add_modifier(Modifier::BOLD)
                 };
 
                 // Horizontal separator above each user turn so blocks of
                 // tool work / agent replies group visually. Skip for the
                 // very first entry — no preceding turn to separate from.
                 if !is_agent && !is_system && !lines.is_empty() {
-                    let rule: String = "─".repeat(inner_width as usize);
-                    lines.push(Line::from(vec![Span::styled(rule, dim)]));
+                    let rule = "─".repeat(inner_width.min(16) as usize);
+                    lines.push(Line::styled(rule, theme::border()));
                 }
 
                 let source = entry
@@ -1729,7 +1731,17 @@ fn build_transcript(
                     }
                     _ => String::new(),
                 };
-                let label = format!("{}{}{}{}:", debug_prefix, entry.sender, source, provenance);
+                let gutter = if is_agent {
+                    "◆"
+                } else if is_system {
+                    "·"
+                } else {
+                    "›"
+                };
+                let label = content::safe_line(&format!(
+                    "{gutter} {debug_prefix}{}{source}{provenance}:",
+                    entry.sender
+                ));
 
                 if entry.entry_type == EntryType::Message
                     && let Some(summary) = entry
@@ -1851,7 +1863,7 @@ fn build_transcript(
             EntryType::ToolCall => {
                 let (name, args) = summarize_tool_call(&entry.content);
                 let name = content::safe_line(&format!("{name} [unpaired / identity unavailable]"));
-                let tool_style = Style::default().fg(COLOR_TOOL);
+                let tool_style = Style::default().fg(theme::palette().tool);
                 let expanded = expand_all != tab.expanded_entries.contains(&entry_idx);
                 let icon = if expanded { "▾" } else { "▸" };
                 let header_spans: Vec<Span> = if expanded {
@@ -1880,7 +1892,7 @@ fn build_transcript(
             EntryType::ToolResult => {
                 let (name, summary, is_error) = summarize_tool_result(&entry.content);
                 let name = content::safe_line(&format!("{name} [unpaired / identity unavailable]"));
-                let tool_style = Style::default().fg(COLOR_TOOL);
+                let tool_style = Style::default().fg(theme::palette().tool);
                 let expanded = expand_all != tab.expanded_entries.contains(&entry_idx);
                 let icon = if is_error {
                     "✗"
@@ -1889,11 +1901,7 @@ fn build_transcript(
                 } else {
                     "▸"
                 };
-                let icon_style = if is_error {
-                    Style::default().fg(COLOR_ERROR)
-                } else {
-                    dim
-                };
+                let icon_style = if is_error { theme::error() } else { dim };
                 let header_spans: Vec<Span> = if expanded {
                     vec![
                         Span::styled(format!("{debug_prefix}  "), dim),
@@ -1934,7 +1942,7 @@ fn build_transcript(
                 }
             }
             EntryType::Error => {
-                let red = Style::default().fg(COLOR_ERROR);
+                let red = theme::error();
                 for (i, l) in display_lines(&entry.content, None).into_iter().enumerate() {
                     let text = if i == 0 {
                         format!("{debug_prefix}  ERROR {}: {l}", entry.sender)
@@ -1958,13 +1966,13 @@ fn build_transcript(
                 lines.push(Line::from(vec![Span::styled(
                     label,
                     Style::default()
-                        .fg(COLOR_ACCENT)
+                        .fg(theme::palette().accent)
                         .add_modifier(Modifier::BOLD),
                 )]));
                 for content_line in entry.content.lines() {
                     lines.push(Line::from(vec![Span::styled(
                         format!("  {}", content::safe_line(content_line)),
-                        Style::default().fg(COLOR_ACCENT),
+                        theme::accent(),
                     )]));
                 }
                 lines.push(Line::from(""));
@@ -2007,7 +2015,7 @@ pub(super) fn turn_activity_line(active_turns: usize) -> Option<Line<'static>> {
     (active_turns > 0).then(|| {
         Line::from(Span::styled(
             "  thinking... Esc stop · Ctrl+C quit",
-            Style::default().fg(COLOR_DIM),
+            theme::dim(),
         ))
     })
 }
@@ -2016,7 +2024,7 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let n = app.tabs.len();
     // Every view is closable: closing the last one returns to the hub.
     let show_close = true;
-    let bar_bg = Color::Rgb(0x1a, 0x1d, 0x26); // status-bar dark
+    let bar_bg = theme::palette().surface; // status-bar dark
     let mut spans: Vec<Span> = Vec::new();
     let mut x = area.x;
     let row_y = area.y;
@@ -2029,16 +2037,16 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let close_label = if show_close { "× " } else { "" };
         let title_style = if is_active {
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme::palette().accent)
                 .bg(bar_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(COLOR_DIM).bg(bar_bg)
+            theme::dim().bg(bar_bg)
         };
         let close_style = if is_active {
-            Style::default().fg(COLOR_ERROR).bg(bar_bg)
+            theme::error().bg(bar_bg)
         } else {
-            Style::default().fg(COLOR_DIM).bg(bar_bg)
+            theme::dim().bg(bar_bg)
         };
         spans.push(Span::styled(title_label.clone(), title_style));
         if show_close {
@@ -2071,7 +2079,7 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         }
         // Divider between adjacent tabs (skipped after the last).
         if i + 1 < n {
-            spans.push(Span::styled("│", Style::default().fg(COLOR_DIM).bg(bar_bg)));
+            spans.push(Span::styled("│", theme::dim().bg(bar_bg)));
             x = x.saturating_add(1);
         }
     }
@@ -2094,102 +2102,13 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
         spans.push(Span::styled(
             hint.to_string(),
-            Style::default().fg(COLOR_DIM).bg(bar_bg),
+            theme::dim().bg(bar_bg),
         ));
     }
     let line = Line::from(spans);
-    let paragraph = Paragraph::new(vec![line]).style(Style::default().bg(bar_bg).fg(Color::White));
-    f.render_widget(paragraph, area);
-}
-
-/// Render the tool-approval panel in the row reserved for it and push
-/// clickable regions for the three buttons.
-fn render_approval_panel(
-    f: &mut ratatui::Frame,
-    click_regions: &mut Vec<ClickRegion>,
-    area: Rect,
-    tool_name: &str,
-    risk: &str,
-    args: &str,
-) {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_SYSTEM))
-        .title(format!(" Tool approval — {tool_name} ({risk}) "))
-        .title_style(
-            Style::default()
-                .fg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // Two rows: args preview, then button row.
-    let args_preview = truncate_chars(args, inner.width as usize * 2);
-    let args_line = Line::from(vec![
-        Span::styled("args: ", Style::default().fg(COLOR_DIM)),
-        Span::raw(args_preview.replace('\n', " ")),
-    ]);
-    let buttons = Line::from(vec![
-        Span::styled(
-            " [y] approve ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [n] deny ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ERROR)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [a] approve all ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
     let paragraph =
-        Paragraph::new(vec![args_line, buttons]).style(Style::default().fg(Color::White));
-    f.render_widget(paragraph, inner);
-
-    // Record click regions for the buttons. Widths here must match the label
-    // literals above (including leading/trailing spaces).
-    let row_y = inner.y + 1;
-    let mut x = inner.x;
-    let w_yes: u16 = 13;
-    let w_sep: u16 = 2;
-    let w_no: u16 = 10;
-    let w_all: u16 = 17;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_yes,
-        h: 1,
-        target: ClickTarget::ApprovalApprove,
-    });
-    x += w_yes + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_no,
-        h: 1,
-        target: ClickTarget::ApprovalDeny,
-    });
-    x += w_no + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_all,
-        h: 1,
-        target: ClickTarget::ApprovalApproveAll,
-    });
+        Paragraph::new(vec![line]).style(Style::default().bg(bar_bg).fg(theme::palette().text));
+    f.render_widget(paragraph, area);
 }
 
 /// Compact token count for the status bar: `942`, `12.3k`, `1.5M`.
@@ -2253,12 +2172,12 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         let marker = if is_selected { "> " } else { "  " };
         let style = if is_selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
+                .fg(theme::palette().selected_fg)
+                .bg(theme::palette().accent)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme::palette().accent)
                 .add_modifier(Modifier::BOLD)
         };
         if y_off < inner_h {
@@ -2317,10 +2236,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             "  No saved sessions yet — select \"New session\" above.".to_string()
         };
-        lines.push(Line::from(vec![Span::styled(
-            message,
-            Style::default().fg(COLOR_DIM),
-        )]));
+        lines.push(Line::from(vec![Span::styled(message, theme::dim())]));
     } else {
         let current_session_db_id = app.current().map(|tab| tab.session_db_id.clone());
         let now = Utc::now();
@@ -2372,17 +2288,17 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
             let is_closed = matches!(info.status, chaz_core::session::SessionStatus::Closed);
             let style = if is_selected {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(theme::palette().text)
                     .add_modifier(Modifier::BOLD)
             } else if !info.loaded {
                 // Dim until loaded so the eye skips over rows still filling in.
-                Style::default().fg(COLOR_DIM)
+                theme::dim()
             } else if is_closed {
-                Style::default().fg(COLOR_DIM)
+                theme::dim()
             } else if is_current {
-                Style::default().fg(COLOR_ACCENT)
+                theme::accent()
             } else {
-                Style::default().fg(COLOR_USER)
+                Style::default().fg(theme::palette().user_gutter)
             };
 
             // Screen row of this row inside the pane, rebased on the window
@@ -2428,7 +2344,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
                     };
                     lines.push(Line::from(vec![Span::styled(
                         format!("    {shown}"),
-                        Style::default().fg(COLOR_DIM),
+                        theme::dim(),
                     )]));
                 }
                 None => lines.push(Line::from("")),
@@ -2439,7 +2355,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     let list = Paragraph::new(lines).block(
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(COLOR_DIM))
+            .border_style(theme::border())
             .title(Span::styled(
                 format!(
                     " {}{} ",
@@ -2450,7 +2366,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
                     },
                     scroll_indicator(window.first, window.end, app.session_list.len())
                 ),
-                Style::default().fg(COLOR_ACCENT),
+                theme::accent(),
             )),
     );
     f.render_widget(list, chunks[0]);
@@ -2458,8 +2374,8 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     // Footer: a one-shot notice (failed open/create), else the keys the hub
     // actually owns. Esc/Ctrl+P lead back only when a conversation is open.
     let bar = Style::default()
-        .bg(Color::Rgb(0x1a, 0x1d, 0x26))
-        .fg(Color::White);
+        .bg(theme::palette().surface)
+        .fg(theme::palette().text);
     let operation = app.operations.indicator();
     let metadata_error = app
         .session_row_errors
@@ -2481,7 +2397,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         .or(catalog_error.as_ref())
         .or(metadata_error.as_ref())
     {
-        Paragraph::new(format!(" {notice}")).style(bar.fg(COLOR_ERROR))
+        Paragraph::new(format!(" {notice}")).style(bar.fg(theme::palette().error))
     } else {
         let back = if app.tabs.is_empty() {
             ""
@@ -2551,23 +2467,25 @@ fn render_model_search_bar(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
     };
     let title = format!(" Search models ({counter}) ");
     let bar = Paragraph::new(Line::from(vec![
-        Span::styled("  > ", Style::default().fg(COLOR_DIM)),
+        Span::styled("  > ", theme::dim()),
         Span::styled(
             app.model_search.clone(),
-            Style::default().fg(COLOR_USER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::palette().user_gutter)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "▎",
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme::palette().accent)
                 .add_modifier(Modifier::SLOW_BLINK),
         ),
     ]))
     .block(
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(COLOR_DIM))
-            .title(Span::styled(title, Style::default().fg(COLOR_ACCENT))),
+            .border_style(theme::border())
+            .title(Span::styled(title, theme::accent())),
     );
     f.render_widget(bar, area);
 }
@@ -2584,11 +2502,11 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
     if let Some(err) = app.model_picker_error.as_ref() {
         lines.push(Line::from(vec![Span::styled(
             format!("  Catalog fetch failed: {err}"),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme::palette().error),
         )]));
         lines.push(Line::from(vec![Span::styled(
             "  Press Ctrl+R to retry.",
-            Style::default().fg(COLOR_DIM),
+            theme::dim(),
         )]));
     }
 
@@ -2600,17 +2518,11 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
         } else {
             "  No models match the search."
         };
-        lines.push(Line::from(vec![Span::styled(
-            msg,
-            Style::default().fg(COLOR_DIM),
-        )]));
+        lines.push(Line::from(vec![Span::styled(msg, theme::dim())]));
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(COLOR_DIM))
-            .title(Span::styled(
-                " Select model ",
-                Style::default().fg(COLOR_ACCENT),
-            ));
+            .border_style(theme::border())
+            .title(Span::styled(" Select model ", theme::accent()));
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
@@ -2690,13 +2602,13 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
 
         let style = if is_selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
+                .fg(theme::palette().selected_fg)
+                .bg(theme::palette().accent)
                 .add_modifier(Modifier::BOLD)
         } else if is_current {
-            Style::default().fg(COLOR_ACCENT)
+            theme::accent()
         } else {
-            Style::default().fg(COLOR_USER)
+            Style::default().fg(theme::palette().user_gutter)
         };
 
         // Register click region against the row's screen y. `filtered_i`
@@ -2724,8 +2636,8 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_DIM))
-        .title(Span::styled(title_text, Style::default().fg(COLOR_ACCENT)));
+        .border_style(theme::border())
+        .title(Span::styled(title_text, theme::accent()));
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -2760,7 +2672,7 @@ fn model_picker_header_line(id_w: usize) -> Line<'static> {
     );
     Line::from(vec![Span::styled(
         header,
-        Style::default().fg(COLOR_DIM).add_modifier(Modifier::BOLD),
+        theme::dim().add_modifier(Modifier::BOLD),
     )])
 }
 
@@ -2981,7 +2893,13 @@ mod chat_frame_tests {
         app.active_mut().entries.push(latest);
         app.active_mut().context_budget = 16_000;
         let screen = draw(&mut app, 80, 16).0.join("\n");
-        assert!(screen.contains("ctx 20k/16k (125.0%) tok"), "{screen}");
+        assert!(
+            screen.contains("━━━━━━━━ ctx 20k/16k (125.0%) tok"),
+            "{screen}"
+        );
+        let narrow = draw(&mut app, 26, 12).0.join("\n");
+        assert!(narrow.contains("ctx 20k/16k (125.0%) tok"), "{narrow}");
+        assert!(!narrow.contains("━━━━━━━━"), "{narrow}");
         // A known count without a budget cannot produce a percentage.
         app.active_mut().context_budget = 0;
         let screen = draw(&mut app, 80, 16).0.join("\n");
@@ -3503,7 +3421,7 @@ mod transcript_tests {
         let tab = app.active();
         let mut lines = tab.live.render.lines.clone();
         lines.extend(turn_activity_line(tab.active_turns));
-        let inner_h = messages_h.saturating_sub(2) as usize;
+        let inner_h = messages_h.saturating_sub(1) as usize;
         let total = Paragraph::new(lines.clone())
             .wrap(Wrap { trim: false })
             .line_count(width - 2);
@@ -3518,9 +3436,9 @@ mod transcript_tests {
                         .wrap(Wrap { trim: false })
                         .scroll((scroll as u16, 0))
                         .block(
-                            Block::bordered()
-                                .border_type(BorderType::Rounded)
-                                .title(Span::raw(" Chaz ")),
+                            Block::new()
+                                .borders(ratatui::widgets::Borders::LEFT)
+                                .padding(ratatui::widgets::Padding::new(0, 1, 1, 0)),
                         ),
                     f.area(),
                 )
@@ -3667,7 +3585,10 @@ mod transcript_tests {
                         .is_none()
                 );
                 terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
-                assert_eq!(terminal.backend().buffer()[from].bg, Color::Blue);
+                assert_eq!(
+                    terminal.backend().buffer()[from].bg,
+                    theme::palette().selected_bg
+                );
                 let Some(MouseOutcome::Copy(copied)) =
                     handle_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), to))
                 else {
@@ -3711,8 +3632,8 @@ mod transcript_tests {
             .enumerate()
             .find_map(|(y, row)| row.find(r"x\n").map(|x| (y, row[..x].width())))
             .unwrap();
-        assert_eq!(buffer[(x as u16, y as u16)].bg, theme::BAR_BG);
-        assert_eq!(buffer[(x as u16, y as u16)].fg, theme::ACCENT);
+        assert_eq!(buffer[(x as u16, y as u16)].bg, theme::palette().surface);
+        assert_eq!(buffer[(x as u16, y as u16)].fg, theme::palette().accent);
         assert!(drawn.iter().any(|row| row.contains(r"C:\new\file")));
     }
 
@@ -3805,7 +3726,10 @@ mod transcript_tests {
             .iter()
             .position(|row| row.contains("✗ query"))
             .unwrap();
-        assert_eq!(terminal.backend().buffer()[(3, y as u16)].fg, COLOR_ERROR);
+        assert_eq!(
+            terminal.backend().buffer()[(3, y as u16)].fg,
+            theme::palette().error
+        );
         assert_eq!(
             app.active()
                 .entries
@@ -4082,8 +4006,8 @@ mod transcript_tests {
         app.active_mut().expanded_entries.insert(2); // one expanded tool call
         app.active_mut().touch_transcript();
         for (width, height) in [(12, 12), (28, 16), (47, 24)] {
-            // Tab bar (1) + status (1) + empty composer (3) around the messages box.
-            let messages_h = height - 5;
+            // Tab bar (1) + status (2) + empty composer (3).
+            let messages_h = height - 6;
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
             let total = *app.active().live.render.offsets.last().unwrap();

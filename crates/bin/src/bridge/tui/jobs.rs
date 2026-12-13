@@ -424,7 +424,7 @@ fn state_style(state: Option<&JobState>) -> Style {
             }
             | JobState::Interrupted { .. }
             | JobState::NeedsInput { .. },
-        ) => Style::default().fg(theme::SYSTEM),
+        ) => theme::warn(),
         _ => Style::default(),
     }
 }
@@ -981,7 +981,7 @@ pub(super) fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let block = |title: String| {
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::dim())
+            .border_style(theme::border())
             .title(Span::styled(title, theme::accent()))
     };
     f.render_widget(

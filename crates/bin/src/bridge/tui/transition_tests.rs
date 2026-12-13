@@ -676,9 +676,9 @@ fn steering_frame(app: &mut App, markers: &[&str], gray: bool) -> String {
         );
         for i in 0..marker.len() as u16 {
             if gray {
-                assert_eq!(buffer[(x + i, y)].fg, theme::DIM);
+                assert_eq!(buffer[(x + i, y)].fg, theme::palette().subtle);
             } else {
-                assert_ne!(buffer[(x + i, y)].fg, theme::DIM);
+                assert_ne!(buffer[(x + i, y)].fg, theme::palette().subtle);
             }
         }
     }

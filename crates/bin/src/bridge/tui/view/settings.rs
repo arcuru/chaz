@@ -498,13 +498,10 @@ fn render_peer_defaults(f: &mut ratatui::Frame, area: Rect, app: &mut App, serve
             Span::styled("  Default agents", theme::accent_bold()),
             Span::styled(
                 format!("    {} configured", app.peer_defaults.len()),
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             ),
         ]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
     ];
 
@@ -524,7 +521,7 @@ fn render_peer_defaults(f: &mut ratatui::Frame, area: Rect, app: &mut App, serve
     if app.peer_defaults.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (none — falls back to first registered agent on new sessions)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         for i in window.rows() {
@@ -543,7 +540,7 @@ fn render_peer_defaults(f: &mut ratatui::Frame, area: Rect, app: &mut App, serve
             } else if !known.contains(name) {
                 theme::error()
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
             lines.push(Line::from(vec![Span::styled(
                 format!("{marker}{i:>2}. {name}{host_tag}{missing_tag}"),
@@ -555,11 +552,11 @@ fn render_peer_defaults(f: &mut ratatui::Frame, area: Rect, app: &mut App, serve
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "  [a] add · [d] remove · Ctrl+↑↓ reorder",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
     lines.push(Line::from(vec![Span::styled(
         "  Persisted to chaz_peer; survives restart.",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
 
     if defaults_count == 0 {
@@ -602,22 +599,16 @@ fn render_peer_backends(
         Line::from(""),
         Line::from(vec![
             Span::styled("  Backends", theme::accent_bold()),
-            Span::styled(
-                format!("    {} configured", configured.len()),
-                Style::default().fg(theme::DIM),
-            ),
+            Span::styled(format!("    {} configured", configured.len()), theme::dim()),
         ]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
     ];
 
     if configured.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no backends configured)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         for b in configured {
@@ -655,7 +646,7 @@ fn render_peer_backends(
 
     lines.push(Line::from(vec![Span::styled(
         "  (view-only in v1)",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
 
     render_content(f, area, app, "Backends", lines, 4);
@@ -668,20 +659,14 @@ fn render_peer_bridges(f: &mut ratatui::Frame, area: Rect, app: &mut App, _confi
     let lines = vec![
         Line::from(""),
         Line::from(vec![Span::styled("  Bridges", theme::accent_bold())]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
         bridge_row("tui", "active"),
         bridge_row("cli", "available (`chaz -p`)"),
         bridge_row("matrix", "external (`chaz-matrix`)"),
         bridge_row("discord", "external (`chaz-discord`)"),
         Line::from(""),
-        Line::from(vec![Span::styled(
-            "  (view-only in v1)",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  (view-only in v1)", theme::dim())]),
     ];
     render_content(f, area, app, "Bridges", lines, 4);
 }
@@ -692,10 +677,10 @@ fn bridge_row(name: &str, status: &str) -> Line<'static> {
     let status_style = if active {
         theme::accent()
     } else {
-        Style::default().fg(theme::DIM)
+        theme::dim()
     };
     Line::from(vec![
-        Span::styled(format!("  {name:<10}"), Style::default().fg(Color::White)),
+        Span::styled(format!("  {name:<10}"), theme::text()),
         Span::styled(status.to_string(), status_style),
     ])
 }
@@ -730,15 +715,9 @@ fn render_peer_agents(
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  Agents", theme::accent_bold()),
-        Span::styled(
-            format!("    {} known", names.len()),
-            Style::default().fg(theme::DIM),
-        ),
+        Span::styled(format!("    {} known", names.len()), theme::dim()),
     ]));
-    lines.push(Line::from(vec![Span::styled(
-        "  ─────",
-        Style::default().fg(theme::DIM),
-    )]));
+    lines.push(Line::from(vec![Span::styled("  ─────", theme::dim())]));
 
     // Map each agent index to the line offset where its row lands, so
     // click regions can target the right row even with variable-height
@@ -767,7 +746,7 @@ fn render_peer_agents(
     if names.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no agents configured)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         for i in window.rows() {
@@ -785,7 +764,7 @@ fn render_peer_agents(
             let style = if is_selected {
                 theme::selected()
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
             let worker_count = agent.as_ref().map(|a| a.workers.len()).unwrap_or(0);
             let worker_badge = if worker_count == 0 {
@@ -823,7 +802,7 @@ fn render_peer_agents(
                 for wname in worker_names {
                     lines.push(Line::from(vec![Span::styled(
                         format!("      └ {wname}"),
-                        Style::default().fg(theme::DIM),
+                        theme::dim(),
                     )]));
                 }
             }
@@ -865,7 +844,7 @@ fn render_peer_agents(
         .unwrap_or_else(|| {
             vec![Line::from(vec![Span::styled(
                 "  (select an agent)",
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             )])]
         });
     if let Some(name) = names.get(cursor)
@@ -880,7 +859,7 @@ fn render_peer_agents(
     detail.push(Line::from(""));
     detail.push(Line::from(vec![Span::styled(
         "  Enter model · r folder diff · p project",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
     render_content(
         f,
@@ -927,13 +906,10 @@ fn agent_detail_lines(a: &chaz_core::agent::Agent, default_model: &str) -> Vec<L
         about_kv("  autonomous", autonomous),
         about_kv("  tools", &tools),
         Line::from(""),
-        Line::from(vec![Span::styled(
-            "  system prompt",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  system prompt", theme::dim())]),
         Line::from(vec![Span::styled(
             format!("    {prompt_preview}"),
-            Style::default().fg(Color::White),
+            theme::text(),
         )]),
     ];
 
@@ -946,10 +922,7 @@ fn agent_detail_lines(a: &chaz_core::agent::Agent, default_model: &str) -> Vec<L
     } else {
         format!("  workers  ({})", a.workers.len())
     };
-    lines.push(Line::from(vec![Span::styled(
-        worker_header,
-        Style::default().fg(theme::DIM),
-    )]));
+    lines.push(Line::from(vec![Span::styled(worker_header, theme::dim())]));
 
     let mut worker_names: Vec<&str> = a.workers.keys().map(String::as_str).collect();
     worker_names.sort_unstable();
@@ -1014,10 +987,10 @@ fn render_agent_diff(f: &mut ratatui::Frame, area: Rect, view: &AgentDiffView) {
 
     let status_style = |s: FieldStatus| -> Style {
         match s {
-            FieldStatus::Unchanged => Style::default().fg(theme::DIM),
-            FieldStatus::Added => Style::default().fg(Color::Green),
-            FieldStatus::Removed => Style::default().fg(Color::Yellow),
-            FieldStatus::Changed => Style::default().fg(theme::ACCENT),
+            FieldStatus::Unchanged => theme::dim(),
+            FieldStatus::Added => theme::diff_add(),
+            FieldStatus::Removed => theme::diff_del(),
+            FieldStatus::Changed => theme::accent(),
         }
     };
 
@@ -1051,9 +1024,9 @@ fn render_agent_diff(f: &mut ratatui::Frame, area: Rect, view: &AgentDiffView) {
 
     // Field header
     lines.push(Line::from(vec![
-        Span::styled("  Field", Style::default().fg(theme::DIM)),
-        Span::styled("          folder draft", Style::default().fg(theme::DIM)),
-        Span::styled("          db actual", Style::default().fg(theme::DIM)),
+        Span::styled("  Field", theme::dim()),
+        Span::styled("          folder draft", theme::dim()),
+        Span::styled("          db actual", theme::dim()),
     ]));
     lines.push(Line::from(""));
 
@@ -1081,7 +1054,7 @@ fn render_agent_diff(f: &mut ratatui::Frame, area: Rect, view: &AgentDiffView) {
     if !view.diff.workers.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  worker templates (included in full reload)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
         for w in &view.diff.workers {
             let sty = status_style(w.status);
@@ -1097,7 +1070,7 @@ fn render_agent_diff(f: &mut ratatui::Frame, area: Rect, view: &AgentDiffView) {
     if view.diff.rows.is_empty() && view.diff.workers.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no fields to diff)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     }
 
@@ -1113,10 +1086,7 @@ fn render_agent_diff(f: &mut ratatui::Frame, area: Rect, view: &AgentDiffView) {
             "[y] confirm reload · [n] cancel — omitted settings reset to defaults"
         }
     };
-    let hint_line = Line::from(vec![Span::styled(
-        hint_text,
-        Style::default().fg(theme::DIM),
-    )]);
+    let hint_line = Line::from(vec![Span::styled(hint_text, theme::dim())]);
     f.render_widget(Paragraph::new(hint_line), chunks[2]);
 }
 
@@ -1153,12 +1123,9 @@ fn render_peer_mcp(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  MCP servers", theme::accent_bold()),
-        Span::styled(header_count, Style::default().fg(theme::DIM)),
+        Span::styled(header_count, theme::dim()),
     ]));
-    lines.push(Line::from(vec![Span::styled(
-        "  ─────",
-        Style::default().fg(theme::DIM),
-    )]));
+    lines.push(Line::from(vec![Span::styled("  ─────", theme::dim())]));
 
     let header = list_header(&mut lines, compact) as u16;
     let mut row_offsets: Vec<u16> = Vec::with_capacity(servers.len());
@@ -1181,7 +1148,7 @@ fn render_peer_mcp(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     if servers.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no MCP servers configured)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         for i in window.rows() {
@@ -1193,7 +1160,7 @@ fn render_peer_mcp(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             } else if matches!(entry.status, McpServerStatus::Failed { .. }) {
                 theme::error()
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
             let suffix = match &entry.status {
                 McpServerStatus::Starting => "  starting…".to_string(),
@@ -1239,14 +1206,14 @@ fn render_peer_mcp(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             Line::from(vec![Span::styled(
                 "  No MCP servers configured. Add servers via `mcp_servers:` in chaz.yaml \
                  or drop manifests in the directory pointed at by `mcp_server_dir:`.",
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             )]),
         ]
     };
     detail.push(Line::from(""));
     detail.push(Line::from(vec![Span::styled(
         "  (view-only in v1)",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
     render_content(
         f,
@@ -1302,11 +1269,11 @@ fn mcp_detail_lines(entry: &McpRegistryEntry) -> Vec<Line<'static>> {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![Span::styled(
                 "    Connecting in the background. Its tools join the next turn",
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             )]));
             lines.push(Line::from(vec![Span::styled(
                 "    once it is ready.",
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             )]));
         }
         McpServerStatus::Running {
@@ -1343,14 +1310,11 @@ fn mcp_detail_lines(entry: &McpRegistryEntry) -> Vec<Line<'static>> {
             let names = server.tool_names();
             if !names.is_empty() {
                 lines.push(Line::from(""));
-                lines.push(Line::from(vec![Span::styled(
-                    "    Tools",
-                    Style::default().fg(theme::DIM),
-                )]));
+                lines.push(Line::from(vec![Span::styled("    Tools", theme::dim())]));
                 for n in names {
                     lines.push(Line::from(vec![Span::styled(
                         format!("      · {n}"),
-                        Style::default().fg(Color::White),
+                        theme::text(),
                     )]));
                 }
             }
@@ -1358,10 +1322,7 @@ fn mcp_detail_lines(entry: &McpRegistryEntry) -> Vec<Line<'static>> {
         McpServerStatus::Failed { error } => {
             lines.push(about_kv("    status", "failed"));
             lines.push(Line::from(""));
-            lines.push(Line::from(vec![Span::styled(
-                "    Error",
-                Style::default().fg(theme::DIM),
-            )]));
+            lines.push(Line::from(vec![Span::styled("    Error", theme::dim())]));
             lines.push(Line::from(vec![Span::styled(
                 format!("      {error}"),
                 theme::error(),
@@ -1423,10 +1384,7 @@ fn render_peer_about(
     let lines = vec![
         Line::from(""),
         Line::from(vec![Span::styled("  About", theme::accent_bold())]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
         about_kv("  version", version),
         about_kv("  state dir", state_dir),
@@ -1445,8 +1403,8 @@ fn render_peer_about(
 /// without lifetime games with their local Strings.
 fn about_kv(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<20}"), Style::default().fg(theme::DIM)),
-        Span::styled(value.to_string(), Style::default().fg(Color::White)),
+        Span::styled(format!("{label:<20}"), theme::dim()),
+        Span::styled(value.to_string(), theme::text()),
     ])
 }
 
@@ -1561,13 +1519,10 @@ fn render_session_agents(
             Span::styled("  Agents", theme::accent_bold()),
             Span::styled(
                 format!("    {} attached", snapshot.agents.len()),
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             ),
         ]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
     ];
 
@@ -1586,7 +1541,7 @@ fn render_session_agents(
     if snapshot.agents.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no agents attached — press [a] to add)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         for i in window.rows() {
@@ -1604,7 +1559,7 @@ fn render_session_agents(
             let style = if is_selected {
                 theme::selected()
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
             let is_host = snapshot
                 .host_agent_db_id
@@ -1624,7 +1579,7 @@ fn render_session_agents(
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "  [a] add agent · [d] remove selected",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
 
     if agent_count == 0 {
@@ -1717,10 +1672,7 @@ fn render_session_overview(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let lines = vec![
         Line::from(""),
         Line::from(vec![Span::styled("  Overview", theme::accent_bold())]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
         about_kv("  name", &name),
         about_kv("  id", &id_short),
@@ -1861,13 +1813,13 @@ pub(super) fn render_session_models(
     if snapshot.agents.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  (no agents attached — only Session is editable)",
-            Style::default().fg(theme::DIM),
+            theme::dim(),
         )]));
     } else {
         if !compact && window.first <= 1 && window.end > 1 {
             lines.push(Line::from(vec![Span::styled(
                 "  Per-agent overrides",
-                Style::default().fg(theme::DIM),
+                theme::dim(),
             )]));
         }
         for row in window.rows().filter(|&i| i > 0) {
@@ -1893,7 +1845,7 @@ pub(super) fn render_session_models(
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "  Enter — open picker for selected scope",
-        Style::default().fg(theme::DIM),
+        theme::dim(),
     )]));
 
     f.render_widget(Paragraph::new(lines), area);
@@ -1928,15 +1880,9 @@ fn render_settings_detail_placeholder(
             format!("  {category}"),
             theme::accent_bold(),
         )]),
-        Line::from(vec![Span::styled(
-            "  ─────",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  ─────", theme::dim())]),
         Line::from(""),
-        Line::from(vec![Span::styled(
-            "  (coming soon)",
-            Style::default().fg(theme::DIM),
-        )]),
+        Line::from(vec![Span::styled("  (coming soon)", theme::dim())]),
     ];
     render_content(f, area, app, category, lines, 4);
 }
@@ -2127,7 +2073,7 @@ fn render_settings_approval(f: &mut ratatui::Frame, app: &mut App) -> bool {
             height: frame.height.min(4),
             ..frame
         };
-        f.render_widget(Clear, panel);
+        theme::clear_surface(f, panel);
         super::render_approval_panel(
             f,
             &mut app.click_regions,

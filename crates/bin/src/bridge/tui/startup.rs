@@ -22,6 +22,7 @@ impl TuiBridge {
         prompt: Option<String>,
         started: Instant,
     ) -> anyhow::Result<()> {
+        theme::initialize(config.tui_theme)?;
         supervised::install_panic_hook();
         let terminal_owner = supervised::TerminalGuard;
         let mut terminal = init_terminal()?;
@@ -175,6 +176,7 @@ fn draw(
     status: &str,
 ) -> anyhow::Result<()> {
     terminal.draw(|f| {
+        theme::paint_canvas(f);
         app.click_regions.clear();
         if let Some(label) = label {
             view::ui_loading(f, app, label, status);

@@ -126,7 +126,8 @@ fn jobs_render_task_status_result_across_terminal_sizes() {
             }
             no_diagnostics(&text);
             let selected = buffer.content.iter().find(|c| c.symbol() == "›").unwrap();
-            assert_eq!(selected.bg, theme::ACCENT);
+            assert_eq!(selected.bg, theme::palette().selected_bg);
+            assert_eq!(selected.fg, theme::palette().selected_fg);
             assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
         }
     }
@@ -480,7 +481,7 @@ async fn steering_pending_body_is_gray_in_real_frame() {
         for i in 0..marker.len() as u16 {
             assert_eq!(
                 buffer[(x + i, y)].fg,
-                theme::DIM,
+                theme::palette().subtle,
                 "pending body must not look incorporated"
             );
         }
