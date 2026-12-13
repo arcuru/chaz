@@ -1136,6 +1136,13 @@ impl App {
             .is_some_and(|tab| tab.pending_approval.is_some())
     }
 
+    fn approval_owns_input(&self) -> bool {
+        matches!(self.mode, TuiMode::Chat | TuiMode::Settings(_))
+            && !self.settings_too_small()
+            && self.overlay.is_none()
+            && self.has_pending_approval()
+    }
+
     /// Focus tab `i`, parking the outgoing conversation's unsent draft and
     /// restoring the incoming one's.
     pub(super) fn set_active_tab(&mut self, i: usize) {

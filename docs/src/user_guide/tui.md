@@ -699,7 +699,27 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Ctrl+S`              | Open Session Settings in chat; Peer Settings in the hub               |
 | `Ctrl+C`              | Quit                                                                  |
 
-Approval prompts accept `y` to approve, `n` to deny, and `a` to approve all remaining tool calls for this turn. `Esc` and slash commands remain available to stop the turn; `Ctrl+C` still quits.
+## Reviewing tool approvals
+
+| Input                                 | Action                                           |
+| ------------------------------------- | ------------------------------------------------ |
+| `↑` / `↓`, `PageUp` / `PageDown`      | Read one row or one page of the preview          |
+| `Home` / `End`                        | Jump to the start or end of the preview          |
+| Wheel over the preview                | Scroll three preview rows                        |
+| `y` or **approve**                    | Approve this call                                |
+| `n` or **deny**                       | Deny this call                                   |
+| `a` or **approve all**                | Approve remaining tool calls for this turn       |
+| `Esc` in a busy conversation, `/stop` | Stop the turn; type `/stop` in an empty composer |
+| `Ctrl+C`                              | Quit, including during approval                  |
+
+The **Tool approval** overlay shows the active conversation's pending request in chat and Settings. The risk badge describes the tool's policy, not a verdict on the particular command. Shell requests show the command and other supplied arguments. `edit_file` requests show the path and a unified-style hunk for each replacement. Hunk numbers are relative to each replacement fragment; the preview does not read the file, check that the old text matches, or predict the final file contents. Other tools show their available arguments as text.
+
+The overlay uses only the approval payload, which may already contain `[REDACTED]` values. Control characters and directional overrides cannot act as terminal formatting. The overlay flags text changed for safe display and marks previews that exceed its size limit. A truncated preview is not the complete call. The overlay does not change tool policy: **approve all** applies to this turn, not future turns. While reviewing, mouse wheel and clicks cannot scroll, select, or copy the conversation behind it. Answering returns to the draft and reading position; transcript selection works again.
+
+### Inspect a long command or recover from an incomplete preview
+
+1. Ask the agent to run a harmless command with a long argument. When the request appears, look for `Tool approval [HIGH]`, `Tool: shell`, and `Command:`. Press `End` to see the tail, then `Home` to review the start. If it is what you asked for, press `y` to allow that call only.
+2. If instead you see `Preview truncated` or `Preview escaped for display and truncated`, scrolling won't reveal what was omitted. Press `n` and ask for a shorter call you can inspect. If a tiny terminal shows `Approval: resize to review`, enlarge it before answering. You can still quit with `Ctrl+C`.
 
 ### Command palette
 
@@ -760,7 +780,7 @@ If you highlight the wrong action, press `Esc` instead of `Enter`. Help closes a
 
 ### Mouse
 
-Mouse capture is enabled. Click on completion rows, `/help` command rows, approval buttons, hub and picker rows, tab titles, or tab close `×` widgets to act on them. The scroll wheel scrolls the command catalog when it is open; in the session hub and model picker it moves the selection three rows. In Settings, it selects over the visible list rows and reads over the visible content body (see [Reading Settings details](#reading-settings-details)); headers, the category rail, and the status strip swallow it. Other overlays swallow it; otherwise it scrolls history.
+Mouse capture is enabled. Click on completion rows, `/help` command rows, approval buttons, hub and picker rows, tab titles, or tab close `×` widgets to act on them. The scroll wheel scrolls the command catalog or [approval preview](#reviewing-tool-approvals) when open; in the session hub and model picker it moves the selection three rows. In Settings, it selects over the visible list rows and reads over the visible content body (see [Reading Settings details](#reading-settings-details)); headers, the category rail, and the status strip swallow it. Other overlays swallow it; otherwise it scrolls history.
 
 ### Copy conversation text
 

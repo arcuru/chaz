@@ -226,7 +226,7 @@ pub(super) fn matching_commands(input: &str) -> Vec<(&'static str, &'static str)
 /// is preserved across recomputes when the highlighted template still matches,
 /// otherwise it resets to the top.
 pub(super) fn recompute_completion(app: &mut App) {
-    if app.completion_dismissed || app.paste.literal() {
+    if app.completion_dismissed || app.paste.literal() || app.approval_owns_input() {
         app.completion = None;
         return;
     }
@@ -535,8 +535,14 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 };
             } else if app.overlay.is_some() {
                 // Modal overlays own the wheel even when they have no scroll.
-            } else if app.has_pending_approval() {
-                // Approval owns input; no wheel reaches the background.
+            } else if app.approval_owns_input() {
+                let view = &mut app.active_mut().live.approval_view;
+                if view
+                    .body
+                    .contains(ratatui::layout::Position::new(m.column, m.row))
+                {
+                    view.wheel(down);
+                }
             } else if let Some(picker) = app.settings_picker.as_mut() {
                 if picker
                     .viewport
@@ -613,20 +619,22 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         .copied()
         .find(|r| r.hit(col, row));
     let hit = hit?;
+    let approval_button = matches!(
+        hit.target,
+        ClickTarget::ApprovalApprove | ClickTarget::ApprovalDeny | ClickTarget::ApprovalApproveAll
+    );
+    if approval_button != app.approval_owns_input()
+        || approval_button && app.active().live.approval_view.body.is_empty()
+    {
+        return None;
+    }
     if matches!(app.mode, TuiMode::Settings(_))
         && app.overlay.is_none()
         && (app.agent_diff.is_some()
             || app.field_sheet.is_some()
             || app.settings_prompt.is_some()
-            || app.settings_picker.is_some()
-            || app.has_pending_approval())
-        && !(app.has_pending_approval()
-            && matches!(
-                hit.target,
-                ClickTarget::ApprovalApprove
-                    | ClickTarget::ApprovalDeny
-                    | ClickTarget::ApprovalApproveAll
-            ))
+            || app.settings_picker.is_some())
+        && !approval_button
     {
         return None;
     }
@@ -829,42 +837,57 @@ fn wheel_step(cursor: usize, down: bool, len: usize) -> usize {
 }
 
 fn apply_approval(app: &mut App, decision: ApprovalDecision) {
-    if let Some(exchange) = app
-        .current_mut()
-        .and_then(|tab| tab.pending_approval.take())
+    if let Some(tab) = app.current_mut()
+        && let Some(exchange) = tab.pending_approval.take()
     {
+        tab.live.approval_view = Default::default();
         let _ = exchange.decision_tx.send(decision);
     }
 }
 
 fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
-    let Some(exchange) = app
-        .current_mut()
-        .and_then(|tab| tab.pending_approval.take())
-    else {
+    let Some(tab) = app.current_mut() else {
+        return false;
+    };
+    let Some(exchange) = tab.pending_approval.as_ref() else {
         return false;
     };
     if exchange.decision_tx.is_closed() {
         // The executor already settled this approval (e.g. user stop).
-        return false;
+        tab.pending_approval = None;
+        tab.live.approval_view = Default::default();
+        return true;
+    }
+    let view = &mut tab.live.approval_view;
+    if view.body.is_empty() || !key.modifiers.is_empty() {
+        return true;
     }
     let decision = match key.code {
         KeyCode::Char('y') => ApprovalDecision::Approve,
-        KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            ApprovalDecision::Deny
-        }
+        KeyCode::Char('n') => ApprovalDecision::Deny,
         KeyCode::Char('a') => ApprovalDecision::ApproveAll,
         _ => {
-            app.active_mut().pending_approval = Some(exchange);
+            view.key(key.code);
             return true;
         }
     };
-    let _ = exchange.decision_tx.send(decision);
+    apply_approval(app, decision);
     true
 }
 
+pub(super) fn handle_approval_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
+    if app.mode == TuiMode::Chat {
+        if let Some(action) = handle_chat_key(app, key) {
+            return OverlayKey::Chat(action);
+        }
+    } else {
+        handle_approval_key(app, key);
+    }
+    OverlayKey::Consumed
+}
+
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if !app.has_pending_approval() && key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p') => return Some(ChatAction::OpenParent),
             KeyCode::Char('w') => return Some(ChatAction::OpenWorkers),
@@ -954,9 +977,21 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
         return None;
     }
     // Slash commands, especially /stop, stay available while approval waits.
-    let composing = !app.input.is_empty() || key.code == KeyCode::Char('/');
-    if !composing && handle_approval_key(app, key) {
-        return None;
+    if app.has_pending_approval() {
+        let slash =
+            app.input.starts_with('/') || (app.input.is_empty() && key.code == KeyCode::Char('/'));
+        let composing_command = slash
+            && key.modifiers.is_empty()
+            && matches!(
+                key.code,
+                KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace
+            );
+        if !composing_command {
+            handle_approval_key(app, key);
+            return None;
+        }
+        // A pre-existing slash draft may have a completion that the modal hid.
+        app.completion = None;
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) {

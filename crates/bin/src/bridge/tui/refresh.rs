@@ -7,6 +7,7 @@ use chaz_core::session::TurnActivity;
 /// `Tab` literal only needs `live: TabLive::default()`.
 #[derive(Default)]
 pub(super) struct TabLive {
+    pub(super) approval_view: view::approval::Scroll,
     /// Inspection-only Worker: no composer, steering, settings or runtime registration.
     pub(super) worker_observer: bool,
     pub(super) workers: workers::View,

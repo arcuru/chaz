@@ -4,6 +4,7 @@
 use chaz_core::backends::BackendManager;
 use chaz_core::config::Config;
 use chaz_core::mcp::{McpRegistryEntry, McpServerStatus};
+use chaz_core::security::approval_display::{DISPLAY_CAP, quarantine_capped};
 use chaz_core::server::Server;
 use chaz_core::session::EntryType;
 use chaz_core::util::truncate_chars;
@@ -45,6 +46,7 @@ use theme::SYSTEM as COLOR_SYSTEM;
 use theme::TOOL as COLOR_TOOL;
 use theme::USER as COLOR_USER;
 
+pub(super) mod approval;
 #[cfg(test)]
 mod command_palette_tests;
 mod composer;
@@ -319,6 +321,7 @@ pub(super) fn ui(
     app.settings_layout = super::SettingsLayout::for_size(f.area().width, f.area().height);
     if app.settings_too_small() {
         settings::ui_too_small(f, app);
+        approval::draw(f, app);
         if app.ansi_theme {
             theme::apply_ansi(f.buffer_mut());
         }
@@ -380,6 +383,7 @@ pub(super) fn ui(
     if app.overlay.is_some() {
         ui_overlay(f, app);
     }
+    approval::draw(f, app);
     // The first quit must be visible above every mode and overlay. Leave the
     // composer, inline editor and picker drafts on screen; do not replace
     // their footers or introduce another confirmation state.
@@ -790,9 +794,7 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[String]) {
-    // 4-line approval panel when a tool is waiting on the user; 0 otherwise.
-    let has_approval = app.active().pending_approval.is_some();
-    let approval_h: u16 = if has_approval { 4 } else { 0 };
+    let has_approval = app.has_pending_approval();
     // Dedicated 1-line strip for extension-contributed status segments,
     // sitting just above the core status bar so it never fights the
     // `agent | model | messages` line. Hidden (height 0) when no
@@ -814,13 +816,12 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + approval_h + ext_status_h + backend_status_h)
+                .saturating_sub(3 + ext_status_h + backend_status_h)
                 .max(3),
         );
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(approval_h),
         Constraint::Length(ext_status_h),
         Constraint::Length(1),
         Constraint::Length(backend_status_h),
@@ -834,7 +835,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     render_tab_bar(f, app, chunks[0]);
     if let Some(status) = backend_status {
-        widgets::status_strip(f, chunks[5], &status);
+        widgets::status_strip(f, chunks[4], &status);
     }
 
     let messages_area = if app.active().live.worker_observer {
@@ -908,7 +909,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     });
 
     // Snapshot what we need from `tab` before releasing the borrow so the
-    // approval panel can take a &mut borrow of app.click_regions.
+    // composer can take a &mut borrow of app.click_regions.
     let mut scroll_offset = tab.scroll_offset;
     // Never surface the full session DB id here — it's long and noisy. Show
     // the alias if set, otherwise a short id prefix; the full id is available
@@ -990,13 +991,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // Only the host's latest call belongs with its effective input budget;
     // aggregate prompt usage sums ReAct calls and is not context occupancy.
     let ctx_segment = context_segment(tab, telemetry);
-    let approval_info = tab.pending_approval.as_ref().map(|ex| {
-        (
-            ex.info.name.clone(),
-            ex.info.risk_level.to_string(),
-            ex.info.arguments_display.clone(),
-        )
-    });
     // Window the cached transcript: only the logical lines that intersect
     // the viewport are cloned and wrapped this frame. `Paragraph` wraps each
     // `Line` independently, so starting at the first visible logical line and
@@ -1106,17 +1100,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     app.selection
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
 
-    if let Some((tool_name, risk, args)) = approval_info {
-        render_approval_panel(
-            f,
-            &mut app.click_regions,
-            chunks[2],
-            &tool_name,
-            &risk,
-            &args,
-        );
-    }
-
     let debug_indicator = if app.debug_mode { " | DEBUG" } else { "" };
     let expand_indicator = if app.active().expand_all {
         " | EXP"
@@ -1162,7 +1145,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     // A normal-width toolbar must keep the numeric pair visible even when a
     // session has a long name. Clip only the label, using terminal-cell widths.
-    let label_width = (chunks[4].width as usize).saturating_sub(ctx_segment.width() + 1);
+    let label_width = (chunks[3].width as usize).saturating_sub(ctx_segment.width() + 1);
     let session_label = if session_label.width() > label_width {
         let mut cells = 0;
         let mut label: String = session_label
@@ -1206,7 +1189,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // count plus the host, leaving the per-agent detail to the Settings page.
     if app.operations.notice.is_none()
         && multi_agent
-        && status_text.chars().count() > chunks[4].width as usize
+        && status_text.chars().count() > chunks[3].width as usize
     {
         let collapsed = match roster.iter().find(|r| r.is_host) {
             Some(h) if !h.model.is_empty() => format!(
@@ -1221,19 +1204,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         status_text = make_status(&collapsed);
     }
     // Extension status strip — only drawn when an extension contributed a
-    // segment (otherwise `ext_status_h` is 0 and `chunks[3]` is empty).
+    // segment (otherwise `ext_status_h` is 0 and `chunks[2]` is empty).
     // Segments are already ordered alphabetically by key (BTreeMap on the
     // hub side); join with a separator, width-truncate, and render dim on
     // the same dark background as the core status bar below it.
     if !ext_segments.is_empty() {
         let joined = format!(" {}", ext_segments.join(" │ "));
-        let ext_text = truncate_chars(&joined, chunks[3].width as usize);
+        let ext_text = truncate_chars(&joined, chunks[2].width as usize);
         let ext_status = Paragraph::new(ext_text).style(
             Style::default()
                 .bg(Color::Rgb(0x1a, 0x1d, 0x26))
                 .fg(COLOR_DIM),
         );
-        f.render_widget(ext_status, chunks[3]);
+        f.render_widget(ext_status, chunks[2]);
     }
 
     let status = Paragraph::new(status_text).style(
@@ -1241,7 +1224,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             .bg(Color::Rgb(0x1a, 0x1d, 0x26))
             .fg(Color::White),
     );
-    f.render_widget(status, chunks[4]);
+    f.render_widget(status, chunks[3]);
 
     if app.active().live.worker_observer {
         f.render_widget(
@@ -1252,13 +1235,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                     .into()
             })
             .style(theme::dim()),
-            chunks[6],
+            chunks[5],
         );
         return;
     }
     render_composer(
         f,
-        chunks[6],
+        chunks[5],
         &composer,
         if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
@@ -1270,10 +1253,12 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    if !has_approval && app.overlay.is_none() && app.files.is_open() {
-        composer::file_popup(f, app, chunks[1].y, chunks[6]);
-    } else {
-        render_completion_popup(f, app, chunks[1], chunks[6]);
+    if !has_approval && app.overlay.is_none() {
+        if app.files.is_open() {
+            composer::file_popup(f, app, chunks[1].y, chunks[5]);
+        } else {
+            render_completion_popup(f, app, chunks[1], chunks[5]);
+        }
     }
 }
 
@@ -1868,7 +1853,12 @@ fn build_transcript(
             }
             EntryType::ApprovalRequest => {
                 let label = chaz_core::bridge::parse_approval_request(entry)
-                    .map(|p| format!("🔒 approval requested: {}", p.tool_name))
+                    .map(|p| {
+                        format!(
+                            "🔒 approval requested: {}",
+                            quarantine_capped(&p.tool_name, DISPLAY_CAP)
+                        )
+                    })
                     .unwrap_or_else(|| "🔒 approval requested".to_string());
                 lines.push(Line::from(vec![Span::styled(
                     format!("{debug_prefix}  {label}"),
@@ -1883,7 +1873,12 @@ fn build_transcript(
             }
             EntryType::ApprovalDecision => {
                 let label = chaz_core::bridge::parse_approval_decision(entry)
-                    .map(|p| format!("🔓 approval {}", p.decision))
+                    .map(|p| {
+                        format!(
+                            "🔓 approval {}",
+                            quarantine_capped(&p.decision, DISPLAY_CAP)
+                        )
+                    })
                     .unwrap_or_else(|| "🔓 approval decision".to_string());
                 lines.push(Line::from(vec![Span::styled(
                     format!("{debug_prefix}  {label}"),
@@ -2016,96 +2011,6 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let line = Line::from(spans);
     let paragraph = Paragraph::new(vec![line]).style(Style::default().bg(bar_bg).fg(Color::White));
     f.render_widget(paragraph, area);
-}
-
-/// Render the tool-approval panel in the row reserved for it and push
-/// clickable regions for the three buttons.
-fn render_approval_panel(
-    f: &mut ratatui::Frame,
-    click_regions: &mut Vec<ClickRegion>,
-    area: Rect,
-    tool_name: &str,
-    risk: &str,
-    args: &str,
-) {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_SYSTEM))
-        .title(format!(" Tool approval — {tool_name} ({risk}) "))
-        .title_style(
-            Style::default()
-                .fg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // Two rows: args preview, then button row.
-    let args_preview = truncate_chars(args, inner.width as usize * 2);
-    let args_line = Line::from(vec![
-        Span::styled("args: ", Style::default().fg(COLOR_DIM)),
-        Span::raw(args_preview.replace('\n', " ")),
-    ]);
-    let buttons = Line::from(vec![
-        Span::styled(
-            " [y] approve ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [n] deny ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ERROR)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [a] approve all ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let paragraph =
-        Paragraph::new(vec![args_line, buttons]).style(Style::default().fg(Color::White));
-    f.render_widget(paragraph, inner);
-
-    // Record click regions for the buttons. Widths here must match the label
-    // literals above (including leading/trailing spaces).
-    let row_y = inner.y + 1;
-    let mut x = inner.x;
-    let w_yes: u16 = 13;
-    let w_sep: u16 = 2;
-    let w_no: u16 = 10;
-    let w_all: u16 = 17;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_yes,
-        h: 1,
-        target: ClickTarget::ApprovalApprove,
-    });
-    x += w_yes + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_no,
-        h: 1,
-        target: ClickTarget::ApprovalDeny,
-    });
-    x += w_no + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_all,
-        h: 1,
-        target: ClickTarget::ApprovalApproveAll,
-    });
 }
 
 /// Compact token count for the status bar: `942`, `12.3k`, `1.5M`.

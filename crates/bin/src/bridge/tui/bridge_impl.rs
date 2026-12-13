@@ -210,6 +210,9 @@ impl TuiBridge {
                             // nothing on screen; drop them before any work.
                             Event::Mouse(_) => continue,
                             Event::Resize(..) => {
+                                if let Some(tab) = app.current_mut() {
+                                    tab.live.approval_view.body = ratatui::layout::Rect::default();
+                                }
                                 needs_draw = true;
                                 continue;
                             }
@@ -299,8 +302,13 @@ impl TuiBridge {
                         } else if app.settings_too_small() && key.code != KeyCode::Esc {
                             // Only safe cancellation and the existing quit path remain live.
                             continue;
-                        } else if app.overlay.is_some() {
-                            match input::handle_overlay_key(&mut app, key) {
+                        } else if app.overlay.is_some() || app.approval_owns_input() {
+                            let outcome = if app.overlay.is_some() {
+                                input::handle_overlay_key(&mut app, key)
+                            } else {
+                                input::handle_approval_overlay_key(&mut app, key)
+                            };
+                            match outcome {
                                 input::OverlayKey::Palette(action) => {
                                     command_palette::dispatch(
                                         action,
@@ -651,6 +659,7 @@ impl TuiBridge {
                                 .as_ref()
                                 .is_some_and(|o| o.id == observation_id)
                         }) {
+                            app.tabs[idx].live.approval_view = Default::default();
                             app.tabs[idx].pending_approval = Some(exchange);
                             if idx == app.active_tab
                                 && matches!(app.overlay, Some(Overlay::CommandPalette(_)))
