@@ -339,7 +339,8 @@ async fn below_threshold_and_disabled_requests_are_untouched() {
     }
 }
 
-#[tokio::test]
+// The stub's tool and backend delays order events, not wall-clock deadlines.
+#[tokio::test(start_paused = true)]
 async fn long_tool_loop_compacts_its_completed_prefix_in_the_same_request() {
     let stub = Arc::new(Stub::default());
     for id in ["c1", "c2", "c3", "c4"] {
