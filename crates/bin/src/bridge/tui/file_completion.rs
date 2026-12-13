@@ -116,13 +116,16 @@ fn token(input: &str, cursor: usize) -> Option<Token> {
     if query.len() > MAX_QUERY_BYTES {
         return None;
     }
-    let end = match input[cursor..]
+    let suffix = &input[cursor..];
+    let budget = MAX_PATH_BYTES - query.len();
+    // Only replace a token whose end we actually found within the path budget.
+    let end = match suffix
         .char_indices()
-        .take(MAX_QUERY_BYTES + 1)
+        .take_while(|&(i, _)| i <= budget)
         .find(|(_, c)| c.is_whitespace())
     {
         Some((end, _)) => cursor + end,
-        None if input[start..].len() <= MAX_PATH_BYTES => input.len(),
+        None if suffix.len() <= budget => input.len(),
         None => return None,
     };
     Some(Token {
@@ -301,5 +304,16 @@ impl Files {
             *cursor = token.range.start + path.len();
             self.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_declines_when_the_end_is_outside_the_byte_budget() {
+        let draft = format!("@src{} keep this", "界".repeat(MAX_PATH_BYTES / 2));
+        assert!(token(&draft, "@src".len()).is_none());
     }
 }

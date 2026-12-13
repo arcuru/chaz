@@ -2712,6 +2712,7 @@ mod chat_frame_tests {
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join(".gitignore"), "ignored*\n").unwrap();
         std::fs::write(root.path().join("ignored-src-forbidden.rs"), "ignore me").unwrap();
+        std::fs::write(root.path().join("visible-src-found.rs"), "").unwrap();
         std::fs::write(root.path().join("src/source file.rs"), "never inserted").unwrap();
         let mut app = test_app("Check  next", 6).await;
         for c in "@srcf".chars() {
@@ -2731,11 +2732,41 @@ mod chat_frame_tests {
         app.files.finish(scanned);
         let frame = draw(&mut app, 80, 14).0.join("\n");
         assert!(frame.contains("src/source file.rs"));
-        assert!(!frame.contains("ignored-source.rs"));
+        assert!(frame.contains("visible-src-found.rs"));
+        assert!(!frame.contains("ignored-src-forbidden.rs"));
         assert!(!frame.contains("never inserted"));
+        let source = app
+            .files
+            .rows()
+            .iter()
+            .position(|path| *path == "src/source file.rs")
+            .unwrap();
+        for _ in 0..source {
+            handle_chat_key(&mut app, key(KeyCode::Down));
+        }
         assert!(handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
         assert_eq!(app.input, "Check src/source file.rs next");
         assert_eq!(app.cursor, "Check src/source file.rs".len());
+    }
+
+    #[tokio::test]
+    async fn composer_file_completion_preserves_prose_after_a_long_token_suffix() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("source.rs"), "").unwrap();
+        let draft = format!("Check @so{} keep this", "x".repeat(130));
+        let mut app = test_app(&draft, "Check @so".len()).await;
+        handle_chat_key(&mut app, key(KeyCode::Char('u')));
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        let scanned = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(scanned);
+        assert!(handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.input, "Check source.rs keep this");
     }
 
     #[tokio::test]

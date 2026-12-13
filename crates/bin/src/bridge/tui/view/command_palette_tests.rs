@@ -41,7 +41,8 @@ async fn command_palette_no_match_recovers_and_dispatches_fuzzy_selection() {
         input::OverlayKey::Consumed
     ));
     input::handle_overlay_key(&mut app, ctrl('u'));
-    query(&mut app, "XPND TLS");
+    input::handle_paste(&mut app, "XPND\nTLS\x1b");
+    assert!(!app.active().expand_all, "paste must not dispatch");
     let screen = draw(&mut terminal, &mut app, &server, &backend).join("\n");
     assert!(screen.contains("> Expand tools · Ctrl+O"), "{screen}");
     let input::OverlayKey::Palette(action) =

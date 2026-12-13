@@ -190,6 +190,13 @@ impl Palette {
         self.selected = 0;
     }
 
+    pub(super) fn paste(&mut self, text: &str) {
+        if !text.is_empty() {
+            input::insert_text(&mut self.query, &mut self.cursor, text);
+            self.filter();
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
             KeyCode::Enter if key.modifiers.is_empty() => {

@@ -51,8 +51,10 @@ Left and Right move across a fold; Backspace at its end reveals it before
 allowing deletion. `F3` reveals all folds in the draft. Enter sends the text,
 not the marker, even if you leave it folded. A slash pasted at the beginning of
 a draft is text; type the slash yourself to invoke a command. This needs a
-terminal that supports bracketed paste. Bracketed paste is handled only in the
-composer; it never goes into a conversation behind an overlay or approval.
+terminal that supports bracketed paste. In single-line prompts and searches,
+pasted line breaks and tabs become spaces and other control characters are
+ignored. Paste never submits a prompt, selects a command, or answers an
+approval. It does not reach the composer behind an overlay or approval.
 
 ### Walkthrough: add a path and review pasted text
 

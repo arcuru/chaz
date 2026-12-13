@@ -757,6 +757,86 @@ async fn settings_approval_is_visible_and_denial_preserves_reader_and_draft() {
 }
 
 #[tokio::test]
+async fn bracketed_paste_edits_focused_prompts_without_submitting() {
+    use super::super::field_sheet::{Draft, Mode, Sheet, Target};
+    let (_instance, server, _backend, mut app) = fixture().await;
+    app.input = "chat draft".into();
+    app.overlay = Some(Overlay::RenamePrompt {
+        session_db_id: app.active().session_db_id.clone(),
+        title: "Rename".into(),
+        input: "日end".into(),
+        cursor: "日".len(),
+    });
+    input::handle_paste(&mut app, "a\r\nn\x1b");
+    assert!(
+        matches!(app.overlay.take(), Some(Overlay::RenamePrompt { input, cursor, .. })
+        if input == "日a nend" && cursor == "日a n".len())
+    );
+
+    app.mode = TuiMode::ModelPicker;
+    app.model_search = "vendor/".into();
+    input::handle_paste(&mut app, "model\n");
+    assert_eq!(app.model_search, "vendor/model ");
+    assert_eq!(app.mode, TuiMode::ModelPicker);
+
+    open(&mut app, SettingsScope::Peer, 0);
+    app.settings_prompt = Some(SettingsPrompt {
+        label: "default agent".into(),
+        input: "ab".into(),
+        cursor: 1,
+        intent: SettingsPromptIntent::AddPeerDefault,
+    });
+    input::handle_paste(&mut app, "界\tname");
+    let prompt = app.settings_prompt.take().unwrap();
+    assert_eq!(prompt.input, "a界 nameb");
+    assert_eq!(prompt.cursor, "a界 name".len());
+
+    app.settings_picker = Some(settings_picker("add agent", vec!["candidate".into()], 1));
+    input::handle_paste(&mut app, "candidate");
+    let picker = app.settings_picker.take().unwrap();
+    assert_eq!(picker.filter, "candidate");
+    assert_eq!(picker.selected, 0);
+
+    let mut sheet = Sheet::picker(vec![]);
+    sheet.target = Some(Target::Agent {
+        db_id: app.active().session_db.root_id().clone(),
+        name: "fixture".into(),
+    });
+    app.field_sheet = Some(sheet);
+    for (mode, text) in [
+        (
+            Mode::Edit(Draft::Model {
+                input: String::new(),
+                turn_model: true,
+            }),
+            "vendor/model",
+        ),
+        (Mode::Edit(Draft::Number("1".into())), "23"),
+        (Mode::Edit(Draft::Bool(false)), " "),
+        (Mode::ConfirmReset, "y\n"),
+    ] {
+        app.field_sheet.as_mut().unwrap().mode = mode;
+        input::handle_paste(&mut app, text);
+        let sheet = app.field_sheet.as_ref().unwrap();
+        assert!(sheet.pending.is_none());
+        match (&sheet.mode, text) {
+            (
+                Mode::Edit(Draft::Model {
+                    input,
+                    turn_model: false,
+                }),
+                "vendor/model",
+            ) => assert_eq!(input, text),
+            (Mode::Edit(Draft::Number(input)), "23") => assert_eq!(input, "123"),
+            (Mode::Edit(Draft::Bool(false)), " ") | (Mode::ConfirmReset, "y\n") => {}
+            _ => panic!("paste changed field mode: {:?}", sheet.mode),
+        }
+    }
+    assert_eq!(app.input, "chat draft");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_approval_owns_visible_picker_input_and_preserves_filter() {
     let (_instance, server, backend, mut app) = fixture().await;
     open(&mut app, SettingsScope::Session, 1);
@@ -782,6 +862,8 @@ async fn settings_approval_owns_visible_picker_input_and_preserves_filter() {
             let rows = draw(&mut terminal, &mut app, &server, &backend);
             assert!(contains(&rows, "review_tool") && contains(&rows, "[n] deny"));
             assert_regions(&app, width, height);
+            input::handle_paste(&mut app, "y\na\nn");
+            assert!(app.has_pending_approval());
             key(&mut app, KeyCode::Home);
             assert!(matches!(
                 key(&mut app, KeyCode::Enter),

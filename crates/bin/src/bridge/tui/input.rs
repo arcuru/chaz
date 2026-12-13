@@ -1196,11 +1196,46 @@ pub(super) fn paste_draft(app: &mut App, text: &str) {
     recompute_completion(app);
 }
 
+// Match the focus order for keys without translating any clipboard bytes into keys.
 pub(super) fn handle_paste(app: &mut App, text: &str) {
-    if app.overlay.is_some() {
+    if app.settings_too_small() || app.approval_owns_input() {
+        return;
+    }
+    if let Some(overlay) = &mut app.overlay {
+        match overlay {
+            Overlay::CommandPalette(palette) => palette.paste(&single_line_paste(text)),
+            Overlay::RenamePrompt { input, cursor, .. } => {
+                insert_text(input, cursor, &single_line_paste(text));
+            }
+            _ => {}
+        }
         return;
     }
     match app.mode {
+        TuiMode::Settings(_) if app.agent_diff.is_none() => {
+            if let Some(sheet) = app.field_sheet.as_mut() {
+                sheet.paste(&single_line_paste(text));
+            } else if let Some(prompt) = app.settings_prompt.as_mut() {
+                insert_text(
+                    &mut prompt.input,
+                    &mut prompt.cursor,
+                    &single_line_paste(text),
+                );
+            } else if let Some(picker) = app.settings_picker.as_mut() {
+                let text = single_line_paste(text);
+                if !text.is_empty() {
+                    insert_text(&mut picker.filter, &mut picker.cursor, &text);
+                    picker.selected = 0;
+                }
+            }
+        }
+        TuiMode::ModelPicker => {
+            let text = single_line_paste(text);
+            if !text.is_empty() {
+                app.model_search.push_str(&text);
+                app.recompute_model_filter();
+            }
+        }
         TuiMode::Chat
             if !app.has_pending_approval()
                 && app.current().is_some_and(|tab| !tab.live.worker_observer) =>
@@ -1215,6 +1250,23 @@ pub(super) fn handle_paste(app: &mut App, text: &str) {
         }
         _ => {}
     }
+}
+
+/// Single-line inputs can display spaces but not line breaks, tabs or controls.
+fn single_line_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+pub(super) fn insert_text(input: &mut String, cursor: &mut usize, text: &str) {
+    input.insert_str(*cursor, text);
+    *cursor += text.len();
 }
 
 /// Shared local editor for ready, startup and new-session composers.
