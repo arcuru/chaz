@@ -226,7 +226,7 @@ pub(super) fn matching_commands(input: &str) -> Vec<(&'static str, &'static str)
 /// is preserved across recomputes when the highlighted template still matches,
 /// otherwise it resets to the top.
 pub(super) fn recompute_completion(app: &mut App) {
-    if app.completion_dismissed {
+    if app.completion_dismissed || app.paste.literal() {
         app.completion = None;
         return;
     }
@@ -261,6 +261,7 @@ fn accept_completion(app: &mut App) {
     if !command_extends(&app.input, tpl) {
         return;
     }
+    app.paste = Default::default();
     app.input = tpl.to_string();
     app.cursor = app.input.len();
     recompute_completion(app);
@@ -489,7 +490,8 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     let selectable = app.mode == TuiMode::Chat
         && app.overlay.is_none()
         && !app.has_pending_approval()
-        && app.completion.is_none();
+        && app.completion.is_none()
+        && !app.files.is_open();
     if !selectable {
         app.selection.clear();
     } else if let Some(tab) = app.tabs.get(app.active_tab) {
@@ -637,12 +639,15 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             // the user can edit and submit. Cursor goes to end.
             if app.mode == TuiMode::NewSession {
                 if let Some(view) = app.creation.as_mut() {
+                    view.paste = Default::default();
                     view.input = template.to_string();
                     view.cursor = view.input.len();
                 }
                 app.overlay = None;
                 return None;
             }
+            app.paste = Default::default();
+            app.files.reset();
             app.input = template.to_string();
             app.cursor = app.input.len();
             app.overlay = None;
@@ -658,6 +663,16 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 accept_completion(app);
             }
         }
+        ClickTarget::FileSelect(i)
+            if app.mode == TuiMode::Chat
+                && app.overlay.is_none()
+                && !app.has_pending_approval() =>
+        {
+            app.files.selected = i;
+            app.files
+                .accept(&mut app.input, &mut app.cursor, &mut app.paste);
+        }
+        ClickTarget::FileSelect(_) => {}
         ClickTarget::ApprovalApprove => apply_approval(app, ApprovalDecision::Approve),
         ClickTarget::ApprovalDeny => apply_approval(app, ApprovalDecision::Deny),
         ClickTarget::ApprovalApproveAll => apply_approval(app, ApprovalDecision::ApproveAll),
@@ -926,7 +941,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     }
     // Stop is a user event even during approval; don't turn Esc into a deny.
     if key.code == KeyCode::Esc {
-        if app.completion.is_some() {
+        if app.files.is_open() && !app.has_pending_approval() {
+            app.files.dismiss();
+        } else if app.completion.is_some() {
             app.completion = None;
             app.completion_dismissed = true;
         } else if app.active().job.is_none() && app.active().active_turns > 0 {
@@ -962,10 +979,38 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
         }
     }
 
+    let allow_files = !app.has_pending_approval();
+    if !allow_files {
+        app.files.reset();
+    }
+    let old_len = app.input.len();
     if edit_draft(app, key) {
+        if allow_files && key.code != KeyCode::F(3) {
+            app.files.update(
+                &app.input,
+                app.cursor,
+                &app.paste,
+                app.input.len() != old_len,
+            );
+        }
         return None;
     }
+    if app.files.is_open() {
+        match key.code {
+            KeyCode::Tab | KeyCode::Enter => {
+                app.files
+                    .accept(&mut app.input, &mut app.cursor, &mut app.paste)
+            }
+            KeyCode::Up | KeyCode::BackTab => app.files.step(false),
+            KeyCode::Down => app.files.step(true),
+            _ => return chat_non_file_key(app, key),
+        }
+        return None;
+    }
+    chat_non_file_key(app, key)
+}
 
+fn chat_non_file_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
     match key.code {
         KeyCode::Enter => {
             // With the popup open, Enter completes the highlighted command
@@ -984,7 +1029,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 let cursor = std::mem::take(&mut app.cursor);
                 let completion = app.completion.take();
                 let dismissed = std::mem::take(&mut app.completion_dismissed);
-                let action = parse_chat_line(app, &text);
+                let action = if app.paste.literal() {
+                    Some(ChatAction::SendMessage(text.clone()))
+                } else {
+                    parse_chat_line(app, &text)
+                };
                 // Admission governs backend effects, not local navigation,
                 // help/display commands or an explicit quit.
                 let backend_action = match &action {
@@ -1018,6 +1067,8 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                     );
                     return None;
                 }
+                app.paste = Default::default();
+                app.files.reset();
                 app.command_input = matches!(action, Some(ChatAction::Dispatch(_))).then_some(text);
                 return action;
             }
@@ -1095,12 +1146,40 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
             && key
                 .modifiers
                 .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT));
-    let edited = edit_text(&mut app.input, &mut app.cursor, key);
+    let edited = app.paste.edit(&mut app.input, &mut app.cursor, key);
     if changes_text {
         app.completion_dismissed = false;
         recompute_completion(app);
     }
     edited
+}
+
+pub(super) fn paste_draft(app: &mut App, text: &str) {
+    app.paste.insert(&mut app.input, &mut app.cursor, text);
+    app.files.reset();
+    app.completion_dismissed = false;
+    recompute_completion(app);
+}
+
+pub(super) fn handle_paste(app: &mut App, text: &str) {
+    if app.overlay.is_some() {
+        return;
+    }
+    match app.mode {
+        TuiMode::Chat
+            if !app.has_pending_approval()
+                && app.current().is_some_and(|tab| !tab.live.worker_observer) =>
+        {
+            app.selection.clear();
+            paste_draft(app, text);
+        }
+        TuiMode::NewSession => {
+            if let Some(view) = app.creation.as_mut() {
+                view.paste.insert(&mut view.input, &mut view.cursor, text);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Shared local editor for ready, startup and new-session composers.

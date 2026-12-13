@@ -807,7 +807,8 @@ async fn new_session_composer_precedes_creation_and_hydration_and_keeps_drafts_s
             assert_eq!(app.cursor, 4);
             app.set_active_tab(app.tab_index_for(&new_id).unwrap());
         } else {
-            assert_eq!(app.drafts[&old_id], ("old conversation draft".into(), 3));
+            let (text, cursor, _) = &app.drafts[&old_id];
+            assert_eq!((text.as_str(), *cursor), ("old conversation draft", 3));
         }
         assert_eq!(app.active().session_db_id, new_id);
         assert_eq!((app.input.clone(), app.cursor), expected);

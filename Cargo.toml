@@ -49,6 +49,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 tui-markdown = { version = "=0.3.13", default-features = false }
 crossterm = { version = "0.29", features = ["event-stream"] }
 nucleo-matcher = "0.3"
+ignore = "0.4"
 tokio-stream = "0.1"
 tiktoken-rs = "0.11"
 wasmtime = "50"

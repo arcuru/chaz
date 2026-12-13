@@ -19,6 +19,65 @@ chaz shows a startup error instead of opening or creating another conversation.
 Exit with `Ctrl+C`; no failed launch is automatically retried.
 `-p`/`--print` and `cmd` are unchanged.
 
+## File paths and large pastes in the composer
+
+| Control                      | Effect                                                        |
+| ---------------------------- | ------------------------------------------------------------- |
+| `@` at the start of a word   | Find files by fuzzy path match in an open conversation        |
+| `↑` / `↓`, `Tab` or `Enter`  | Select a match, then insert its relative path without sending |
+| `Esc` with file matches open | Dismiss the popup and keep the unfinished `@` word            |
+| Large bracketed paste        | Show a compact marker instead of wrapping the entire paste    |
+| `F3`                         | Expand the pasted text for ordinary editing                   |
+
+### A path is text; a paste marker is not
+
+File search starts in the directory where you launched `chaz`, even if your
+session runs on another peer. It scans names in the background, respects ignore
+rules such as `.gitignore`, and skips hidden and symlink entries. Paths that
+are not displayable UTF-8 or exceed 512 bytes are not offered. It does not
+read or attach the selected file. It replaces just the `@` word with the path,
+including any spaces in the filename, with no added quoting. Slash-command
+completion takes precedence in command drafts.
+
+The scan keeps up to 4,096 paths, stops at depth 24, and checks its 24,000-entry
+and two-second budgets between entries returned by the walker. A slow filesystem
+call can finish later without blocking the terminal. Search shows up to eight
+matches; a partial scan reports `File scan limited`. Dismissing the popup or
+leaving its conversation cancels the scan; a late result cannot reopen it.
+
+A single bracketed paste of six or more lines or at least 512 bytes is folded in
+place. It stays in the draft verbatim, including leading and trailing whitespace.
+Left and Right move across a fold; Backspace at its end reveals it before
+allowing deletion. `F3` reveals all folds in the draft. Enter sends the text,
+not the marker, even if you leave it folded. A slash pasted at the beginning of
+a draft is text; type the slash yourself to invoke a command. This needs a
+terminal that supports bracketed paste. Bracketed paste is handled only in the
+composer; it never goes into a conversation behind an overlay or approval.
+
+### Walkthrough: add a path and review pasted text
+
+1. Launch `chaz` from a checkout containing `src/source file.rs`. In a
+   conversation, type `Review @srcf`. When the scan finishes, you can see:
+
+   ```text
+   ▸ src/source file.rs
+   ```
+
+   Press Tab to get `Review src/source file.rs` in the draft, still unsent.
+
+2. If `@missing` shows `No matching files`, press Esc to keep the draft and
+   edit the word to retry, or replace it with a path you know. If the scan is
+   limited, launching from a smaller directory can help; inserted paths are
+   always relative to that launch directory.
+3. On a new draft line, paste six lines. The composer shows:
+
+   ```text
+   [Pasted 6 lines · F3 expand]
+   ```
+
+   Press F3 to inspect or edit the paste, then Enter to send. If you expanded
+   it by mistake, the text is still there; you do not need to paste it again.
+
 ## Connecting before the session is ready
 
 After local configuration validation, the TUI draws before connecting to

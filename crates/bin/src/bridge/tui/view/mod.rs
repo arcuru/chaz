@@ -304,6 +304,7 @@ pub(super) fn ui(
     if app.mode != TuiMode::Chat
         || app.overlay.is_some()
         || app.completion.is_some()
+        || app.files.is_open()
         || app.has_pending_approval()
     {
         app.selection.clear();
@@ -801,7 +802,12 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let backend_status_h = u16::from(backend_status.is_some());
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
-    let composer = composer::layout(&app.input, app.cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(
+        &app.input,
+        app.cursor,
+        &app.paste,
+        f.area().width.saturating_sub(2),
+    );
     // Reserve a transcript row even when the draft is taller than the screen.
     let composer_h = (composer.lines.len().min(u16::MAX as usize) as u16)
         .saturating_add(2)
@@ -1264,7 +1270,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    render_completion_popup(f, app, chunks[1], chunks[6]);
+    if !has_approval && app.overlay.is_none() && app.files.is_open() {
+        composer::file_popup(f, app, chunks[1].y, chunks[6]);
+    } else {
+        render_completion_popup(f, app, chunks[1], chunks[6]);
+    }
 }
 
 fn render_composer(
@@ -1302,6 +1312,7 @@ pub(super) fn ui_loading(f: &mut ratatui::Frame, app: &App, label: &str, status:
         f,
         &app.input,
         app.cursor,
+        &app.paste,
         label,
         status,
         "Draft not submitted · Ctrl+C quit",
@@ -1312,11 +1323,12 @@ pub(super) fn ui_loading_draft(
     f: &mut ratatui::Frame,
     input: &str,
     cursor: usize,
+    paste: &super::paste::Paste,
     label: &str,
     status: &str,
     footer: &str,
 ) {
-    let composer = composer::layout(input, cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(input, cursor, paste, f.area().width.saturating_sub(2));
     let height = (composer
         .lines
         .len()
@@ -2784,6 +2796,113 @@ mod chat_frame_tests {
         assert!(!draw(&mut app, 70, 20).0.join("\n").contains("get_time"));
         drop(app);
         sender.drain().await;
+    }
+
+    #[tokio::test]
+    async fn composer_file_completion_fuzzy_matches_and_replaces_only_the_token() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "ignored*\n").unwrap();
+        std::fs::write(root.path().join("ignored-src-forbidden.rs"), "ignore me").unwrap();
+        std::fs::write(root.path().join("src/source file.rs"), "never inserted").unwrap();
+        let mut app = test_app("Check  next", 6).await;
+        for c in "@srcf".chars() {
+            assert!(handle_chat_key(&mut app, key(KeyCode::Char(c))).is_none());
+        }
+        assert!(
+            draw(&mut app, 80, 14)
+                .0
+                .join("\n")
+                .contains("Scanning files…")
+        );
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        let scanned = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(scanned);
+        let frame = draw(&mut app, 80, 14).0.join("\n");
+        assert!(frame.contains("src/source file.rs"));
+        assert!(!frame.contains("ignored-source.rs"));
+        assert!(!frame.contains("never inserted"));
+        assert!(handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.input, "Check src/source file.rs next");
+        assert_eq!(app.cursor, "Check src/source file.rs".len());
+    }
+
+    #[tokio::test]
+    async fn composer_file_cancel_ignores_late_index_and_retains_slash_completion() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app("", 0).await;
+        handle_chat_key(&mut app, key(KeyCode::Char('@')));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(result);
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "@");
+        assert!(
+            !draw(&mut app, 60, 12)
+                .0
+                .join("\n")
+                .contains("Scanning files")
+        );
+        handle_chat_key(&mut app, key(KeyCode::Backspace));
+        handle_chat_key(&mut app, key(KeyCode::Char('/')));
+        assert!(draw(&mut app, 80, 14).0.join("\n").contains("commands"));
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.should_quit);
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn composer_large_paste_is_a_visual_fold_and_submits_exactly() {
+        use super::super::{
+            ChatAction,
+            input::{handle_chat_key, handle_paste},
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app("", 0).await;
+        let payload = "/not-a-command\r\n界\nfirst\nsecond\nthird\nend  ";
+        handle_paste(&mut app, payload);
+        let collapsed = draw(&mut app, 64, 16).0.join("\n");
+        assert!(collapsed.contains("[Pasted 6 lines · F3 expand]"));
+        assert!(!collapsed.contains("not-a-command"));
+        handle_chat_key(&mut app, key(KeyCode::F(3)));
+        let expanded = draw(&mut app, 64, 16).0.join("\n");
+        assert!(expanded.contains("not-a-command"));
+        assert!(!expanded.contains("F3 expand"));
+        handle_chat_key(&mut app, key(KeyCode::Char('界')));
+        assert!(
+            matches!(handle_chat_key(&mut app, key(KeyCode::Enter)), Some(ChatAction::SendMessage(text)) if text == format!("{payload}界"))
+        );
+
+        let trailing = format!("  {}\n ", "a".repeat(512));
+        handle_paste(&mut app, &trailing);
+        assert!(
+            matches!(handle_chat_key(&mut app, key(KeyCode::Enter)), Some(ChatAction::SendMessage(text)) if text == trailing)
+        );
+    }
+
+    #[tokio::test]
+    async fn composer_bracketed_paste_does_not_reach_the_draft_behind_an_overlay() {
+        use super::super::{Overlay, input::handle_paste};
+        let mut app = test_app("keep", 4).await;
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        handle_paste(&mut app, &"hidden".repeat(128));
+        assert_eq!(app.input, "keep");
+        assert!(app.overlay.is_some());
     }
 
     #[tokio::test]

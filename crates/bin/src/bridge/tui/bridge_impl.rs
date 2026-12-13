@@ -194,6 +194,7 @@ impl TuiBridge {
                         let Some(event) = event else { break 'run };
                         match event? {
                             Event::Key(key) => Action::Key(key),
+                            Event::Paste(text) => Action::Paste(text),
                             Event::Mouse(m) if input::mouse_is_actionable(&m) => {
                                 // A click maps through the last frame's regions;
                                 // draw first if earlier events in this batch
@@ -215,6 +216,7 @@ impl TuiBridge {
                             _ => continue,
                         }
                     }
+                    result = app.files.receive() => Action::FilesIndexed(result),
                     Some(msg) = connection_rx.recv() => Action::Connection(msg),
                     Some(msg) = app.operations.recv() => Action::Operation(msg),
                     Ok(()) = async {
@@ -486,6 +488,8 @@ impl TuiBridge {
                             }
                         }
                     }
+                    Action::Paste(text) => input::handle_paste(&mut app, &text),
+                    Action::FilesIndexed(result) => app.files.finish(result),
                     Action::Mouse(m) => {
                         if let Some(outcome) = input::handle_mouse(&mut app, m) {
                             match outcome {
@@ -705,6 +709,11 @@ impl TuiBridge {
                 if app.should_quit {
                     break 'run;
                 }
+                if app.mode != TuiMode::Chat || app.overlay.is_some() || app.has_pending_approval()
+                {
+                    app.files.reset();
+                }
+                app.files.drive();
             }
 
             app.ensure_view();

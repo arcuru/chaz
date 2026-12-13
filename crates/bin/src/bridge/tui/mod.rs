@@ -22,8 +22,8 @@ use chaz_core::session::{AgentRef, EntryType, Session, SessionEntry, SessionMeta
 use std::collections::HashMap;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEvent,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseEvent,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
@@ -44,9 +44,11 @@ mod command_palette;
 mod components;
 mod creation;
 mod field_sheet;
+mod file_completion;
 mod input;
 mod jobs;
 mod operations;
+mod paste;
 mod peer_pages;
 mod presentation;
 #[cfg(test)]
@@ -77,6 +79,8 @@ pub(super) type TaggedApproval = (String, u64, ApprovalExchange);
 
 enum Action {
     Key(KeyEvent),
+    Paste(String),
+    FilesIndexed(file_completion::Result),
     Mouse(MouseEvent),
     ApprovalRequest(TaggedApproval),
     /// A background catalog fetch finished. `Ok` carries the live model
@@ -470,6 +474,7 @@ pub(super) enum ClickTarget {
     HelpCommand(&'static str),
     /// Accept completion row `i` into the input box.
     CompletionSelect(usize),
+    FileSelect(usize),
     ApprovalApprove,
     ApprovalDeny,
     ApprovalApproveAll,
@@ -676,6 +681,8 @@ pub(super) struct App {
     command_input: Option<String>,
     creation: Option<creation::View>,
     pub(super) cursor: usize,
+    paste: paste::Paste,
+    files: file_completion::Files,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
     pub(super) completion: Option<Completion>,
@@ -710,7 +717,7 @@ pub(super) struct App {
     pub(super) hub_notice: Option<String>,
     /// Unsent composer text and cursor of each open conversation that is not
     /// focused. The focused one lives in `input`/`cursor`.
-    pub(super) drafts: HashMap<String, (String, usize)>,
+    drafts: HashMap<String, (String, usize, paste::Paste)>,
     session_row_errors: HashMap<String, String>,
     pub(super) picker_index: usize,
     /// Session rows actually visible in the last drawn picker frame. Requests
@@ -891,6 +898,8 @@ impl App {
             command_input: None,
             creation: None,
             cursor: 0,
+            paste: paste::Paste::default(),
+            files: file_completion::Files::default(),
             completion: None,
             completion_dismissed: false,
             tabs: Vec::new(),
@@ -1134,7 +1143,11 @@ impl App {
             return;
         }
         if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            let draft = (std::mem::take(&mut self.input), self.cursor);
+            let draft = (
+                std::mem::take(&mut self.input),
+                self.cursor,
+                std::mem::take(&mut self.paste),
+            );
             if draft.0.is_empty() {
                 self.drafts.remove(&id);
             } else {
@@ -1149,11 +1162,10 @@ impl App {
     fn restore_draft(&mut self) {
         let draft = self
             .current()
-            .and_then(|tab| self.drafts.get(&tab.session_db_id).cloned());
-        if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            self.drafts.remove(&id);
-        }
-        (self.input, self.cursor) = draft.unwrap_or_default();
+            .map(|tab| tab.session_db_id.clone())
+            .and_then(|id| self.drafts.remove(&id));
+        (self.input, self.cursor, self.paste) = draft.unwrap_or_default();
+        self.files.reset();
         self.completion = None;
         self.completion_dismissed = false;
         input::recompute_completion(self);
@@ -1447,7 +1459,12 @@ impl App {
 fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>> {
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
-    crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    crossterm::execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
@@ -1455,7 +1472,12 @@ fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend
 
 fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
 }
 
 pub(super) struct Observation {
