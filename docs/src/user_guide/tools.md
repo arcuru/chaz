@@ -13,6 +13,7 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `describe_tool`           | `system`   | Low    | Never              | Returns a tool's description and parameter summary                     |
 | `chaz`                    | `core`     | Low    | Never              | Query this runtime's session, identity, callable tools, or usage       |
 | `compact`                 | `core`     | Low    | Never              | Summarize and compact conversation context                             |
+| `update_steps`            | `core`     | Low    | Never              | Replace or clear the current session's live checklist                  |
 | `spawn_agent`             | `core`     | Medium | UnlessAutoApproved | Submits a durable Agent job and returns its DB handle immediately      |
 | `job_status`              | `core`     | Low    | Never              | Reads the durable state and typed result of an Agent job               |
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
@@ -40,6 +41,38 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `schedule_once`           | `schedule` | Low    | Never              | Add a one-shot schedule firing after N seconds                         |
 
 Built-in tools are grouped by extension. External tools from [MCP servers](mcp.md) plug in under the same policy layer and show up here too, namespaced as `<server>__<tool>` (matches the Anthropic Agent SDK / Claude Code `mcp__server__tool` convention so OpenAI-compatible providers, which reject dots in function names, accept them).
+
+## Live step checklists
+
+An agent can use `update_steps` to show progress on multi-step work without sending a chat message for each change.
+Every call replaces the complete ordered checklist for the current session; it is not a patch or a task queue.
+The last published list survives reopening the session and stays in place until the next update.
+Use `{"steps":[]}` to clear it.
+
+Send up to 12 steps with nonblank titles of at most 120 characters and a status of `pending`, `in_progress`, `done`, `skipped`, or `failed`.
+Do not put secrets in titles: the checklist is visible to session participants, and tool calls may appear in the session's audit history.
+The [TUI checklist](tui.md#live-checklist-above-the-composer) counts only `done` steps as completed.
+An agent with a restrictive `allowed_tools` list needs `update_steps` in that list.
+
+### Walkthrough: publish, correct, and clear progress
+
+1. Ask the agent to publish a checklist for a task, for example:
+
+   ```json
+   {
+     "steps": [
+       { "title": "Read sources", "status": "done" },
+       { "title": "Run tests", "status": "in_progress" }
+     ]
+   }
+   ```
+
+   The tool returns `Checklist updated (2 steps).` and the TUI shows `Steps 1/2 · F3` above the composer.
+
+2. If the agent submits an unsupported status such as `running`, the tool reports `Expected steps with a title and a valid status` and preserves the previous checklist.
+   Ask it to resend the full list with `in_progress` instead.
+3. Press `F3` to collapse or expand the checklist, or ask the agent to clear it.
+   The empty list returns `Checklist cleared.` and the panel disappears.
 
 ## Errors do not undo effects
 

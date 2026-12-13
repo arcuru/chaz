@@ -12,6 +12,8 @@ mod schedule;
 mod search;
 pub(crate) mod session_memory;
 mod shell;
+mod steps;
+pub(crate) use steps::UpdateSteps;
 mod time;
 mod web;
 mod worker;

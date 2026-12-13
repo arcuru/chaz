@@ -1874,6 +1874,7 @@ fn tab_from_snapshot(
         },
     };
     refresh::replace_status(&mut tab, snapshot.status);
+    refresh::replace_steps(&mut tab, snapshot.steps);
     Ok(tab)
 }
 

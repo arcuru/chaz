@@ -48,6 +48,7 @@ pub mod roots;
 #[cfg(test)]
 mod roots_tests;
 pub mod steering;
+pub mod steps;
 pub(crate) use registry::JobRequest;
 #[cfg(test)]
 pub(crate) use registry::PreparedAgentJob;

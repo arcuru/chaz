@@ -20,7 +20,7 @@ use crate::security::SecurityContext;
 use crate::tool::ToolPolicyRegistry;
 use crate::tools::{
     ChazTool, Compact, JobReplyTool, JobStatusTool, JobWaitTool, ShellExec, SpawnAgent,
-    SpawnWorker, WorkerWait,
+    SpawnWorker, UpdateSteps, WorkerWait,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -106,6 +106,7 @@ impl ExtensionInstance for CoreInstance {
             }),
             Arc::new(ShellExec),
             Arc::new(Compact),
+            Arc::new(UpdateSteps(self.security.leak_detector.clone())),
             Arc::new(SpawnAgent {
                 server: self.server_slot.clone(),
             }),

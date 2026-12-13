@@ -835,6 +835,10 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
 }
 
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
+    if key.code == KeyCode::F(3) && !app.active().live.steps.is_empty() {
+        app.active_mut().live.steps_collapsed ^= true;
+        return None;
+    }
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p') => return Some(ChatAction::OpenParent),
