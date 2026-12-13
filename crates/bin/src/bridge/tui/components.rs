@@ -489,8 +489,7 @@ impl Watches {
         {
             match (&group.view, update.result) {
                 (GroupView::Picker(_), Ok(Value::Group(indices, Some(groups)))) => {
-                    apply_session_catalog(app, indices);
-                    workers::group(app, groups);
+                    workers::apply_linked_catalog(app, indices, groups);
                 }
                 (GroupView::Picker(_), Ok(Value::Group(indices, None))) => {
                     let ids = workers::worker_ids(&indices);

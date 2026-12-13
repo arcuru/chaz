@@ -1751,13 +1751,20 @@ fn project_open_row(app: &mut App, idx: usize) {
 }
 
 fn project_row(app: &mut App, id: &str, fields: components::RowFields) {
-    if let Some(row) = app.session_list.iter_mut().find(|r| r.session_db_id == id) {
-        fields.project(
-            row,
-            app.session_indices
-                .get(id)
-                .and_then(|index| index.name.as_deref()),
-        );
+    let alias = app
+        .session_indices
+        .get(id)
+        .and_then(|index| index.name.as_deref());
+    let mut found = false;
+    for row in app
+        .session_list
+        .iter_mut()
+        .filter(|r| r.session_db_id == id)
+    {
+        fields.project(row, alias);
+        found = true;
+    }
+    if found {
         app.row_fields.insert(id.to_owned(), fields);
     }
 }
@@ -2071,6 +2078,20 @@ fn dispatch_picker_selection(
     notify_tx: &presentation::Sender,
 ) {
     app.hub_notice = None;
+    if app.workers_filter.is_some()
+        && let Some(turn) = workers::picker_turn(app)
+            .filter(|turn| turn.child_session_id == selected)
+            .cloned()
+    {
+        workers::navigate(
+            app,
+            server,
+            backend,
+            notify_tx,
+            workers::Destination::Child(turn),
+        );
+        return;
+    }
     if let Some(i) = app.tab_index_for(&selected) {
         app.set_active_tab(i);
         app.mode = TuiMode::Chat;

@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::time::Duration;
 use tracing::info;
 
-/// Spawn a Worker — a configured one-shot LLM call declared per-Agent.
+/// Spawn a Worker — a configured child session declared per-Agent.
 ///
 /// Resolves `name` against the calling Agent's Worker registry (no
 /// global lookup, no cross-Agent fallback). The Worker has no identity
@@ -35,7 +35,7 @@ impl Tool for SpawnWorker {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "spawn_worker".to_string(),
-            description: "Invoke a Worker template declared under the calling Agent. Workers are configured one-shot LLM calls — no identity, no keys; entries are signed by the parent Agent. The child session DB persists for audit and inspection. Use this for delegated work that doesn't need persistent identity. For delegating to a named peer Agent (e.g. Chaz) with its own keys, use spawn_agent.".to_string(),
+            description: "Invoke a Worker template declared under the calling Agent. Use async to get a session handle for worker_wait and worker_send. Workers are child sessions — no identity, no keys; entries are signed by the parent Agent. The child session DB persists for audit and inspection. Use this for delegated work that doesn't need persistent identity. For delegating to a named peer Agent (e.g. Chaz) with its own keys, use spawn_agent.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -218,24 +218,7 @@ impl Tool for SpawnWorker {
                 directive = format!("{directive}\n\nContext: {ctx_str}");
             }
 
-            let output = arguments.get("output_schema").map(|schema| {
-                if !schema.is_object() {
-                    return Err("output_schema must be a JSON Schema object".to_string());
-                }
-                let text = schema.to_string();
-                if text.len() > 16_384 {
-                    return Err("output_schema exceeds 16 KiB".to_string());
-                }
-                // No HTTP or file resolvers. Use the linear-time regex engine for
-                // model-supplied patterns, with a bounded compiled size.
-                let validator = jsonschema::options()
-                    .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(1 << 20))
-                    .build(schema)
-                    .map_err(|e| format!("Invalid output_schema: {e}"))?;
-                directive.push_str("\n\nReturn only one JSON value matching this schema, without Markdown or commentary: ");
-                directive.push_str(&text);
-                Ok(std::sync::Arc::new(validator))
-            }).transpose()?;
+            let output = prepare_output(&arguments, &mut directive)?;
 
             info!(
                 worker = %name,
@@ -245,14 +228,7 @@ impl Tool for SpawnWorker {
                 "Spawning Worker via server"
             );
 
-            // Register child session with parent→child delegation wired in.
-            // No ephemeral keypair: entries on the child are signed by the
-            // parent Agent's key via the delegation chain. The resolved
-            // `max_spawn_depth` value is the child's spawn-depth ceiling;
-            // it does not bound the child's tool-calling loop. The resolved
-            // model (template → preset → inline) overrides the agent default
-            // in the child's LLM request; the preset `role_suffix` is appended
-            // to the worker system prompt by `spawn_agent_task`.
+            // Register the narrowed session before yielding executor capacity.
             let (conversation_id, session_db, mut completion_rx, directive_id) = server
                 .register_worker_request(
                     &parent_db,
@@ -271,10 +247,9 @@ impl Tool for SpawnWorker {
                     ctx.call_depth + 1,
                     resolved_max_spawn_depth as usize,
                     child_tools,
-                    crate::server::WorkerPrompt {
-                        system: worker.system_prompt.clone(),
-                        output,
-                    },
+                    worker.system_prompt.clone(),
+                    output,
+                    ctx,
                     resolved_model,
                     role_suffix,
                 )
@@ -289,41 +264,159 @@ impl Tool for SpawnWorker {
                 ));
             }
 
-            // Submission is complete. Only observation remains, so let the
-            // child use the shared executor slot until the runtime reacquires.
             ctx.yield_for_observation();
             let completion = completion_rx.recv().await;
             completion.ok_or_else(|| "Worker dropped without completing".to_string())?;
-
-            // Recorded native calls resolve the exact atomic outcome, never a
-            // newer transcript row or the parent tool call's own success.
             if linked {
-                let Some((outcome, final_entry)) =
-                    crate::session::worker_links::latest_worker_outcome(&session_db, &directive_id)
-                        .await
-                        .map_err(|e| {
-                            format!("Worker result unavailable in {child_session_db_id}: {e}")
-                        })?
-                else {
-                    return Err(format!(
-                        "Worker result unavailable in {child_session_db_id}: no committed outcome"
-                    )
-                    .into());
-                };
-                return match (outcome.terminal, final_entry) {
-                    (crate::session::worker_links::WorkerTerminal::Reply, Some(entry)) => {
-                        Ok(entry.content)
-                    }
-                    (_, Some(entry)) => Err(entry.content.into()),
-                    _ => Err("Worker completed without a reply".into()),
-                };
+                return exact_reply(&session_db, &directive_id).await;
             }
-            // Direct helpers outside a persisted runtime retain unknown origin.
             let session = Session::new(conversation_id, session_db).await;
             match session.latest_entry() {
                 Some(e) if e.entry_type == EntryType::Message => Ok(e.content.clone()),
                 Some(e) if e.entry_type == EntryType::Error => Err(e.content.clone().into()),
                 _ => Err("No response from worker".into()),
+            }
+        })
+    }
+}
+
+fn prepare_output(
+    arguments: &Value,
+    directive: &mut String,
+) -> Result<Option<std::sync::Arc<jsonschema::Validator>>, String> {
+    arguments.get("output_schema").map(|schema| {
+                if !schema.is_object() {
+                    return Err("output_schema must be a JSON Schema object".to_string());
+                }
+                let text = schema.to_string();
+                if text.len() > 16_384 {
+                    return Err("output_schema exceeds 16 KiB".to_string());
+                }
+                // No HTTP or file resolvers. Use the linear-time regex engine for
+                // model-supplied patterns, with a bounded compiled size.
+                let validator = jsonschema::options()
+                    .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(1 << 20))
+                    .build(schema)
+                    .map_err(|e| format!("Invalid output_schema: {e}"))?;
+                directive.push_str("\n\nReturn only one JSON value matching this schema, without Markdown or commentary: ");
+                directive.push_str(&text);
+                Ok(std::sync::Arc::new(validator))
+            }).transpose()
+}
+
+async fn exact_reply(
+    session_db: &eidetica::Database,
+    directive_id: &crate::session::TurnRequestId,
+) -> Result<String, ToolError> {
+    let child_session_db_id = session_db.root_id();
+    let Some((outcome, final_entry)) =
+        crate::session::worker_links::latest_worker_outcome(session_db, directive_id)
+            .await
+            .map_err(|e| format!("Worker result unavailable in {child_session_db_id}: {e}"))?
+    else {
+        return Err(format!(
+            "Worker result unavailable in {child_session_db_id}: no committed outcome"
+        )
+        .into());
+    };
+    match (outcome.terminal, final_entry) {
+        (crate::session::worker_links::WorkerTerminal::Reply, Some(entry)) => Ok(entry.content),
+        (_, Some(entry)) => Err(entry.content.into()),
+        _ => Err("Worker completed without a reply".into()),
+    }
+}
+
+pub struct WorkerSend {
+    pub server: crate::instance::ServerSlot,
+}
+
+impl Tool for WorkerSend {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "worker_send".into(),
+            description: "Continue a finished Worker from this Agent and parent session on the same executor. Keeps context, model and tool ceilings. Waits inline unless async; worker_wait observes the newest request in this invocation.".into(),
+            parameters: json!({"type":"object","properties":{
+                "session_db_id":{"type":"string","minLength":1},
+                "message":{"type":"string","minLength":1},
+                "async":{"type":"boolean"},
+                "output_schema":{"type":"object","description":"Self-contained JSON Schema for this answer only."}
+            },"required":["session_db_id","message"],"additionalProperties":false}),
+        }
+    }
+    fn default_policy(&self) -> ToolPolicy {
+        ToolPolicy {
+            risk: RiskLevel::Medium,
+            approval: ApprovalRequirement::UnlessAutoApproved,
+            timeout: Some(300),
+            ..ToolPolicy::default()
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                session_db_id: String,
+                message: String,
+                #[serde(default)]
+                r#async: bool,
+                #[serde(rename = "output_schema")]
+                _schema: Option<Value>,
+            }
+            let args: Args = serde_json::from_value(arguments.clone())
+                .map_err(|_| "Invalid worker_send arguments")?;
+            let id = args.session_db_id;
+            let mut content = args.message;
+            if id.is_empty() || content.trim().is_empty() {
+                return Err("Expected session_db_id and message".into());
+            }
+            let output = prepare_output(&arguments, &mut content)?;
+            let server = self.server.get().ok_or("Server not initialized")?;
+            let send = server
+                .send_worker(
+                    ctx,
+                    &id,
+                    SessionEntry {
+                        sender: ctx.agent_name.clone(),
+                        content,
+                        timestamp: chrono::Utc::now(),
+                        entry_type: EntryType::Directive,
+                        metadata: None,
+                        routing: None,
+                    },
+                    output,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::debug!(%error, "Worker follow-up unavailable");
+                    "Worker unavailable: check ownership, executor and prior completion"
+                })?;
+            if args.r#async {
+                return Ok(format!(
+                    "Worker follow-up submitted asynchronously in session {id}"
+                ));
+            }
+            let results = observe_workers(
+                &server,
+                ctx,
+                &[&id],
+                false,
+                Duration::from_secs(295),
+                Some(&send),
+            )
+            .await
+            .map_err(|_| "Worker result unavailable")?;
+            let reply = results[0]["result"]
+                .as_str()
+                .ok_or("Worker result unavailable")?;
+            if results[0]["state"] == "completed" {
+                Ok(reply.to_owned())
+            } else {
+                Err(reply.to_owned().into())
             }
         })
     }
@@ -420,7 +513,7 @@ impl Tool for WorkerWait {
                 .ok_or("timeout_seconds must be 1..240")?;
             let server = self.server.get().ok_or("Server not initialized")?;
             let mut results =
-                observe_workers(&server, ctx, &ids, any, Duration::from_secs(seconds))
+                observe_workers(&server, ctx, &ids, any, Duration::from_secs(seconds), None)
                     .await
                     .map_err(|error| {
                         tracing::debug!(%error, "Exact Worker observation unavailable");
@@ -444,6 +537,7 @@ async fn observe_workers(
     ids: &[&str],
     any: bool,
     bound: Duration,
+    exact: Option<&worker_links::WorkerSpawn>,
 ) -> anyhow::Result<Vec<Value>> {
     let caller = ctx
         .tool_call_site
@@ -462,7 +556,10 @@ async fn observe_workers(
             ctx.agent_identity.as_ref(),
         )
         .await?;
-        let spawn = worker_links::joinable_worker_spawn(&parent, id, caller).await?;
+        let spawn = match exact {
+            Some(turn) => turn.clone(),
+            None => worker_links::joinable_worker_turn(&parent, id, caller).await?,
+        };
         Ok::<_, anyhow::Error>((parent, spawn))
     };
     let mut workers = Vec::with_capacity(ids.len());

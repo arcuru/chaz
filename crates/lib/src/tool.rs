@@ -503,7 +503,7 @@ impl ToolContext {
         self.tools
             .permitted_names()
             .into_iter()
-            .filter(|name| name != "spawn_worker")
+            .filter(|name| !matches!(name.as_str(), "spawn_worker" | "worker_send"))
             .filter_map(|name| {
                 let tool = self.tools.get(&name)?;
                 let policy = policies.resolve(tool.as_ref());

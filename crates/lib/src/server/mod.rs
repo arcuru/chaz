@@ -278,11 +278,8 @@ pub(crate) fn bridge_home_to_migrate(
         .then(|| home_str.to_string())
 }
 
-#[derive(Clone)]
-pub(crate) struct WorkerPrompt {
-    pub system: String,
-    pub output: Option<Arc<jsonschema::Validator>>,
-}
+mod worker_send;
+use worker_send::WorkerPrompt;
 
 /// Per-session runtime state needed for agent processing.
 /// Keyed by `session_db_id` in `Server::sessions`.
@@ -2280,7 +2277,9 @@ impl Server {
         call_depth: usize,
         max_call_depth: usize,
         parent_tools: ScopedTools,
-        worker_prompt: WorkerPrompt,
+        worker_system: String,
+        output: Option<Arc<jsonschema::Validator>>,
+        caller: &crate::tool::ToolContext,
         worker_model: Option<String>,
         worker_role_suffix: Option<String>,
     ) -> anyhow::Result<(
@@ -2313,6 +2312,7 @@ impl Server {
             let directive_id = Session::prepare_worker_directive(
                 &child, parent, &spawn_id, directive, call.is_some(),
             ).await?;
+            let (worker_prompt, parent_tools) = self.worker_scope(caller, parent_tools, worker_system, output, parent, &spawn_id, &id, &directive_id, call.as_ref());
             if let Some(call) = call {
                 crate::session::worker_links::publish_spawn(parent, &child, &spawn_id, directive_id.clone(), call).await?;
             }
@@ -3788,11 +3788,18 @@ impl Server {
             (None, None) => agent.system_prompt.clone(),
         };
         let worker_model = spawn.worker_model.clone();
-        let default_model = agent.default_model.clone();
+        let default_model = if spawn.worker_prompt.is_some() {
+            None
+        } else {
+            agent.default_model.clone()
+        };
         let allowed_tools = agent.allowed_tools.clone();
         let session_capabilities = session.read_meta().await.capabilities;
         let agent_capabilities = agent.capabilities.clone();
         let mut agent_grants = agent.grants.clone();
+        if let Some(worker) = &spawn.worker_prompt {
+            worker.attenuate(&mut agent_grants);
+        }
         if let Some(job) = &spawn.job_authority {
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
                 let effective = parent_ceiling.attenuate(agent_grants.get(name));
@@ -4098,6 +4105,7 @@ impl Server {
                 // that pins no model still budgets against its real window.
                 let session_model = meta
                     .resolve_model_for_agent(&agent_name)
+                    .filter(|_| spawn.worker_prompt.is_none())
                     .map(str::to_string);
                 let budget_model = budget_model_id(
                     &backend,
@@ -4185,7 +4193,10 @@ impl Server {
             ));
 
             let scope = runtime::ModelCallScope {
-                worker_output: spawn.worker_prompt.and_then(|p| p.output),
+                worker_output: match &spawn.worker_prompt {
+                    Some(prompt) => prompt.output_for(&attempt.request_id).await,
+                    None => None,
+                },
                 cache: assembled.cache,
                 context_strategy: assembled.strategy,
                 attempt_id: Some(attempt.attempt_id.clone()),

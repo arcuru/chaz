@@ -102,6 +102,7 @@ impl JobScope {
                     name.as_str(),
                     "spawn_agent"
                         | "spawn_worker"
+                        | "worker_send"
                         | "schedule_add"
                         | "schedule_modify"
                         | "schedule_once"

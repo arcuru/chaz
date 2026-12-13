@@ -17,7 +17,8 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `job_status`              | `core`     | Low    | Never              | Reads the durable state and typed result of an Agent job               |
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
 | `spawn_worker`            | `core`     | Medium | UnlessAutoApproved | Invokes a Worker template; yields its slot while waiting synchronously |
-| `worker_wait`             | `core`     | Low    | Never              | Observes a Worker spawned in the current turn                          |
+| `worker_send`             | `core`     | Medium | UnlessAutoApproved | Sends a follow-up to a finished Worker on this executor                |
+| `worker_wait`             | `core`     | Low    | Never              | Observes the latest Worker request from this invocation                |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
 | `read_file`               | `fs`       | Low    | Never              | Reads a text file from disk, one bounded page of lines at a time       |
 | `write_file`              | `fs`       | Medium | UnlessAutoApproved | Writes content to a file                                               |
@@ -362,7 +363,7 @@ The first object is for `job_status`; the second is for `job_wait` (`timeout_sec
 
 ### spawn_worker
 
-Invokes a Worker template declared under the calling Agent. Workers are configured one-shot LLM calls — they have no identity, no keys, and no persistent state of their own; entries written to the child session are signed by the parent Agent's key. Use a Worker for focused, delegated work that doesn't need its own continuity; use `spawn_agent` when you want a named peer Agent (e.g. Chaz) with its own keys and persistent memory.
+Invokes a Worker template declared under the calling Agent. Workers are child sessions with no separate identity or keys; entries written to the child session are signed by the parent Agent's key. Use a Worker for focused, delegated work that doesn't need its own continuity; use `spawn_agent` when you want a named peer Agent (e.g. Chaz) with its own keys and persistent memory.
 
 Worker templates are per-Agent (Chaz's `researcher` is distinct from Scout's `researcher`); resolution is scoped to the calling Agent only.
 
@@ -380,6 +381,10 @@ Worker templates are per-Agent (Chaz's `researcher` is distinct from Scout's `re
 `output_schema` accepts a self-contained JSON Schema object up to 16 KiB. Use simple regular expressions (no look-around or backreferences). Chaz rejects invalid schemas before spawning and does not load external references. A successful answer is compact JSON text. Without a schema, the Worker can reply in prose as usual.
 
 By default, `spawn_worker` waits for the answer. It keeps the Agent's execution slot while registering the child and writing its Directive, then yields the slot during observation so the Worker can run even when all ten slots were occupied by parents. The runtime reacquires capacity and rechecks the parent job's execution branch before result hooks, another tool, or another model request. The default tool timeout remains 300 seconds; reacquiring capacity is outside that timeout. `async: true` returns after submission without yielding. A timeout or cancellation does not resubmit the Worker or guarantee that the child stopped; inspect its session before deciding whether another invocation is safe. See [Waiting without holding a slot](agents.md#waiting-without-holding-a-slot).
+
+### worker_send
+
+Pass the exact `session_db_id` from an asynchronous spawn and a nonempty `message`. The default is to return the reply inline. `async: true` returns after submission; `worker_wait` then observes this request. Optional `output_schema` works as for `spawn_worker` and applies only to this answer. Model, preset, tools and grants cannot be overridden. See [Following up with a Worker](agents.md#following-up-with-a-worker).
 
 ### worker_wait
 
