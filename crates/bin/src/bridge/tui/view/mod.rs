@@ -1236,7 +1236,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     primary.push_span(ctx_segment);
     let available = width.saturating_sub(primary.width() + 2) as u16;
     let agent_segment = if multi_agent && agent_segment.width() > available as usize {
-        format!("{} agents · host {current_agent}", roster.len())
+        if let Some(host) = roster.iter().find(|r| r.is_host) {
+            format!("{} agents · host {}", roster.len(), host.name)
+        } else {
+            format!("{} agents", roster.len())
+        }
     } else {
         agent_segment
     };
@@ -3489,6 +3493,37 @@ mod transcript_tests {
             .map(|row| row.trim_end())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[tokio::test]
+    async fn collapsed_roster_footer_uses_only_marked_host() {
+        use crate::bridge::tui::RosterAgent;
+
+        let (_instance, mut app) = app_with(Vec::new()).await;
+        app.active_mut().current_agent = "local".into();
+        app.active_mut().roster = vec![
+            RosterAgent {
+                name: "local".into(),
+                model: "long-local-model-name".into(),
+                is_host: false,
+            },
+            RosterAgent {
+                name: "remote".into(),
+                model: "long-remote-model-name".into(),
+                is_host: true,
+            },
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        let labels = [true, false].map(|is_host| {
+            app.active_mut().roster[1].is_host = is_host;
+            terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+            screen_text(&terminal)
+                .lines()
+                .find_map(|line| line.strip_prefix(" ctx unknown/unknown tok  "))
+                .expect("primary footer row")
+                .to_owned()
+        });
+        assert_eq!(labels, ["2 agents · host remote", "2 agents"]);
     }
 
     #[tokio::test]
