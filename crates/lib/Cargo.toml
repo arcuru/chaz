@@ -63,4 +63,7 @@ wat.workspace = true
 wiremock = "0.6"
 
 [target.'cfg(unix)'.dependencies]
+globset = "0.4"
+ignore = "0.4"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }

@@ -21,6 +21,8 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `worker_wait`             | `core`     | Low    | Never              | Observes a Worker spawned in the current turn                          |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
 | `read_file`               | `fs`       | Low    | Never              | Reads a text file from disk, one bounded page of lines at a time       |
+| `glob`                    | `fs`       | Low    | Never              | Lists matching regular files in deterministic path order               |
+| `grep`                    | `fs`       | Low    | Never              | Searches text files without shell; returns numbered matches            |
 | `write_file`              | `fs`       | Medium | UnlessAutoApproved | Writes content to a file                                               |
 | `edit_file`               | `fs`       | Medium | UnlessAutoApproved | Replace exact text in a file (single or atomic-multi-edit)             |
 | `web_fetch`               | `web`      | Medium | UnlessAutoApproved | HTTP GET or POST requests                                              |
@@ -230,6 +232,45 @@ Read or write files on the host filesystem. Both go through the host's `FileRead
 The schema stays strict-mode: `offset` and `limit` are listed as required but nullable, so a strict provider sends `null` for "use the default". Older path-only calls are still accepted.
 
 For the output model and examples, see [Paged file reads](#paged-file-reads).
+
+## Find files and matching lines without shell
+
+`glob` discovers files by name; `grep` searches text one line at a time. Both are read-only tools in the `fs` extension. Give a read-only Worker `glob` and/or `grep` in its tool allowlist and a filesystem read grant covering the project; neither tool needs shell or write access. A restricted Worker must choose a base inside its read grant: searching a parent does not list granted subtrees. On Unix, the host opens paths without following symlinks, including symlinks used as a starting path. Use the actual directory path instead of an alias.
+
+| Arguments                                   | What they do                                                                                                                              |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Both: `path`, `offset`                      | Base directory (default: Chaz process working directory) or a single file; 1-based result offset (default: `1`).                          |
+| `glob`: `pattern`, `max_results`            | Required base-relative glob; page size in paths (default: `100`, max: `1000`).                                                            |
+| `grep`: `pattern`, `glob`, `max_matches`    | Required line regex; optional base-relative file glob; page size in matching lines (default: `100`, max: `1000`).                         |
+| `grep`: `literal`, `ignore_case`, `context` | Literal instead of regex and case-insensitive matching (both default `false`); lines on either side of each match (`0`–`5`, default `0`). |
+
+Use `*.rs` for files at the base or `**/*.rs` to also search subdirectories. Results use JSON-quoted paths relative to the base (just the basename for a single file), in sorted directory-entry order, depth first. `.gitignore` files inside the granted tree apply, including applicable ancestor rules within the grant; `.git`, symlinks and special files are skipped. User-global Git ignore settings and `.git/info/exclude` are not read. `grep` skips non-UTF-8 files and files containing a NUL byte; files over 2 MiB are reported as skipped. Context is per match and can overlap.
+
+Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue; offsets are not snapshots, so edits between calls can shift results. Long grep lines are clipped; use `read_file` at the reported line number for the source text. If the scan itself hits its work limit, narrow the base or glob rather than paging.
+
+### Walkthrough: search a read-only checkout
+
+1. With `a.rs`, `b.rs`, and a `.gitignore` that excludes `generated/`, call `glob` with `{"path":"/work/project","pattern":"**/*.rs","max_results":1}`:
+
+   ```text
+   "a.rs"
+   [truncated; continue with offset=2]
+   ```
+
+   Repeat with `offset: 2` to get `"b.rs"`.
+
+2. If the Worker is only granted `/work/project`, using `"path":"/work"` returns:
+
+   ```text
+   Tool error: Filesystem search is outside the allowed read paths
+   ```
+
+   Recover by using the granted base. If `b.rs` has `fn parse() {}` on line 7, `grep` with `{"path":"/work/project","glob":"**/*.rs","pattern":"fn parse(","literal":true}` returns:
+
+   ```text
+   "b.rs":7
+   7:fn parse() {}
+   ```
 
 ### edit_file
 
