@@ -48,3 +48,4 @@
 - [Automatic Compaction](design/autocompaction.md)
 - [Nested Tool Activity](design/tool_activity.md)
 - [Inspecting Worker Sessions](design/worker_sessions.md)
+- [Scripted Workflows](design/scripted_workflows.md)
