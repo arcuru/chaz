@@ -405,6 +405,7 @@ fn state_label(state: Option<&JobState>) -> &'static str {
             ..
         }) => "Started · status uncertain",
         Some(JobState::Interrupted { .. }) => "Interrupted · explicit retry required",
+        Some(JobState::NeedsInput { .. }) => "Needs input · awaiting parent reply",
         Some(JobState::Succeeded { .. }) => "Completed",
         Some(JobState::Failed { .. }) => "Failed",
         Some(JobState::Rejected { .. }) => "Rejected",
@@ -421,7 +422,8 @@ fn state_style(state: Option<&JobState>) -> Style {
                 activity_recent: false,
                 ..
             }
-            | JobState::Interrupted { .. },
+            | JobState::Interrupted { .. }
+            | JobState::NeedsInput { .. },
         ) => Style::default().fg(theme::SYSTEM),
         _ => Style::default(),
     }
@@ -480,6 +482,8 @@ pub(super) fn banner(tab: &Tab) -> String {
             feedback
         } else if job.state.as_ref().is_some_and(JobState::is_terminal) {
             "Finished job · view-only"
+        } else if matches!(&job.state, Some(JobState::NeedsInput { .. })) {
+            "Reply from the parent session"
         } else {
             "Steering waits for the next safe call; no interruption"
         }
@@ -620,6 +624,7 @@ fn evidence_group(node: &JobMonitorNode) -> &'static str {
             ..
         }) => "uncertain",
         Some(JobState::Interrupted { .. }) => "interrupted",
+        Some(JobState::NeedsInput { .. }) => "needs input",
         Some(JobState::Succeeded { .. } | JobState::Failed { .. } | JobState::Rejected { .. }) => {
             "finished"
         }
@@ -635,6 +640,7 @@ fn evidence_counts(nodes: &[JobMonitorNode]) -> String {
         "child wait recorded",
         "uncertain",
         "interrupted",
+        "needs input",
         "finished",
         "unavailable",
     ]
@@ -769,6 +775,10 @@ fn detail_lines(jobs: &JobsView, node: &JobMonitorNode) -> Vec<Line<'static>> {
             )));
         }
         match &node.state {
+            Some(JobState::NeedsInput { question, .. }) => {
+                lines.push(Line::styled("Question for parent", theme::accent_bold()));
+                lines.extend(question.lines().map(|line| Line::from(line.to_owned())));
+            }
             Some(JobState::Succeeded { text }) => {
                 lines.push(Line::styled("Result", theme::accent_bold()));
                 lines

@@ -19,7 +19,8 @@ use crate::mcp::McpServerStatus;
 use crate::security::SecurityContext;
 use crate::tool::ToolPolicyRegistry;
 use crate::tools::{
-    ChazTool, Compact, JobStatusTool, JobWaitTool, ShellExec, SpawnAgent, SpawnWorker, WorkerWait,
+    ChazTool, Compact, JobReplyTool, JobStatusTool, JobWaitTool, ShellExec, SpawnAgent, SpawnWorker,
+    WorkerWait,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -112,6 +113,9 @@ impl ExtensionInstance for CoreInstance {
                 server: self.server_slot.clone(),
             }),
             Arc::new(JobWaitTool {
+                server: self.server_slot.clone(),
+            }),
+            Arc::new(JobReplyTool {
                 server: self.server_slot.clone(),
             }),
             Arc::new(SpawnWorker {

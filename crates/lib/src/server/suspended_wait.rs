@@ -124,13 +124,7 @@ impl Server {
             let ready = cancel.is_cancelled()
                 || Utc::now() >= wait.deadline
                 || match self.job_status(&wait.child).await {
-                    Ok(status) => {
-                        status.state.is_terminal()
-                            || matches!(
-                                status.state,
-                                crate::session::jobs::JobState::Interrupted { .. }
-                            )
-                    }
+                    Ok(status) => super::jobs::job_wait_ready(&status.state),
                     Err(_) => true,
                 };
             if ready {
