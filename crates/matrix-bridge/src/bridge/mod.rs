@@ -13,6 +13,8 @@ mod workspace;
 use futures::FutureExt;
 
 use chaz_core::bridge::delivery::{DeliveryBinding, DeliveryReconciler, DeliveryStore};
+#[cfg(unix)]
+use chaz_core::bridge::matrix_image::{ImageHandoff, ImageRoute};
 use chaz_core::bridge::outbound::{
     chunk_message_bytes, is_transient_outbound_status, retry_outbound_chunk,
 };
@@ -191,6 +193,8 @@ struct ChannelRoute {
     session_db_id: String,
     active: Mutex<bool>,
     stop: tokio::sync::watch::Sender<bool>,
+    #[cfg(unix)]
+    image: Option<(ImageHandoff, ImageRoute)>,
 }
 impl ChannelRoute {
     async fn guard(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, bool>> {
@@ -240,6 +244,8 @@ struct Channels {
     bindings: Mutex<Option<HashMap<(String, String), AttachedChannel>>>,
     stopped: tokio::sync::watch::Receiver<bool>,
     observer_tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    #[cfg(unix)]
+    image_handoff: Option<ImageHandoff>,
 }
 type AttachedChannels = Arc<Channels>;
 
@@ -316,6 +322,15 @@ async fn send_response_chunk(
     route: Arc<ChannelRoute>,
     chunk: chaz_core::bridge::delivery::OutboundChunk,
 ) -> anyhow::Result<()> {
+    if let Some(image) = &chunk.image {
+        #[cfg(unix)]
+        return send_generated_image(&target, &route, image, &chunk.idempotency_key).await;
+        #[cfg(not(unix))]
+        return Err(chaz_core::bridge::matrix_image::ImageRefused(
+            "Matrix image handoff is unsupported on this host".into(),
+        )
+        .into());
+    }
     info!(channel = %route.channel, body_bytes = chunk.body.len(), "Delivering Matrix response");
     let content = RoomMessageEventContent::text_markdown(&chunk.body);
     let txn_id = OwnedTransactionId::from(chunk.idempotency_key);
@@ -343,6 +358,68 @@ async fn send_response_chunk(
         },
     )
     .await
+}
+
+#[cfg(unix)]
+async fn send_generated_image(
+    target: &RoomTarget,
+    route: &ChannelRoute,
+    reference: &chaz_core::bridge::matrix_image::ImageReference,
+    transaction: &str,
+) -> anyhow::Result<()> {
+    use chaz_core::bridge::matrix_image::ImageRefused;
+    use matrix_sdk::ruma::events::room::{
+        ImageInfo,
+        message::{ImageMessageEventContent, MessageType},
+    };
+
+    let refuse = |message: &str| ImageRefused(message.to_owned());
+    let (handoff, _) = route
+        .image
+        .as_ref()
+        .filter(|(_, origin)| {
+            target.thread_root().is_some()
+                && origin.stamp(&reference.origin_event) == reference.route
+        })
+        .ok_or_else(|| {
+            refuse("Matrix image origin is not part of the current live thread binding")
+        })?;
+    let _guard = route.guard().await?;
+    let png = handoff
+        .resolve(reference)
+        .map_err(|err| ImageRefused(format!("local PNG unavailable or mismatched: {err:#}")))?;
+    let room = target.room();
+    if !room.latest_encryption_state().await?.is_encrypted() || !png.is_fresh() {
+        return Err(
+            refuse("Matrix image requires an encrypted room and an unexpired artifact").into(),
+        );
+    }
+    // Use the existing device, but never permit the SDK's attachment helper
+    // to select a plaintext upload. Only encrypt-and-upload is called here.
+    let file = room
+        .client()
+        .upload_encrypted_file(&mut png.bytes.as_slice())
+        .await?;
+    let mut info = ImageInfo::new();
+    info.mimetype = Some("image/png".into());
+    info.width = Some(png.width.into());
+    info.height = Some(png.height.into());
+    info.size = (png.bytes.len() as u64).try_into().ok();
+    let content = RoomMessageEventContent::new(MessageType::Image(
+        ImageMessageEventContent::encrypted("generated.png".into(), file)
+            .info(Some(Box::new(info))),
+    ));
+    // Upload can outlast a sync or detach. Recheck before exposing the file
+    // key in the encrypted room event, and use only the existing RoomTarget.
+    drop(_guard);
+    let _guard = route.guard().await?;
+    if !png.is_fresh() || !room.latest_encryption_state().await?.is_encrypted() {
+        return Err(refuse("Matrix image artifact expired or room is not encrypted").into());
+    }
+    target
+        .send_with_transaction_id(content, &OwnedTransactionId::from(transaction))
+        .await?;
+    Ok(())
 }
 
 // Give the server ample time beyond the renewal interval; the SDK typing_notice
@@ -1083,6 +1160,12 @@ impl Bridge for MatrixBridge {
             bindings: Mutex::new(Some(HashMap::new())),
             stopped,
             observer_tasks,
+            #[cfg(unix)]
+            image_handoff: config
+                .matrix_image
+                .as_ref()
+                .map(|image| ImageHandoff::open(image.handoff_dir.clone()))
+                .transpose()?,
         });
 
         // Posted tool-approval prompts awaiting a reaction/command, keyed by the
@@ -1302,7 +1385,7 @@ impl Bridge for MatrixBridge {
             let history_service = history_service.clone();
 
             mc.client().add_event_handler(
-                move |event: OriginalSyncRoomMessageEvent, room: Room| {
+                move |event: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<matrix_sdk::deserialized_responses::EncryptionInfo>| {
                     let server = server.clone();
                     let config = config.clone();
                     let secrets = secrets.clone();
@@ -1958,6 +2041,14 @@ impl Bridge for MatrixBridge {
                         } else {
                             entry.routing.as_mut().unwrap().matrix_room =
                                 room_info::observe(&room, managed_chat).await;
+                            #[cfg(unix)]
+                            if thread_root.is_some() && encryption.is_some() {
+                                let routes = attached_channels.bindings.lock().await;
+                                entry.routing.as_mut().unwrap().matrix_image_route = routes.as_ref()
+                                    .and_then(|routes| routes.get(&(channel.clone(), session_db_id.clone())))
+                                    .and_then(|entry| entry.route.image.as_ref())
+                                    .map(|(_, origin)| origin.stamp(event.event_id.as_str()));
+                            }
                         }
                         match session.add_bridge_input(entry, wake).await {
                             Ok(request) => {
@@ -2226,6 +2317,13 @@ async fn attach_once(
         session_db_id: key.1.clone(),
         active: Mutex::new(true),
         stop,
+        #[cfg(unix)]
+        image: attached
+            .image_handoff
+            .as_ref()
+            .filter(|_| target.thread_root().is_some())
+            .map(|handoff| ImageRoute::new().map(|origin| (handoff.clone(), origin)))
+            .transpose()?,
     });
     drop(route.guard().await?);
     let typing = typing::attach(session_db, target.room().clone(), stopped).await?;

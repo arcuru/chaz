@@ -454,7 +454,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                     name,
                     outcome: runtime::ToolResultOutcome::Success,
                     ..
-                } if name == "matrix__send"
+                } if crate::bridge::matrix_image::queues_matrix_reply(name)
             );
             let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) as u64;
             let record = transcript_record(

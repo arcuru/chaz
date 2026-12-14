@@ -431,6 +431,21 @@ class Handler(BaseHTTPRequestHandler):
                             if isinstance(msg, dict) and msg.get("role") == "user"
                             and isinstance(msg.get("content"), str)
                             and not msg["content"].startswith("## Relevant Memories")), "")
+        image = re.search(r"matrix png fixture (good|missing|mismatch|stale)", latest_user)
+        if image:
+            mode = image.group(1)
+            call_id = f"png-{mode}"
+            if messages[-1].get("role") == "tool" and messages[-1].get("tool_call_id") == call_id:
+                if "Matrix image queued" not in str(messages[-1].get("content")):
+                    self._send({"error": "fixture image tool did not queue"}, status=400)
+                    return
+                sys.stderr.write(f"stub_llm: queued image {mode}\n")
+                self._fixture_reply(content=f"{self.server.reply}-image-{mode}-local-final")
+            elif "matrix__generate_image" in tools:
+                self._fixture_reply(name="matrix__generate_image", call_id=call_id, arguments={"prompt": mode})
+            else:
+                self._send({"error": "fixture image tool unavailable"}, status=400)
+            return
         if "beta after daemon restart" in latest_user:
             if "thread beta opener" not in user_text or "thread alpha opener" in user_text:
                 self._send({"error": "wrong thread history after daemon restart"}, status=400)

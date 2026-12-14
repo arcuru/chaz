@@ -46,6 +46,14 @@ pub enum Capability {
         /// User cancellation kills/drains the group and returns partial output.
         cancel: Option<crate::runtime::TurnCancel>,
     },
+    /// Invoke the operator-configured Matrix PNG generator, with no shell parsing.
+    #[cfg(unix)]
+    GeneratePng {
+        generator: std::path::PathBuf,
+        prompt: String,
+        timeout: std::time::Duration,
+        cancel: Option<crate::runtime::TurnCancel>,
+    },
     /// Read a file's contents as UTF-8 text.
     FileRead { path: String },
     /// Write UTF-8 content to a file (creates or overwrites).
@@ -89,6 +97,8 @@ pub struct HttpResponse {
 #[derive(Clone, Debug)]
 pub enum CapabilityResult {
     Shell(ShellOutput),
+    #[cfg(unix)]
+    Png(Vec<u8>),
     FileRead(Vec<u8>),
     FileWrite,
     HttpResponse(HttpResponse),
@@ -262,6 +272,13 @@ impl ToolHost for NativeToolHost {
                     )
                     .await
                 }
+                #[cfg(unix)]
+                Capability::GeneratePng {
+                    generator,
+                    prompt,
+                    timeout,
+                    cancel,
+                } => generate_png(generator, prompt, *timeout, cancel.as_ref(), grants).await,
                 Capability::FileRead { path } => exec_file_read(path, grants).await,
                 Capability::FileWrite { path, content } => {
                     exec_file_write(path, content, grants).await
@@ -379,6 +396,40 @@ async fn exec_shell(
         .await
         .map(CapabilityResult::Shell)
         .map_err(|e| ToolError::Execution(format!("Failed to execute command: {e}")))
+}
+
+#[cfg(unix)]
+async fn generate_png(
+    generator: &std::path::Path,
+    prompt: &str,
+    timeout: std::time::Duration,
+    cancel: Option<&crate::runtime::TurnCancel>,
+    grants: &Grants,
+) -> Result<CapabilityResult, ToolError> {
+    let fail = |err: anyhow::Error| ToolError::Execution(err.to_string());
+    let binary = generator
+        .to_str()
+        .filter(|_| generator.is_absolute())
+        .ok_or_else(|| {
+            ToolError::Execution("Matrix image generator must have an absolute UTF-8 path".into())
+        })?;
+    check_shell_binary(binary, grants.shell.as_ref()).map_err(ToolError::Execution)?;
+    let output = tempfile::tempdir().map_err(|e| fail(e.into()))?;
+    let mut cmd = tokio::process::Command::new(generator);
+    cmd.args(["--caller", "chaz", "--", prompt])
+        .env("AVA_IMAGEGEN_DIR", output.path())
+        .stdin(std::process::Stdio::null());
+    let result = run_shell_process(cmd, Some(timeout), cancel)
+        .await
+        .map_err(|e| fail(e.into()))?;
+    if result.exit_code != 0 || result.cancelled || result.timed_out {
+        return Err(ToolError::Execution(
+            "Matrix image generator failed, timed out or was cancelled".into(),
+        ));
+    }
+    crate::bridge::matrix_image::generator_output(output.path())
+        .map(CapabilityResult::Png)
+        .map_err(fail)
 }
 
 /// How long to keep draining pipes after the process group was killed. A
@@ -528,13 +579,14 @@ impl Drop for ShellProcessGroup {
 /// Public so other host implementations (e.g., bubblewrap) can enforce
 /// the same grant checks before executing via their own mechanism.
 pub fn check_shell_command(command: &str, grant: Option<&ShellGrant>) -> Result<(), String> {
-    let binaries = extract_command_binaries(command);
-    let grant = match grant {
-        Some(g) => g,
-        None => return Ok(()), // no grant configured → permissive
-    };
+    for binary in extract_command_binaries(command) {
+        check_shell_binary(&binary, grant)?;
+    }
+    Ok(())
+}
 
-    for binary in &binaries {
+fn check_shell_binary(binary: &str, grant: Option<&ShellGrant>) -> Result<(), String> {
+    if let Some(grant) = grant {
         // Denylist first
         for denied in &grant.deny {
             if binary.starts_with(denied) {

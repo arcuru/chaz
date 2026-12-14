@@ -666,6 +666,23 @@ pub async fn build(
     // path via their `PeerHandles::tool_registry` handle.
     let tool_registry = Arc::new(tool::ToolRegistry::new());
     if executor_components {
+        #[cfg(unix)]
+        if let Some(image) = &config.matrix_image
+            && let Some(generator) = &image.generator
+        {
+            anyhow::ensure!(
+                generator.is_absolute(),
+                "matrix_image.generator must be absolute"
+            );
+            tool_registry.register(crate::tools::MatrixGenerateImage {
+                registry: registry.clone(),
+                handoff: crate::bridge::matrix_image::ImageHandoff::open(
+                    image.handoff_dir.clone(),
+                )?,
+                generator: generator.clone(),
+                shell_policy: policies.resolve(&crate::tools::ShellExec),
+            });
+        }
         tool_registry.register(crate::tools::MatrixSend {
             registry: registry.clone(),
         });

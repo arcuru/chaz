@@ -55,6 +55,7 @@ pub struct Config {
     /// One independently pinned Matrix history binding for an explicitly
     /// provisioned direct root. Never inferred from a session or login.
     pub matrix_history: Option<crate::session::fixed_call::Binding>,
+    pub matrix_image: Option<crate::bridge::matrix_image::MatrixImageConfig>,
     /// Scheduled tasks
     pub schedules: Option<Vec<ScheduleConfig>>,
     /// MCP (Model Context Protocol) subprocess servers
@@ -1243,6 +1244,9 @@ fn known_config_keys() -> HashSet<&'static str> {
         "room_size_limit",
         "state_dir",
         "agent_config_dir",
+        "matrix_image",
+        "matrix_image.handoff_dir",
+        "matrix_image.generator",
         "chat_summary_model",
         "backends",
         "agents",
