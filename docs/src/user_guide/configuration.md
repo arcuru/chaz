@@ -71,6 +71,57 @@ Interrupted turns are displayed by `/interrupted` and run only after an
 explicit `/retry <request_id>`; Chaz never automatically replays a possibly
 completed model/tool effect.
 
+### When the Eidetica service stops answering
+
+| Condition                                                      | What the daemon does                                     |
+| -------------------------------------------------------------- | -------------------------------------------------------- |
+| Socket closes                                                  | Tear down, reconnect with bounded backoff, reconcile     |
+| A liveness read gets no answer within 120 seconds              | Generation fault: retire the connection, stop, stay down |
+| The socket fails again before the rebuilt runtime reconciled   | Generation fault: no further automatic rebuild           |
+| A rebuilt runtime opens its gate and settles its adoption scan | Recovery re-armed; a later disconnect reconnects again   |
+
+The daemon checks its service connection about once a second with a cheap
+read-only request. All requests share one ordered connection, so one stuck
+response can hold up later reads even while the daemon looks like it is still
+running. The 120-second deadline turns that into a visible fault. It is an
+operational failure threshold, not a latency target, and it never applies to
+writes.
+
+A fault is logged at `ERROR` before any cleanup. The daemon then cancels its
+runtime work and retires the connection, so queued requests fail immediately.
+A write that was already sent may or may not have committed; Chaz does not
+replay it. Cleanup is local only: per-session shutdown
+hooks, which need the database, are skipped. The process keeps running but
+stops serving until it is restarted, instead of rebuilding into the same stuck
+work in a loop.
+
+A rebuilt runtime counts as recovered only after its processing gate opens
+and each eligible session in its initial catalog has had a first adoption
+attempt. New sessions can still be picked up during that scan. A metadata
+answer alone does not count. Until then, one more failure is terminal.
+
+Recovering from a fault:
+
+1. Find the fault in the daemon log:
+
+   ```text
+   ERROR chaz_core::instance: Eidetica service generation faulted; retiring connection. Queued requests fail; started writes may or may not have committed and are not replayed. Runtime stays stopped until restart error="Eidetica service unresponsive: instance metadata probe did not answer within 120s"
+   WARN chaz_core::server::build: Faulted runtime cleaned up locally; session shutdown hooks skipped
+   ERROR chaz_core::instance: Faulted generation cleaned up; degraded until restart
+   ```
+
+   A connection that keeps dropping while the rebuilt runtime starts reports
+   this cause instead:
+
+   ```text
+   error="Eidetica service failed again before the rebuilt runtime finished startup reconciliation; not rebuilding: ..."
+   ```
+
+2. Check the Eidetica service logs for the cause. Once resolved, restart the
+   Chaz daemon (for example `systemctl --user restart chaz-daemon`).
+3. Check `/interrupted` in affected sessions and `/retry <request_id>` only
+   the turns you want to run again.
+
 Ticket/bootstrap and daemon sync administration commands fail on a service
 client before mutation and direct the operator to run them on the Eidetica
 owner. Ordinary session, agent, approval, and user-level sync-preference data

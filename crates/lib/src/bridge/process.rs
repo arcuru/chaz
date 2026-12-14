@@ -343,6 +343,30 @@ impl ServiceGeneration for BridgeGeneration {
     }
 
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+        self.stop_transports().await;
+        self.built.try_shutdown_with_cause(cause).await
+    }
+
+    fn reconciled(&self) -> bool {
+        self.built.server.startup_reconciled()
+    }
+
+    fn fence(&self) {
+        self.shutdown.notify_waiters();
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.built.fence();
+    }
+
+    async fn abandon(&mut self) -> Result<(), String> {
+        self.stop_transports().await;
+        self.built.try_abandon().await
+    }
+}
+
+impl BridgeGeneration {
+    async fn stop_transports(&mut self) {
         self.shutdown.notify_waiters();
         while let Some(task) = self.tasks.last_mut() {
             if tokio::time::timeout(TRANSPORT_SHUTDOWN_GRACE, &mut *task)
@@ -354,7 +378,6 @@ impl ServiceGeneration for BridgeGeneration {
             }
             self.tasks.pop();
         }
-        self.built.try_shutdown_with_cause(cause).await
     }
 }
 

@@ -11,6 +11,21 @@ approval, discovery, and native data operations. Long-lived service executors
 replace a failed connection only after tearing down the complete prior Chaz
 runtime, then rebuild hooks and reconcile durable request state.
 
+`instance::supervise_service` owns each generation. Its liveness probe is a
+read with a deadline (`SERVICE_READ_DEADLINE`); expiry is a typed
+`ConnectError::Unresponsive` generation fault, not a transient disconnect,
+because one ordered service connection cannot make progress past a stuck
+response. A fault fences the runtime synchronously (`ServiceGeneration::fence`
+stops admission and aborts owned tasks without awaiting them), then retires
+the connection through Eidetica's `RemoteConnection::retire`, so every clone
+is closed and pending callers, including started writes, settle with native
+errors. Abort precedes retirement so no task resumes on a failed read.
+`ServiceGeneration::abandon` then joins that work and deregisters sessions
+locally, skipping database-backed shutdown hooks. Disconnect recovery rebuilds
+at most once per epoch: `ServiceGeneration::reconciled` (startup gate open and
+first resident adoption scan settled) re-arms it. A fault leaves supervision
+quiescent until an explicit stop rather than restart cycling.
+
 ## System Diagram
 
 ```mermaid

@@ -401,6 +401,47 @@ impl BuiltServer {
         Ok(())
     }
 
+    /// Synchronously stop admitting work and cancel every generation-owned
+    /// task before the connection is retired, so no task resumes on a failed
+    /// read. Joining happens in [`Self::try_abandon`].
+    pub fn fence(&self) {
+        let _ = self.server.mcp_registry().begin_close();
+        self.server_slot.clear();
+        self.server.begin_shutdown();
+        for slot in &self.tasks {
+            if let Ok(slot) = slot.try_lock()
+                && let Some(task) = slot.as_ref()
+            {
+                task.abort();
+            }
+        }
+    }
+
+    /// Abnormal teardown after [`Self::fence`] and connection retirement.
+    /// Joins all generation-owned work, then removes runtime state locally.
+    /// The database-backed `session_shutdown` hooks are skipped (their
+    /// contract already allows abnormal termination to skip them). Writes
+    /// that settled with connection errors are uncertain and never replayed.
+    pub async fn try_abandon(&self) -> Result<(), String> {
+        self.fence();
+        self.server.mcp_registry().begin_close()?;
+        self.server.shutdown().await;
+        for slot in &self.tasks {
+            let mut slot = slot.lock().await;
+            if let Some(task) = slot.as_mut() {
+                task.abort();
+                let _ = task.await;
+                slot.take();
+            }
+        }
+        for session in self.server.registered_session_ids().await {
+            self.server.deregister_session_local(&session).await;
+        }
+        self.server.mcp_registry().shutdown().await?;
+        warn!("Faulted runtime cleaned up locally; session shutdown hooks skipped");
+        Ok(())
+    }
+
     /// Terminal callers keep this generation in place until explicit cleanup
     /// succeeds. Child cleanup attempts each have a bounded budget, not an
     /// overall runtime deadline; no detached reaper takes ownership.
