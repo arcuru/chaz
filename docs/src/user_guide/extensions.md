@@ -39,6 +39,10 @@ extensions are practical floors — chaz still runs without them, but
 agents lose `shell`, `spawn_agent`, `get_time`, etc. The configured context
 strategy is different: disabling it stops model dispatch, rather than hiding tools.
 
+## Runtime terminal actions are not extensions
+
+Like `no_reply`, [`finish`](tools.md#finish) is supplied by the runtime for an eligible turn, not registered by `core` or any other extension. It does not appear in `/extensions` and needs no tool grant or allowlist entry. Disabling ordinary tools in the child does not remove `finish`: the runtime offers it only when the spawned child's Directive has a stored `output_schema` contract. The child still needs a tool-capable model, and the parent still needs the appropriate spawn tool to submit it. See the [structured spawn walkthrough](agents.md#structured-spawn-results) for a Worker that uses no ordinary tools.
+
 ## Listing extensions
 
 ```

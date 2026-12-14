@@ -338,12 +338,12 @@ Walkthrough: a request queued behind a compacting turn.
 
 ### spawn_agent
 
-For both spawn tools, optional `output_schema` requests a single JSON object instead of an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for examples and failure handling.
+For both spawn tools, optional `output_schema` requests a single JSON object submitted through [`finish`](#finish), not an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for the walkthrough.
 
 | Field or result  | Meaning                                                                                                                          |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `output_schema`  | Optional object schema, validated before creating the child. Maximum 4096 compact JSON bytes and eight levels of schema nodes.   |
-| `artifact`       | Validated final JSON object (up to 16384 reply bytes). Replaces the Worker `result` or leaves Agent `Succeeded.text` null.       |
+| `artifact`       | Validated object (up to 16384 reply bytes). Replaces the Worker `result` or leaves Agent `Succeeded.text` null.                  |
 | `contract_error` | `empty_reply`, `too_large`, `invalid_json`, or `schema_mismatch`. Returned with failed state and no artifact or offending reply. |
 
 Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact. `number` checks JSON numeric type, not exact decimal precision: fractional and exponent forms can round or underflow when parsed. Use strings if exact decimal digits are required.
@@ -359,6 +359,12 @@ Creates one child session DB with its Directive, publishes its ID to the watched
   "context": "Optional background"
 }
 ```
+
+### finish
+
+`finish` is a runtime terminal action, like `no_reply`, not a registered tool. Only a spawned Agent or Worker turn with a stored `output_schema` gets it. The child needs a tool-capable model; no tool grant or allowlist entry is needed, even when ordinary tools are disabled.
+
+Call `finish` by itself in a model response. Pass the object as the arguments directly: for a schema with a boolean `approved` field, call `finish({"approved":true})`, not `finish({"artifact":{"approved":true}})`. Valid arguments end the child turn immediately and flow as compact JSON through the usual spawn result. Invalid arguments return a diagnostic to the child, for example `schema_mismatch: check required fields, types and extra properties; retry finish`. The child can correct the call in the same turn. If it sends a plain final response instead, even valid JSON, the parent observes `contract_error: empty_reply`.
 
 ### job_status / job_wait
 
@@ -404,7 +410,7 @@ Worker templates are per-Agent (Chaz's `researcher` is distinct from Scout's `re
 }
 ```
 
-`name` is required and selects the Worker template. `tools` narrows the resolved scope for this invocation (must be a subset of what the Worker template + parent Agent allow). `model` and `preset` are optional overrides. Unset fields on a Worker template fall back to the parent Agent's defaults. `max_spawn_depth` overrides the Worker's nested spawn-depth ceiling; it does not limit tool calls. A Worker, like an Agent, keeps calling tools until the model replies without one. See [Spawn Permissions](agents.md#spawn-permissions) and [How a turn ends](agents.md#how-a-turn-ends).
+`name` is required and selects the Worker template. `tools` narrows the resolved scope for this invocation (must be a subset of what the Worker template + parent Agent allow). `model` and `preset` are optional overrides. Unset fields on a Worker template fall back to the parent Agent's defaults. `max_spawn_depth` overrides the Worker's nested spawn-depth ceiling; it does not limit tool calls. A Worker, like an Agent, can keep calling tools before replying or ending the turn with a scoped terminal action. See [Spawn Permissions](agents.md#spawn-permissions) and [How a turn ends](agents.md#how-a-turn-ends).
 
 By default, `spawn_worker` waits for the answer. It keeps the Agent's execution slot while registering the child and writing its Directive, then yields the slot during observation so the Worker can run even when all ten slots were occupied by parents. The runtime reacquires capacity and rechecks the parent job's execution branch before result hooks, another tool, or another model request. The default tool timeout remains 300 seconds; reacquiring capacity is outside that timeout. `async: true` returns after submission without yielding. A timeout or cancellation does not resubmit the Worker or guarantee that the child stopped; inspect its session before deciding whether another invocation is safe. See [Waiting without holding a slot](agents.md#waiting-without-holding-a-slot).
 

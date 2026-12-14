@@ -13,6 +13,7 @@ use serde_json::{Value, value::RawValue};
 
 const STORE: &str = "spawn_output_contracts";
 const VERSION: u32 = 1;
+pub(crate) const FINISH: &str = "finish";
 const MAX_SCHEMA_BYTES: usize = 4096;
 const MAX_SCHEMA_DEPTH: usize = 8;
 pub(crate) const MAX_REPLY_BYTES: usize = 16384;
@@ -120,10 +121,24 @@ impl Contract {
     pub(crate) fn instruct(&self, directive: &mut String) {
         write!(
             directive,
-            "\n\nReply with only one JSON object matching this schema. Do not include Markdown, code fences, or any other text.\n{}\n",
+            "\n\nCall finish alone with the final object as its arguments. Correct validation errors and retry. Text replies do not count. Schema:\n{}\n",
             self.schema()
         )
         .expect("writing to a String cannot fail");
+    }
+
+    pub(crate) fn finish(&self, arguments: &str) -> Result<String, &'static str> {
+        // Validate original number tokens before serialization, then enforce the
+        // observation limit again: compact number rendering can expand exponents.
+        let body = self.validate(Some(arguments)).map_err(|code| match code {
+            "schema_mismatch" => "schema_mismatch: check required fields, types and extra properties; retry finish",
+            "too_large" => "too_large: retry finish with at most 16384 bytes",
+            _ => "invalid_json: retry finish with a single JSON object",
+        })?.to_string();
+        if body.len() > MAX_REPLY_BYTES {
+            return Err("too_large: retry finish with at most 16384 bytes");
+        }
+        Ok(body)
     }
 
     pub(crate) fn validate(&self, reply: Option<&str>) -> Result<Value, &'static str> {
@@ -340,6 +355,23 @@ fn matches_schema(schema: &Value, value: &Value, raw: &RawValue) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn finish_checks_raw_numbers_and_the_stored_size() {
+        let schema =
+            json!({"type":"object", "properties":{"n":{"type":"integer"}}, "required":["n"]});
+        let contract = parse(Some(&schema)).unwrap().unwrap();
+        assert!(contract.finish(r#"{"n":1.00000000000000001}"#).is_err());
+        assert_eq!(contract.finish(r#"{ "n": 1 }"#).unwrap(), r#"{"n":1}"#);
+        let expanded = format!(r#"{{"n":1,"values":[{}0]}}"#, "1e10,".repeat(2000));
+        assert!(contract.validate(Some(&expanded)).is_ok());
+        assert!(
+            contract
+                .finish(&expanded)
+                .unwrap_err()
+                .starts_with("too_large")
+        );
+    }
 
     #[test]
     fn checks_nested_objects_arrays_and_primitive_types() {
