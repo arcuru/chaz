@@ -3795,9 +3795,11 @@ impl Server {
         let agent_capabilities = agent.capabilities.clone();
         let mut agent_grants = agent.grants.clone();
         if let Some(job) = &spawn.job_authority {
-            system_prompt.push_str(r#"
+            if job.parent_can_reply() {
+                system_prompt.push_str(r#"
 
 If you need clarification from your parent, end this turn with ONLY {"chaz_needs_input":"your question"} (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job. Continue from the answer in the next Directive; do not repeat completed work."#);
+            }
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
                 let effective = parent_ceiling.attenuate(agent_grants.get(name));
                 agent_grants.insert(name.clone(), effective);

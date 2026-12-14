@@ -35,10 +35,23 @@ struct Answer {
     reply: String,
 }
 
+pub(crate) struct PendingQuestion {
+    pub question_id: String,
+    pub attempt_id: String,
+    pub question: String,
+}
+
 pub(crate) struct Progress {
     pub directive_id: String,
-    pub pending: Option<(String, String)>,
+    pub pending: Option<PendingQuestion>,
+    pub answer_directives: Vec<String>,
     count: usize,
+}
+
+pub(crate) enum PauseDecision {
+    NotQuestion,
+    Paused,
+    Rejected(String),
 }
 
 impl Progress {
@@ -55,9 +68,14 @@ impl Progress {
             .await?
             .search(|_| true)
             .await?;
+        ensure!(
+            questions.is_empty() || job.parent_can_reply(),
+            "job clarification unavailable for parent scope"
+        );
         let mut progress = Self {
             directive_id: job.directive_id.clone(),
             pending: None,
+            answer_directives: Vec::new(),
             count: questions.len(),
         };
         ensure!(progress.count <= MAX_QUESTIONS, "too many job questions");
@@ -79,11 +97,11 @@ impl Progress {
                 "invalid job question"
             );
             let Some(index) = answers.iter().position(|(_, a)| a.question_id == id) else {
-                ensure!(
-                    read_job_result_in_txn(txn).await?.is_none(),
-                    "job has both question and terminal receipt"
-                );
-                progress.pending = Some((id, q.question));
+                progress.pending = Some(PendingQuestion {
+                    question_id: id,
+                    attempt_id: q.attempt_id,
+                    question: q.question,
+                });
                 break;
             };
             let (entry_id, answer) = answers.swap_remove(index);
@@ -102,12 +120,30 @@ impl Progress {
                     && entry_id != job.directive_id,
                 "invalid job answer Directive"
             );
+            progress.answer_directives.push(entry_id.clone());
             progress.directive_id = entry_id;
         }
         ensure!(
             questions.is_empty() && answers.is_empty(),
             "ambiguous or disconnected job clarification"
         );
+        if let Some(receipt) = read_job_result_in_txn(txn).await? {
+            ensure!(
+                progress.pending.is_none(),
+                "job has both question and terminal receipt"
+            );
+            let attempt = txn
+                .get_store::<Table<TurnAttempt>>(TURN_ATTEMPTS_STORE)
+                .await?
+                .get(&receipt.attempt_id)
+                .await?;
+            ensure!(
+                attempt.request_id.as_str() == progress.directive_id
+                    && attempt.attempt_id == receipt.attempt_id
+                    && attempt.status == TurnAttemptStatus::Completed,
+                "job terminal receipt is inconsistent with current Directive"
+            );
+        }
         Ok(progress)
     }
 
@@ -121,15 +157,18 @@ impl Progress {
 }
 
 /// Validate the entire set too: a stray Directive is not a reply.
-pub(crate) async fn validate_directives(
-    db: &Database,
+pub(crate) async fn validate_directives_in_txn(
+    txn: &Transaction,
     job: &AcceptedAgentJob,
     ids: &[&str],
 ) -> anyhow::Result<()> {
-    let progress = Progress::read(db, job).await?;
+    let progress = Progress::load(txn, job).await?;
     ensure!(
-        ids.len() == progress.count - usize::from(progress.pending.is_some())
-            && ids.last().copied().unwrap_or(&job.directive_id) == progress.directive_id,
+        ids.len() == progress.answer_directives.len()
+            && progress
+                .answer_directives
+                .iter()
+                .all(|allowed| ids.contains(&allowed.as_str())),
         "invalid published job: unauthorized Directive"
     );
     Ok(())
@@ -139,9 +178,9 @@ pub(crate) async fn pause_in_txn(
     txn: &Transaction,
     job: &AcceptedAgentJob,
     attempt: &TurnAttempt,
-    branch: &str,
+    branch: Option<&str>,
     entry: Option<&SessionEntry>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PauseDecision> {
     let progress = Progress::load(txn, job).await?;
     ensure!(
         progress.permits(attempt.request_id.as_str()),
@@ -151,12 +190,29 @@ pub(crate) async fn pause_in_txn(
         .filter(|e| e.entry_type == EntryType::Message)
         .and_then(|e| serde_json::from_str::<Ask>(&e.content).ok())
     else {
-        return Ok(false);
+        return Ok(PauseDecision::NotQuestion);
     };
-    ensure!(
-        bounded(&ask.chaz_needs_input) && progress.count < MAX_QUESTIONS,
-        "invalid or excessive job clarification"
-    );
+    if !job.parent_can_reply() {
+        return Ok(PauseDecision::Rejected(
+            "job clarification unavailable: direct parent tool scope lacks job_reply".into(),
+        ));
+    }
+    let Some(branch) = branch else {
+        return Ok(PauseDecision::Rejected(
+            "job clarification unavailable: execution branch missing".into(),
+        ));
+    };
+    if !bounded(&ask.chaz_needs_input) {
+        return Ok(PauseDecision::Rejected(
+            "invalid job clarification: question must be nonblank and at most 4096 UTF-8 bytes"
+                .into(),
+        ));
+    }
+    if progress.count >= MAX_QUESTIONS {
+        return Ok(PauseDecision::Rejected(format!(
+            "invalid job clarification: exceeded maximum of {MAX_QUESTIONS} questions per job"
+        )));
+    }
     txn.get_store::<Table<Question>>(QUESTIONS)
         .await?
         .set(
@@ -168,7 +224,7 @@ pub(crate) async fn pause_in_txn(
             },
         )
         .await?;
-    Ok(true)
+    Ok(PauseDecision::Paused)
 }
 
 pub(crate) async fn reply(
@@ -178,13 +234,19 @@ pub(crate) async fn reply(
     reply: &str,
 ) -> anyhow::Result<()> {
     ensure!(
+        job.parent_can_reply(),
+        "job clarification unavailable: direct parent tool scope lacks job_reply"
+    );
+    ensure!(
         bounded(reply),
         "job reply must be 1..4096 bytes and nonblank"
     );
     let txn = Session::legacy_history_transaction(db).await?;
     let progress = Progress::load(&txn, job).await?;
     ensure!(
-        progress.pending.is_some_and(|(id, _)| id == question_id),
+        progress
+            .pending
+            .is_some_and(|pending| pending.question_id == question_id),
         "stale or unknown job question"
     );
     let entry_id = txn

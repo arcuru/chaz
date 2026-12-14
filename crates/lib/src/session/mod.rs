@@ -1826,47 +1826,57 @@ impl Session {
             ..attempt.clone()
         };
         let txn = Self::legacy_history_transaction(&self.database).await?;
-        if let Some(accepted) = crate::session::jobs::read_accepted_job(&self.database).await? {
+        if let Some(accepted) = crate::session::jobs::read_accepted_job_in_txn(&txn).await? {
             anyhow::ensure!(
                 jobs::read_job_result_in_txn(&txn).await?.is_none(),
                 "job already settled by another execution"
             );
-            if let Some(branch) = branch
-                && Box::pin(jobs::input::pause_in_txn(
-                    &txn,
-                    &accepted,
-                    attempt,
-                    branch,
-                    final_entry.as_ref(),
-                ))
-                .await?
-            {
-                if let Some(record) = transcript.as_ref() {
-                    execution::transcript_in_txn(&txn, branch, record).await?;
+            let decision = Box::pin(jobs::input::pause_in_txn(
+                &txn,
+                &accepted,
+                attempt,
+                branch,
+                final_entry.as_ref(),
+            ))
+            .await?;
+            match decision {
+                jobs::input::PauseDecision::Paused => {
+                    if let (Some(branch), Some(record)) = (branch, transcript.as_ref()) {
+                        execution::transcript_in_txn(&txn, branch, record).await?;
+                    }
                 }
-            } else {
-                let terminal = crate::session::jobs::job_terminal_for(final_entry.as_ref())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("job completion has an invalid terminal entry")
-                    })?;
-                let result = crate::session::jobs::JobResult {
-                    attempt_id: attempt.attempt_id.clone(),
-                    terminal,
-                    execution_id: branch.map(str::to_string),
-                };
-                if let Some(branch) = branch {
-                    execution::outcome_in_txn(
-                        &txn,
-                        &execution::ExecutionOutcome {
-                            execution_id: branch.to_string(),
-                            result: result.clone(),
-                            delivered: true,
-                        },
-                        transcript.as_ref(),
-                    )
-                    .await?;
+                jobs::input::PauseDecision::NotQuestion
+                | jobs::input::PauseDecision::Rejected(_) => {
+                    if let jobs::input::PauseDecision::Rejected(diagnostic) = decision
+                        && let Some(entry) = final_entry.as_mut()
+                    {
+                        entry.entry_type = EntryType::Error;
+                        entry.content = diagnostic;
+                        entry.routing = None;
+                    }
+                    let terminal = crate::session::jobs::job_terminal_for(final_entry.as_ref())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("job completion has an invalid terminal entry")
+                        })?;
+                    let result = crate::session::jobs::JobResult {
+                        attempt_id: attempt.attempt_id.clone(),
+                        terminal,
+                        execution_id: branch.map(str::to_string),
+                    };
+                    if let Some(branch) = branch {
+                        execution::outcome_in_txn(
+                            &txn,
+                            &execution::ExecutionOutcome {
+                                execution_id: branch.to_string(),
+                                result: result.clone(),
+                                delivered: true,
+                            },
+                            transcript.as_ref(),
+                        )
+                        .await?;
+                    }
+                    crate::session::jobs::write_job_result_in_txn(&txn, &result).await?;
                 }
-                crate::session::jobs::write_job_result_in_txn(&txn, &result).await?;
             }
         }
         let mut committed_entries = Vec::new();

@@ -31,12 +31,19 @@ pub(crate) struct AcceptedAgentJob {
     pub directive_id: String,
 }
 
+impl AcceptedAgentJob {
+    /// True when the child's pinned tool ceiling includes `job_reply`,
+    /// reflecting the direct parent's tool scope without adding grants.
+    pub(crate) fn parent_can_reply(&self) -> bool {
+        self.definition.tool_ceilings.contains_key("job_reply")
+    }
+}
+
 const ACCEPTANCE: &str = "job_acceptance";
 
-pub(crate) async fn read_accepted_job(
-    db: &eidetica::Database,
+pub(crate) async fn read_accepted_job_in_txn(
+    txn: &eidetica::transaction::Transaction,
 ) -> anyhow::Result<Option<AcceptedAgentJob>> {
-    let txn = db.new_transaction().await?;
     let store = txn.get_store::<DocStore>(ACCEPTANCE).await?;
     let doc = store.get_all().await?;
     match doc.get("v1") {
@@ -46,6 +53,13 @@ pub(crate) async fn read_accepted_job(
         }
         None => Ok(None),
     }
+}
+
+pub(crate) async fn read_accepted_job(
+    db: &eidetica::Database,
+) -> anyhow::Result<Option<AcceptedAgentJob>> {
+    let txn = db.new_transaction().await?;
+    read_accepted_job_in_txn(&txn).await
 }
 
 /// Prevent ordinary runtime registration for any job-marked DB, including
@@ -305,18 +319,7 @@ async fn status_at(
     steering: Option<&super::steering::SteeringView>,
 ) -> anyhow::Result<JobStatus> {
     let txn = db.new_transaction_at(snapshot).await?;
-    let doc = txn
-        .get_store::<DocStore>(ACCEPTANCE)
-        .await?
-        .get_all()
-        .await?;
-    let accepted = doc
-        .get("v1")
-        .map(|v| -> anyhow::Result<AcceptedAgentJob> {
-            let json: String = v.try_into()?;
-            Ok(serde_json::from_str(&json)?)
-        })
-        .transpose()?;
+    let accepted = read_accepted_job_in_txn(&txn).await?;
     let state = if let Some(accepted) = accepted {
         // The TUI supplies its pinned transcript; other observers hydrate it once.
         let loaded;
@@ -338,55 +341,74 @@ async fn status_at(
             let attempts = session.read_turn_attempts_at(snapshot).await?;
             session.turn_requests_with_attempts(|_| false, live_attempts, attempts, baseline)?
         };
-        let progress = input::Progress::load(&txn, &accepted).await?;
+        let progress = Box::pin(input::Progress::load(&txn, &accepted)).await?;
+        let receipt = read_job_result_in_txn(&txn).await?;
         let request = requests
             .into_iter()
             .find(|r| r.id.as_str() == progress.directive_id)
             .ok_or_else(|| anyhow::anyhow!("accepted job Directive is missing"))?;
         match request.state {
-            super::TurnRequestState::Queued => JobState::Queued,
-            super::TurnRequestState::Interrupted { attempt_id } if executor_observer => {
-                JobState::Interrupted { attempt_id }
+            super::TurnRequestState::Queued => {
+                anyhow::ensure!(
+                    receipt.is_none() && progress.pending.is_none(),
+                    "job terminal receipt or question is inconsistent with queued Directive"
+                );
+                JobState::Queued
             }
             super::TurnRequestState::Interrupted { attempt_id } => {
-                let activity_recent = if let Some(steering) = steering {
-                    steering
-                        .active_at(chrono::Utc::now())
-                        .any(|id| id == attempt_id)
+                anyhow::ensure!(
+                    receipt.is_none() && progress.pending.is_none(),
+                    "job terminal receipt or question is inconsistent with interrupted Directive"
+                );
+                if executor_observer {
+                    JobState::Interrupted { attempt_id }
                 } else {
-                    let attempts = session
-                        .read_turn_attempts_at(snapshot)
-                        .await?
-                        .into_iter()
-                        .map(|(_, a)| a)
-                        .collect();
-                    let activity = txn
-                        .get_store::<eidetica::store::Table<chrono::DateTime<chrono::Utc>>>(
-                            super::TURN_ACTIVITY_STORE,
-                        )
-                        .await?
-                        .search(|_| true)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    super::visible_attempts(attempts, &activity, chrono::Utc::now())
-                        .contains(&attempt_id)
-                };
-                JobState::StartedUnknown {
-                    attempt_id,
-                    activity_recent,
+                    let activity_recent = if let Some(steering) = steering {
+                        steering
+                            .active_at(chrono::Utc::now())
+                            .any(|id| id == attempt_id)
+                    } else {
+                        let attempts = session
+                            .read_turn_attempts_at(snapshot)
+                            .await?
+                            .into_iter()
+                            .map(|(_, a)| a)
+                            .collect();
+                        let activity = txn
+                            .get_store::<eidetica::store::Table<chrono::DateTime<chrono::Utc>>>(
+                                super::TURN_ACTIVITY_STORE,
+                            )
+                            .await?
+                            .search(|_| true)
+                            .await?
+                            .into_iter()
+                            .collect();
+                        super::visible_attempts(attempts, &activity, chrono::Utc::now())
+                            .contains(&attempt_id)
+                    };
+                    JobState::StartedUnknown {
+                        attempt_id,
+                        activity_recent,
+                    }
                 }
             }
-            super::TurnRequestState::Completed { .. } if progress.pending.is_some() => {
-                let (question_id, question) = progress.pending.unwrap();
+            super::TurnRequestState::Completed { attempt_id } if progress.pending.is_some() => {
+                anyhow::ensure!(
+                    receipt.is_none(),
+                    "job has both question and terminal receipt"
+                );
+                let pending = progress.pending.unwrap();
+                anyhow::ensure!(
+                    pending.attempt_id == attempt_id,
+                    "job question attempt differs"
+                );
                 JobState::NeedsInput {
-                    question_id,
-                    question,
+                    question_id: pending.question_id,
+                    question: pending.question,
                 }
             }
             super::TurnRequestState::Completed { attempt_id } => {
-                let receipt = read_job_result_in_txn(&txn)
-                    .await?
+                let receipt = receipt
                     .ok_or_else(|| anyhow::anyhow!("completed job lacks terminal receipt"))?;
                 anyhow::ensure!(
                     receipt.attempt_id == attempt_id,
@@ -397,7 +419,13 @@ async fn status_at(
                     JobTerminal::Failure { message } => JobState::Failed { message },
                 }
             }
-            super::TurnRequestState::InFlight { attempt_id } => JobState::Running { attempt_id },
+            super::TurnRequestState::InFlight { attempt_id } => {
+                anyhow::ensure!(
+                    receipt.is_none() && progress.pending.is_none(),
+                    "job terminal receipt or question is inconsistent with running Directive"
+                );
+                JobState::Running { attempt_id }
+            }
         }
     } else {
         let rejection = txn
