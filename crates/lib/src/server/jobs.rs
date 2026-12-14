@@ -268,16 +268,27 @@ impl Server {
             .next()
             .ok_or_else(|| anyhow::anyhow!("invalid published job: missing Directive"))?;
         let remaining = entries.collect::<Vec<_>>();
+        let accepted = read_accepted_job(db).await?;
+        if let Some(job) = &accepted {
+            let ids: Vec<_> = remaining
+                .iter()
+                .filter(|(_, e)| e.entry_type == EntryType::Directive)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            Box::pin(crate::session::jobs::input::validate_directives(
+                db, job, &ids,
+            ))
+            .await?;
+        }
         anyhow::ensure!(
             first.entry_type == EntryType::Directive
                 && first.content == request.task
                 && first.sender == "submitter"
-                && (read_accepted_job(db).await?.is_some() || remaining.is_empty())
+                && (accepted.is_some() || remaining.is_empty())
                 && !remaining
                     .iter()
-                    .any(|(_, entry)| entry.entry_type == EntryType::Directive
-                        || (entry.entry_type == EntryType::Message
-                            && entry.sender != request.target)),
+                    .any(|(_, entry)| entry.entry_type == EntryType::Message
+                        && entry.sender != request.target),
             "invalid published job: altered or multiple Directives"
         );
         Ok((request, directive_id.as_str().to_string()))
@@ -542,9 +553,15 @@ impl Server {
                     "accepted job parent chain has invalid depth"
                 );
             }
-            let (expected, _, target) = self
+            let (mut expected, _, target) = self
                 .derive_job_definition(&request.parent_id, &request.target, &request.task)
                 .await?;
+            // Upgrading the core registry must neither strand older jobs nor
+            // add job_reply to their pinned tool scope.
+            if !accepted.definition.tool_ceilings.contains_key("job_reply") {
+                expected.tool_ceilings.remove("job_reply");
+                expected.allowed_tools.retain(|name| name != "job_reply");
+            }
             anyhow::ensure!(
                 accepted.definition == expected,
                 "accepted job authority differs from parent"
@@ -673,6 +690,31 @@ impl Server {
             .take(4)
             .map(|notice| notice.text)
             .collect())
+    }
+
+    /// Serialize local answers with adoption. An ID is correlation, not authority.
+    pub(crate) async fn reply_agent_job(
+        &self,
+        parent_id: &str,
+        session_db_id: &str,
+        question_id: &str,
+        reply: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.executor_authorized, "only an executor can answer jobs");
+        let (_, db) = self.registry.open_job_session(session_db_id).await?;
+        let lock = self.registration_lock(session_db_id).await;
+        let _guard = lock.lock().await;
+        let accepted = Box::pin(self.validate_accepted_job(&db))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("job not accepted"))?;
+        anyhow::ensure!(
+            accepted.parent_id == parent_id
+                && self
+                    .peer_is_home_for(session_db_id, &accepted.definition.target)
+                    .await,
+            "job parent or home differs"
+        );
+        crate::session::jobs::input::reply(&db, &accepted, question_id, reply).await
     }
 
     /// A timed-out wait returns current durable status; execution continues.

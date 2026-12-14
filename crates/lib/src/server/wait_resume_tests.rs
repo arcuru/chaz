@@ -2287,10 +2287,26 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
 
     let reply = "Use the blue folder.";
     let gate = restarted.child_mock.block_next_call();
-    server
-        .reply_agent_job(&parent.sid, &child, question_id, reply)
+    let session = Session::new(ConversationId(parent.sid.clone()), parent.db.clone()).await;
+    let mut ctx =
+        crate::test_support::tool_context(Arc::new(Mutex::new(session)), server.tools.clone());
+    ctx.turn_request_id = Some(retired[0].request_id.clone());
+    let tool = crate::tools::JobReplyTool {
+        server: restarted._slot.clone(),
+    };
+    let args = |text: &str| serde_json::json!({"session_db_id":child, "question_id":question_id, "reply":text});
+    assert!(
+        crate::tool::Tool::execute(&tool, args("  "), &ctx)
+            .await
+            .is_err()
+    );
+    let submitted = crate::tool::Tool::execute(&tool, args(reply), &ctx)
         .await
         .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&submitted).unwrap()["state"],
+        "submitted"
+    );
     tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
         .await
         .expect("the reply must start the next child turn");

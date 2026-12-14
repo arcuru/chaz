@@ -1826,35 +1826,48 @@ impl Session {
             ..attempt.clone()
         };
         let txn = Self::legacy_history_transaction(&self.database).await?;
-        if let Some(accepted) = crate::session::jobs::read_accepted_job(&self.database).await?
-            && accepted.directive_id == attempt.request_id.as_str()
-        {
-            let terminal = crate::session::jobs::job_terminal_for(final_entry.as_ref())
-                .ok_or_else(|| anyhow::anyhow!("job completion has an invalid terminal entry"))?;
-            let result = crate::session::jobs::JobResult {
-                attempt_id: attempt.attempt_id.clone(),
-                terminal,
-                execution_id: branch.map(str::to_string),
-            };
-            if let Some(branch) = branch {
-                anyhow::ensure!(
-                    crate::session::jobs::read_job_result_in_txn(&txn)
-                        .await?
-                        .is_none(),
-                    "job already settled by another execution"
-                );
-                execution::outcome_in_txn(
+        if let Some(accepted) = crate::session::jobs::read_accepted_job(&self.database).await? {
+            anyhow::ensure!(
+                jobs::read_job_result_in_txn(&txn).await?.is_none(),
+                "job already settled by another execution"
+            );
+            if let Some(branch) = branch
+                && Box::pin(jobs::input::pause_in_txn(
                     &txn,
-                    &execution::ExecutionOutcome {
-                        execution_id: branch.to_string(),
-                        result: result.clone(),
-                        delivered: true,
-                    },
-                    transcript.as_ref(),
-                )
-                .await?;
+                    &accepted,
+                    attempt,
+                    branch,
+                    final_entry.as_ref(),
+                ))
+                .await?
+            {
+                if let Some(record) = transcript.as_ref() {
+                    execution::transcript_in_txn(&txn, branch, record).await?;
+                }
+            } else {
+                let terminal = crate::session::jobs::job_terminal_for(final_entry.as_ref())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("job completion has an invalid terminal entry")
+                    })?;
+                let result = crate::session::jobs::JobResult {
+                    attempt_id: attempt.attempt_id.clone(),
+                    terminal,
+                    execution_id: branch.map(str::to_string),
+                };
+                if let Some(branch) = branch {
+                    execution::outcome_in_txn(
+                        &txn,
+                        &execution::ExecutionOutcome {
+                            execution_id: branch.to_string(),
+                            result: result.clone(),
+                            delivered: true,
+                        },
+                        transcript.as_ref(),
+                    )
+                    .await?;
+                }
+                crate::session::jobs::write_job_result_in_txn(&txn, &result).await?;
             }
-            crate::session::jobs::write_job_result_in_txn(&txn, &result).await?;
         }
         let mut committed_entries = Vec::new();
         let has_final = final_entry.is_some();

@@ -1,5 +1,6 @@
 //! Durable Agent job state and attempt tracking.
 
+pub(crate) mod input;
 use super::SessionRegistry;
 use crate::grants::Grants;
 use eidetica::crdt::{Doc, doc::Value};
@@ -82,6 +83,10 @@ pub enum JobState {
         message: String,
     },
     Queued,
+    NeedsInput {
+        question_id: String,
+        question: String,
+    },
     Running {
         attempt_id: String,
     },
@@ -333,9 +338,10 @@ async fn status_at(
             let attempts = session.read_turn_attempts_at(snapshot).await?;
             session.turn_requests_with_attempts(|_| false, live_attempts, attempts, baseline)?
         };
+        let progress = input::Progress::load(&txn, &accepted).await?;
         let request = requests
             .into_iter()
-            .find(|r| r.id.as_str() == accepted.directive_id)
+            .find(|r| r.id.as_str() == progress.directive_id)
             .ok_or_else(|| anyhow::anyhow!("accepted job Directive is missing"))?;
         match request.state {
             super::TurnRequestState::Queued => JobState::Queued,
@@ -369,6 +375,13 @@ async fn status_at(
                 JobState::StartedUnknown {
                     attempt_id,
                     activity_recent,
+                }
+            }
+            super::TurnRequestState::Completed { .. } if progress.pending.is_some() => {
+                let (question_id, question) = progress.pending.unwrap();
+                JobState::NeedsInput {
+                    question_id,
+                    question,
                 }
             }
             super::TurnRequestState::Completed { attempt_id } => {
@@ -493,8 +506,10 @@ impl super::Session {
             return Ok(None);
         };
         anyhow::ensure!(
-            accepted.directive_id == request_id.as_str(),
-            "wait must belong to original job Directive"
+            input::Progress::read(self.database(), &accepted)
+                .await?
+                .permits(request_id.as_str()),
+            "wait must belong to current job Directive"
         );
         let attempt_id = match self
             .turn_state_for_entry(request_id, &Default::default())
