@@ -4079,7 +4079,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             let allow_empty_reply;
             let require_final_reply;
             let result = 'dispatch: {
-            require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+            let output_contract = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
                 let contract = async {
                     let txn = claim_db.new_transaction().await?;
                     // Linked clarification attempts have their own Directive IDs.
@@ -4089,7 +4089,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     crate::output_contract::read(&txn, directive_id).await
                 }.await;
                 match contract {
-                    Ok(contract) => contract.is_some(),
+                    Ok(contract) => contract,
                     Err(error) => {
                         if resume.is_some() {
                             warn!(%error, session_db_id, attempt_id = %attempt.attempt_id, "Cannot load spawn output contract; holding checkpointed attempt");
@@ -4105,8 +4105,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     }
                 }
             } else {
-                false
+                None
             };
+            require_final_reply = output_contract.is_some();
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
                 agent_identity,
@@ -4121,8 +4122,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 max_call_depth,
                 tools: scoped_tools,
                 profile,
-                allow_no_reply: attachment.as_ref().is_some_and(|a| a.conversational_replies),
-                require_final_reply,
+                allow_no_reply: output_contract.is_none() && attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                output_contract,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4255,7 +4256,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             }
 
             recorder = make_recorder(effective_model.as_deref(), context_snapshot);
-            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.require_final_reply;
+            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.output_contract.is_some();
 
             let scope = runtime::ModelCallScope {
                 cache: assembled.cache,
