@@ -226,7 +226,7 @@ pub(super) fn matching_commands(input: &str) -> Vec<(&'static str, &'static str)
 /// is preserved across recomputes when the highlighted template still matches,
 /// otherwise it resets to the top.
 pub(super) fn recompute_completion(app: &mut App) {
-    if app.completion_dismissed {
+    if app.completion_dismissed || app.paste.literal() || app.approval_owns_input() {
         app.completion = None;
         return;
     }
@@ -261,6 +261,7 @@ fn accept_completion(app: &mut App) {
     if !command_extends(&app.input, tpl) {
         return;
     }
+    app.paste = Default::default();
     app.input = tpl.to_string();
     app.cursor = app.input.len();
     recompute_completion(app);
@@ -268,6 +269,7 @@ fn accept_completion(app: &mut App) {
 
 /// Outcome of routing a key through the active overlay.
 pub(super) enum OverlayKey {
+    Palette(super::command_palette::Action),
     /// No overlay is open — let the mode handler see this key.
     NotConsumed,
     /// Overlay handled the key; nothing further to do.
@@ -306,12 +308,21 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
     let Some(overlay) = app.overlay.as_mut() else {
         return OverlayKey::NotConsumed;
     };
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o'))
+    if (key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('n' | 't' | 'r' | 'o')))
+        || (super::command_palette::shortcut(key) && !matches!(overlay, Overlay::CommandPalette(_)))
     {
         return OverlayKey::Consumed;
     }
     match overlay {
+        Overlay::CommandPalette(palette) => {
+            if key.code == KeyCode::Esc || super::command_palette::shortcut(key) {
+                app.overlay = None;
+            } else if let Some(action) = palette.key(key) {
+                app.overlay = None;
+                return OverlayKey::Palette(action);
+            }
+        }
         Overlay::ContextHelp(page) => {
             use super::{HelpAction, HelpPage};
 
@@ -472,10 +483,15 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     if app.settings_too_small() {
         return None;
     }
+    if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+        palette.mouse(m);
+        return None;
+    }
     let selectable = app.mode == TuiMode::Chat
         && app.overlay.is_none()
         && !app.has_pending_approval()
-        && app.completion.is_none();
+        && app.completion.is_none()
+        && !app.files.is_open();
     if !selectable {
         app.selection.clear();
     } else if let Some(tab) = app.tabs.get(app.active_tab) {
@@ -519,8 +535,14 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 };
             } else if app.overlay.is_some() {
                 // Modal overlays own the wheel even when they have no scroll.
-            } else if app.has_pending_approval() {
-                // Approval owns input; no wheel reaches the background.
+            } else if app.approval_owns_input() {
+                let view = &mut app.active_mut().live.approval_view;
+                if view
+                    .body
+                    .contains(ratatui::layout::Position::new(m.column, m.row))
+                {
+                    view.wheel(down);
+                }
             } else if let Some(picker) = app.settings_picker.as_mut() {
                 if picker
                     .viewport
@@ -597,20 +619,22 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         .copied()
         .find(|r| r.hit(col, row));
     let hit = hit?;
+    let approval_button = matches!(
+        hit.target,
+        ClickTarget::ApprovalApprove | ClickTarget::ApprovalDeny | ClickTarget::ApprovalApproveAll
+    );
+    if approval_button != app.approval_owns_input()
+        || approval_button && app.active().live.approval_view.body.is_empty()
+    {
+        return None;
+    }
     if matches!(app.mode, TuiMode::Settings(_))
         && app.overlay.is_none()
         && (app.agent_diff.is_some()
             || app.field_sheet.is_some()
             || app.settings_prompt.is_some()
-            || app.settings_picker.is_some()
-            || app.has_pending_approval())
-        && !(app.has_pending_approval()
-            && matches!(
-                hit.target,
-                ClickTarget::ApprovalApprove
-                    | ClickTarget::ApprovalDeny
-                    | ClickTarget::ApprovalApproveAll
-            ))
+            || app.settings_picker.is_some())
+        && !approval_button
     {
         return None;
     }
@@ -623,12 +647,15 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             // the user can edit and submit. Cursor goes to end.
             if app.mode == TuiMode::NewSession {
                 if let Some(view) = app.creation.as_mut() {
+                    view.paste = Default::default();
                     view.input = template.to_string();
                     view.cursor = view.input.len();
                 }
                 app.overlay = None;
                 return None;
             }
+            app.paste = Default::default();
+            app.files.reset();
             app.input = template.to_string();
             app.cursor = app.input.len();
             app.overlay = None;
@@ -644,6 +671,16 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 accept_completion(app);
             }
         }
+        ClickTarget::FileSelect(i)
+            if app.mode == TuiMode::Chat
+                && app.overlay.is_none()
+                && !app.has_pending_approval() =>
+        {
+            app.files.selected = i;
+            app.files
+                .accept(&mut app.input, &mut app.cursor, &mut app.paste);
+        }
+        ClickTarget::FileSelect(_) => {}
         ClickTarget::ApprovalApprove => apply_approval(app, ApprovalDecision::Approve),
         ClickTarget::ApprovalDeny => apply_approval(app, ApprovalDecision::Deny),
         ClickTarget::ApprovalApproveAll => apply_approval(app, ApprovalDecision::ApproveAll),
@@ -800,42 +837,57 @@ fn wheel_step(cursor: usize, down: bool, len: usize) -> usize {
 }
 
 fn apply_approval(app: &mut App, decision: ApprovalDecision) {
-    if let Some(exchange) = app
-        .current_mut()
-        .and_then(|tab| tab.pending_approval.take())
+    if let Some(tab) = app.current_mut()
+        && let Some(exchange) = tab.pending_approval.take()
     {
+        tab.live.approval_view = Default::default();
         let _ = exchange.decision_tx.send(decision);
     }
 }
 
 fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
-    let Some(exchange) = app
-        .current_mut()
-        .and_then(|tab| tab.pending_approval.take())
-    else {
+    let Some(tab) = app.current_mut() else {
+        return false;
+    };
+    let Some(exchange) = tab.pending_approval.as_ref() else {
         return false;
     };
     if exchange.decision_tx.is_closed() {
         // The executor already settled this approval (e.g. user stop).
-        return false;
+        tab.pending_approval = None;
+        tab.live.approval_view = Default::default();
+        return true;
+    }
+    let view = &mut tab.live.approval_view;
+    if view.body.is_empty() || !key.modifiers.is_empty() {
+        return true;
     }
     let decision = match key.code {
         KeyCode::Char('y') => ApprovalDecision::Approve,
-        KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            ApprovalDecision::Deny
-        }
+        KeyCode::Char('n') => ApprovalDecision::Deny,
         KeyCode::Char('a') => ApprovalDecision::ApproveAll,
         _ => {
-            app.active_mut().pending_approval = Some(exchange);
+            view.key(key.code);
             return true;
         }
     };
-    let _ = exchange.decision_tx.send(decision);
+    apply_approval(app, decision);
     true
 }
 
+pub(super) fn handle_approval_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
+    if app.mode == TuiMode::Chat {
+        if let Some(action) = handle_chat_key(app, key) {
+            return OverlayKey::Chat(action);
+        }
+    } else {
+        handle_approval_key(app, key);
+    }
+    OverlayKey::Consumed
+}
+
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if !app.has_pending_approval() && key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p') => return Some(ChatAction::OpenParent),
             KeyCode::Char('w') => return Some(ChatAction::OpenWorkers),
@@ -912,7 +964,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     }
     // Stop is a user event even during approval; don't turn Esc into a deny.
     if key.code == KeyCode::Esc {
-        if app.completion.is_some() {
+        if app.files.is_open() && !app.has_pending_approval() {
+            app.files.dismiss();
+        } else if app.completion.is_some() {
             app.completion = None;
             app.completion_dismissed = true;
         } else if app.active().job.is_none() && app.active().active_turns > 0 {
@@ -923,9 +977,21 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
         return None;
     }
     // Slash commands, especially /stop, stay available while approval waits.
-    let composing = !app.input.is_empty() || key.code == KeyCode::Char('/');
-    if !composing && handle_approval_key(app, key) {
-        return None;
+    if app.has_pending_approval() {
+        let slash =
+            app.input.starts_with('/') || (app.input.is_empty() && key.code == KeyCode::Char('/'));
+        let composing_command = slash
+            && key.modifiers.is_empty()
+            && matches!(
+                key.code,
+                KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace
+            );
+        if !composing_command {
+            handle_approval_key(app, key);
+            return None;
+        }
+        // A pre-existing slash draft may have a completion that the modal hid.
+        app.completion = None;
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -948,10 +1014,38 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
         }
     }
 
+    let allow_files = !app.has_pending_approval();
+    if !allow_files {
+        app.files.reset();
+    }
+    let old_len = app.input.len();
     if edit_draft(app, key) {
+        if allow_files && key.code != KeyCode::F(3) {
+            app.files.update(
+                &app.input,
+                app.cursor,
+                &app.paste,
+                app.input.len() != old_len,
+            );
+        }
         return None;
     }
+    if app.files.is_open() {
+        match key.code {
+            KeyCode::Tab | KeyCode::Enter => {
+                app.files
+                    .accept(&mut app.input, &mut app.cursor, &mut app.paste)
+            }
+            KeyCode::Up | KeyCode::BackTab => app.files.step(false),
+            KeyCode::Down => app.files.step(true),
+            _ => return chat_non_file_key(app, key),
+        }
+        return None;
+    }
+    chat_non_file_key(app, key)
+}
 
+fn chat_non_file_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
     match key.code {
         KeyCode::Enter => {
             // With the popup open, Enter completes the highlighted command
@@ -970,7 +1064,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 let cursor = std::mem::take(&mut app.cursor);
                 let completion = app.completion.take();
                 let dismissed = std::mem::take(&mut app.completion_dismissed);
-                let action = parse_chat_line(app, &text);
+                let action = if app.paste.literal() {
+                    Some(ChatAction::SendMessage(text.clone()))
+                } else {
+                    parse_chat_line(app, &text)
+                };
                 // Admission governs backend effects, not local navigation,
                 // help/display commands or an explicit quit.
                 let backend_action = match &action {
@@ -1004,6 +1102,8 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                     );
                     return None;
                 }
+                app.paste = Default::default();
+                app.files.reset();
                 app.command_input = matches!(action, Some(ChatAction::Dispatch(_))).then_some(text);
                 return action;
             }
@@ -1081,12 +1181,92 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
             && key
                 .modifiers
                 .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT));
-    let edited = edit_text(&mut app.input, &mut app.cursor, key);
+    let edited = app.paste.edit(&mut app.input, &mut app.cursor, key);
     if changes_text {
         app.completion_dismissed = false;
         recompute_completion(app);
     }
     edited
+}
+
+pub(super) fn paste_draft(app: &mut App, text: &str) {
+    app.paste.insert(&mut app.input, &mut app.cursor, text);
+    app.files.reset();
+    app.completion_dismissed = false;
+    recompute_completion(app);
+}
+
+// Match the focus order for keys without translating any clipboard bytes into keys.
+pub(super) fn handle_paste(app: &mut App, text: &str) {
+    if app.settings_too_small() || app.approval_owns_input() {
+        return;
+    }
+    if let Some(overlay) = &mut app.overlay {
+        match overlay {
+            Overlay::CommandPalette(palette) => palette.paste(&single_line_paste(text)),
+            Overlay::RenamePrompt { input, cursor, .. } => {
+                insert_text(input, cursor, &single_line_paste(text));
+            }
+            _ => {}
+        }
+        return;
+    }
+    match app.mode {
+        TuiMode::Settings(_) if app.agent_diff.is_none() => {
+            if let Some(sheet) = app.field_sheet.as_mut() {
+                sheet.paste(&single_line_paste(text));
+            } else if let Some(prompt) = app.settings_prompt.as_mut() {
+                insert_text(
+                    &mut prompt.input,
+                    &mut prompt.cursor,
+                    &single_line_paste(text),
+                );
+            } else if let Some(picker) = app.settings_picker.as_mut() {
+                let text = single_line_paste(text);
+                if !text.is_empty() {
+                    insert_text(&mut picker.filter, &mut picker.cursor, &text);
+                    picker.selected = 0;
+                }
+            }
+        }
+        TuiMode::ModelPicker => {
+            let text = single_line_paste(text);
+            if !text.is_empty() {
+                app.model_search.push_str(&text);
+                app.recompute_model_filter();
+            }
+        }
+        TuiMode::Chat
+            if !app.has_pending_approval()
+                && app.current().is_some_and(|tab| !tab.live.worker_observer) =>
+        {
+            app.selection.clear();
+            paste_draft(app, text);
+        }
+        TuiMode::NewSession => {
+            if let Some(view) = app.creation.as_mut() {
+                view.paste.insert(&mut view.input, &mut view.cursor, text);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Single-line inputs can display spaces but not line breaks, tabs or controls.
+fn single_line_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+pub(super) fn insert_text(input: &mut String, cursor: &mut usize, text: &str) {
+    input.insert_str(*cursor, text);
+    *cursor += text.len();
 }
 
 /// Shared local editor for ready, startup and new-session composers.
@@ -1423,31 +1603,7 @@ pub(super) fn handle_settings_key(
     {
         match key.code {
             KeyCode::Char('a') => {
-                // Source candidates from the peer-registry list — already
-                // refreshed at the top of every Settings frame in
-                // `view::ui`. Filter out anything attached to this session
-                // so the picker only shows actionable adds.
-                let attached: std::collections::HashSet<String> = app
-                    .session_settings_snapshot
-                    .as_ref()
-                    .map(|s| s.agents.iter().map(|a| a.display_name.clone()).collect())
-                    .unwrap_or_default();
-                let candidates: Vec<String> = app
-                    .peer_agents_names
-                    .iter()
-                    .filter(|n| !attached.contains(*n))
-                    .cloned()
-                    .collect();
-                app.settings_prompt = None;
-                app.settings_picker = Some(SettingsPicker {
-                    label: "add agent".to_string(),
-                    filter: String::new(),
-                    cursor: 0,
-                    candidates,
-                    selected: 0,
-                    intent: SettingsPickerIntent::AddSessionAgent,
-                    viewport: ratatui::layout::Rect::default(),
-                });
+                open_add_session_agent(app);
                 return SettingsKey::None;
             }
             KeyCode::Char('d') => {
@@ -1791,6 +1947,31 @@ fn handle_agent_diff_key(app: &mut App, key: KeyEvent) -> SettingsKey {
 /// Route a key to the active `settings_picker`. Returns
 /// `SettingsKey::PromptSubmit` on Enter with a selected candidate (reusing
 /// the existing prompt-submit dispatch path), `None` for all other keys.
+pub(super) fn open_add_session_agent(app: &mut App) {
+    // Peer names come from the current registry; omit agents already attached.
+    let attached: std::collections::HashSet<&str> = app
+        .session_settings_snapshot
+        .iter()
+        .flat_map(|s| s.agents.iter().map(|a| a.display_name.as_str()))
+        .collect();
+    let candidates = app
+        .peer_agents_names
+        .iter()
+        .filter(|name| !attached.contains(name.as_str()))
+        .cloned()
+        .collect();
+    app.settings_prompt = None;
+    app.settings_picker = Some(SettingsPicker {
+        label: "add agent".into(),
+        filter: String::new(),
+        cursor: 0,
+        candidates,
+        selected: 0,
+        intent: SettingsPickerIntent::AddSessionAgent,
+        viewport: ratatui::layout::Rect::default(),
+    });
+}
+
 fn handle_settings_picker_key(app: &mut App, key: KeyEvent) -> SettingsKey {
     let backend_ready = app.backend_ready();
     let Some(picker) = app.settings_picker.as_mut() else {

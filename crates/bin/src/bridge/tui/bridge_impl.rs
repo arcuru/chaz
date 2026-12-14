@@ -184,11 +184,17 @@ impl TuiBridge {
             // Inputs and operation results remain separate from projections.
             for batch_slot in 0..MAX_ACTIONS_PER_FRAME {
                 let overdue = presentation::next_overdue(&app);
+                let preview = app
+                    .tabs
+                    .get_mut(app.active_tab)
+                    .and_then(|tab| tab.live.observation.as_mut())
+                    .and_then(|obs| obs.preview.as_mut());
                 let action = tokio::select! {
                     event = events.next() => {
                         let Some(event) = event else { break 'run };
                         match event? {
                             Event::Key(key) => Action::Key(key),
+                            Event::Paste(text) => Action::Paste(text),
                             Event::Mouse(m) if input::mouse_is_actionable(&m) => {
                                 // A click maps through the last frame's regions;
                                 // draw first if earlier events in this batch
@@ -204,14 +210,27 @@ impl TuiBridge {
                             // nothing on screen; drop them before any work.
                             Event::Mouse(_) => continue,
                             Event::Resize(..) => {
+                                if let Some(tab) = app.current_mut() {
+                                    tab.live.approval_view.body = ratatui::layout::Rect::default();
+                                }
                                 needs_draw = true;
                                 continue;
                             }
                             _ => continue,
                         }
                     }
+                    result = app.files.receive() => Action::FilesIndexed(result),
                     Some(msg) = connection_rx.recv() => Action::Connection(msg),
                     Some(msg) = app.operations.recv() => Action::Operation(msg),
+                    Ok(()) = async {
+                        match preview {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        needs_draw = true;
+                        break;
+                    },
                     _ = notify_rx.notified() => {
                         needs_draw = true;
                         break;
@@ -283,8 +302,25 @@ impl TuiBridge {
                         } else if app.settings_too_small() && key.code != KeyCode::Esc {
                             // Only safe cancellation and the existing quit path remain live.
                             continue;
-                        } else if app.overlay.is_some() {
-                            match input::handle_overlay_key(&mut app, key) {
+                        } else if app.overlay.is_some() || app.approval_owns_input() {
+                            let outcome = if app.overlay.is_some() {
+                                input::handle_overlay_key(&mut app, key)
+                            } else {
+                                input::handle_approval_overlay_key(&mut app, key)
+                            };
+                            match outcome {
+                                input::OverlayKey::Palette(action) => {
+                                    command_palette::dispatch(
+                                        action,
+                                        &mut app,
+                                        server,
+                                        &backend,
+                                        &self.secrets,
+                                        approval_tx,
+                                        notify_tx,
+                                        &models_tx,
+                                    );
+                                }
                                 input::OverlayKey::Chat(action) => {
                                     handle_chat_action(
                                         action,
@@ -308,6 +344,8 @@ impl TuiBridge {
                                 }
                                 _ => continue,
                             }
+                        } else if command_palette::handle_shortcut(&mut app, key) {
+                            // Palette shortcut consumed (including underneath modal input).
                         } else if app.field_sheet.is_some()
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -369,44 +407,6 @@ impl TuiBridge {
                                 | TuiMode::Jobs
                                 | TuiMode::ModelPicker
                                 | TuiMode::Settings(_) => {}
-                            }
-                        } else if key.code == KeyCode::Char('p')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            // Ctrl+P toggles the session hub. In chat mode it
-                            // opens it; in the hub it returns to the open
-                            // conversation, or reloads a hub that has none (or
-                            // whose catalog failed to load).
-                            match app.mode {
-                                TuiMode::NewSession | TuiMode::Jobs => {
-                                    open_session_picker(&mut app)
-                                }
-                                TuiMode::Chat => {
-                                    handle_chat_action(
-                                        ChatAction::OpenPicker,
-                                        &mut app,
-                                        server,
-                                        &backend,
-                                        &self.secrets,
-                                        approval_tx,
-                                        notify_tx,
-                                        &models_tx,
-                                    );
-                                }
-                                TuiMode::SessionPicker => {
-                                    if app.tabs.is_empty() || app.session_picker_error.is_some() {
-                                        open_session_picker(&mut app);
-                                    } else {
-                                        app.mode = TuiMode::Chat;
-                                    }
-                                }
-                                TuiMode::ModelPicker => {
-                                    app.mode = app.model_picker_caller;
-                                }
-                                // Settings users get out via Esc; Ctrl+P is a
-                                // no-op here so it doesn't compete with the
-                                // category navigation flow.
-                                TuiMode::Settings(_) => {}
                             }
                         } else if key.code == KeyCode::Char('h')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -496,6 +496,8 @@ impl TuiBridge {
                             }
                         }
                     }
+                    Action::Paste(text) => input::handle_paste(&mut app, &text),
+                    Action::FilesIndexed(result) => app.files.finish(result),
                     Action::Mouse(m) => {
                         if let Some(outcome) = input::handle_mouse(&mut app, m) {
                             match outcome {
@@ -657,7 +659,13 @@ impl TuiBridge {
                                 .as_ref()
                                 .is_some_and(|o| o.id == observation_id)
                         }) {
+                            app.tabs[idx].live.approval_view = Default::default();
                             app.tabs[idx].pending_approval = Some(exchange);
+                            if idx == app.active_tab
+                                && matches!(app.overlay, Some(Overlay::CommandPalette(_)))
+                            {
+                                app.overlay = None;
+                            }
                         } else {
                             // Tab was closed but an approval snuck through — deny
                             // so the runtime doesn't hang waiting.
@@ -695,7 +703,11 @@ impl TuiBridge {
                     // A background operation can replace the overlay's caller.
                     if matches!(
                         app.overlay,
-                        Some(Overlay::ContextHelp(_) | Overlay::SessionPreview(_))
+                        Some(
+                            Overlay::ContextHelp(_)
+                                | Overlay::SessionPreview(_)
+                                | Overlay::CommandPalette(_)
+                        )
                     ) {
                         app.overlay = None;
                     }
@@ -706,6 +718,11 @@ impl TuiBridge {
                 if app.should_quit {
                     break 'run;
                 }
+                if app.mode != TuiMode::Chat || app.overlay.is_some() || app.has_pending_approval()
+                {
+                    app.files.reset();
+                }
+                app.files.drive();
             }
 
             app.ensure_view();

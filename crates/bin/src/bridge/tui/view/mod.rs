@@ -4,6 +4,7 @@
 use chaz_core::backends::BackendManager;
 use chaz_core::config::Config;
 use chaz_core::mcp::{McpRegistryEntry, McpServerStatus};
+use chaz_core::security::approval_display::{DISPLAY_CAP, quarantine_capped};
 use chaz_core::server::Server;
 use chaz_core::session::EntryType;
 use chaz_core::util::truncate_chars;
@@ -45,6 +46,9 @@ use theme::SYSTEM as COLOR_SYSTEM;
 use theme::TOOL as COLOR_TOOL;
 use theme::USER as COLOR_USER;
 
+pub(super) mod approval;
+#[cfg(test)]
+mod command_palette_tests;
 mod composer;
 mod content;
 pub(super) use content::plain_command_text;
@@ -302,6 +306,7 @@ pub(super) fn ui(
     if app.mode != TuiMode::Chat
         || app.overlay.is_some()
         || app.completion.is_some()
+        || app.files.is_open()
         || app.has_pending_approval()
     {
         app.selection.clear();
@@ -316,6 +321,10 @@ pub(super) fn ui(
     app.settings_layout = super::SettingsLayout::for_size(f.area().width, f.area().height);
     if app.settings_too_small() {
         settings::ui_too_small(f, app);
+        approval::draw(f, app);
+        if app.ansi_theme {
+            theme::apply_ansi(f.buffer_mut());
+        }
         return;
     }
 
@@ -374,6 +383,7 @@ pub(super) fn ui(
     if app.overlay.is_some() {
         ui_overlay(f, app);
     }
+    approval::draw(f, app);
     // The first quit must be visible above every mode and overlay. Leave the
     // composer, inline editor and picker drafts on screen; do not replace
     // their footers or introduce another confirmation state.
@@ -389,6 +399,9 @@ pub(super) fn ui(
         f.render_widget(Clear, area);
         widgets::status_strip(f, area, &warning);
         app.click_regions.retain(|r| r.y >= area.bottom());
+    }
+    if app.ansi_theme {
+        theme::apply_ansi(f.buffer_mut());
     }
 }
 
@@ -418,6 +431,11 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 }
 
 pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
+    if let Some(Overlay::CommandPalette(palette)) = &mut app.overlay {
+        app.click_regions.clear();
+        palette.draw(f);
+        return;
+    }
     match &app.overlay {
         Some(Overlay::Help { scroll }) => {
             let scroll = *scroll;
@@ -436,7 +454,7 @@ pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         Some(Overlay::RenamePrompt { .. }) => ui_rename_overlay(f, app),
-        None => {}
+        Some(Overlay::CommandPalette(_)) | None => {}
     }
 }
 
@@ -608,7 +626,7 @@ fn render_context_help(f: &mut ratatui::Frame, app: &App, page: &HelpPage) {
             lines.push(Line::from("[Keys here]   Actions"));
             lines.push(Line::from("Enter     Submit composer"));
             lines.push(Line::from("Ctrl+S    Open Session Settings"));
-            lines.push(Line::from("Ctrl+P    Open session hub"));
+            lines.push(Line::from("Ctrl+P/K  Open command palette"));
             lines.push(Line::from(if app.completion.is_some() {
                 "Esc       Dismiss completion"
             } else if app.current().is_some_and(|tab| tab.active_turns > 0) {
@@ -776,9 +794,7 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[String]) {
-    // 4-line approval panel when a tool is waiting on the user; 0 otherwise.
-    let has_approval = app.active().pending_approval.is_some();
-    let approval_h: u16 = if has_approval { 4 } else { 0 };
+    let has_approval = app.has_pending_approval();
     // Dedicated 1-line strip for extension-contributed status segments,
     // sitting just above the core status bar so it never fights the
     // `agent | model | messages` line. Hidden (height 0) when no
@@ -788,20 +804,24 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let backend_status_h = u16::from(backend_status.is_some());
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
-    let composer = composer::layout(&app.input, app.cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(
+        &app.input,
+        app.cursor,
+        &app.paste,
+        f.area().width.saturating_sub(2),
+    );
     // Reserve a transcript row even when the draft is taller than the screen.
     let composer_h = (composer.lines.len().min(u16::MAX as usize) as u16)
         .saturating_add(2)
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + approval_h + ext_status_h + backend_status_h)
+                .saturating_sub(3 + ext_status_h + backend_status_h)
                 .max(3),
         );
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(approval_h),
         Constraint::Length(ext_status_h),
         Constraint::Length(1),
         Constraint::Length(backend_status_h),
@@ -815,7 +835,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     render_tab_bar(f, app, chunks[0]);
     if let Some(status) = backend_status {
-        widgets::status_strip(f, chunks[5], &status);
+        widgets::status_strip(f, chunks[4], &status);
     }
 
     let messages_area = if app.active().live.worker_observer {
@@ -873,14 +893,23 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     );
     let jump_call = app.active_mut().live.jump_call.take();
     let tab = app.active();
-    let activity = tab
-        .job
-        .is_none()
-        .then(|| turn_activity_line(tab.active_turns))
-        .flatten();
+    // Keep previews out of the cached, selectable transcript. The watch
+    // belongs to this registration and disappears on close or rebind.
+    let preview = tab
+        .live
+        .observation
+        .as_ref()
+        .and_then(|obs| obs.preview.as_ref())
+        .and_then(|rx| rx.borrow().clone());
+    let activity = preview_lines(preview).unwrap_or_else(|| {
+        turn_activity_line(tab.active_turns)
+            .filter(|_| tab.job.is_none())
+            .into_iter()
+            .collect()
+    });
 
     // Snapshot what we need from `tab` before releasing the borrow so the
-    // approval panel can take a &mut borrow of app.click_regions.
+    // composer can take a &mut borrow of app.click_regions.
     let mut scroll_offset = tab.scroll_offset;
     // Never surface the full session DB id here — it's long and noisy. Show
     // the alias if set, otherwise a short id prefix; the full id is available
@@ -962,13 +991,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // Only the host's latest call belongs with its effective input budget;
     // aggregate prompt usage sums ReAct calls and is not context occupancy.
     let ctx_segment = context_segment(tab, telemetry);
-    let approval_info = tab.pending_approval.as_ref().map(|ex| {
-        (
-            ex.info.name.clone(),
-            ex.info.risk_level.to_string(),
-            ex.info.arguments_display.clone(),
-        )
-    });
     // Window the cached transcript: only the logical lines that intersect
     // the viewport are cloned and wrapped this frame. `Paragraph` wraps each
     // `Line` independently, so starting at the first visible logical line and
@@ -976,9 +998,10 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // whole transcript and scrolling to `scroll`.
     let cache = &tab.live.render;
     let transcript_height = *cache.offsets.last().unwrap_or(&0);
-    let activity_height = activity
-        .as_ref()
-        .map_or(0, |l| wrapped_height(l, inner_width));
+    let activity_height: usize = activity
+        .iter()
+        .map(|line| wrapped_height(line, inner_width))
+        .sum();
     let content_height = transcript_height + activity_height;
     let messages_height = messages_height as usize;
     // Collapsing output or resizing can leave a bottom-relative offset beyond
@@ -1012,10 +1035,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .take_while(|(_, start)| **start < view_end)
         .map(|(l, _)| l.clone())
         .collect();
-    if transcript_height < view_end
-        && let Some(line) = activity
-    {
-        visible.push(line);
+    if transcript_height < view_end {
+        visible.extend(activity);
     }
     let head_skip = scroll.saturating_sub(cache.offsets.get(first).copied().unwrap_or(0));
     let head_skip = head_skip.min(u16::MAX as usize) as u16;
@@ -1079,17 +1100,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     app.selection
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
 
-    if let Some((tool_name, risk, args)) = approval_info {
-        render_approval_panel(
-            f,
-            &mut app.click_regions,
-            chunks[2],
-            &tool_name,
-            &risk,
-            &args,
-        );
-    }
-
     let debug_indicator = if app.debug_mode { " | DEBUG" } else { "" };
     let expand_indicator = if app.active().expand_all {
         " | EXP"
@@ -1135,7 +1145,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     // A normal-width toolbar must keep the numeric pair visible even when a
     // session has a long name. Clip only the label, using terminal-cell widths.
-    let label_width = (chunks[4].width as usize).saturating_sub(ctx_segment.width() + 1);
+    let label_width = (chunks[3].width as usize).saturating_sub(ctx_segment.width() + 1);
     let session_label = if session_label.width() > label_width {
         let mut cells = 0;
         let mut label: String = session_label
@@ -1179,7 +1189,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // count plus the host, leaving the per-agent detail to the Settings page.
     if app.operations.notice.is_none()
         && multi_agent
-        && status_text.chars().count() > chunks[4].width as usize
+        && status_text.chars().count() > chunks[3].width as usize
     {
         let collapsed = match roster.iter().find(|r| r.is_host) {
             Some(h) if !h.model.is_empty() => format!(
@@ -1194,19 +1204,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         status_text = make_status(&collapsed);
     }
     // Extension status strip — only drawn when an extension contributed a
-    // segment (otherwise `ext_status_h` is 0 and `chunks[3]` is empty).
+    // segment (otherwise `ext_status_h` is 0 and `chunks[2]` is empty).
     // Segments are already ordered alphabetically by key (BTreeMap on the
     // hub side); join with a separator, width-truncate, and render dim on
     // the same dark background as the core status bar below it.
     if !ext_segments.is_empty() {
         let joined = format!(" {}", ext_segments.join(" │ "));
-        let ext_text = truncate_chars(&joined, chunks[3].width as usize);
+        let ext_text = truncate_chars(&joined, chunks[2].width as usize);
         let ext_status = Paragraph::new(ext_text).style(
             Style::default()
                 .bg(Color::Rgb(0x1a, 0x1d, 0x26))
                 .fg(COLOR_DIM),
         );
-        f.render_widget(ext_status, chunks[3]);
+        f.render_widget(ext_status, chunks[2]);
     }
 
     let status = Paragraph::new(status_text).style(
@@ -1214,7 +1224,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             .bg(Color::Rgb(0x1a, 0x1d, 0x26))
             .fg(Color::White),
     );
-    f.render_widget(status, chunks[4]);
+    f.render_widget(status, chunks[3]);
 
     if app.active().live.worker_observer {
         f.render_widget(
@@ -1225,13 +1235,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                     .into()
             })
             .style(theme::dim()),
-            chunks[6],
+            chunks[5],
         );
         return;
     }
     render_composer(
         f,
-        chunks[6],
+        chunks[5],
         &composer,
         if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
@@ -1243,7 +1253,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    render_completion_popup(f, app, chunks[1], chunks[6]);
+    if !has_approval && app.overlay.is_none() {
+        if app.files.is_open() {
+            composer::file_popup(f, app, chunks[1].y, chunks[5]);
+        } else {
+            render_completion_popup(f, app, chunks[1], chunks[5]);
+        }
+    }
 }
 
 fn render_composer(
@@ -1281,6 +1297,7 @@ pub(super) fn ui_loading(f: &mut ratatui::Frame, app: &App, label: &str, status:
         f,
         &app.input,
         app.cursor,
+        &app.paste,
         label,
         status,
         "Draft not submitted · Ctrl+C quit",
@@ -1291,11 +1308,12 @@ pub(super) fn ui_loading_draft(
     f: &mut ratatui::Frame,
     input: &str,
     cursor: usize,
+    paste: &super::paste::Paste,
     label: &str,
     status: &str,
     footer: &str,
 ) {
-    let composer = composer::layout(input, cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(input, cursor, paste, f.area().width.saturating_sub(2));
     let height = (composer
         .lines
         .len()
@@ -1835,7 +1853,12 @@ fn build_transcript(
             }
             EntryType::ApprovalRequest => {
                 let label = chaz_core::bridge::parse_approval_request(entry)
-                    .map(|p| format!("🔒 approval requested: {}", p.tool_name))
+                    .map(|p| {
+                        format!(
+                            "🔒 approval requested: {}",
+                            quarantine_capped(&p.tool_name, DISPLAY_CAP)
+                        )
+                    })
                     .unwrap_or_else(|| "🔒 approval requested".to_string());
                 lines.push(Line::from(vec![Span::styled(
                     format!("{debug_prefix}  {label}"),
@@ -1850,7 +1873,12 @@ fn build_transcript(
             }
             EntryType::ApprovalDecision => {
                 let label = chaz_core::bridge::parse_approval_decision(entry)
-                    .map(|p| format!("🔓 approval {}", p.decision))
+                    .map(|p| {
+                        format!(
+                            "🔓 approval {}",
+                            quarantine_capped(&p.decision, DISPLAY_CAP)
+                        )
+                    })
                     .unwrap_or_else(|| "🔓 approval decision".to_string());
                 lines.push(Line::from(vec![Span::styled(
                     format!("{debug_prefix}  {label}"),
@@ -1861,6 +1889,25 @@ fn build_transcript(
     }
     lines.extend(super::jobs::input_lines(tab, debug_mode));
     (lines, pending_clicks, sources)
+}
+
+fn preview_lines(preview: Option<chaz_core::backends::TurnPreview>) -> Option<Vec<Line<'static>>> {
+    use chaz_core::{backends::TurnPreview, security::approval_display::quarantine_capped};
+    let dim = Style::default().fg(COLOR_DIM);
+    Some(match preview? {
+        TurnPreview::Tool(name) => vec![Line::styled(
+            format!("  Tool · {} · Esc stop", quarantine_capped(&name, 128).text),
+            dim,
+        )],
+        TurnPreview::Prose(text) => {
+            let mut lines = vec![Line::styled("  Draft · Esc stop", dim)];
+            lines.extend(
+                text.lines()
+                    .map(|s| Line::from(quarantine_capped(s, 4096).text)),
+            );
+            lines
+        }
+    })
 }
 
 /// Render the tab bar: one line across the top showing each tab's title,
@@ -1943,13 +1990,13 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let used = x.saturating_sub(area.x);
     let remaining = area.width.saturating_sub(used) as usize;
     if let Some(hint) = [
-        " Ctrl+N new · Ctrl+T thinking · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions",
-        " Ctrl+P sessions",
+        " Ctrl+N new · Ctrl+T thinking · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette",
+        " Ctrl+P palette",
     ]
     .into_iter()
     .find(|hint| hint.chars().count() <= remaining)
@@ -1964,96 +2011,6 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let line = Line::from(spans);
     let paragraph = Paragraph::new(vec![line]).style(Style::default().bg(bar_bg).fg(Color::White));
     f.render_widget(paragraph, area);
-}
-
-/// Render the tool-approval panel in the row reserved for it and push
-/// clickable regions for the three buttons.
-fn render_approval_panel(
-    f: &mut ratatui::Frame,
-    click_regions: &mut Vec<ClickRegion>,
-    area: Rect,
-    tool_name: &str,
-    risk: &str,
-    args: &str,
-) {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(COLOR_SYSTEM))
-        .title(format!(" Tool approval — {tool_name} ({risk}) "))
-        .title_style(
-            Style::default()
-                .fg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // Two rows: args preview, then button row.
-    let args_preview = truncate_chars(args, inner.width as usize * 2);
-    let args_line = Line::from(vec![
-        Span::styled("args: ", Style::default().fg(COLOR_DIM)),
-        Span::raw(args_preview.replace('\n', " ")),
-    ]);
-    let buttons = Line::from(vec![
-        Span::styled(
-            " [y] approve ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [n] deny ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ERROR)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [a] approve all ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_SYSTEM)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let paragraph =
-        Paragraph::new(vec![args_line, buttons]).style(Style::default().fg(Color::White));
-    f.render_widget(paragraph, inner);
-
-    // Record click regions for the buttons. Widths here must match the label
-    // literals above (including leading/trailing spaces).
-    let row_y = inner.y + 1;
-    let mut x = inner.x;
-    let w_yes: u16 = 13;
-    let w_sep: u16 = 2;
-    let w_no: u16 = 10;
-    let w_all: u16 = 17;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_yes,
-        h: 1,
-        target: ClickTarget::ApprovalApprove,
-    });
-    x += w_yes + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_no,
-        h: 1,
-        target: ClickTarget::ApprovalDeny,
-    });
-    x += w_no + w_sep;
-    click_regions.push(ClickRegion {
-        x,
-        y: row_y,
-        w: w_all,
-        h: 1,
-        target: ClickTarget::ApprovalApproveAll,
-    });
 }
 
 /// Compact token count for the status bar: `942`, `12.3k`, `1.5M`.
@@ -2320,7 +2277,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(list, chunks[0]);
 
     // Footer: a one-shot notice (failed open/create), else the keys the hub
-    // actually owns. Esc/Ctrl+P lead back only when a conversation is open.
+    // actually owns. Esc leads back only when a conversation is open.
     let bar = Style::default()
         .bg(Color::Rgb(0x1a, 0x1d, 0x26))
         .fg(Color::White);
@@ -2357,14 +2314,16 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             " · i inspect"
         };
-        let width = chunks[1].width as usize;
+        let width = (chunks[1].width as usize).saturating_sub(operation.chars().count());
         let hint = [
             format!(
-                " ↑↓ select · Enter open{inspect} · n new / Ctrl+N · r rename · s peer settings{back} · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
             ),
+            format!(" Enter open{inspect} · n new · s peer settings{back} · Ctrl+K · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
             format!(" Enter open{inspect} · n new · s settings{back}"),
+            format!(" Enter open · n new{back} · Ctrl+K palette"),
             format!(" Enter open{inspect} · n new{back}"),
         ]
         .into_iter()
@@ -2708,6 +2667,178 @@ mod chat_frame_tests {
             })
             .collect();
         (rows, (cursor.x, cursor.y))
+    }
+
+    #[tokio::test]
+    async fn live_preview_is_transient_and_not_transcript_history() {
+        use crate::bridge::tui::{Observation, presentation};
+        use chaz_core::backends::TurnPreview;
+        let (_instance, mut app) = super::transcript_tests::app_with(vec![]).await;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (sender, _) = presentation::channel();
+        let watch =
+            presentation::SessionWatch::open(&app.active().session_db, sender.clone(), false)
+                .await
+                .unwrap();
+        app.active_mut().live.observation = Some(Observation {
+            id: presentation::next_id(),
+            watch,
+            preview: Some(rx),
+            _forwarder: None,
+        });
+        let rev = app.active().live.transcript_rev;
+        for (preview, expected) in [
+            (TurnPreview::Prose("partial".into()), "partial"),
+            (TurnPreview::Prose("partial reply".into()), "partial reply"),
+            (TurnPreview::Tool("get_time".into()), "Tool · get_time"),
+        ] {
+            tx.send_replace(Some(preview));
+            assert!(draw(&mut app, 70, 20).0.join("\n").contains(expected));
+            assert!(app.active().entries.is_empty());
+            assert_eq!(app.active().live.transcript_rev, rev);
+        }
+        tx.send_replace(None);
+        assert!(!draw(&mut app, 70, 20).0.join("\n").contains("get_time"));
+        drop(app);
+        sender.drain().await;
+    }
+
+    #[tokio::test]
+    async fn composer_file_completion_fuzzy_matches_and_replaces_only_the_token() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "ignored*\n").unwrap();
+        std::fs::write(root.path().join("ignored-src-forbidden.rs"), "ignore me").unwrap();
+        std::fs::write(root.path().join("visible-src-found.rs"), "").unwrap();
+        std::fs::write(root.path().join("src/source file.rs"), "never inserted").unwrap();
+        let mut app = test_app("Check  next", 6).await;
+        for c in "@srcf".chars() {
+            assert!(handle_chat_key(&mut app, key(KeyCode::Char(c))).is_none());
+        }
+        assert!(
+            draw(&mut app, 80, 14)
+                .0
+                .join("\n")
+                .contains("Scanning files…")
+        );
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        let scanned = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(scanned);
+        let frame = draw(&mut app, 80, 14).0.join("\n");
+        assert!(frame.contains("src/source file.rs"));
+        assert!(frame.contains("visible-src-found.rs"));
+        assert!(!frame.contains("ignored-src-forbidden.rs"));
+        assert!(!frame.contains("never inserted"));
+        let source = app
+            .files
+            .rows()
+            .iter()
+            .position(|path| *path == "src/source file.rs")
+            .unwrap();
+        for _ in 0..source {
+            handle_chat_key(&mut app, key(KeyCode::Down));
+        }
+        assert!(handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.input, "Check src/source file.rs next");
+        assert_eq!(app.cursor, "Check src/source file.rs".len());
+    }
+
+    #[tokio::test]
+    async fn composer_file_completion_preserves_prose_after_a_long_token_suffix() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("source.rs"), "").unwrap();
+        let draft = format!("Check @so{} keep this", "x".repeat(130));
+        let mut app = test_app(&draft, "Check @so".len()).await;
+        handle_chat_key(&mut app, key(KeyCode::Char('u')));
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        let scanned = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(scanned);
+        assert!(handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.input, "Check source.rs keep this");
+    }
+
+    #[tokio::test]
+    async fn composer_file_cancel_ignores_late_index_and_retains_slash_completion() {
+        use super::super::input::handle_chat_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app("", 0).await;
+        handle_chat_key(&mut app, key(KeyCode::Char('@')));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_owned();
+        app.files.drive_from(move || Ok(path));
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), app.files.receive())
+            .await
+            .unwrap();
+        app.files.finish(result);
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "@");
+        assert!(
+            !draw(&mut app, 60, 12)
+                .0
+                .join("\n")
+                .contains("Scanning files")
+        );
+        handle_chat_key(&mut app, key(KeyCode::Backspace));
+        handle_chat_key(&mut app, key(KeyCode::Char('/')));
+        assert!(draw(&mut app, 80, 14).0.join("\n").contains("commands"));
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.should_quit);
+        handle_chat_key(&mut app, key(KeyCode::Esc));
+        assert!(app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn composer_large_paste_is_a_visual_fold_and_submits_exactly() {
+        use super::super::{
+            ChatAction,
+            input::{handle_chat_key, handle_paste},
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app("", 0).await;
+        let payload = "/not-a-command\r\n界\nfirst\nsecond\nthird\nend  ";
+        handle_paste(&mut app, payload);
+        let collapsed = draw(&mut app, 64, 16).0.join("\n");
+        assert!(collapsed.contains("[Pasted 6 lines · F3 expand]"));
+        assert!(!collapsed.contains("not-a-command"));
+        handle_chat_key(&mut app, key(KeyCode::F(3)));
+        let expanded = draw(&mut app, 64, 16).0.join("\n");
+        assert!(expanded.contains("not-a-command"));
+        assert!(!expanded.contains("F3 expand"));
+        handle_chat_key(&mut app, key(KeyCode::Char('界')));
+        assert!(
+            matches!(handle_chat_key(&mut app, key(KeyCode::Enter)), Some(ChatAction::SendMessage(text)) if text == format!("{payload}界"))
+        );
+
+        let trailing = format!("  {}\n ", "a".repeat(512));
+        handle_paste(&mut app, &trailing);
+        assert!(
+            matches!(handle_chat_key(&mut app, key(KeyCode::Enter)), Some(ChatAction::SendMessage(text)) if text == trailing)
+        );
+    }
+
+    #[tokio::test]
+    async fn composer_bracketed_paste_does_not_reach_the_draft_behind_an_overlay() {
+        use super::super::{Overlay, input::handle_paste};
+        let mut app = test_app("keep", 4).await;
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        handle_paste(&mut app, &"hidden".repeat(128));
+        assert_eq!(app.input, "keep");
+        assert!(app.overlay.is_some());
     }
 
     #[tokio::test]

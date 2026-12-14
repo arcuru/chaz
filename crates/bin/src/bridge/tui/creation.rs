@@ -6,6 +6,7 @@ pub(super) struct View {
     pub ticket: u64,
     pub input: String,
     pub cursor: usize,
+    pub paste: paste::Paste,
     pub status: String,
 }
 
@@ -14,6 +15,7 @@ pub(super) fn begin(app: &mut App, ticket: u64) {
         ticket,
         input: String::new(),
         cursor: 0,
+        paste: paste::Paste::default(),
         status: "Creating session…".into(),
     });
     app.mode = TuiMode::NewSession;
@@ -27,6 +29,7 @@ pub(super) fn draw(f: &mut ratatui::Frame, app: &App) {
         f,
         &view.input,
         view.cursor,
+        &view.paste,
         "New session",
         &format!("{}{}", view.status, app.operations.indicator()),
         "Draft not submitted · Ctrl+P hub · Ctrl+C quit",
@@ -56,7 +59,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) {
         }
         _ if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(view) = app.creation.as_mut() {
-                input::edit_text(&mut view.input, &mut view.cursor, key);
+                view.paste.edit(&mut view.input, &mut view.cursor, key);
             }
         }
         _ => {}
@@ -92,7 +95,7 @@ pub(super) fn opened(app: &mut App, ticket: u64, tab: Tab) {
     if focus {
         app.set_active_tab(app.tab_index_for(&id).unwrap());
         app.mode = TuiMode::Chat;
-        (app.input, app.cursor) = (view.input, view.cursor);
+        (app.input, app.cursor, app.paste) = (view.input, view.cursor, view.paste);
         app.completion = None;
         app.completion_dismissed = false;
         input::recompute_completion(app);
@@ -100,10 +103,10 @@ pub(super) fn opened(app: &mut App, ticket: u64, tab: Tab) {
         // The first installed tab is already the selected index, even at the
         // hub. Keep its composer in the focused slot, not the parked-draft map.
         if app.current().is_some_and(|t| t.session_db_id == id) {
-            (app.input, app.cursor) = (view.input, view.cursor);
+            (app.input, app.cursor, app.paste) = (view.input, view.cursor, view.paste);
             app.completion = None;
         } else {
-            app.drafts.insert(id, (view.input, view.cursor));
+            app.drafts.insert(id, (view.input, view.cursor, view.paste));
         }
         app.operations.notice = Some("New session ready in its tab; draft retained".into());
     }

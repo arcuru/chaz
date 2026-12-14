@@ -19,12 +19,15 @@ use crate::{
     tool::ToolDefinition,
 };
 
+mod stream;
+
 /// Handle connections to an OpenAI compatible backend
 pub struct OpenAI {
     /// Stores the backend config (api_key cleared — use secret store)
     backend: Backend,
     /// Secret store for host-boundary key injection
     secrets: SecretStore,
+    pub(crate) preview: Option<crate::backends::PreviewGuard>,
 }
 
 // ================================================================
@@ -340,6 +343,7 @@ impl OpenAI {
         OpenAI {
             backend: backend.clone(),
             secrets: secrets.clone(),
+            preview: None,
         }
     }
 
@@ -548,16 +552,26 @@ impl OpenAI {
             ChatTokenLimit::MaxTokens => request.max_tokens = max_output_tokens,
         }
         let timeout = self.backend.request_timeout();
-        let response: Value = tokio::time::timeout(
-            timeout,
-            client.chat().create_byot::<ChatRequest, Value>(request),
-        )
+        let response: Value = tokio::time::timeout(timeout, async {
+            if let Some(preview) = &self.preview {
+                Box::pin(stream::complete(&client, request, |text| {
+                    preview.prose(text)
+                }))
+                .await
+            } else {
+                client
+                    .chat()
+                    .create_byot::<ChatRequest, Value>(request)
+                    .await
+                    .map_err(LlmError::from_openai_error)
+            }
+        })
         .await
         .map_err(|_| {
             tracing::warn!(timeout_secs = timeout.as_secs(), "LLM request timed out");
             LlmError::Timeout
         })?
-        .map_err(|e| self.annotate(reasoning, model, LlmError::from_openai_error(e)))?;
+        .map_err(|e| self.annotate(reasoning, model, e))?;
         let response = self.decode(reasoning, model, response)?;
 
         let ChatResponse {

@@ -19,6 +19,67 @@ chaz shows a startup error instead of opening or creating another conversation.
 Exit with `Ctrl+C`; no failed launch is automatically retried.
 `-p`/`--print` and `cmd` are unchanged.
 
+## File paths and large pastes in the composer
+
+| Control                      | Effect                                                        |
+| ---------------------------- | ------------------------------------------------------------- |
+| `@` at the start of a word   | Find files by fuzzy path match in an open conversation        |
+| `↑` / `↓`, `Tab` or `Enter`  | Select a match, then insert its relative path without sending |
+| `Esc` with file matches open | Dismiss the popup and keep the unfinished `@` word            |
+| Large bracketed paste        | Show a compact marker instead of wrapping the entire paste    |
+| `F3`                         | Expand the pasted text for ordinary editing                   |
+
+### A path is text; a paste marker is not
+
+File search starts in the directory where you launched `chaz`, even if your
+session runs on another peer. It scans names in the background, respects ignore
+rules such as `.gitignore`, and skips hidden and symlink entries. Paths that
+are not displayable UTF-8 or exceed 512 bytes are not offered. It does not
+read or attach the selected file. It replaces just the `@` word with the path,
+including any spaces in the filename, with no added quoting. Slash-command
+completion takes precedence in command drafts.
+
+The scan keeps up to 4,096 paths, stops at depth 24, and checks its 24,000-entry
+and two-second budgets between entries returned by the walker. A slow filesystem
+call can finish later without blocking the terminal. Search shows up to eight
+matches; a partial scan reports `File scan limited`. Dismissing the popup or
+leaving its conversation cancels the scan; a late result cannot reopen it.
+
+A single bracketed paste of six or more lines or at least 512 bytes is folded in
+place. It stays in the draft verbatim, including leading and trailing whitespace.
+Left and Right move across a fold; Backspace at its end reveals it before
+allowing deletion. `F3` reveals all folds in the draft. Enter sends the text,
+not the marker, even if you leave it folded. A slash pasted at the beginning of
+a draft is text; type the slash yourself to invoke a command. This needs a
+terminal that supports bracketed paste. In single-line prompts and searches,
+pasted line breaks and tabs become spaces and other control characters are
+ignored. Paste never submits a prompt, selects a command, or answers an
+approval. It does not reach the composer behind an overlay or approval.
+
+### Walkthrough: add a path and review pasted text
+
+1. Launch `chaz` from a checkout containing `src/source file.rs`. In a
+   conversation, type `Review @srcf`. When the scan finishes, you can see:
+
+   ```text
+   ▸ src/source file.rs
+   ```
+
+   Press Tab to get `Review src/source file.rs` in the draft, still unsent.
+
+2. If `@missing` shows `No matching files`, press Esc to keep the draft and
+   edit the word to retry, or replace it with a path you know. If the scan is
+   limited, launching from a smaller directory can help; inserted paths are
+   always relative to that launch directory.
+3. On a new draft line, paste six lines. The composer shows:
+
+   ```text
+   [Pasted 6 lines · F3 expand]
+   ```
+
+   Press F3 to inspect or edit the paste, then Enter to send. If you expanded
+   it by mistake, the text is still there; you do not need to paste it again.
+
 ## Connecting before the session is ready
 
 After local configuration validation, the TUI draws before connecting to
@@ -185,6 +246,29 @@ The TUI has four main pieces:
 4. **Input box** — type messages and commands. Slash commands open an inline completion popup with grouped categories; arrow keys move the highlight. The input wraps at the terminal edge and grows with the draft, capped so it never takes the whole frame (a long draft squeezes the transcript instead); past that cap the box scrolls to keep the cursor visible. Use `Alt+Enter` for a new line, `Enter` to send, and `Left`/`Right` to move by a visible character (including combined Unicode characters).
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
+
+## Watch a local turn as it runs
+
+| In the conversation          | Meaning                                                               |
+| ---------------------------- | --------------------------------------------------------------------- |
+| `Draft · Esc stop`           | The latest part of a streaming Chat Completions answer, in plain text |
+| `Tool · get_time · Esc stop` | The tool being handled, including time waiting for approval           |
+| `Esc`                        | Request a stop during a running turn, outside a modal                 |
+
+The draft is a rolling preview (up to 4 KiB), not a message. It belongs to
+one open session on the executing peer. It disappears when the call ends;
+only the normal session refresh adds the recorded response to history.
+Remote observers see recorded updates, not local drafts. Anthropic Messages
+and Responses still display their prose on completion. Tool status does not
+stream tool output.
+
+1. In a locally executing tab using Chat Completions, ask for a long explanation.
+   While the provider sends text, look for `Draft · Esc stop` below the history.
+2. Press `Esc` before the answer finishes. The preview disappears without
+   adding a half-written answer to the transcript. Wait for the stop to settle.
+3. Ask again and let the turn finish. The recorded answer replaces the draft.
+   If the connection drops instead, the preview is discarded. Check the turn
+   outcome before resubmitting: earlier tools may already have run.
 
 ## Reading messages and tool output
 
@@ -445,7 +529,7 @@ The TUI catalogs every built-in slash command in its inline completion popup —
 | Command               | Description                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------- |
 | `/help`, `/?`         | Open the slash command catalog                                                                    |
-| `/sessions`, `/s`     | Open the session hub (also `Ctrl+P`)                                                              |
+| `/sessions`, `/s`     | Open the session hub                                                                              |
 | `/new`                | Create a new session and switch to it (also `Ctrl+N`)                                             |
 | `/new <group>`        | Create a new session with a named agent group attached                                            |
 | `/groups`             | List the configured agent groups                                                                  |
@@ -607,7 +691,7 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Alt+Enter`           | Insert a line break in the draft instead of sending                   |
 | `Esc`                 | Dismiss overlay/completion first; otherwise stop busy turn, quit idle |
 | `F1`                  | Show contextual Help in a conversation or on the main Settings page   |
-| `Ctrl+P`              | Open the session hub (in the hub: back to the open conversation)      |
+| `Ctrl+P` / `Ctrl+K`   | Open the [command palette](#command-palette)                          |
 | `Ctrl+N`              | Open and focus a new session tab (chat or session hub)                |
 | `Ctrl+T`              | Toggle thinking summaries (chat only)                                 |
 | `Ctrl+O`              | Toggle expanded tool calls/results and directives (chat only)         |
@@ -617,7 +701,74 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Ctrl+S`              | Open Session Settings in chat; Peer Settings in the hub               |
 | `Ctrl+C`              | Quit                                                                  |
 
-Approval prompts accept `y` to approve, `n` to deny, and `a` to approve all remaining tool calls for this turn. `Esc` and slash commands remain available to stop the turn; `Ctrl+C` still quits.
+## Reviewing tool approvals
+
+| Input                                 | Action                                           |
+| ------------------------------------- | ------------------------------------------------ |
+| `↑` / `↓`, `PageUp` / `PageDown`      | Read one row or one page of the preview          |
+| `Home` / `End`                        | Jump to the start or end of the preview          |
+| Wheel over the preview                | Scroll three preview rows                        |
+| `y` or **approve**                    | Approve this call                                |
+| `n` or **deny**                       | Deny this call                                   |
+| `a` or **approve all**                | Approve remaining tool calls for this turn       |
+| `Esc` in a busy conversation, `/stop` | Stop the turn; type `/stop` in an empty composer |
+| `Ctrl+C`                              | Quit, including during approval                  |
+
+The **Tool approval** overlay shows the active conversation's pending request in chat and Settings. The risk badge describes the tool's policy, not a verdict on the particular command. Shell requests show the command and other supplied arguments. `edit_file` requests show the path and a unified-style hunk for each replacement. Hunk numbers are relative to each replacement fragment; the preview does not read the file, check that the old text matches, or predict the final file contents. Other tools show their available arguments as text.
+
+The overlay uses only the approval payload, which may already contain `[REDACTED]` values. Control characters and directional overrides cannot act as terminal formatting. The overlay flags text changed for safe display and marks previews that exceed its size limit. A truncated preview is not the complete call. The overlay does not change tool policy: **approve all** applies to this turn, not future turns. While reviewing, mouse wheel and clicks cannot scroll, select, or copy the conversation behind it. Answering returns to the draft and reading position; transcript selection works again.
+
+### Inspect a long command or recover from an incomplete preview
+
+1. Ask the agent to run a harmless command with a long argument. When the request appears, look for `Tool approval [HIGH]`, `Tool: shell`, and `Command:`. Press `End` to see the tail, then `Home` to review the start. If it is what you asked for, press `y` to allow that call only.
+2. If instead you see `Preview truncated` or `Preview escaped for display and truncated`, scrolling won't reveal what was omitted. Press `n` and ask for a shorter call you can inspect. If a tiny terminal shows `Approval: resize to review`, enlarge it before answering. You can still quit with `Ctrl+C`.
+
+### Command palette
+
+Open the palette with `Ctrl+P` or `Ctrl+K` in chat, the session hub, Jobs,
+or a Settings page. Type part of an action name or hint: separate words can
+match in any order, and letters need not be consecutive. Use `↑` / `↓`, the
+wheel over the results, or a click to highlight a match. `Enter` runs it,
+`Ctrl+U` clears the query, and `Esc` or either shortcut closes the palette.
+
+| Search for                                | What opens or changes                                                    |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| **Switch session** / **Refresh sessions** | Open the session hub or reload it from inside the hub                    |
+| **New session**                           | Start the usual new-session flow                                         |
+| **Open model picker**                     | Pick a model for the current session's session-wide pin                  |
+| **Open agent picker**                     | Open the add-agent picker for the current session                        |
+| **Open workers**, **Open jobs**           | Browse workers or open the Jobs monitor                                  |
+| **Expand tools** / **Collapse tools**     | Toggle expansion for the current tab                                     |
+| **Toggle debug mode**                     | Switch the current TUI's debug display                                   |
+| **Toggle theme**                          | Switch between the built-in RGB and terminal ANSI UI colors for this run |
+| **Session Settings**, **Peer Settings**   | Open Settings; add a page name to jump there                             |
+
+The palette lists actions for the current view, not the contents of your
+sessions or pickers. **Switch session** hands off to the hub; select the session
+there. For an agent-specific model override, pick **Session Settings: Models**
+then choose the agent's row. Inside Settings, page results stay in the current
+scope. Observer tabs do not offer session edits. Opening or searching the
+palette never replaces or submits the composer draft.
+
+If a completion, approval, picker, or editor already owns input, finish or
+cancel it first. An approval arriving while the palette is open dismisses it.
+`Ctrl+C` still follows the normal quit path. `Ctrl+P` keeps its existing
+back/cancel behavior during session creation and in the model picker, and
+still retries a failed hub load; use `Ctrl+K` to open the palette on a failed hub.
+
+#### Walkthrough: find a page and recover from a bad search
+
+1. Type `Ship Friday` in chat without sending it. Press `Ctrl+K` and type
+   `zxqv`. The palette shows `(no matches)`; `Enter` does nothing.
+2. Press `Ctrl+U` and type `peer backnds`. The selected row reads:
+
+   ```text
+   > Peer Settings: Backends
+   ```
+
+3. Press `Enter` to open Backends, then `Esc` to return to the same unsent
+   draft. If you open the palette again and change your mind, `Esc` closes
+   only the palette.
 
 ### Open Settings without replacing a draft
 
@@ -631,7 +782,7 @@ If you highlight the wrong action, press `Esc` instead of `Enter`. Help closes a
 
 ### Mouse
 
-Mouse capture is enabled. Click on completion rows, `/help` command rows, approval buttons, hub and picker rows, tab titles, or tab close `×` widgets to act on them. The scroll wheel scrolls the command catalog when it is open; in the session hub and model picker it moves the selection three rows. In Settings, it selects over the visible list rows and reads over the visible content body (see [Reading Settings details](#reading-settings-details)); headers, the category rail, and the status strip swallow it. Other overlays swallow it; otherwise it scrolls history.
+Mouse capture is enabled. Click on completion rows, `/help` command rows, approval buttons, hub and picker rows, tab titles, or tab close `×` widgets to act on them. The scroll wheel scrolls the command catalog or [approval preview](#reviewing-tool-approvals) when open; in the session hub and model picker it moves the selection three rows. In Settings, it selects over the visible list rows and reads over the visible content body (see [Reading Settings details](#reading-settings-details)); headers, the category rail, and the status strip swallow it. Other overlays swallow it; otherwise it scrolls history.
 
 ### Copy conversation text
 
@@ -794,17 +945,17 @@ The session hub is the TUI's home: the list of this peer's sessions plus a pinne
  ↑↓ select · Enter open · i inspect · n new · r rename · s settings
 ```
 
-| Key / action     | In the hub                                                                                      |
-| ---------------- | ----------------------------------------------------------------------------------------------- |
-| `↑` / `↓`, wheel | Move the selection (the wheel moves three rows)                                                 |
-| `Enter`, click   | Open the selected session, or create one on **New session** (click selects, second click opens) |
-| `i`              | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
-| `n`              | Create a session and open it; repeated requests while creation is pending are not accepted      |
-| `r`              | Rename the selected session                                                                     |
-| `s` / `Ctrl+S`   | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
-| `Esc`            | Back to the open conversation; stays in the hub when none is open                               |
-| `Ctrl+P`         | Back to the open conversation; reload when the list failed or no conversation is open           |
-| `Ctrl+C`         | Quit                                                                                            |
+| Key / action        | In the hub                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `↑` / `↓`, wheel    | Move the selection (the wheel moves three rows)                                                 |
+| `Enter`, click      | Open the selected session, or create one on **New session** (click selects, second click opens) |
+| `i`                 | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
+| `n`                 | Create a session and open it; repeated requests while creation is pending are not accepted      |
+| `r`                 | Rename the selected session                                                                     |
+| `s` / `Ctrl+S`      | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
+| `Esc`               | Back to the open conversation; stays in the hub when none is open                               |
+| `Ctrl+P` / `Ctrl+K` | Open the command palette; `Ctrl+P` retries when the list failed                                 |
+| `Ctrl+C`            | Quit                                                                                            |
 
 The footer shows the subset of these keys that fits the terminal, and `Esc back` only when there is a conversation to return to.
 
@@ -845,7 +996,7 @@ agent. A pin of `Not set` means there is no session-wide override. Use Session
 Settings after opening the session to see or change its model scopes.
 
 1. With two saved sessions, open `planning`. Type `Ship Friday`, put the cursor
-   before `Friday`, press `Ctrl+P`, and highlight the other session, `release`.
+   before `Friday`, press `Ctrl+P` and `Enter` (**Switch session**), then highlight the other session, `release`.
 2. Press `i`. The heading reads `Inspect session: release`. If the terminal is
    short, use `↑` / `↓` to read any rows that do not fit.
 3. Press `Esc` to return to the hub with `release` still highlighted. Press
@@ -859,8 +1010,8 @@ Settings after opening the session to see or change its model scopes.
 ### Walkthrough: from the hub and back
 
 1. On a fresh install, run `chaz --config config.yaml`. The hub shows only **New session**, followed by `No saved sessions yet — select "New session" above.` Nothing has been stored.
-2. Press `n`. A conversation opens with an empty composer. Its tab bar reads ` …3f9a1c0d ×  Ctrl+P sessions · Ctrl+S settings · Ctrl+W close`. Send a message and leave a half-typed reply in the composer.
-3. Press `Ctrl+P`. The hub lists the new session marked `*`. Press `Esc` to return; the half-typed reply and cursor are where you left them. To open another tab, press `Ctrl+P` then `n`. Use `Ctrl+H` to return to the first draft and `Ctrl+L` to switch right again; close the second view with `Ctrl+W` to return to the first.
+2. Press `n`. A conversation opens with an empty composer. Its tab bar reads ` …3f9a1c0d ×  Ctrl+P palette · Ctrl+S settings · Ctrl+W close`. Send a message and leave a half-typed reply in the composer.
+3. Press `Ctrl+P` then `Enter` (**Switch session**). The hub lists the new session marked `*`. Press `Esc` to return; the half-typed reply and cursor are where you left them. To open another tab, press `Ctrl+N`. Use `Ctrl+H` to return to the first draft and `Ctrl+L` to switch right again; close the second view with `Ctrl+W` to return to the first.
 4. Press `Ctrl+W`. The view closes and the hub returns, still listing the session; its history is intact. Select it and press `Enter` to reopen it.
 5. Press `s` in the hub, read a Peer Settings page, and press `Esc` to come back to the hub. No conversation needed to be open.
 6. Quit with `Ctrl+C` and run `chaz --config config.yaml --session work "draft the agenda"`. A session named `work` is created and opened, with `draft the agenda` waiting unsent. Run the same command again: `work` reopens, and no second session appears.
@@ -881,7 +1032,7 @@ Settings after opening the session to see or change its model scopes.
    `Session creation already pending — not accepted again` instead of queuing
    another session. Once the composer appears, type a draft; its agent is the
    first current peer default.
-3. Return with `Ctrl+P`. The reloaded catalog contains the new session once.
+3. Return with **Switch session** from the palette. The reloaded catalog contains the new session once.
    If it reports `Failed to load sessions: … — Ctrl+P retries.`, New still works;
    `Ctrl+P` retries the catalog without repeating the creation.
 4. If you visited Peer Settings while creation was pending, it stays in front
@@ -900,7 +1051,7 @@ Settings after opening the session to see or change its model scopes.
 | **Open child** in an expanded tool run                  | Inspect the exact child's initial Directive and full transcript                                |
 | **Parent**, `/parent`, or `Alt+P` in a child            | Return to its exact spawning call when available                                               |
 | `Worker transcript · inspection only`                   | No message composer, stop, retry, approval or session-settings controls                        |
-| `Esc` or `Ctrl+P` in the inspector                      | Open the session hub                                                                           |
+| `Esc` in the inspector                                  | Open the session hub                                                                           |
 | `Ctrl+H` / `Ctrl+L`, `Ctrl+W`                           | Switch tabs, or close this local view                                                          |
 | Arrows, PageUp/PageDown, `Ctrl+O`, mouse selection      | Read, expand and copy the original transcript                                                  |
 
@@ -1189,7 +1340,7 @@ switching sessions discards old responses. These are not atomic cross-peer views
 
 1. In chat, type `/models`. The Models page opens with `Session` selected. Press `↓` to select an attached agent's row, then `Enter`; the picker title names that agent's scope.
 2. Type to filter models and press `Enter` to apply one. You return to Models with a per-agent override for **this session only**. To back out instead, press `Esc` in the picker: you return to Models with no model change. Press `Esc` on Models to return to chat.
-3. Open the session hub with `Ctrl+P`, then press `s` (or `Ctrl+S`). This opens **Peer**, not the highlighted session's Settings. Select Backends (key `2`) to inspect configured backends without editing them. Press `Esc` to return to the session hub, then `Esc` to return to chat. Merely browsing either scope does not write settings.
+3. Open the session hub with `Ctrl+P` then `Enter` (**Switch session**), then press `s` (or `Ctrl+S`). This opens **Peer**, not the highlighted session's Settings. Select Backends (key `2`) to inspect configured backends without editing them. Press `Esc` to return to the session hub, then `Esc` to return to chat. Merely browsing either scope does not write settings.
 
 ### Reading Settings details
 
@@ -1422,7 +1573,7 @@ It is set by hand today. Extensions may set it through the same validated, permi
    Agent: chaz
    ```
 
-3. Press `Ctrl+P`. The hub row shows the description on its second line, dimmed, and cut short with `…` when the pane is narrow:
+3. Open **Switch session** from the palette. The hub row shows the description on its second line, dimmed, and cut short with `…` when the pane is narrow:
 
    ```text
    +--[ Sessions ]-------------------------------------------+
@@ -1618,7 +1769,7 @@ all history for each keystroke.
 
 1. In a conversation, submit a message and keep typing a second draft. The
    first action may remain pending while the second draft and local scrolling
-   stay usable. Open Settings with Ctrl+S, or the hub with Ctrl+P; browsing cached
+   stay usable. Open Settings with Ctrl+S, or the hub with **Switch session** in the palette; browsing cached
    data does not wait for the first write. If the write remains slow, the status
    reports:
 
@@ -1738,18 +1889,8 @@ Matrix acknowledges the command but does not post the local terminal `Error` to 
 
 ## Tool Approval
 
-When an agent calls a tool that requires approval, the TUI shows an inline prompt:
-
-```text
---- Tool Approval Required ---
-  Tool: shell
-  Risk: High
-  Args: {"command": "ls -la"}
-  [y]es  [n]o  [a]ll
-```
-
-Press `y` to approve, `n` to deny, or `a` to approve all remaining tool calls for this turn.
-To stop instead, press `Esc` or send `/stop`; a cancelled approval cannot approve a later tool call.
+See [Reviewing tool approvals](#reviewing-tool-approvals) for keyboard controls,
+scrolling and diffs. A cancelled approval cannot approve a later tool call.
 
 ## Testing the terminal lifecycle
 

@@ -22,8 +22,8 @@ use chaz_core::session::{AgentRef, EntryType, Session, SessionEntry, SessionMeta
 use std::collections::HashMap;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEvent,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseEvent,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
@@ -40,12 +40,15 @@ use tokio_stream::StreamExt;
 #[path = "../../../../lib/src/test_support/counting_backend.rs"]
 mod activity_backend;
 mod bridge_impl;
+mod command_palette;
 mod components;
 mod creation;
 mod field_sheet;
+mod file_completion;
 mod input;
 mod jobs;
 mod operations;
+mod paste;
 mod peer_pages;
 mod presentation;
 #[cfg(test)]
@@ -76,6 +79,8 @@ pub(super) type TaggedApproval = (String, u64, ApprovalExchange);
 
 enum Action {
     Key(KeyEvent),
+    Paste(String),
+    FilesIndexed(file_completion::Result),
     Mouse(MouseEvent),
     ApprovalRequest(TaggedApproval),
     /// A background catalog fetch finished. `Ok` carries the live model
@@ -408,6 +413,7 @@ pub(super) enum Overlay {
         scroll: u16,
     },
     ContextHelp(HelpPage),
+    CommandPalette(command_palette::Palette),
     SessionPreview(Box<session_preview::Preview>),
     /// Modal input for renaming a session. Submitting an empty string clears
     /// the alias (matches `/name` with no arg).
@@ -468,6 +474,7 @@ pub(super) enum ClickTarget {
     HelpCommand(&'static str),
     /// Accept completion row `i` into the input box.
     CompletionSelect(usize),
+    FileSelect(usize),
     ApprovalApprove,
     ApprovalDeny,
     ApprovalApproveAll,
@@ -674,6 +681,8 @@ pub(super) struct App {
     command_input: Option<String>,
     creation: Option<creation::View>,
     pub(super) cursor: usize,
+    paste: paste::Paste,
+    files: file_completion::Files,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
     pub(super) completion: Option<Completion>,
@@ -687,6 +696,7 @@ pub(super) struct App {
     pub(super) backend_available: bool,
     pub(super) backend_notice: Option<String>,
     pub(super) debug_mode: bool,
+    ansi_theme: bool,
     /// Mirror of `Server::is_startup_ready`, refreshed each frame in `ui`.
     /// Drives the "⟳ reconciling agents…" status indicator on the fast-start
     /// path; the deferred at-startup work clears it once the gate opens.
@@ -707,7 +717,7 @@ pub(super) struct App {
     pub(super) hub_notice: Option<String>,
     /// Unsent composer text and cursor of each open conversation that is not
     /// focused. The focused one lives in `input`/`cursor`.
-    pub(super) drafts: HashMap<String, (String, usize)>,
+    drafts: HashMap<String, (String, usize, paste::Paste)>,
     session_row_errors: HashMap<String, String>,
     pub(super) picker_index: usize,
     /// Session rows actually visible in the last drawn picker frame. Requests
@@ -888,6 +898,8 @@ impl App {
             command_input: None,
             creation: None,
             cursor: 0,
+            paste: paste::Paste::default(),
+            files: file_completion::Files::default(),
             completion: None,
             completion_dismissed: false,
             tabs: Vec::new(),
@@ -897,6 +909,7 @@ impl App {
             backend_available: true,
             backend_notice: None,
             debug_mode: false,
+            ansi_theme: false,
             startup_ready: true,
             session_list: Vec::new(),
             worker_groups: Default::default(),
@@ -1123,6 +1136,13 @@ impl App {
             .is_some_and(|tab| tab.pending_approval.is_some())
     }
 
+    fn approval_owns_input(&self) -> bool {
+        matches!(self.mode, TuiMode::Chat | TuiMode::Settings(_))
+            && !self.settings_too_small()
+            && self.overlay.is_none()
+            && self.has_pending_approval()
+    }
+
     /// Focus tab `i`, parking the outgoing conversation's unsent draft and
     /// restoring the incoming one's.
     pub(super) fn set_active_tab(&mut self, i: usize) {
@@ -1130,7 +1150,11 @@ impl App {
             return;
         }
         if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            let draft = (std::mem::take(&mut self.input), self.cursor);
+            let draft = (
+                std::mem::take(&mut self.input),
+                self.cursor,
+                std::mem::take(&mut self.paste),
+            );
             if draft.0.is_empty() {
                 self.drafts.remove(&id);
             } else {
@@ -1145,11 +1169,10 @@ impl App {
     fn restore_draft(&mut self) {
         let draft = self
             .current()
-            .and_then(|tab| self.drafts.get(&tab.session_db_id).cloned());
-        if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            self.drafts.remove(&id);
-        }
-        (self.input, self.cursor) = draft.unwrap_or_default();
+            .map(|tab| tab.session_db_id.clone())
+            .and_then(|id| self.drafts.remove(&id));
+        (self.input, self.cursor, self.paste) = draft.unwrap_or_default();
+        self.files.reset();
         self.completion = None;
         self.completion_dismissed = false;
         input::recompute_completion(self);
@@ -1443,7 +1466,12 @@ impl App {
 fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>> {
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
-    crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    crossterm::execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
@@ -1451,11 +1479,17 @@ fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend
 
 fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
 }
 
 pub(super) struct Observation {
     pub id: u64,
+    preview: Option<tokio::sync::watch::Receiver<Option<chaz_core::backends::TurnPreview>>>,
     watch: presentation::SessionWatch,
     _forwarder: Option<supervised::Task<()>>,
 }
@@ -1494,6 +1528,8 @@ async fn setup_session(
             .await?;
     }
     let observation_id = presentation::next_id();
+    let mut backend = backend;
+    let preview = executor.then(|| backend.observe_turns(session_db_id.clone()));
     let forwarder = if executor {
         // Per-session raw approval channel → tagged forward to shared channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<ApprovalExchange>(8);
@@ -1524,6 +1560,7 @@ async fn setup_session(
     let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
     Ok(Observation {
         id: observation_id,
+        preview,
         watch,
         _forwarder: forwarder,
     })

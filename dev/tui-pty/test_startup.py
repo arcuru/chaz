@@ -360,9 +360,9 @@ class Outage(ServicePty):
         self.process.send("rejected-offline-draft\r")
         self.process.expect_screen("draft not submitted", timeout=2)
         self.process.expect_screen("rejected-offline-draft", timeout=2)
-        self.process.send("\x10")
+        self.process.send("\x10\r")
         self.process.expect_screen("cached data stale", timeout=2)
-        self.process.send("\x10")
+        self.process.send("\x1b")
         self.process.expect_screen("SECONDARY-CACHED", timeout=2)
         # Positively observe attempts while the replacement endpoint is absent.
         # Lower bounds allow for jitter but fail for fixed rapid retries or a spin.

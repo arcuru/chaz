@@ -122,6 +122,20 @@ impl Sheet {
         }
     }
 
+    pub fn paste(&mut self, text: &str) {
+        if self.picking() || self.pending.is_some() || text.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Edit(Draft::Model { input, turn_model }) => {
+                *turn_model = false;
+                input.push_str(text);
+            }
+            Mode::Edit(Draft::Number(input)) => input.push_str(text),
+            _ => {}
+        }
+    }
+
     pub fn selected(&self) -> Option<&Row> {
         match &self.rows {
             Some(Ok(rows)) => rows.get(self.cursor),

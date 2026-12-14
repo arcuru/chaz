@@ -153,7 +153,7 @@ backends: []
                 process.resize(80, 24)
                 process.expect_screen("ctx ", timeout=10)  # the loading composer also shows the draft
                 process.expect_screen("Ship Friday", timeout=5)
-                process.send("\x1b[D" * 6 + "\x10")  # cursor before Friday; Ctrl+P
+                process.send("\x1b[D" * 6 + "\x10\r")  # cursor before Friday; palette -> Switch session
                 process.expect_screen('"planning"', timeout=5)
                 process.expect_screen('"release"', timeout=5)
                 # The launch/creation order should not be part of this check.
@@ -185,7 +185,7 @@ backends: []
                 process.send("X")
                 process.expect_screen("Ship XFriday", timeout=5)
                 capture("draft-restored-40x8")
-                process.send("\x10")
+                process.send("\x10\r")
                 process.expect_screen("> + New session", timeout=5)
                 process.send("i")
                 process.expect_screen("Select a saved session to inspect", timeout=5)
@@ -596,7 +596,7 @@ eidetica:
                     process.send("accepted-held-write\r")
                     process.expect_screen("action(s) pending")
                     if mode == "inline":
-                        process.send("\x10")
+                        process.send("\x10\r")
                         process.expect_screen("Sessions")
                         process.send("s")
                         process.expect_screen("Peer Settings")

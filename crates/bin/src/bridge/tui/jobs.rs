@@ -116,6 +116,7 @@ pub(super) async fn observe(
     chaz_core::session::jobs::require_observer_write(db).await?;
     Ok(Observation {
         id: presentation::next_id(),
+        preview: None,
         watch: presentation::SessionWatch::open(db, tx, job).await?,
         _forwarder: None,
     })

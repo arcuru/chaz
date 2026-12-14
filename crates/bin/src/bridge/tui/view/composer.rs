@@ -10,13 +10,25 @@ pub(super) struct Composer {
     pub cursor_col: u16,
 }
 
-pub(super) fn layout(input: &str, cursor: usize, width: u16) -> Composer {
+pub(super) fn draft(
+    input: &str,
+    cursor: usize,
+    paste: &super::super::paste::Paste,
+    width: u16,
+) -> Composer {
+    match paste.project(input, cursor) {
+        Some((display, cursor)) => layout(&display, cursor, width),
+        None => layout(input, cursor, width),
+    }
+}
+
+fn layout(input: &str, cursor: usize, width: u16) -> Composer {
     let width = width.max(1) as usize;
     let mut lines = vec![String::new()];
     let (mut row, mut col) = (0, 0);
     let mut position = None;
     for (offset, grapheme) in input.grapheme_indices(true) {
-        if grapheme == "\n" {
+        if matches!(grapheme, "\n" | "\r\n") {
             if offset == cursor {
                 position = Some((row, col));
             }
@@ -25,6 +37,15 @@ pub(super) fn layout(input: &str, cursor: usize, width: u16) -> Composer {
             col = 0;
             continue;
         }
+        // Terminal control bytes are never rendered verbatim. Keep the draft
+        // unchanged so the display projection cannot change what is sent.
+        let escaped;
+        let grapheme = if grapheme.chars().any(char::is_control) {
+            escaped = super::content::safe_line(grapheme);
+            escaped.as_str()
+        } else {
+            grapheme
+        };
         let cells = UnicodeWidthStr::width(grapheme);
         if col > 0 && col + cells > width {
             lines.push(String::new());
@@ -50,6 +71,87 @@ pub(super) fn layout(input: &str, cursor: usize, width: u16) -> Composer {
         lines,
         cursor_row,
         cursor_col: cursor_col.min(width - 1) as u16,
+    }
+}
+
+pub(super) fn file_popup(
+    f: &mut ratatui::Frame,
+    app: &mut super::super::App,
+    top: u16,
+    input: ratatui::layout::Rect,
+) {
+    use super::super::{ClickRegion, ClickTarget, theme};
+    use ratatui::{
+        layout::Rect,
+        text::Line,
+        widgets::{Block, Clear, Paragraph},
+    };
+
+    let rows = app.files.rows();
+    let available = input.y.saturating_sub(top);
+    if available == 0 || input.width == 0 {
+        return;
+    }
+    if available < 3 || rows.is_empty() {
+        let area = Rect::new(input.x, input.y - 1, input.width, 1);
+        f.render_widget(Clear, area);
+        let label = rows
+            .get(app.files.selected)
+            .copied()
+            .unwrap_or_else(|| app.files.status());
+        f.render_widget(
+            Paragraph::new(super::content::clipped(label, area.width)).style(theme::dim()),
+            area,
+        );
+        if !rows.is_empty() {
+            app.click_regions.push(ClickRegion {
+                x: area.x,
+                y: area.y,
+                w: area.width,
+                h: 1,
+                target: ClickTarget::FileSelect(app.files.selected),
+            });
+        }
+        return;
+    }
+    let visible = rows.len().min(usize::from(available - 2));
+    let start = app.files.selected.saturating_sub(visible - 1);
+    let height = visible as u16 + 2;
+    let area = Rect::new(input.x, input.y - height, input.width, height);
+    f.render_widget(Clear, area);
+    let block = Block::bordered().title(format!(
+        " {} · ↑↓ select · Tab insert · Esc dismiss ",
+        app.files.status()
+    ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(i, path)| {
+            let selected = i == app.files.selected;
+            let marker = if selected { "▸ " } else { "  " };
+            Line::styled(
+                super::content::clipped(&format!("{marker}{path}"), inner.width),
+                if selected {
+                    theme::accent()
+                } else {
+                    theme::dim()
+                },
+            )
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    for row in 0..visible {
+        app.click_regions.push(ClickRegion {
+            x: inner.x,
+            y: inner.y + row as u16,
+            w: inner.width,
+            h: 1,
+            target: ClickTarget::FileSelect(start + row),
+        });
     }
 }
 

@@ -366,7 +366,7 @@ default_agents: [chaz]
                 process.expect("yet — select")
                 process.send("n")
                 # New opens a conversation immediately: its tab bar and composer.
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 process.expect(" > ")
                 prompt = "pty-café-界-e\u0301"
                 process.send(prompt)
@@ -380,9 +380,10 @@ default_agents: [chaz]
 
                 # Two conversation views: real legacy control bytes must cycle
                 # in both directions, wrap, and retain each unsent draft.
-                offset = len(process.raw)
-                process.send("\x10")  # Ctrl+P
-                process.expect("New session", offset=offset)
+                process.send("\x10")  # Ctrl+P: open the command palette.
+                process.expect_screen("Command palette")
+                process.send("\r")  # Switch session, the first action.
+                process.expect_screen("Sessions")
                 offset = len(process.raw)
                 process.send("n")
                 process.expect(" > ", offset=offset)
@@ -407,10 +408,10 @@ default_agents: [chaz]
                     process.send(shortcut + "\x1b")
                     process.expect(other, offset=offset)
                     offset = len(process.raw)
-                    process.send("\x10")
-                    process.expect("New session", offset=offset)
+                    process.send("\x10\r")
+                    process.expect_screen("+ New session")
                     offset = len(process.raw)
-                    process.send(shortcut + "\x10")
+                    process.send(shortcut + "\x1b")
                     process.expect(other, offset=offset)
 
                 server.reply = "pty-tabs-ok"
@@ -555,7 +556,7 @@ default_agents: [chaz]
                 drain_requests()
                 launch("pty-prefill-only")
                 process.expect("pty-prefill-only")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 assert_no_request()
                 quit_cleanly()
                 self.assertEqual(len(sessions()), 3)
@@ -564,7 +565,7 @@ default_agents: [chaz]
                 launch("--session", "pty-work", "pty-named-prefill")
                 process.expect("pty-named-prefill")
                 process.expect("pty-work")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 assert_no_request()
                 quit_cleanly()
                 named = sessions()
@@ -572,7 +573,7 @@ default_agents: [chaz]
                 self.assertEqual(sum("\tpty-work\t" in row for row in named), 1, named)
                 launch("--session", "pty-work")
                 process.expect("pty-work")
-                process.expect("Ctrl+P sessions")
+                process.expect("Ctrl+P palette")
                 process.send("pty-quit-busy\r")
                 process.request(received)
                 quit_cleanly()
@@ -831,8 +832,8 @@ eidetica:
                 process.expect_screen("> Overview", timeout=1)
                 offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("SERVICE-CACHED-TRANSCRIPT", timeout=1)
-                offset = len(process.raw); process.send("\x10")
-                process.expect_screen("New session", timeout=1)
+                offset = len(process.raw); process.send("\x10\r")
+                process.expect_screen("+ New session", timeout=1)
                 process.send("n")  # queues create/open behind the accepted write
                 process.expect_screen("Draft not submitted", timeout=1)
                 process.send("\x10")  # loading composer → hub, without cancelling creation
@@ -841,7 +842,7 @@ eidetica:
                 process.expect_screen("Backends", timeout=1)
                 offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("New session", timeout=1)
-                offset = len(process.raw); process.send("\x10")
+                offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("SERVICE-CACHED-TRANSCRIPT", timeout=1)
                 visible_input("界NAV-LIVE")
                 # Leave the real service paused long enough that even a

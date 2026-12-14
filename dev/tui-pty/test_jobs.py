@@ -263,7 +263,7 @@ context:
                 process.expect("New session")
                 process.send("\x07")
                 process.expect("Tasks")
-                process.send("\x10")  # Ctrl+P from Jobs opens the hub.
+                process.send("\x10\r")  # Ctrl+P, Enter: Switch session from Jobs.
                 process.expect("New session")
                 process.send("n")
                 process.expect_absent("New session")
@@ -308,7 +308,7 @@ context:
                 # Close first so the hub cannot just focus an existing tab.
                 process.send("\x17")
                 process.expect("unsent-parent-draft")
-                process.send("\x10")
+                process.send("\x10\r")
                 process.expect("New session")
                 process.expect_absent("Loading sessions")
                 process.expect("[other]")  # The job row, before the older parent.

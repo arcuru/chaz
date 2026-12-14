@@ -757,7 +757,7 @@ async fn llm_call_with_retry(
     let mut last_error = None;
     for attempt in 0..=max_retries {
         match backend
-            .chat_with_cache_for_model(model, messages, tools, resolved_model, cache)
+            .chat_round(model, messages, tools, resolved_model, cache, true)
             .await
         {
             Ok(response) => return Ok(response),
@@ -2501,6 +2501,7 @@ async fn run_prepared_turn(
                             .await?;
                         return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
                     }
+                    let _preview = backend.preview_tool(&call.name);
                     let result = match tools.get(&call.name) {
                         Some(tool) => {
                             let tool: &dyn crate::tool::Tool = &*tool;

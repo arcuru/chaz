@@ -106,6 +106,10 @@ impl TuiBridge {
                                     app.operations.notice = Some("Backend initializing — action not accepted; Ctrl+C quit".into());
                                 }
                             }
+                            Event::Paste(text) if label.is_some() && app.overlay.is_none() => {
+                                input::paste_draft(&mut app, &text);
+                                app.completion = None;
+                            }
                             Event::Mouse(_) | Event::Resize(..) => {}
                             _ => continue,
                         }
@@ -126,10 +130,14 @@ impl TuiBridge {
             app.operations.notice = None;
             app.agent_names = ready.built.server.agents().names().into_iter().collect();
             if let Some(tab) = ready.tab {
-                let draft = (std::mem::take(&mut app.input), app.cursor);
+                let draft = (
+                    std::mem::take(&mut app.input),
+                    app.cursor,
+                    std::mem::take(&mut app.paste),
+                );
                 app.push_tab(tab);
                 app.mode = TuiMode::Chat;
-                (app.input, app.cursor) = draft;
+                (app.input, app.cursor, app.paste) = draft;
                 input::recompute_completion(&mut app);
             }
             return TuiBridge {
