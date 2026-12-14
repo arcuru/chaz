@@ -3804,6 +3804,7 @@ impl Server {
 
         let tools = self.tools.clone();
         let registry = self.registry.clone();
+        let agent_index = self.agent_index.clone();
         let policies = self.policies.clone();
         let security = self.security.clone();
         let semaphore = self.semaphore.clone();
@@ -4083,6 +4084,9 @@ impl Server {
                 let meta = s.read_meta().await;
                 let roster: Vec<String> =
                     meta.agents.iter().map(|a| a.display_name.clone()).collect();
+                let descriptions = registry
+                    .room_descriptions(s.database(), &agent_index, &meta.agents, &agent_name)
+                    .await;
                 // Per-agent override > session pin > backend default. The
                 // backend-default fallback mirrors the actual call, so an agent
                 // that pins no model still budgets against its real window.
@@ -4118,6 +4122,7 @@ impl Server {
                 let assembled = builder.with_tools(&tool_defs)
                         .with_max_tokens_override(max_tokens_override)
                         .with_room_participants(&roster)
+                        .with_room_descriptions(&descriptions)
                         .with_extension_hub(spawn_extensions.clone())
                         .with_session_db(s.database())
                         .with_agent_identity(tool_ctx.agent_identity.as_ref())

@@ -267,7 +267,7 @@ crates/lib/src/
   extensions/          Built-in extensions (each declares scopes + caps + endpoints)
     mod.rs             all_builtins, BuiltinDeps
     context_report.rs  /context report + one-shot snapshot context tail
-    core.rs            shell, compact, spawn_agent, job_status, job_wait, spawn_worker
+    core.rs            shell, compact, spawn_agent, list_agents, job_status, job_wait, spawn_worker
     fs.rs              read_file, write_file, edit_file
     system.rs          get_time, calculate, describe_tool
     web.rs             web_fetch, web_search (Tavily/Brave/Serper/SearxNG/Kagi + DuckDuckGo fallback)
@@ -279,7 +279,7 @@ crates/lib/src/
     path_normalizer.rs tool_call hook stripping trailing `/` from path args
     security_warnings.rs tool_result hook scanning for prompt-injection patterns
   tools/               Built-in tool impls (referenced from extensions/* above)
-    agent.rs           spawn_agent (submit a hosted Agent job)
+    agent.rs           spawn_agent, list_agents (submit a hosted Agent job; list eligible local job targets)
     jobs.rs            job_status, job_wait (observe an Agent job)
     worker.rs          spawn_worker (invoke a per-Agent Worker template — no keys, no identity)
     shell.rs           shell execution with allowlist/denylist

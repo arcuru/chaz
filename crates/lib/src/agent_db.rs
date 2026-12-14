@@ -131,13 +131,43 @@ impl BoundConfigError {
     }
 }
 
-/// Display metadata for an agent. Surfaced in UI; not load-bearing.
+/// Display metadata for an agent. Not load-bearing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentMeta {
     pub display_name: Option<String>,
+    /// Public role summary, also visible to eligible peer Agents.
     pub description: Option<String>,
     pub capabilities: Option<String>,
     pub avatar: Option<String>,
+}
+
+impl AgentMeta {
+    /// A single line of untrusted display data, never an @mention.
+    pub(crate) fn public_description(&self) -> Option<String> {
+        let mut summary = String::new();
+        let mut remaining = 160;
+        let mut space = false;
+        for ch in self.description.as_deref()?.chars() {
+            if ch.is_whitespace() {
+                space = !summary.is_empty();
+            } else if !ch.is_control()
+                && !matches!(ch, '@' | '<' | '>' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+            {
+                if remaining <= usize::from(space) {
+                    break;
+                }
+                if space {
+                    summary.push(' ');
+                    remaining -= 1;
+                    space = false;
+                }
+                summary.push(ch);
+                remaining -= 1;
+            }
+        }
+        (!summary.is_empty()).then_some(summary)
+    }
 }
 
 /// Serializable agent definition: the authoritative per-agent settings.
