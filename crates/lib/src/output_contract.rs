@@ -1,11 +1,11 @@
 //! Bounded JSON output contracts for agent replies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use eidetica::{Transaction, store::Table};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 const STORE: &str = "spawn_output_contracts";
 const VERSION: u32 = 1;
@@ -111,7 +111,8 @@ impl Contract {
             return Err("empty_reply");
         }
         let value = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
-        if !matches_schema(self.schema(), &value) {
+        let raw = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
+        if !matches_schema(self.schema(), &value, raw) {
             return Err("schema_mismatch");
         }
         Ok(value)
@@ -166,17 +167,65 @@ fn check_schema(schema: &Value, depth: usize) -> Result<(), String> {
     Ok(())
 }
 
-// Only schemas accepted by check_schema reach this function.
-fn matches_schema(schema: &Value, value: &Value) -> bool {
+// Canonicalize an integer token as significant digits and a decimal power without expanding
+// its exponent or converting through a float. JSON syntax was already checked by serde_json.
+fn exact_integer(token: &str) -> Option<(String, i32)> {
+    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    let (negative, mantissa) = mantissa
+        .strip_prefix('-')
+        .map_or((false, mantissa), |rest| (true, rest));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((String::from("0"), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    // Both lengths are bounded by MAX_REPLY_BYTES (or the digits of a finite f64).
+    let power = exponent
+        .parse::<i32>()
+        .ok()?
+        .checked_add((digits.len() - significant.len()) as i32 - fraction.len() as i32)?;
+    (power >= 0).then(|| {
+        (
+            format!("{}{significant}", if negative { "-" } else { "" }),
+            power,
+        )
+    })
+}
+
+fn matches_integer(value: &Value, raw: &RawValue) -> bool {
+    if value.is_i64() || value.is_u64() {
+        return true;
+    }
+    let Some(n) = value.as_f64() else {
+        return false;
+    };
+    let Some(original) = exact_integer(raw.get()) else {
+        return false;
+    };
+    // Check the exact float value and its JSON encoding: the artifact is persisted and replayed.
+    n.fract() == 0.0
+        && exact_integer(&format!("{n:.0}")).as_ref() == Some(&original)
+        && exact_integer(&value.to_string()).as_ref() == Some(&original)
+}
+
+// Only schemas accepted by check_schema reach this function. Keep the original tokens alongside
+// the artifact Value so a rounded or underflowed number cannot satisfy an integer schema.
+fn matches_schema(schema: &Value, value: &Value, raw: &RawValue) -> bool {
     match schema["type"].as_str() {
         Some("string") => value.is_string(),
         Some("boolean") => value.is_boolean(),
-        Some("integer") => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        Some("integer") => matches_integer(value, raw),
         Some("number") => value.is_number(),
         Some("array") => value.as_array().is_some_and(|items| {
-            items
-                .iter()
-                .all(|item| matches_schema(&schema["items"], item))
+            serde_json::from_str::<Vec<&RawValue>>(raw.get()).is_ok_and(|tokens| {
+                items.len() == tokens.len()
+                    && items
+                        .iter()
+                        .zip(tokens)
+                        .all(|(item, token)| matches_schema(&schema["items"], item, token))
+            })
         }),
         Some("object") => value.as_object().is_some_and(|object| {
             let has_required = schema["required"].as_array().is_none_or(|required| {
@@ -185,12 +234,18 @@ fn matches_schema(schema: &Value, value: &Value) -> bool {
                     .all(|name| name.as_str().is_some_and(|name| object.contains_key(name)))
             });
             has_required
-                && object
-                    .iter()
-                    .all(|(key, value)| match schema["properties"].get(key) {
-                        Some(child) => matches_schema(child, value),
-                        None => schema["additionalProperties"].as_bool().unwrap_or(true),
-                    })
+                && serde_json::from_str::<HashMap<String, &RawValue>>(raw.get()).is_ok_and(
+                    |tokens| {
+                        object
+                            .iter()
+                            .all(|(key, value)| match schema["properties"].get(key) {
+                                Some(child) => tokens
+                                    .get(key)
+                                    .is_some_and(|token| matches_schema(child, value, token)),
+                                None => schema["additionalProperties"].as_bool().unwrap_or(true),
+                            })
+                    },
+                )
         }),
         _ => false,
     }
@@ -249,6 +304,42 @@ mod tests {
             "null",
             r#"{"records":{}}"#,
             r#"{"records":[{}]}"#,
+        ] {
+            assert_eq!(
+                contract.validate(Some(reply)),
+                Err("schema_mismatch"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_integer_tokens_before_numeric_rounding() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"counts": {"type": "array", "items": {"type": "integer"}}},
+            "required": ["counts"]
+        });
+        let contract = parse(Some(&schema)).unwrap().unwrap();
+        for reply in [
+            r#"{"counts":[2.0,-1200e-2,0.002e3,0e-400,-0.0,9007199254740992e0]}"#,
+            r#"{"co\u0075nts":[18446744073709551615,-9223372036854775808]}"#,
+        ] {
+            assert_eq!(
+                contract.validate(Some(reply)),
+                Ok(serde_json::from_str(reply).unwrap()),
+                "{reply}"
+            );
+        }
+        for reply in [
+            r#"{"counts":[1.00000000000000001]}"#,
+            r#"{"counts":[123000000000000001e-17]}"#,
+            r#"{"counts":[1e-400]}"#,
+            r#"{"counts":[-1e-400]}"#,
+            r#"{"counts":[9007199254740993.0]}"#,
+            r#"{"counts":[18446744073709551617]}"#,
+            // Exactly representable as f64, but its JSON encoding loses integer precision.
+            r#"{"counts":[18446744073709551616.0]}"#,
         ] {
             assert_eq!(
                 contract.validate(Some(reply)),
