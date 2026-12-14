@@ -19,7 +19,7 @@ declares — `Tool` and `Command` are registrations; the other hook kinds run at
 | ------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_prune`     | Tool, _(context projection)_ | Opt-in historical pointers and `tool_history_query`; see [Pointers instead of old tool payloads](#pointers-instead-of-old-tool-payloads).            |
 | `baseline_context`  | _(context strategy)_         | Required default history/layout selection; see [One required context strategy](#one-required-context-strategy).                                      |
-| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`. Core execution and orchestration tools.                                 |
+| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `list_agents`, `job_status`, `job_wait`, `spawn_worker`. Core execution and orchestration tools.                  |
 | `system`            | Tool                         | `get_time`, `calculate`, `describe_tool`. Small dependency-free helpers.                                                                             |
 | `fs`                | Tool                         | `read_file`, `write_file`, `edit_file`.                                                                                                              |
 | `web`               | Tool                         | `web_fetch`, `web_search`.                                                                                                                           |
