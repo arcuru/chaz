@@ -1130,6 +1130,8 @@ Spawn depth is bounded by the call-depth cap (a hard recursion limit), set by `m
 
 Use [`list_agents`](tools.md#list_agents) to discover other Agents eligible for a local job, whether or not they share your room. The caller must be the sole authenticated home Agent of a broad job-capable session, have access to both `list_agents` and `spawn_agent`, and have spawn depth remaining. Targets must be available on the same executor and allow that child depth. Discovery never returns prompts, skills, private memory, or credentials. Admission rechecks authority when a job is actually submitted.
 
+**Upgrade note:** Stop new job submissions and let active jobs finish **before** upgrading an executor whenever a parent Agent's effective tool set changes — including unrestricted Agents whose `core` extension gains a tool such as `list_agents`. Accepted jobs record the parent's derived tool authority and fail closed on any mismatch, so pre-upgrade accepted jobs can fail exact authority revalidation after the upgrade.
+
 1. From a permitted single-Agent session, call `list_agents` with `{}`. Example (shortened DB ID):
    ```json
    [
