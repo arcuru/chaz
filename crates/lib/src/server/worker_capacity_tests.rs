@@ -635,18 +635,29 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     use crate::session::worker_links::*;
     let (_owner, server, slot, child) = worker_fixture().await;
     child.push_text("first child result");
-    child.push_text("second child result");
+    child.push_text(r#"{"approved":"not a boolean"}"#);
     let gate = child.block_next_call();
     let mock = Arc::new(MockBackend::new());
     for task in ["first assignment", "second assignment"] {
         // Providers may reuse a call ID in another model response. The full
         // native call site must keep these two creations distinct.
+        let mut arguments = serde_json::json!({"name":"helper","task":task});
+        if task == "second assignment" {
+            arguments["output_schema"] = serde_json::json!({
+                "type":"object", "properties":{"approved":{"type":"boolean"}}
+            });
+        }
         mock.push_tool_calls([(
             "reused-call".into(),
             "spawn_worker".into(),
-            serde_json::json!({"name":"helper","task":task}).to_string(),
+            arguments.to_string(),
         )]);
     }
+    mock.push_tool_calls([(
+        "invalid-schema".into(),
+        "spawn_worker".into(),
+        serde_json::json!({"name":"helper","task":"must not spawn","output_schema":{"type":"object","enum":[]}}).to_string(),
+    )]);
     mock.push_text("parent complete");
     let (sid, db) = server
         .registry
@@ -765,10 +776,10 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         }
         assert_eq!(
             result.unwrap().content,
-            ["first child result", "second child result"][index]
+            ["first child result", r#"{"approved":"not a boolean"}"#][index]
         );
     }
-    assert_eq!(mock.recorded_calls().len(), 3);
+    assert_eq!(mock.recorded_calls().len(), 4);
     assert_eq!(child.recorded_calls().len(), 2);
     let tool_results: Vec<_> = mock
         .recorded_calls()
@@ -782,7 +793,14 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         })
         .collect();
     assert!(tool_results[0].contains("first child result"));
-    assert!(tool_results[1].contains("second child result"));
+    assert_eq!(
+        tool_results[1],
+        runtime::wrap_tool_output(
+            "spawn_worker",
+            &serde_json::json!({"state":"failed","contract_error":"schema_mismatch"}).to_string()
+        ),
+    );
+    assert!(tool_results[2].contains("unsupported schema keyword"));
     approval_task.abort();
     server.shutdown().await;
     slot.clear();
@@ -916,11 +934,15 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             .await
             .unwrap_or_else(|_| panic!("scripted phase did not start: {phase}"));
     }
-    fn spawn(task: &str) -> (String, String, String) {
+    fn spawn(task: &str, structured: bool) -> (String, String, String) {
+        let mut arguments = serde_json::json!({"name": "helper", "task": task, "async": true});
+        if structured {
+            arguments["output_schema"] = serde_json::json!({"type":"object"});
+        }
         (
             "reused-spawn-id".into(),
             "spawn_worker".into(),
-            serde_json::json!({"name": "helper", "task": task, "async": true}).to_string(),
+            arguments.to_string(),
         )
     }
     fn wait(call: &str, child: &str, seconds: u64) -> (String, String, String) {
@@ -1010,7 +1032,7 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         let first_child = children_mock.block_next_call();
         let second_child = children_mock.block_next_call();
         let first_reply = if is_schedule {
-            "scheduled first result"
+            r#"{"approved":true}"#
         } else {
             "interactive first result"
         };
@@ -1023,8 +1045,8 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         children_mock.push_err(crate::error::LlmError::Configuration {
             message: "exact second failure".into(),
         });
-        model.push_tool_calls([spawn("first instruction")]);
-        model.push_tool_calls([spawn("second instruction")]);
+        model.push_tool_calls([spawn("first instruction", is_schedule)]);
+        model.push_tool_calls([spawn("second instruction", false)]);
         let mut fire = None;
         if is_schedule {
             let server = server.clone();
@@ -1149,9 +1171,14 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         after_pending.release();
         entered(&after_first_join, "after_first_join").await;
         let first_result = tool_result(model, "first");
-        assert!(
-            first_result.contains("\"state\":\"completed\"") && first_result.contains(first_reply),
-            "{first_result}"
+        let expected = if is_schedule {
+            serde_json::json!({"state":"completed","artifact":{"approved":true}})
+        } else {
+            serde_json::json!({"state":"completed","result":first_reply})
+        };
+        assert_eq!(
+            first_result,
+            runtime::wrap_tool_output("worker_wait", &expected.to_string())
         );
         assert!(!first_result.contains("unrelated newer child message"));
         assert_eq!(tool_result(model, "again"), first_result);
