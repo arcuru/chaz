@@ -1179,6 +1179,18 @@ For a declared `researcher` Worker:
 2. Pass that ID to `worker_wait`, for example `{"session_db_id":"<child DB ID>","timeout_seconds":30}`. The parent yields its slot if it holds one. A successful response is `{"result":"Canonical reference found","state":"completed"}`.
 3. A short wait can return `{"state":"pending"}`. Wait again in the same turn; it did not cancel or resubmit anything. If a later turn tries the same handle, it gets `Tool error: Worker result unavailable for this invocation`. Inspect the Worker in the session UI if you have access rather than submitting it again on the basis of that error.
 
+## Structured spawn results
+
+Use `output_schema` when the parent needs data, not a conversational answer. The child is instructed to reply with one JSON object. Chaz checks the whole final reply against the schema committed with that child's Directive. It does not extract JSON from prose or retry a failed reply. The original transcript is available separately for inspection, and a valid artifact is still untrusted model output.
+
+Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` returns the outcome directly, or use `worker_wait` in the same invocation for a background Worker. Omitting the schema preserves ordinary replies. Use contract-aware readers for these calls; older readers only see the underlying execution outcome.
+
+1. Ask a `reviewer` Worker to return a verdict: `spawn_worker({"name":"reviewer","task":"Review the proposed edit","output_schema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}})`.
+2. A valid reply returns `{"artifact":{"approved":true},"state":"completed"}`. For an Agent job with the same schema, `job_status` or `job_wait` returns `{"session_db_id":"<child DB ID>","state":{"Succeeded":{"text":null}},"artifact":{"approved":true}}` (inside `status` if there are ordering corrections).
+3. If the Worker returns `{"approved":"yes"}`, the parent sees `{"contract_error":"schema_mismatch","state":"failed"}`. Treat the verdict as missing. Inspect the transcript and decide whether to submit a new request with clearer instructions; do not read an approval out of the rejected reply.
+
+See the [tool reference](tools.md#spawn_agent) for supported schema keywords and limits.
+
 ## Resuming a checkpointed wait after restart
 
 A parent that is only waiting on a child job has nothing ambiguous in flight: observing is read-only. Before a `job_wait` starts observing, the executor records a **wait checkpoint** in the parent session DB, naming the exact attempt, model response, call, child handle and absolute deadline. If the executor stops while that wait is pending, the restarted executor resumes the same attempt from that checkpoint instead of holding it for `/retry`:

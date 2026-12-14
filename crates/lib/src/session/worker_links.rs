@@ -302,7 +302,7 @@ async fn insert_once<
 }
 
 impl Session {
-    /// Preparation is unindexed; no callback or execution authority is installed here.
+    #[cfg(test)]
     pub(crate) async fn prepare_worker_directive(
         child: &Database,
         parent: &Database,
@@ -310,9 +310,28 @@ impl Session {
         directive: SessionEntry,
         linked: bool,
     ) -> anyhow::Result<TurnRequestId> {
+        Self::prepare_worker_directive_with_contract(
+            child, parent, spawn_id, directive, linked, None,
+        )
+        .await
+    }
+
+    /// Preparation is unindexed; no callback or execution authority is installed here.
+    pub(crate) async fn prepare_worker_directive_with_contract(
+        child: &Database,
+        parent: &Database,
+        spawn_id: &str,
+        directive: SessionEntry,
+        linked: bool,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<TurnRequestId> {
         anyhow::ensure!(
             directive.entry_type == EntryType::Directive,
             "Worker requires a Directive"
+        );
+        anyhow::ensure!(
+            linked || contract.is_none(),
+            "Structured output requires a recorded Worker invocation"
         );
         let txn = child.new_transaction().await?;
         let id = txn
@@ -320,6 +339,7 @@ impl Session {
             .await?
             .insert(directive)
             .await?;
+        crate::output_contract::stage(&txn, &id, contract).await?;
         if linked {
             insert_once(
                 &txn,
@@ -524,14 +544,49 @@ pub async fn latest_worker_outcome(
     db: &Database,
     directive: &TurnRequestId,
 ) -> anyhow::Result<Option<(WorkerOutcome, Option<SessionEntry>)>> {
+    latest_worker_outcome_in_txn(&db.new_transaction().await?, directive).await
+}
+
+pub(crate) struct WorkerResult {
+    pub outcome: WorkerOutcome,
+    pub entry: Option<SessionEntry>,
+    pub structured: Option<Result<serde_json::Value, &'static str>>,
+}
+
+pub(crate) async fn latest_worker_result(
+    db: &Database,
+    directive: &TurnRequestId,
+) -> anyhow::Result<Option<WorkerResult>> {
     let txn = db.new_transaction().await?;
-    let Some(attempt) = latest_attempt_in_txn(&txn, directive).await? else {
+    let contract = crate::output_contract::read(&txn, directive.as_str()).await?;
+    let Some((outcome, mut entry)) = latest_worker_outcome_in_txn(&txn, directive).await? else {
+        return Ok(None);
+    };
+    let structured = contract.and_then(|contract| match outcome.terminal {
+        WorkerTerminal::Reply | WorkerTerminal::NoReply => {
+            let reply = entry.take();
+            Some(contract.validate(reply.as_ref().map(|entry| entry.content.as_str())))
+        }
+        WorkerTerminal::Failed | WorkerTerminal::Cancelled => None,
+    });
+    Ok(Some(WorkerResult {
+        outcome,
+        entry,
+        structured,
+    }))
+}
+
+async fn latest_worker_outcome_in_txn(
+    txn: &Transaction,
+    directive: &TurnRequestId,
+) -> anyhow::Result<Option<(WorkerOutcome, Option<SessionEntry>)>> {
+    let Some(attempt) = latest_attempt_in_txn(txn, directive).await? else {
         return Ok(None);
     };
     if attempt.status != super::TurnAttemptStatus::Completed {
         return Ok(None);
     }
-    let outcome = completed_outcome_in_txn(&txn, &attempt).await?;
+    let outcome = completed_outcome_in_txn(txn, &attempt).await?;
     anyhow::ensure!(
         outcome.is_some(),
         "completed Worker has no committed outcome"

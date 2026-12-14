@@ -789,9 +789,20 @@ impl Server {
         agent_ref: &str,
         task: &str,
     ) -> anyhow::Result<String> {
+        self.submit_agent_job_with_contract(parent_id, agent_ref, task, None)
+            .await
+    }
+
+    pub(crate) async fn submit_agent_job_with_contract(
+        &self,
+        parent_id: &str,
+        agent_ref: &str,
+        task: &str,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<String> {
         let prepared = self
             .registry
-            .prepare_agent_job(parent_id, agent_ref, task)
+            .prepare_agent_job_with_contract(parent_id, agent_ref, task, contract)
             .await?;
         self.registry
             .publish_agent_job(prepared)

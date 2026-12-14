@@ -3,8 +3,12 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use eidetica::{Transaction, store::Table};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const STORE: &str = "spawn_output_contracts";
+const VERSION: u32 = 1;
 const MAX_SCHEMA_BYTES: usize = 4096;
 const MAX_SCHEMA_DEPTH: usize = 8;
 const MAX_REPLY_BYTES: usize = 16384;
@@ -12,6 +16,59 @@ const MAX_REPLY_BYTES: usize = 16384;
 #[derive(Clone, Debug)]
 pub(crate) struct Contract {
     schema: Value,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredContract {
+    version: u32,
+    schema: Value,
+}
+
+pub(crate) async fn stage(
+    txn: &Transaction,
+    directive: &str,
+    contract: Option<&Contract>,
+) -> anyhow::Result<()> {
+    if let Some(contract) = contract {
+        txn.get_store::<Table<StoredContract>>(STORE)
+            .await?
+            .set(
+                directive,
+                StoredContract {
+                    version: VERSION,
+                    schema: contract.schema.clone(),
+                },
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn read(txn: &Transaction, directive: &str) -> anyhow::Result<Option<Contract>> {
+    match txn
+        .get_store::<Table<StoredContract>>(STORE)
+        .await?
+        .get(directive)
+        .await
+    {
+        Ok(record) => {
+            anyhow::ensure!(
+                record.version == VERSION,
+                "unsupported spawn output contract version"
+            );
+            parse(Some(&record.schema))
+                .map_err(|error| anyhow::anyhow!("invalid stored spawn output contract: {error}"))
+        }
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn parameter() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Optional bounded JSON schema for one final JSON object. Supports type, properties, required, additionalProperties (boolean), and items. Returns artifact or contract_error on observation."
+    })
 }
 
 pub(crate) fn parse(schema: Option<&Value>) -> Result<Option<Contract>, String> {

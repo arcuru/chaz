@@ -1,4 +1,5 @@
 use crate::backends::BackendManager;
+use crate::output_contract;
 use crate::security::SecurityContext;
 use crate::session::worker_links::{self, WorkerTerminal};
 use crate::session::{EntryType, Session, SessionEntry};
@@ -38,6 +39,7 @@ impl Tool for SpawnWorker {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "output_schema": output_contract::parameter(),
                     "name": {
                         "type": "string",
                         "description": "Name of the Worker template (must be declared under the calling Agent's workers list)."
@@ -114,6 +116,7 @@ impl Tool for SpawnWorker {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing 'task' argument".to_string())?;
             let context_str = arguments.get("context").and_then(|v| v.as_str());
+            let contract = output_contract::parse(arguments.get("output_schema"))?;
             let preset = arguments.get("preset").and_then(|v| v.as_str());
             let tools_override: Option<Vec<String>> = arguments
                 .get("tools")
@@ -212,6 +215,12 @@ impl Tool for SpawnWorker {
             if let Some(ctx_str) = context_str {
                 directive = format!("{directive}\n\nContext: {ctx_str}");
             }
+            if let Some(contract) = &contract {
+                if !linked {
+                    return Err("Structured output requires a recorded Worker invocation".into());
+                }
+                contract.instruct(&mut directive);
+            }
 
             info!(
                 worker = %name,
@@ -241,6 +250,7 @@ impl Tool for SpawnWorker {
                         routing: None,
                     },
                     ctx.tool_call_site.clone(),
+                    contract.as_ref(),
                     &ctx.agent_name,
                     self.backend.clone(),
                     self.security.approval_callback.clone(),
@@ -271,22 +281,22 @@ impl Tool for SpawnWorker {
             // Recorded native calls resolve the exact atomic outcome, never a
             // newer transcript row or the parent tool call's own success.
             if linked {
-                let Some((outcome, final_entry)) =
-                    crate::session::worker_links::latest_worker_outcome(&session_db, &directive_id)
-                        .await
-                        .map_err(|e| {
-                            format!("Worker result unavailable in {child_session_db_id}: {e}")
-                        })?
+                let Some(result) = worker_links::latest_worker_result(&session_db, &directive_id)
+                    .await
+                    .map_err(|e| {
+                        format!("Worker result unavailable in {child_session_db_id}: {e}")
+                    })?
                 else {
                     return Err(format!(
                         "Worker result unavailable in {child_session_db_id}: no committed outcome"
                     )
                     .into());
                 };
-                return match (outcome.terminal, final_entry) {
-                    (crate::session::worker_links::WorkerTerminal::Reply, Some(entry)) => {
-                        Ok(entry.content)
-                    }
+                if let Some(structured) = result.structured {
+                    return Ok(structured_response(structured));
+                }
+                return match (result.outcome.terminal, result.entry) {
+                    (WorkerTerminal::Reply, Some(entry)) => Ok(entry.content),
                     (_, Some(entry)) => Err(entry.content.into()),
                     _ => Err("Worker completed without a reply".into()),
                 };
@@ -354,16 +364,19 @@ impl Tool for WorkerWait {
                     tracing::debug!(%error, "Exact Worker observation unavailable");
                     "Worker result unavailable for this invocation"
                 })?;
-            let Some((outcome, entry)) = outcome else {
+            let Some(result) = outcome else {
                 return Ok(serde_json::json!({"state": "pending"}).to_string());
             };
-            let state = match outcome.terminal {
+            if let Some(structured) = result.structured {
+                return Ok(structured_response(structured));
+            }
+            let state = match result.outcome.terminal {
                 WorkerTerminal::Reply => "completed",
                 WorkerTerminal::Failed => "failed",
                 WorkerTerminal::Cancelled => "cancelled",
                 WorkerTerminal::NoReply => "no_reply",
             };
-            Ok(match entry {
+            Ok(match result.entry {
                 Some(entry) => serde_json::json!({"state": state, "result": entry.content}),
                 None => serde_json::json!({"state": state}),
             }
@@ -372,12 +385,20 @@ impl Tool for WorkerWait {
     }
 }
 
+fn structured_response(result: Result<Value, &'static str>) -> String {
+    match result {
+        Ok(artifact) => serde_json::json!({"state": "completed", "artifact": artifact}),
+        Err(code) => serde_json::json!({"state": "failed", "contract_error": code}),
+    }
+    .to_string()
+}
+
 async fn observe_worker(
     server: &crate::server::Server,
     ctx: &ToolContext,
     id: &str,
     bound: Duration,
-) -> anyhow::Result<Option<(worker_links::WorkerOutcome, Option<SessionEntry>)>> {
+) -> anyhow::Result<Option<worker_links::WorkerResult>> {
     let caller = ctx
         .tool_call_site
         .as_ref()
@@ -433,11 +454,11 @@ async fn observe_worker(
             anyhow::ensure!(current_spawn == spawn, "Worker link changed while waiting");
             crate::session::jobs::require_observer_write(&child).await?;
             worker_links::verify_worker_spawn(&parent, &child, &current_spawn).await?;
-            let current = worker_links::latest_worker_outcome(&child, &spawn.directive_id).await?;
+            let current = worker_links::latest_worker_result(&child, &spawn.directive_id).await?;
             anyhow::ensure!(
                 current
                     .as_ref()
-                    .is_some_and(|(outcome, _)| outcome == &result),
+                    .is_some_and(|current| current.outcome == result),
                 "Worker outcome changed while waiting"
             );
             Ok(current)

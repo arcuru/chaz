@@ -576,6 +576,16 @@ async fn crash_while_waiting_with_input(
     mode: ChildAtCrash,
     steer: bool,
 ) -> Crashed {
+    crash_while_waiting_with_contract(fx, seconds, mode, steer, None).await
+}
+
+async fn crash_while_waiting_with_contract(
+    fx: &Fixture,
+    seconds: u64,
+    mode: ChildAtCrash,
+    steer: bool,
+    contract: Option<&crate::output_contract::Contract>,
+) -> Crashed {
     let a = fx.start().await;
     let registry = a.server.registry.clone();
     let (sid, db) = registry.create_session(Some("wait-parent")).await.unwrap();
@@ -585,8 +595,12 @@ async fn crash_while_waiting_with_input(
         .unwrap();
     let (child, prepared) = match mode {
         ChildAtCrash::Unpublished | ChildAtCrash::Rejected => {
+            let mut task = "child task".to_string();
+            if let Some(contract) = contract {
+                contract.instruct(&mut task);
+            }
             let prepared = registry
-                .prepare_agent_job(&sid.0, "default", "child task")
+                .prepare_agent_job_with_contract(&sid.0, "default", &task, contract)
                 .await
                 .unwrap();
             (prepared.db.root_id().to_string(), Some(prepared))
@@ -703,6 +717,127 @@ async fn await_calls(mock: &MockBackend, count: usize) {
     })
     .await
     .expect("model call did not arrive");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_replies() {
+    use crate::tool::Tool as _;
+    use serde_json::{Value, json};
+
+    let fx = Fixture::new("structured-agent").await;
+    let mock = Arc::new(MockBackend::new());
+    // The last tool result must not substitute for an empty reply.
+    mock.push_tool_calls([("effect".into(), "effect".into(), "{}".into())]);
+    mock.push_text(" ");
+    mock.push_text("not JSON");
+    let process = fx.start_with(mock).await;
+    let registry = &process.server.registry;
+    let (sid, db) = registry
+        .create_session(Some("contract-parent"))
+        .await
+        .unwrap();
+    registry
+        .attach_agent_to_session(&sid.0, &fx.agent)
+        .await
+        .unwrap();
+    let mut parent = Session::new(sid, db).await;
+    let entry = parent
+        .add_entry(SessionEntry {
+            sender: "default".into(),
+            content: "persisted parent context".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Ack,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    let mut ctx = crate::test_support::tool_context(
+        Arc::new(Mutex::new(parent)),
+        Arc::new(ToolRegistry::new()),
+    );
+    ctx.turn_request_id = Some(entry);
+    let tool = crate::tools::SpawnAgent {
+        server: process._slot.clone(),
+    };
+    let mut args =
+        json!({"agent_ref":"default","task":"return a verdict","output_schema":{"type":"array"}});
+    assert!(
+        tool.execute(args.clone(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("root must have type object")
+    );
+    assert_eq!(job_count(&process.server).await, 0);
+
+    args["output_schema"] = json!({"type":"object"});
+    for code in ["empty_reply", "invalid_json"] {
+        let response: Value =
+            serde_json::from_str(&tool.execute(args.clone(), &ctx).await.unwrap()).unwrap();
+        let id = response["session_db_id"].as_str().unwrap();
+        let status = process
+            .server
+            .wait_job(id, ASYNC_TEST_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(status.contract_error, Some(code), "{status:?}");
+        assert!(matches!(status.state, JobState::Failed { .. }));
+        assert!(status.artifact.is_none());
+    }
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    process.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_restart() {
+    use serde_json::json;
+    let fx = Fixture::new("structured-wait").await;
+    let contract = crate::output_contract::parse(Some(&json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"], "additionalProperties": false
+    })))
+    .unwrap()
+    .unwrap();
+    let crashed = crash_while_waiting_with_contract(
+        &fx,
+        240,
+        ChildAtCrash::Unpublished,
+        false,
+        Some(&contract),
+    )
+    .await;
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text(r#"{"approved":true}"#);
+    mock.push_text("parent complete");
+    let restarted = fx.start_with(mock.clone()).await;
+    await_resumed(&restarted, &crashed.checkpoint.attempt_id).await;
+    crashed
+        .registry
+        .publish_agent_job(crashed.prepared.unwrap())
+        .await
+        .unwrap();
+    await_calls(&mock, 2).await;
+    await_no_processing(&restarted.server, &crashed.sid).await;
+
+    let expected = json!({
+        "session_db_id": crashed.child,
+        "state": {"Succeeded": {"text": null}},
+        "artifact": {"approved": true}
+    });
+    let status = restarted.server.job_status(&crashed.child).await.unwrap();
+    assert_eq!(serde_json::to_value(&status).unwrap(), expected);
+    assert_eq!(
+        wait_result(&mock.recorded_calls()[1]),
+        runtime::wrap_tool_output("job_wait", &serde_json::to_string(&status).unwrap())
+    );
+    assert_eq!(
+        checkpoints(&crashed.db).await,
+        [finished_checkpoint(crashed.checkpoint)]
+    );
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(job_count(&restarted.server).await, 1);
+    restarted.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

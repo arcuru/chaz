@@ -375,6 +375,8 @@ pub struct ToolContext {
     pub profile: ToolProfile,
     /// Stable for every turn in a session attached to Matrix.
     pub allow_no_reply: bool,
+    /// A contracted spawn must observe empty model text, never fall back to tool output.
+    pub require_final_reply: bool,
     /// Handle to the current session (for tools that need to write entries, e.g. compact)
     pub session: std::sync::Arc<tokio::sync::Mutex<crate::session::Session>>,
     /// Per-session active-extension set, used by `HookContext` to filter
