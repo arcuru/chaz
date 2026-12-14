@@ -720,17 +720,17 @@ async fn await_calls(mock: &MockBackend, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_replies() {
+async fn structured_spawn_agent_rejects_invalid_schemas_and_replies_without_finish() {
     use crate::tool::Tool as _;
     use serde_json::{Value, json};
 
     let fx = Fixture::new("structured-agent").await;
     let mock = Arc::new(MockBackend::new());
-    // The last tool result must not substitute for an empty reply.
+    // Neither a previous tool result nor valid JSON in plain text is a finish.
     mock.push_tool_calls([("effect".into(), "effect".into(), "{}".into())]);
     mock.push_text(" ");
-    mock.push_text("not JSON");
-    let process = fx.start_with(mock).await;
+    mock.push_text(r#"{"approved":true}"#);
+    let process = fx.start_with(mock.clone()).await;
     let registry = &process.server.registry;
     let (sid, db) = registry
         .create_session(Some("contract-parent"))
@@ -771,8 +771,12 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
     );
     assert_eq!(job_count(&process.server).await, 0);
 
-    args["output_schema"] = json!({"type":"object"});
-    for code in ["empty_reply", "invalid_json"] {
+    let schema = json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"], "additionalProperties": false
+    });
+    args["output_schema"] = schema.clone();
+    for _ in 0..2 {
         let response: Value =
             serde_json::from_str(&tool.execute(args.clone(), &ctx).await.unwrap()).unwrap();
         let id = response["session_db_id"].as_str().unwrap();
@@ -781,11 +785,21 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
             .wait_job(id, ASYNC_TEST_TIMEOUT)
             .await
             .unwrap();
-        assert_eq!(status.contract_error, Some(code), "{status:?}");
+        assert_eq!(status.contract_error, Some("empty_reply"), "{status:?}");
         assert!(matches!(status.state, JobState::Failed { .. }));
         assert!(status.artifact.is_none());
     }
     assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        let finish = call
+            .tools
+            .iter()
+            .find(|tool| tool.name == "finish")
+            .unwrap();
+        assert_eq!(finish.parameters, schema);
+    }
     process.server.shutdown().await;
 }
 
@@ -884,7 +898,11 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     )
     .await;
     let mock = Arc::new(MockBackend::new());
-    mock.push_text(r#"{"approved":true}"#);
+    mock.push_tool_calls([(
+        "finish".into(),
+        "finish".into(),
+        r#"{ "approved" : true }"#.into(),
+    )]);
     mock.push_text("parent complete");
     let restarted = fx.start_with(mock.clone()).await;
     await_resumed(&restarted, &crashed.checkpoint.attempt_id).await;
@@ -903,8 +921,19 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     });
     let status = restarted.server.job_status(&crashed.child).await.unwrap();
     assert_eq!(serde_json::to_value(&status).unwrap(), expected);
+    let calls = mock.recorded_calls();
+    let [child_call, parent_call] = calls.as_slice() else {
+        panic!("expected one child finish call and one parent continuation");
+    };
+    let finish = child_call
+        .tools
+        .iter()
+        .find(|tool| tool.name == "finish")
+        .unwrap();
+    assert_eq!(&finish.parameters, contract.schema());
+    assert!(!parent_call.tools.iter().any(|tool| tool.name == "finish"));
     assert_eq!(
-        wait_result(&mock.recorded_calls()[1]),
+        wait_result(parent_call),
         runtime::wrap_tool_output("job_wait", &serde_json::to_string(&status).unwrap())
     );
     assert_eq!(
@@ -969,6 +998,7 @@ async fn restart_resumes_only_the_same_wait_and_survives_a_second_crash() {
     );
     let calls = c.child_mock.recorded_calls();
     assert_eq!(calls.len(), 2, "one child turn and one parent continuation");
+    assert!(!calls[0].tools.iter().any(|tool| tool.name == "finish"));
     let result = wait_result(&calls[1]);
     assert!(
         result.contains("Succeeded") && result.contains("finished"),

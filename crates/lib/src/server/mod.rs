@@ -4051,13 +4051,13 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             let recorder;
             let allow_empty_reply;
             let result = 'dispatch: {
-            let require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+            let output_contract = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
                 let contract = async {
                     let txn = claim_db.new_transaction().await?;
                     crate::output_contract::read(&txn, attempt.request_id.as_str()).await
                 }.await;
                 match contract {
-                    Ok(contract) => contract.is_some(),
+                    Ok(contract) => contract,
                     Err(error) => {
                         warn!(%error, session_db_id, "Cannot load spawn output contract");
                         // No model or tool work ran. Settle the claimed attempt
@@ -4068,7 +4068,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     }
                 }
             } else {
-                false
+                None
             };
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
@@ -4084,8 +4084,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 max_call_depth,
                 tools: scoped_tools,
                 profile,
-                allow_no_reply: attachment.as_ref().is_some_and(|a| a.conversational_replies),
-                require_final_reply,
+                allow_no_reply: output_contract.is_none() && attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                output_contract,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4216,7 +4216,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             }
 
             recorder = make_recorder(effective_model.as_deref(), context_snapshot);
-            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.require_final_reply;
+            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.output_contract.is_some();
 
             let scope = runtime::ModelCallScope {
                 cache: assembled.cache,
