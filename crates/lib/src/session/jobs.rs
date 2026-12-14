@@ -260,7 +260,30 @@ pub(crate) async fn status_from_db(
     executor_observer: bool,
 ) -> anyhow::Result<JobStatus> {
     let snapshot = db.snapshot().await?;
-    status_at(db, &snapshot, None, live_attempts, executor_observer, None).await
+    status_at(
+        db,
+        &snapshot,
+        None,
+        live_attempts,
+        executor_observer,
+        None,
+        true,
+    )
+    .await
+}
+
+/// Queue reconciliation is an execution gate, not a result observer. An
+/// unreadable contract must not block the executor from recording its failure.
+pub(crate) async fn executor_queue_state(
+    db: &eidetica::Database,
+    live_attempts: &std::collections::HashSet<String>,
+) -> anyhow::Result<JobState> {
+    let snapshot = db.snapshot().await?;
+    Ok(
+        status_at(db, &snapshot, None, live_attempts, true, None, false)
+            .await?
+            .state,
+    )
 }
 /// Local-v1 observation requires existing Write authority even when native reads
 /// succeed with Read. This check neither grants permission nor acquires execution.
@@ -308,6 +331,7 @@ impl super::Session {
             &Default::default(),
             false,
             Some(steering),
+            true,
         )
         .await
     }
@@ -321,13 +345,18 @@ async fn status_at(
     live_attempts: &std::collections::HashSet<String>,
     executor_observer: bool,
     steering: Option<&super::steering::SteeringView>,
+    require_readable_contract: bool,
 ) -> anyhow::Result<JobStatus> {
     let txn = db.new_transaction_at(snapshot).await?;
     let accepted = read_accepted_job_in_txn(&txn).await?;
     let mut artifact = None;
     let mut contract_error = None;
     let state = if let Some(accepted) = accepted {
-        let contract = crate::output_contract::read(&txn, &accepted.directive_id).await?;
+        let contract = match crate::output_contract::read(&txn, &accepted.directive_id).await {
+            Ok(contract) => Ok(contract),
+            Err(error) if require_readable_contract => return Err(error),
+            Err(_) => Err(()),
+        };
         // The TUI supplies its pinned transcript; other observers hydrate it once.
         let loaded;
         let session = if let Some(session) = session {
@@ -423,7 +452,7 @@ async fn status_at(
                 );
                 match receipt.terminal {
                     JobTerminal::Success { text } => match contract {
-                        Some(contract) => match contract.validate(text.as_deref()) {
+                        Ok(Some(contract)) => match contract.validate(text.as_deref()) {
                             Ok(value) => {
                                 artifact = Some(value);
                                 JobState::Succeeded { text: None }
@@ -435,7 +464,11 @@ async fn status_at(
                                 }
                             }
                         },
-                        None => JobState::Succeeded { text },
+                        Ok(None) => JobState::Succeeded { text },
+                        // The internal queue must not retain an unvalidated reply.
+                        Err(()) => JobState::Failed {
+                            message: crate::output_contract::UNREADABLE.into(),
+                        },
                     },
                     JobTerminal::Failure { message } => JobState::Failed { message },
                 }

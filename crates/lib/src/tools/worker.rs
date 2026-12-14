@@ -437,10 +437,10 @@ async fn observe_worker(
             })
             .await?;
         loop {
-            if let Some((outcome, _)) =
-                worker_links::latest_worker_outcome(&child, &spawn.directive_id).await?
+            if let Some(result) =
+                worker_links::latest_worker_result(&child, &spawn.directive_id).await?
             {
-                return Ok::<_, anyhow::Error>(outcome);
+                return Ok::<_, anyhow::Error>(result.outcome);
             }
             notify.notified().await;
         }
