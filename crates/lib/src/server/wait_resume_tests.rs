@@ -2247,8 +2247,8 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     assert_eq!(question, "Which?");
     let result = wait_result(&parent.mock.recorded_calls()[1]);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
-        serde_json::to_value(&status).unwrap(),
+        result,
+        runtime::wrap_tool_output("job_wait", &serde_json::to_string(&status).unwrap()),
         "the parent receives the question and reply handle"
     );
     let retired = [finished_checkpoint(parent.checkpoint)];
