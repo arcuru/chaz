@@ -16,6 +16,7 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `spawn_agent`             | `core`     | Medium | UnlessAutoApproved | Submits a durable Agent job and returns its DB handle immediately      |
 | `job_status`              | `core`     | Low    | Never              | Reads the durable state and typed result of an Agent job               |
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
+| `job_reply`               | `core`     | Medium | UnlessAutoApproved | Answers a paused Agent job's question from its direct parent           |
 | `spawn_worker`            | `core`     | Medium | UnlessAutoApproved | Invokes a Worker template; yields its slot while waiting synchronously |
 | `worker_wait`             | `core`     | Low    | Never              | Observes a Worker spawned in the current turn                          |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
@@ -358,7 +359,19 @@ Use the `session_db_id` returned by `spawn_agent` to check a job, or wait for a 
 
 `job_status` also accepts `execution_id` (with optional `search`, `offset`, and `limit` 1–50) to page through one execution branch's transcript instead of the status; see [Parallel executions of one job](agents.md#parallel-executions-of-one-job). When an ordering correction exists, `job_status` and `job_wait` wrap the status as `{"status":...,"execution_corrections":[...]}`.
 
-The first object is for `job_status`; the second is for `job_wait` (`timeout_seconds` is an integer from 1 to 240, default 30). Both return `session_db_id` and a typed `state`: `Pending`, `Rejected`, `Queued`, `Running`, `StartedUnknown`, `Interrupted`, `Succeeded`, or `Failed` (with attempt ID, recent-activity hint, text, or error as applicable). A timed-out wait returns current status; it does not cancel work. A start with no completion may already have caused effects: inspect and explicitly retry an interrupted request, never assume automatic replay. The one exception is a turn stopped inside a checkpointed `job_wait`: a restarted executor observes the same child again under the original absolute deadline and continues that turn without rerunning earlier work; see [Resuming a checkpointed wait after restart](agents.md#resuming-a-checkpointed-wait-after-restart). If creation returns an uncertain outcome, inspect the catalog before submitting another job; there is no stable request key or automatic submission retry. The handle does not grant session DB access. During an in-Agent wait, the parent yields its execution slot so queued children can run, then reacquires a slot before continuing. The observation deadline does not bound this subsequent capacity wait; see [Waiting without holding a slot](agents.md#waiting-without-holding-a-slot).
+The first object is for `job_status`; the second is for `job_wait` (`timeout_seconds` is an integer from 1 to 240, default 30). Both return `session_db_id` and a typed `state`: `Pending`, `Rejected`, `Queued`, `Running`, `StartedUnknown`, `Interrupted`, `NeedsInput`, `Succeeded`, or `Failed` (with attempt ID, recent-activity hint, text, or error as applicable). A timed-out wait returns current status; it does not cancel work. A start with no completion may already have caused effects: inspect and explicitly retry an interrupted request, never assume automatic replay. The one exception is a turn stopped inside a checkpointed `job_wait`: a restarted executor observes the same child again under the original absolute deadline and continues that turn without rerunning earlier work; see [Resuming a checkpointed wait after restart](agents.md#resuming-a-checkpointed-wait-after-restart). If creation returns an uncertain outcome, inspect the catalog before submitting another job; there is no stable request key or automatic submission retry. The handle does not grant session DB access. During an in-Agent wait, the parent yields its execution slot so queued children can run, then reacquires a slot before continuing. The observation deadline does not bound this subsequent capacity wait; see [Waiting without holding a slot](agents.md#waiting-without-holding-a-slot).
+
+For a paused job, both tools return `state` as `{"NeedsInput":{"question_id":"<question ID>","question":"Which?"}}`. `job_wait` stops observing promptly on this state rather than waiting for an answer or for its deadline. Normal checkpoint retirement and slot reacquisition still apply.
+
+### job_reply
+
+Answers the current question of an accepted Agent job. Only the direct parent can call this tool, and only from a persisted turn. A job or question ID alone is not authorization. This tool does not apply to Workers.
+
+```json
+{"session_db_id":"<child DB ID>","question_id":"<question ID>","reply":"The second edition."}
+```
+
+All three arguments are required. Use the `session_db_id` from `spawn_agent` and the `question_id` from `NeedsInput`. The reply must be nonblank and at most 4,096 UTF-8 bytes. On success the tool returns `{"session_db_id":"<child DB ID>","state":"submitted"}`; call `job_wait` again to observe what happens next. A stale or duplicate reply fails with `stale or unknown job question`. If submission is uncertain, inspect status and the child transcript before retrying. See [Pausing an Agent job for clarification](agents.md#pausing-an-agent-job-for-clarification) for the protocol and a walkthrough.
 
 ### spawn_worker
 
