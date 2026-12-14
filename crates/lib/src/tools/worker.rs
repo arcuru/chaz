@@ -5,7 +5,8 @@ use crate::session::{EntryType, Session, SessionEntry};
 use crate::tool::{
     ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolPolicy,
 };
-use serde_json::Value;
+use futures::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -66,6 +67,10 @@ impl Tool for SpawnWorker {
                     "max_spawn_depth": {
                         "type": "integer",
                         "description": "Override the Worker's maximum nested spawn depth. It does not limit tool calls: the Worker keeps calling tools until the model replies without one."
+                    },
+                    "output_schema": {
+                        "type": "object",
+                        "description": "Optional self-contained JSON Schema for the final answer. Returns compact JSON or fails after one correction. No external references."
                     },
                     "async": {
                         "type": "boolean",
@@ -213,6 +218,25 @@ impl Tool for SpawnWorker {
                 directive = format!("{directive}\n\nContext: {ctx_str}");
             }
 
+            let output = arguments.get("output_schema").map(|schema| {
+                if !schema.is_object() {
+                    return Err("output_schema must be a JSON Schema object".to_string());
+                }
+                let text = schema.to_string();
+                if text.len() > 16_384 {
+                    return Err("output_schema exceeds 16 KiB".to_string());
+                }
+                // No HTTP or file resolvers. Use the linear-time regex engine for
+                // model-supplied patterns, with a bounded compiled size.
+                let validator = jsonschema::options()
+                    .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(1 << 20))
+                    .build(schema)
+                    .map_err(|e| format!("Invalid output_schema: {e}"))?;
+                directive.push_str("\n\nReturn only one JSON value matching this schema, without Markdown or commentary: ");
+                directive.push_str(&text);
+                Ok(std::sync::Arc::new(validator))
+            }).transpose()?;
+
             info!(
                 worker = %name,
                 caller = %ctx.agent_name,
@@ -247,7 +271,10 @@ impl Tool for SpawnWorker {
                     ctx.call_depth + 1,
                     resolved_max_spawn_depth as usize,
                     child_tools,
-                    worker.system_prompt.clone(),
+                    crate::server::WorkerPrompt {
+                        system: worker.system_prompt.clone(),
+                        output,
+                    },
                     resolved_model,
                     role_suffix,
                 )
@@ -310,14 +337,17 @@ impl Tool for WorkerWait {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "worker_wait".into(),
-            description: "Observe the exact outcome of a Worker spawned by this invocation. A bounded wait can return pending without cancelling the Worker. Not for spawn_agent jobs.".into(),
+            description: "Observe Workers spawned by this invocation. Pass one session_db_id or join session_db_ids in input order. Pending Workers are not cancelled. Not for spawn_agent jobs.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session_db_id": {"type": "string", "description": "Exact child session DB handle from spawn_worker."},
+                    "session_db_id": {"type": "string", "minLength": 1, "description": "Exact child session DB handle from spawn_worker."},
+                    "session_db_ids": {"type":"array", "items":{"type":"string","minLength":1}, "minItems":1, "maxItems":32, "uniqueItems":true},
+                    "mode": {"type":"string", "enum":["all","any"], "description":"For session_db_ids only. Wait for all outcomes (default) or any one, including failures."},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 240, "description": "Observation deadline (default 30 seconds)."}
                 },
-                "required": ["session_db_id"],
+                "oneOf": [{"required":["session_db_id"]}, {"required":["session_db_ids"]}],
+                "not": {"required":["session_db_id", "mode"]},
                 "additionalProperties": false
             }),
         }
@@ -336,11 +366,52 @@ impl Tool for WorkerWait {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let id = arguments
-                .get("session_db_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or("Missing 'session_db_id' Worker handle")?;
+            let args = arguments
+                .as_object()
+                .ok_or("Expected Worker wait arguments")?;
+            let single = args.get("session_db_id");
+            let multi = args.get("session_db_ids");
+            let mode = args.get("mode");
+            if args.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "session_db_id" | "session_db_ids" | "mode" | "timeout_seconds"
+                )
+            }) {
+                return Err("Unknown Worker wait argument".into());
+            }
+            let ids = match (single, multi) {
+                (Some(id), None) if mode.is_none() => vec![
+                    id.as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or("Missing 'session_db_id' Worker handle")?,
+                ],
+                (None, Some(ids)) => {
+                    let ids = ids
+                        .as_array()
+                        .filter(|ids| (1..=32).contains(&ids.len()))
+                        .ok_or("session_db_ids must contain 1..32 Worker handles")?;
+                    let mut unique = std::collections::HashSet::new();
+                    ids.iter()
+                        .map(|id| {
+                            id.as_str()
+                                .filter(|id| !id.is_empty() && unique.insert(*id))
+                                .ok_or("session_db_ids must contain unique, non-empty strings")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                _ => {
+                    return Err(
+                        "Specify session_db_id alone or session_db_ids with an optional mode"
+                            .into(),
+                    );
+                }
+            };
+            let any = match mode.map(Value::as_str) {
+                None | Some(Some("all")) => false,
+                Some(Some("any")) => true,
+                _ => return Err("mode must be 'all' or 'any'".into()),
+            };
             let seconds = arguments
                 .get("timeout_seconds")
                 .map(Value::as_u64)
@@ -348,36 +419,32 @@ impl Tool for WorkerWait {
                 .filter(|secs| (1..=240).contains(secs))
                 .ok_or("timeout_seconds must be 1..240")?;
             let server = self.server.get().ok_or("Server not initialized")?;
-            let outcome = observe_worker(&server, ctx, id, Duration::from_secs(seconds))
-                .await
-                .map_err(|error| {
-                    tracing::debug!(%error, "Exact Worker observation unavailable");
-                    "Worker result unavailable for this invocation"
-                })?;
-            let Some((outcome, entry)) = outcome else {
-                return Ok(serde_json::json!({"state": "pending"}).to_string());
-            };
-            let state = match outcome.terminal {
-                WorkerTerminal::Reply => "completed",
-                WorkerTerminal::Failed => "failed",
-                WorkerTerminal::Cancelled => "cancelled",
-                WorkerTerminal::NoReply => "no_reply",
-            };
-            Ok(match entry {
-                Some(entry) => serde_json::json!({"state": state, "result": entry.content}),
-                None => serde_json::json!({"state": state}),
+            let mut results =
+                observe_workers(&server, ctx, &ids, any, Duration::from_secs(seconds))
+                    .await
+                    .map_err(|error| {
+                        tracing::debug!(%error, "Exact Worker observation unavailable");
+                        "Worker result unavailable for this invocation"
+                    })?;
+            if multi.is_some() {
+                for (result, id) in results.iter_mut().zip(ids) {
+                    result["session_db_id"] = json!(id);
+                }
+                Ok(json!({"results": results}).to_string())
+            } else {
+                Ok(results.remove(0).to_string())
             }
-            .to_string())
         })
     }
 }
 
-async fn observe_worker(
+async fn observe_workers(
     server: &crate::server::Server,
     ctx: &ToolContext,
-    id: &str,
+    ids: &[&str],
+    any: bool,
     bound: Duration,
-) -> anyhow::Result<Option<(worker_links::WorkerOutcome, Option<SessionEntry>)>> {
+) -> anyhow::Result<Vec<Value>> {
     let caller = ctx
         .tool_call_site
         .as_ref()
@@ -386,7 +453,7 @@ async fn observe_worker(
         let session = ctx.session.lock().await;
         (session.database().clone(), session.signing_key())
     };
-    let authorized_spawn = || async {
+    let authorized_spawn = async |id: &str| {
         let parent = crate::session::current_session_writer(&parent, signing_key.as_ref()).await?;
         crate::session::jobs::require_observer_write(&parent).await?;
         crate::session::require_session_participant(
@@ -398,50 +465,97 @@ async fn observe_worker(
         let spawn = worker_links::joinable_worker_spawn(&parent, id, caller).await?;
         Ok::<_, anyhow::Error>((parent, spawn))
     };
-    let (parent, spawn) = authorized_spawn().await?;
-    let (_, child) = server.registry().open_worker_session(id).await?;
-    worker_links::verify_worker_spawn(&parent, &child, &spawn).await?;
+    let mut workers = Vec::with_capacity(ids.len());
+    // Validate the whole request before yielding or observing any outcome.
+    for &id in ids {
+        let (parent, spawn) = authorized_spawn(id).await?;
+        let (_, child) = server.registry().open_worker_session(id).await?;
+        worker_links::verify_worker_spawn(&parent, &child, &spawn).await?;
+        workers.push((spawn, child));
+    }
 
     ctx.yield_for_observation();
+    let mut observed = vec![None; ids.len()];
+    let mut waits: FuturesUnordered<_> = workers
+        .iter()
+        .enumerate()
+        .map(|(index, (spawn, child))| async move {
+            Ok::<_, anyhow::Error>((
+                index,
+                wait_for_worker_outcome(child, &spawn.directive_id).await?,
+            ))
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + bound;
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, waits.next()).await {
+        let (index, outcome) = result?;
+        observed[index] = Some(outcome);
+        if any {
+            break;
+        }
+    }
+    // Dropping waits only unsubscribes the observers, not the Workers.
+    drop(waits);
+    let any_completed = any && observed.iter().any(Option::is_some);
+
+    let mut results = Vec::with_capacity(ids.len());
+    for ((spawn, child), outcome) in workers.into_iter().zip(observed) {
+        // The wait didn't acquire a lease on membership or on any link.
+        let (parent, current_spawn) = authorized_spawn(&spawn.child_session_id).await?;
+        anyhow::ensure!(current_spawn == spawn, "Worker link changed while waiting");
+        crate::session::jobs::require_observer_write(&child).await?;
+        worker_links::verify_worker_spawn(&parent, &child, &current_spawn).await?;
+        // An `any` winner can leave other already-finished children unpolled.
+        if outcome.is_some() || any_completed {
+            let current = worker_links::latest_worker_outcome(&child, &spawn.directive_id).await?;
+            if let Some(outcome) = outcome {
+                anyhow::ensure!(
+                    current
+                        .as_ref()
+                        .is_some_and(|(current, _)| current == &outcome),
+                    "Worker outcome changed while waiting"
+                );
+            }
+            if let Some((outcome, entry)) = current {
+                let state = match outcome.terminal {
+                    WorkerTerminal::Reply => "completed",
+                    WorkerTerminal::Failed => "failed",
+                    WorkerTerminal::Cancelled => "cancelled",
+                    WorkerTerminal::NoReply => "no_reply",
+                };
+                results.push(match entry {
+                    Some(entry) => json!({"state": state, "result": entry.content}),
+                    None => json!({"state": state}),
+                });
+                continue;
+            }
+        }
+        results.push(json!({"state": "pending"}));
+    }
+    Ok(results)
+}
+
+async fn wait_for_worker_outcome(
+    child: &eidetica::Database,
+    directive_id: &crate::session::TurnRequestId,
+) -> anyhow::Result<worker_links::WorkerOutcome> {
     let notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let wake = notify.clone();
-    let observation = async {
-        let _subscription = child
-            .on_write(move |_, _| {
-                let wake = wake.clone();
-                async move {
-                    wake.notify_one();
-                    Ok(())
-                }
-            })
-            .await?;
-        loop {
-            if let Some((outcome, _)) =
-                worker_links::latest_worker_outcome(&child, &spawn.directive_id).await?
-            {
-                return Ok::<_, anyhow::Error>(outcome);
+    let _subscription = child
+        .on_write(move |_, _| {
+            let wake = wake.clone();
+            async move {
+                wake.notify_one();
+                Ok(())
             }
-            notify.notified().await;
+        })
+        .await?;
+    loop {
+        if let Some((outcome, _)) = worker_links::latest_worker_outcome(child, directive_id).await?
+        {
+            return Ok(outcome);
         }
-    };
-    match tokio::time::timeout(bound, observation).await {
-        Err(_) => Ok(None),
-        Ok(result) => {
-            let result = result?;
-            // The wait didn't acquire a lease on membership or on the link.
-            let (parent, current_spawn) = authorized_spawn().await?;
-            anyhow::ensure!(current_spawn == spawn, "Worker link changed while waiting");
-            crate::session::jobs::require_observer_write(&child).await?;
-            worker_links::verify_worker_spawn(&parent, &child, &current_spawn).await?;
-            let current = worker_links::latest_worker_outcome(&child, &spawn.directive_id).await?;
-            anyhow::ensure!(
-                current
-                    .as_ref()
-                    .is_some_and(|(outcome, _)| outcome == &result),
-                "Worker outcome changed while waiting"
-            );
-            Ok(current)
-        }
+        notify.notified().await;
     }
 }
 

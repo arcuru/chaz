@@ -60,15 +60,12 @@ async fn spawn_with(
         Arc::new(ToolRegistry::new()),
     );
     ctx.agent_name = "default".into();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        tool.execute(
-            serde_json::json!({"name":"helper","task":"do work", "preset": args.get("preset").cloned().unwrap_or(serde_json::Value::Null), "model": args.get("model").cloned().unwrap_or(serde_json::Value::Null)}),
-            &ctx,
-        ),
-    )
-    .await
-    .expect("spawn_worker timed out");
+    let mut args = args;
+    args["name"] = "helper".into();
+    args["task"] = "do work".into();
+    let result = tokio::time::timeout(Duration::from_secs(10), tool.execute(args, &ctx))
+        .await
+        .expect("spawn_worker timed out");
     Spawned {
         server,
         mock,
@@ -189,6 +186,38 @@ async fn omitted_model_keeps_agent_default_and_plain_prompt() {
     let (model, prompts) = child_call(&spawned);
     assert_eq!(model, "test-model");
     assert_eq!(prompts, vec!["BASE PROMPT"]);
+    spawned.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_schema_validates_before_spawn_and_compacts_the_first_valid_answer() {
+    for schema in [
+        serde_json::Value::Null,
+        serde_json::json!({"type":"unknown"}),
+        serde_json::json!({"$ref":"https://example.invalid/schema"}),
+    ] {
+        let spawned = spawn_with(
+            helper_worker(),
+            serde_json::json!({"output_schema":schema}),
+            None,
+        )
+        .await;
+        assert!(spawned.result.unwrap_err().contains("output_schema"));
+        assert!(spawned.mock.recorded_calls().is_empty());
+        spawned.server.shutdown().await;
+    }
+    let spawned = spawn_with(
+        helper_worker(),
+        serde_json::json!({"output_schema":{"type":"array","items":{"type":"integer"}}}),
+        Some(Ok(runtime::LLMResponse::Text {
+            content: " [ 1, 2 ] ".into(),
+            provider_extra: Default::default(),
+            metadata: None,
+        })),
+    )
+    .await;
+    assert_eq!(spawned.result.unwrap(), "[1,2]");
+    assert_eq!(spawned.mock.recorded_calls().len(), 1);
     spawned.server.shutdown().await;
 }
 

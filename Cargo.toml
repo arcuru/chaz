@@ -31,6 +31,7 @@ matrix-sdk-base = { version = "0.18", default-features = false, features = ["e2e
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "rustls_backend", "model", "cache", "http"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+jsonschema = { version = "0.66", default-features = false }
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 clap = { version = "4", features = ["derive"] }
 lazy_static = "1"
