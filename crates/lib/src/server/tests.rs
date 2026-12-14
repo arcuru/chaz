@@ -5777,6 +5777,7 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     })
     .await
     .expect("fresh discovery must not wait for a held startup probe");
+    assert!(!executor.startup_reconciled());
     drop(startup_hold);
 
     await_call_count(&mock, 2).await;
@@ -5799,6 +5800,13 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     })
     .await
     .expect("idle backfill should finish without taking runtime leases");
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        while !executor.startup_reconciled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reconnect must re-arm after the initial probes settle");
     let session_ref = agent_db.find_session_ref(&sid).await.unwrap().unwrap();
     assert!(
         session_ref.exposed_on.is_empty(),

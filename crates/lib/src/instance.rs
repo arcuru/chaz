@@ -15,6 +15,11 @@ use crate::config::{Config, EideticaConfig, EideticaLoginConfig, ExecutionRole};
 const SERVICE_RECONNECT_BASE: std::time::Duration = std::time::Duration::from_millis(250);
 const SERVICE_RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a read-only service liveness read may take before the connection
+/// generation is declared unresponsive. A conservative operational failure
+/// threshold, not a latency guarantee; writes are never put under it.
+pub const SERVICE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Whether this process owns the embedded backend or uses a daemon-owned one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceOwnership {
@@ -153,6 +158,15 @@ pub enum ConnectError {
     Sync(#[source] eidetica::Error),
     #[error("Eidetica capability denied: {0}")]
     Capability(&'static str),
+    /// A read-only service read did not answer within its deadline. The
+    /// connection may still be open, so this is a generation fault rather
+    /// than a transient disconnect: supervision retires the connection and
+    /// does not rebuild over it.
+    #[error("Eidetica service unresponsive: {operation} did not answer within {elapsed:?}")]
+    Unresponsive {
+        operation: &'static str,
+        elapsed: std::time::Duration,
+    },
 }
 
 impl ConnectError {
@@ -176,16 +190,38 @@ pub fn service_reconnect_delay(attempt: u32) -> std::time::Duration {
 /// A cheap authenticated read used by long-lived service clients to detect a
 /// dead socket. It does not mutate state and is deliberately separate from
 /// reconnect: callers must tear down their complete application runtime before
-/// constructing a replacement.
+/// constructing a replacement. Bounded by [`SERVICE_READ_DEADLINE`].
 pub async fn probe_service(instance: &Instance) -> Result<(), ConnectError> {
+    probe_service_within(instance, SERVICE_READ_DEADLINE).await
+}
+
+/// [`probe_service`] with an explicit deadline. A connected socket whose
+/// response queue is wedged returns [`ConnectError::Unresponsive`] instead of
+/// waiting forever and leaving supervision green-but-inert.
+pub async fn probe_service_within(
+    instance: &Instance,
+    deadline: std::time::Duration,
+) -> Result<(), ConnectError> {
     let connection = instance.remote_connection().ok_or_else(|| {
         ConnectError::Config("service probe requires a `unix://` Eidetica connection".into())
     })?;
-    connection
-        .get_instance_metadata()
-        .await
-        .map(|_| ())
-        .map_err(ConnectError::Connection)
+    match tokio::time::timeout(deadline, connection.get_instance_metadata()).await {
+        Ok(result) => result.map(|_| ()).map_err(ConnectError::Connection),
+        Err(_) => Err(ConnectError::Unresponsive {
+            operation: "instance metadata probe",
+            elapsed: deadline,
+        }),
+    }
+}
+
+/// Fence every handle on this instance's service connection and physically
+/// close its socket. Pending callers, including started writes, settle with
+/// native connection errors; a started write may still have committed, so
+/// nothing is retried or replayed. Idempotent; no-op for direct backends.
+pub fn retire_service_connection(instance: &Instance) {
+    if let Some(connection) = instance.remote_connection() {
+        connection.retire();
+    }
 }
 
 /// Why the current generation is being cleaned up.
@@ -224,11 +260,41 @@ pub trait ServiceGeneration: Sized {
     /// Bounded MCP cleanup failure leaves this generation available for retry.
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String>;
 
+    /// Whether this generation finished its startup reconciliation. Only a
+    /// reconciled generation re-arms automatic reconnect; a metadata answer
+    /// alone is not progress.
+    fn reconciled(&self) -> bool {
+        true
+    }
+
+    /// Synchronously stop admitting work and cancel owned tasks without
+    /// awaiting them. Runs before the connection is retired so nothing acts
+    /// on the resulting read failures.
+    fn fence(&self) {}
+
+    /// Cleanup after the connection has been retired. Must not depend on
+    /// further database reads or writes; best-effort database-backed hooks
+    /// are skipped. Defaults to ordinary shutdown.
+    async fn abandon(&mut self) -> Result<(), String> {
+        self.shutdown(CleanupCause::ServiceProbeFailed).await
+    }
+
     /// The existing supervisor remains the owner while retrying, never a
     /// detached reaper. A replacement cannot start on an incomplete result.
     async fn shutdown_complete(&mut self, cause: CleanupCause) {
         while let Err(error) = self.shutdown(cause).await {
             tracing::warn!(%error, "Generation cleanup incomplete; retaining ownership for retry");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Abnormal-path teardown: fence, retire the connection so stalled and
+    /// started requests settle with native errors, then clean up locally.
+    async fn abandon_complete(&mut self) {
+        self.fence();
+        retire_service_connection(&self.instance());
+        while let Err(error) = self.abandon().await {
+            tracing::warn!(%error, "Faulted generation cleanup incomplete; retaining ownership for retry");
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
@@ -244,6 +310,15 @@ impl ServiceGeneration for crate::server::BuiltServer {
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
         self.try_shutdown_with_cause(cause).await
     }
+    fn reconciled(&self) -> bool {
+        self.server.startup_reconciled()
+    }
+    fn fence(&self) {
+        crate::server::BuiltServer::fence(self);
+    }
+    async fn abandon(&mut self) -> Result<(), String> {
+        self.try_abandon().await
+    }
 }
 
 /// Only service transport failures warrant another reconnect attempt, not
@@ -258,7 +333,7 @@ fn is_transient_rebuild_error(error: &anyhow::Error) -> bool {
 /// settle its cleanup first; cancellation leaves ownership with the caller.
 pub async fn supervise_service<G, Rebuild, RebuildFuture, Shutdown, ShutdownFuture>(
     generation: &mut G,
-    mut rebuild: Rebuild,
+    rebuild: Rebuild,
     shutdown: Shutdown,
 ) -> anyhow::Result<()>
 where
@@ -268,11 +343,37 @@ where
     Shutdown: Fn() -> ShutdownFuture,
     ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
 {
+    supervise_service_within(generation, rebuild, shutdown, SERVICE_READ_DEADLINE).await
+}
+
+/// [`supervise_service`] with an explicit liveness-read deadline.
+///
+/// A disconnect rebuilds at most once per recovery epoch: the replacement must
+/// finish startup reconciliation before another disconnect may rebuild again.
+/// An unresponsive read, or a second failure before reconciliation, is a
+/// terminal generation fault: the connection is retired, the runtime is
+/// cleaned up locally, and supervision stays quiescent until shutdown instead
+/// of entering a reconnect loop over the same poisoned work.
+pub async fn supervise_service_within<G, Rebuild, RebuildFuture, Shutdown, ShutdownFuture>(
+    generation: &mut G,
+    mut rebuild: Rebuild,
+    shutdown: Shutdown,
+    read_deadline: std::time::Duration,
+) -> anyhow::Result<()>
+where
+    G: ServiceGeneration,
+    Rebuild: FnMut() -> RebuildFuture,
+    RebuildFuture: std::future::Future<Output = anyhow::Result<G>>,
+    Shutdown: Fn() -> ShutdownFuture,
+    ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
+{
     let mut reconnect_attempt = 0u32;
+    // Set once a replacement is built; cleared only by real reconciliation.
+    let mut rebuilt_unreconciled = false;
     loop {
         let instance = generation.instance();
         let probe = async {
-            probe_service(&instance).await?;
+            probe_service_within(&instance, read_deadline).await?;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Ok::<(), ConnectError>(())
         };
@@ -292,9 +393,15 @@ where
                 return result;
             }
             result = probe => match result {
-                Ok(()) => reconnect_attempt = 0,
-                Err(error) if error.is_transient_service() => {
+                Ok(()) => {
+                    if generation.reconciled() {
+                        reconnect_attempt = 0;
+                        rebuilt_unreconciled = false;
+                    }
+                }
+                Err(error) if error.is_transient_service() && !rebuilt_unreconciled => {
                     tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
+                    retire_service_connection(&instance);
                     replace_service_generation(generation, || async {
                         loop {
                             let delay = service_reconnect_delay(reconnect_attempt);
@@ -310,7 +417,7 @@ where
                             }
                             match rebuild().await {
                                 Ok(replacement) => {
-                                    tracing::info!("Eidetica service reconnected; runtime reopened and reconciled");
+                                    tracing::info!("Eidetica service reconnected; runtime reopened, awaiting startup reconciliation");
                                     return Ok(replacement);
                                 }
                                 Err(next) if is_transient_rebuild_error(&next) => {
@@ -320,6 +427,15 @@ where
                             }
                         }
                     }).await?;
+                    rebuilt_unreconciled = true;
+                }
+                Err(error @ ConnectError::Unresponsive { .. }) => {
+                    return fault_generation(generation, &shutdown, error.into()).await;
+                }
+                Err(error) if error.is_transient_service() => {
+                    let error = anyhow::Error::from(error)
+                        .context("Eidetica service failed again before the rebuilt runtime finished startup reconciliation; not rebuilding");
+                    return fault_generation(generation, &shutdown, error).await;
                 }
                 Err(error) => {
                     generation.shutdown_complete(CleanupCause::ServiceProbeFailed).await;
@@ -328,6 +444,33 @@ where
             }
         }
     }
+}
+
+/// Latch a terminal generation fault: report it before any cleanup await,
+/// retire the connection, clean up locally, then stay quiescent until shutdown
+/// so the failure stays visible rather than crash/restart cycling.
+async fn fault_generation<G, Shutdown, ShutdownFuture>(
+    generation: &mut G,
+    shutdown: &Shutdown,
+    error: anyhow::Error,
+) -> anyhow::Result<()>
+where
+    G: ServiceGeneration,
+    Shutdown: Fn() -> ShutdownFuture,
+    ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
+{
+    tracing::error!(
+        error = format!("{error:#}"),
+        "Eidetica service generation faulted; retiring connection. Queued requests fail; \
+         started writes may or may not have committed and are not replayed. \
+         Runtime stays stopped until restart"
+    );
+    generation.abandon_complete().await;
+    tracing::error!("Faulted generation cleaned up; degraded until restart");
+    if let Some(signal) = shutdown().await {
+        signal.log_accepted("faulted");
+    }
+    Err(error)
 }
 
 /// No replacement over unresolved old ownership. The borrow survives cancelled
@@ -1119,6 +1262,7 @@ eidetica:
             finish: None,
             events: events.clone(),
             cleanup_failures: 1,
+            reconciled: true,
         };
         let reconnect_events = events.clone();
         let replacement = replace_service_generation(&mut generation, || async move {
@@ -1128,6 +1272,7 @@ eidetica:
                 finish: None,
                 events: reconnect_events,
                 cleanup_failures: 0,
+                reconciled: true,
             })
         });
         tokio::pin!(replacement);
@@ -1151,6 +1296,7 @@ eidetica:
         finish: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
         events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
         cleanup_failures: u8,
+        reconciled: bool,
     }
 
     impl ServiceGeneration for FinishingGeneration {
@@ -1174,6 +1320,15 @@ eidetica:
             self.events.lock().unwrap().push(cause.as_str());
             Ok(())
         }
+
+        fn reconciled(&self) -> bool {
+            self.reconciled
+        }
+
+        async fn abandon(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("abandon");
+            Ok(())
+        }
     }
 
     #[tokio::test]
@@ -1194,6 +1349,7 @@ eidetica:
             finish: None,
             events: events.clone(),
             cleanup_failures: 0,
+            reconciled: true,
         };
 
         for (signal, cause) in [
@@ -1230,6 +1386,7 @@ eidetica:
             instance: connected.instance,
             finish: Some(finish_rx),
             cleanup_failures: 0,
+            reconciled: true,
             events: events.clone(),
         };
         let rebuilds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1270,6 +1427,7 @@ eidetica:
             instance: connected.instance,
             finish: None,
             cleanup_failures: 0,
+            reconciled: true,
             events: events.clone(),
         };
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -1296,6 +1454,7 @@ eidetica:
                             instance: connected.instance,
                             finish: finish_rx.lock().unwrap().take(),
                             cleanup_failures: 0,
+                            reconciled: true,
                             events,
                         })
                     }
@@ -1364,5 +1523,389 @@ eidetica:
         drop(finish_tx);
         drop(shutdown);
         task.await.unwrap().unwrap();
+    }
+
+    /// Forwards a real service socket and can withhold every response while
+    /// still accepting requests: a connected but wedged response queue.
+    async fn stalling_proxy(
+        upstream: std::path::PathBuf,
+        dir: &std::path::Path,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = dir.join("proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = hold.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = tokio::net::UnixStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                });
+                let held = held.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    loop {
+                        let Ok(read) = server_read.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        while held.load(Ordering::Acquire) {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        if client_write.write_all(&buffer[..read]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("unix://{}", path.display()), hold)
+    }
+
+    fn stop_signal() -> (
+        tokio::sync::watch::Sender<bool>,
+        impl Fn() -> futures::future::BoxFuture<'static, Option<ShutdownSignal>>,
+    ) {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        (stop_tx, move || {
+            let mut stop_rx = stop_rx.clone();
+            Box::pin(async move {
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+                Some(ShutdownSignal::CtrlC)
+            })
+        })
+    }
+
+    async fn wait_for_event(
+        events: &std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        event: &'static str,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !events.lock().unwrap().contains(&event) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for `{event}`"));
+    }
+
+    /// A connected socket whose responses stop is the incident shape: before
+    /// the deadline the supervisor waited forever with queued reads stranded.
+    /// Now it faults, retires the connection so the stranded read settles,
+    /// cleans up through the abnormal path and never rebuilds.
+    #[tokio::test]
+    async fn unresponsive_service_faults_generation_and_settles_queued_reads() {
+        let (dir, shutdown, task, _owner, _url) = service_fixture("stalled").await;
+        let (proxy_url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
+        let connected = connect_with(&settings(proxy_url, "stalled"), ExecutionRole::Client)
+            .await
+            .unwrap();
+        probe_service(&connected.instance).await.unwrap();
+
+        hold.store(true, std::sync::atomic::Ordering::Release);
+        let stranded_connection = connected.instance.remote_connection().unwrap();
+        let stranded =
+            tokio::spawn(async move { stranded_connection.get_instance_metadata().await });
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut generation = FinishingGeneration {
+            instance: connected.instance.clone(),
+            finish: None,
+            cleanup_failures: 0,
+            reconciled: true,
+            events: events.clone(),
+        };
+        let rebuilds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rebuild_count = rebuilds.clone();
+        let (stop_tx, stop) = stop_signal();
+        let supervisor = tokio::spawn(async move {
+            supervise_service_within(
+                &mut generation,
+                move || {
+                    rebuild_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { anyhow::bail!("an unresponsive generation must not rebuild") }
+                },
+                stop,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+        });
+
+        // Withheld, not failed: the queued read is still pending mid-deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(!stranded.is_finished(), "proxy must withhold responses");
+
+        wait_for_event(&events, "abandon").await;
+        let stranded = tokio::time::timeout(std::time::Duration::from_secs(5), stranded)
+            .await
+            .expect("retirement must settle the stranded read")
+            .unwrap();
+        assert!(stranded.is_err(), "stranded read must fail natively");
+        assert!(
+            probe_service_within(&connected.instance, std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .is_transient_service(),
+            "every clone of the retired connection is fenced"
+        );
+
+        // Quiescent and visible until an explicit stop; no rebuild attempted.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!supervisor.is_finished());
+        stop_tx.send(true).unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("unresponsive"), "{error:#}");
+        assert_eq!(events.lock().unwrap().as_slice(), ["abandon"]);
+        assert_eq!(rebuilds.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+    }
+
+    /// The real executor runtime over a wedged service socket. Ordinary
+    /// shutdown stalls in database-backed deregistration (the incident's
+    /// cleanup coupling); the fault path fences, retires the connection,
+    /// joins owned work and removes the session locally.
+    #[tokio::test]
+    async fn faulted_runtime_cleanup_completes_over_a_wedged_connection() {
+        let (dir, shutdown, task, _owner, _url) = service_fixture("wedged").await;
+        let (proxy_url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
+        let connected = connect_with(
+            &settings(proxy_url.clone(), "wedged"),
+            ExecutionRole::Executor,
+        )
+        .await
+        .unwrap();
+        let mut config: Config = serde_yaml::from_str(&format!(
+            "execution: executor\neidetica:\n  connection: {proxy_url}\n  login: {{username: wedged, password: test-password}}\n"
+        ))
+        .unwrap();
+        let mut built = crate::server::build(
+            &mut config,
+            connected.instance,
+            connected.user,
+            crate::server::BuildOptions {
+                config_path: dir.path().join("config.yaml"),
+                run_routine_engine: false,
+                run_agent_loop: true,
+                extra_auto_approved_tools: Vec::new(),
+                mcp_readiness: crate::server::McpReadiness::Deferred,
+                targeted_session: None,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !built.server.startup_reconciled() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deferred startup reconciles on a healthy connection");
+        let (_conv, db) = built.registry.create_session(Some("room")).await.unwrap();
+        let backend = crate::backends::BackendManager::with_mock(
+            std::sync::Arc::new(crate::test_support::MockBackend::new()),
+            crate::security::SecretStore::new(built.registry.chaz_peer().clone()).await,
+        );
+        built
+            .server
+            .register_session(&db, backend, None, None)
+            .await
+            .unwrap();
+        // Generation-owned work parked in a read that will never be answered.
+        let stuck_instance = built.registry.instance().clone();
+        let stuck_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stuck_flag = stuck_finished.clone();
+        hold.store(true, std::sync::atomic::Ordering::Release);
+        built.server.track_task(tokio::spawn(async move {
+            let _ = stuck_instance
+                .remote_connection()
+                .unwrap()
+                .get_instance_metadata()
+                .await;
+            stuck_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), built.try_shutdown())
+                .await
+                .is_err(),
+            "ordinary shutdown waits on a database read over the wedged connection"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), built.abandon_complete())
+            .await
+            .expect("fault cleanup must complete without the service answering");
+        assert!(built.server.registered_session_ids().await.is_empty());
+        assert!(
+            !stuck_finished.load(std::sync::atomic::Ordering::SeqCst),
+            "cancelled work must not resume on the retired connection's error"
+        );
+        assert!(
+            probe_service_within(&built.instance(), std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .is_transient_service()
+        );
+        drop(built);
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+    }
+
+    async fn restart_service(
+        dir: &std::path::Path,
+        username: &str,
+    ) -> (
+        watch::Sender<()>,
+        tokio::task::JoinHandle<eidetica::Result<()>>,
+    ) {
+        let socket = dir.join("service.sock");
+        let _ = std::fs::remove_file(&socket);
+        let (owner, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password(username, "test-password"),
+        )
+        .await
+        .unwrap();
+        let server = ServiceServer::bind(owner, &socket).await.unwrap();
+        let (shutdown, receiver) = watch::channel(());
+        (shutdown, tokio::spawn(server.run(receiver)))
+    }
+
+    /// Kill the service, let one replacement build, kill it again. A
+    /// replacement that never reconciled must not be rebuilt over (bounded
+    /// poison-EOF recovery); a reconciled one recovers as before.
+    async fn second_disconnect_rebuilds(
+        replacement_reconciles: bool,
+    ) -> (usize, Vec<&'static str>) {
+        let (dir, shutdown, task, _owner, url) = service_fixture("epoch").await;
+        let connected = connect_with(&settings(url.clone(), "epoch"), ExecutionRole::Client)
+            .await
+            .unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut generation = FinishingGeneration {
+            instance: connected.instance,
+            finish: None,
+            cleanup_failures: 0,
+            reconciled: true,
+            events: events.clone(),
+        };
+        let rebuilds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rebuild_count = rebuilds.clone();
+        let rebuild_events = events.clone();
+        let (stop_tx, stop) = stop_signal();
+        let supervisor = tokio::spawn(async move {
+            supervise_service_within(
+                &mut generation,
+                move || {
+                    let events = rebuild_events.clone();
+                    let url = url.clone();
+                    let rebuild_count = rebuild_count.clone();
+                    async move {
+                        let connected =
+                            connect_with(&settings(url, "epoch"), ExecutionRole::Client).await?;
+                        rebuild_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        events.lock().unwrap().push("rebuilt");
+                        Ok(FinishingGeneration {
+                            instance: connected.instance,
+                            finish: None,
+                            cleanup_failures: 0,
+                            reconciled: replacement_reconciles,
+                            events,
+                        })
+                    }
+                },
+                stop,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+        let (shutdown, task) = restart_service(dir.path(), "epoch").await;
+        wait_for_event(&events, "rebuilt").await;
+        // Let the replacement pass at least one probe before the next loss.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+        let (shutdown, task) = restart_service(dir.path(), "epoch").await;
+        if replacement_reconciles {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while rebuilds.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            wait_for_event(&events, "abandon").await;
+            // Several reconnect backoffs elapse; no further rebuild happens.
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            assert!(
+                !supervisor.is_finished(),
+                "faulted supervision stays quiescent"
+            );
+        }
+        stop_tx.send(true).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+            .await
+            .unwrap()
+            .unwrap();
+        if replacement_reconciles {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("before the rebuilt runtime finished"),
+                "{error:#}"
+            );
+        }
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+        let rebuilt = rebuilds.load(std::sync::atomic::Ordering::SeqCst);
+        let events = events.lock().unwrap().clone();
+        (rebuilt, events)
+    }
+
+    #[tokio::test]
+    async fn unreconciled_replacement_is_not_rebuilt_after_a_second_disconnect() {
+        let (rebuilds, events) = second_disconnect_rebuilds(false).await;
+        assert_eq!(rebuilds, 1);
+        assert_eq!(
+            events.as_slice(),
+            ["generation_replacement", "rebuilt", "abandon"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciled_replacement_recovers_from_a_second_disconnect() {
+        let (rebuilds, events) = second_disconnect_rebuilds(true).await;
+        assert_eq!(rebuilds, 2);
+        assert_eq!(
+            events.as_slice(),
+            [
+                "generation_replacement",
+                "rebuilt",
+                "generation_replacement",
+                "rebuilt",
+                "terminal_shutdown"
+            ]
+        );
     }
 }
