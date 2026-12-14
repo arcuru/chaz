@@ -8257,6 +8257,186 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
 }
 
 #[tokio::test]
+async fn list_agents_previews_only_eligible_peers_without_writes() {
+    use crate::tool::{ScopedTools, Tool};
+
+    let (_instance, server, registry) = server_fixture().await;
+    let slot = crate::instance::ServerSlot::default();
+    slot.set(server.clone());
+    let tool = crate::tools::ListAgents {
+        server: slot.clone(),
+    };
+    server.tools.register(crate::tools::SpawnAgent {
+        server: Default::default(),
+    });
+    let (caller, caller_db) = seed_agent(&server, &registry, "parent").await;
+    let (target, target_db) = seed_agent(&server, &registry, "researcher").await;
+    let (backup, backup_db) = seed_agent(&server, &registry, "editor").await;
+    let (_too_deep, too_deep_db) = seed_agent(&server, &registry, "too-deep").await;
+    let (_no_runtime, _) = seed_agent(&server, &registry, "no-runtime").await;
+    for (name, db, max_depth) in [
+        ("parent", &caller_db, 10),
+        ("researcher", &target_db, 10),
+        ("editor", &backup_db, 10),
+        ("too-deep", &too_deep_db, 0),
+    ] {
+        let mut config = db.read_config().await.unwrap();
+        config.max_spawn_depth = Some(max_depth);
+        config.system_prompt = "PRIVATE-SYSTEM-PROMPT".into();
+        db.write_config(&config).await.unwrap();
+        registry
+            .agents
+            .upsert(registry.agents.build_from_db_config(name, &config));
+    }
+    target_db
+        .write_meta(&AgentMeta {
+            display_name: Some("not-the-canonical-name".into()),
+            description: Some("  Checks\n  <@citations>\u{202e}\u{0007}  ".into()),
+            capabilities: Some("PRIVATE-CAPABILITIES".into()),
+            avatar: Some("PRIVATE-AVATAR".into()),
+        })
+        .await
+        .unwrap();
+    let (parent_id, session_db) = registry.create_session(Some("cli")).await.unwrap();
+    registry
+        .attach_agent_to_session(&parent_id.0, &caller)
+        .await
+        .unwrap();
+    let session = Arc::new(Mutex::new(Session::new(parent_id, session_db).await));
+    let mut ctx = crate::test_support::tool_context(session, server.tools.clone());
+    ctx.agent_identity = Some(caller.clone());
+
+    let sessions_before = registry.list_sessions().await.unwrap().len();
+    let databases_before = registry
+        .user_for_tests()
+        .await
+        .databases()
+        .await
+        .unwrap()
+        .len();
+    let output = tool.execute(serde_json::json!({}), &ctx).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        serde_json::json!([
+            {"display_name": "editor", "db_id": backup.db_id.to_string(), "description": null},
+            {"display_name": "researcher", "db_id": target.db_id.to_string(), "description": "Checks citations"},
+        ])
+    );
+
+    ctx.agent_identity = Some(target);
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    ctx.agent_identity = Some(caller);
+    ctx.call_depth = ctx.max_call_depth;
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    ctx.call_depth = 0;
+    ctx.tools = ScopedTools::new(server.tools.clone(), Some(vec!["list_agents".into()]));
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    ctx.tools = ScopedTools::new(server.tools.clone(), None);
+
+    let mut caller_cfg = caller_db.read_config().await.unwrap();
+    caller_cfg.tools = Some(vec!["list_agents".into()]);
+    caller_db.write_config(&caller_cfg).await.unwrap();
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    caller_cfg.tools = None;
+    caller_db.write_config(&caller_cfg).await.unwrap();
+
+    ctx.session
+        .lock()
+        .await
+        .update_meta(|meta| {
+            meta.capabilities.shell = Some(crate::grants::ShellGrant::default());
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    assert_eq!(
+        registry.list_sessions().await.unwrap().len(),
+        sessions_before
+    );
+    assert_eq!(
+        registry
+            .user_for_tests()
+            .await
+            .databases()
+            .await
+            .unwrap()
+            .len(),
+        databases_before
+    );
+    slot.clear();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn room_descriptions_use_exact_authorized_roster_identities() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (alpha, _) = seed_agent(&server, &registry, "alpha").await;
+    let (beta, beta_db) = seed_agent(&server, &registry, "beta").await;
+    let (gamma, gamma_db) = seed_agent(&server, &registry, "gamma").await;
+    for db in [&beta_db, &gamma_db] {
+        db.write_meta(&AgentMeta {
+            description: Some(format!(
+                "\n Role \u{2066}<@other>\u{2069}\t {}",
+                "é".repeat(160)
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let (id, db) = registry.create_session(Some("cli")).await.unwrap();
+    registry
+        .attach_agent_to_session(&id.0, &alpha)
+        .await
+        .unwrap();
+    registry
+        .attach_agent_to_session(&id.0, &beta)
+        .await
+        .unwrap();
+    let mut roster = Session::new(id, db.clone()).await.read_meta().await.agents;
+    roster.push(crate::session::AgentRef {
+        display_name: gamma.display_name,
+        db_id: gamma.db_id.to_string(),
+        home_pubkey: Some(gamma.pubkey.to_string()),
+    });
+    let summaries = registry
+        .room_descriptions(&db, server.agent_index(), &roster, "alpha")
+        .await;
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries["beta"];
+    assert_eq!(summary.chars().count(), 160);
+    assert_eq!(summary, &format!("Role other {}", "é".repeat(149)));
+
+    let beta_ref = roster
+        .iter_mut()
+        .find(|entry| entry.display_name == "beta")
+        .unwrap();
+    beta_ref.db_id = alpha.db_id.to_string();
+    assert!(
+        registry
+            .room_descriptions(&db, server.agent_index(), &roster, "alpha")
+            .await
+            .is_empty()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn costs_command_preserves_operator_text_contract() {
     let (_instance, server, registry) = server_fixture().await;
     let (id, db) = registry.create_session(Some("cli")).await.unwrap();

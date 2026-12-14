@@ -2,6 +2,7 @@
 
 use super::Server;
 use crate::grants::Grants;
+use crate::hosted_index::DbEntry;
 use crate::session::JobRequest;
 use crate::session::jobs::{AcceptedAgentJob, JobState, StagedAgentDefinition, read_accepted_job};
 use crate::session::{EntryType, Session, SessionCatalogEntry, SessionStatus};
@@ -18,6 +19,32 @@ pub(super) fn job_wait_ready(state: &JobState) -> bool {
             state,
             JobState::Interrupted { .. } | JobState::NeedsInput { .. }
         )
+}
+
+struct JobParentAuthority {
+    name: String,
+    tool_ceilings: BTreeMap<String, Grants>,
+    capability_ceiling: Grants,
+    child_depth: usize,
+    max_call_depth: usize,
+}
+
+impl JobParentAuthority {
+    fn target_depth_ceiling(&self, agent: &crate::agent::Agent) -> anyhow::Result<usize> {
+        let max_call_depth = self.max_call_depth.min(agent.max_spawn_depth as usize);
+        anyhow::ensure!(
+            self.child_depth <= max_call_depth && self.child_depth <= 128,
+            "spawn depth exceeds Agent ceiling"
+        );
+        Ok(max_call_depth)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct PeerAgentSummary {
+    display_name: String,
+    db_id: String,
+    description: Option<String>,
 }
 
 impl Server {
@@ -46,13 +73,12 @@ impl Server {
             .build_from_db_config(&entry.display_name, &config))
     }
 
-    /// Derive authority from the parent and hosted target. Only the executor validates jobs.
-    async fn derive_job_definition(
+    /// The optional discovery caller is host-resolved, not a tool argument.
+    async fn read_job_parent_authority(
         &self,
         parent_id: &str,
-        agent_ref: &str,
-        task: &str,
-    ) -> anyhow::Result<(StagedAgentDefinition, String, crate::hosted_index::DbEntry)> {
+        caller: Option<&DbEntry>,
+    ) -> anyhow::Result<JobParentAuthority> {
         let parent_row = self
             .registry
             .list_sessions()
@@ -112,6 +138,16 @@ impl Server {
                     == Some(parent_host.pubkey.to_string().as_str()),
             "invalid published job: parent Agent is not home on executor"
         );
+        if let Some(caller) = caller {
+            anyhow::ensure!(
+                *caller == parent_host
+                    && self.agent_index.find_unique_by_name(parent_name)?
+                        == Some(parent_host.clone())
+                    && strict_session_agents(&parent_db).await? == meta.agents,
+                "caller does not match job parent"
+            );
+            crate::session::SessionRegistry::check_index_membership(&parent_db, caller).await?;
+        }
         let parent_agent = self.read_job_authority(&parent_host).await?;
         let strict_capabilities = strict_session_capabilities(&parent_db).await?;
         anyhow::ensure!(
@@ -123,20 +159,6 @@ impl Server {
                 ),
             "narrow or malformed parent scope is not supported by local broad jobs"
         );
-        let target = self
-            .agent_index
-            .find_by_name(agent_ref)
-            .or_else(|| {
-                ID::parse(agent_ref)
-                    .ok()
-                    .and_then(|id| self.agent_index.find_by_id(&id))
-            })
-            .ok_or_else(|| anyhow::anyhow!("target Agent not hosted on executor"))?;
-        let target_name = target.display_name.clone();
-        self.agents
-            .get(&target_name)
-            .ok_or_else(|| anyhow::anyhow!("target Agent runtime unavailable"))?;
-        let target_agent = self.read_job_authority(&target).await?;
         let parent_active = self
             .active_extensions_for_agent(parent_id, parent_name)
             .await;
@@ -167,29 +189,117 @@ impl Server {
                 );
             tool_ceilings.insert(name, grants);
         }
-        let ceiling = strict_capabilities.attenuate(Some(&parent_agent.capabilities));
-        let definition = StagedAgentDefinition {
-            target: target_name.clone(),
-            task: task.to_string(),
-            executor_pubkey: target.pubkey.to_string(),
-            call_depth: inherited
-                .as_ref()
-                .map_or(1, |authority| authority.call_depth + 1),
+        let child_depth = inherited
+            .as_ref()
+            .map_or(Some(1), |authority| authority.call_depth.checked_add(1))
+            .context("spawn depth exceeds Agent ceiling")?;
+        Ok(JobParentAuthority {
+            name: parent_name.clone(),
+            tool_ceilings,
+            capability_ceiling: strict_capabilities.attenuate(Some(&parent_agent.capabilities)),
+            child_depth,
             max_call_depth: inherited
                 .as_ref()
                 .map_or(parent_agent.max_spawn_depth as usize, |authority| {
                     authority.max_call_depth
-                })
-                .min(target_agent.max_spawn_depth as usize),
-            allowed_tools: tool_ceilings.keys().cloned().collect(),
-            tool_ceilings,
-            capability_ceiling: ceiling.clone(),
+                }),
+        })
+    }
+
+    async fn job_target_depth_ceiling(
+        &self,
+        parent: &JobParentAuthority,
+        target: &DbEntry,
+    ) -> anyhow::Result<usize> {
+        self.agents
+            .get(&target.display_name)
+            .ok_or_else(|| anyhow::anyhow!("target Agent runtime unavailable"))?;
+        parent.target_depth_ceiling(&self.read_job_authority(target).await?)
+    }
+
+    fn resolve_job_target(&self, agent_ref: &str) -> Option<DbEntry> {
+        self.agent_index.find_by_name(agent_ref).or_else(|| {
+            ID::parse(agent_ref)
+                .ok()
+                .and_then(|id| self.agent_index.find_by_id(&id))
+        })
+    }
+
+    /// Derive authority from the parent and hosted target. Only the executor validates jobs.
+    async fn derive_job_definition(
+        &self,
+        parent_id: &str,
+        agent_ref: &str,
+        task: &str,
+    ) -> anyhow::Result<(StagedAgentDefinition, String, DbEntry)> {
+        let parent = self.read_job_parent_authority(parent_id, None).await?;
+        let target = self
+            .resolve_job_target(agent_ref)
+            .ok_or_else(|| anyhow::anyhow!("target Agent not hosted on executor"))?;
+        let definition = StagedAgentDefinition {
+            target: target.display_name.clone(),
+            task: task.to_string(),
+            executor_pubkey: target.pubkey.to_string(),
+            call_depth: parent.child_depth,
+            max_call_depth: self.job_target_depth_ceiling(&parent, &target).await?,
+            allowed_tools: parent.tool_ceilings.keys().cloned().collect(),
+            tool_ceilings: parent.tool_ceilings,
+            capability_ceiling: parent.capability_ceiling,
         };
-        anyhow::ensure!(
-            definition.call_depth <= definition.max_call_depth && definition.call_depth <= 128,
-            "spawn depth exceeds Agent ceiling"
-        );
-        Ok((definition, parent_name.to_string(), target))
+        Ok((definition, parent.name, target))
+    }
+
+    /// Read-only preview. Submission and subsequent admission still validate independently.
+    pub(crate) async fn list_peer_agents(
+        &self,
+        parent_id: &str,
+        caller: &DbEntry,
+    ) -> Vec<PeerAgentSummary> {
+        if !self.is_executor_authorized() {
+            return Vec::new();
+        }
+        let Ok(parent) = self
+            .read_job_parent_authority(parent_id, Some(caller))
+            .await
+        else {
+            return Vec::new();
+        };
+        if !parent.tool_ceilings.contains_key("spawn_agent") {
+            return Vec::new();
+        }
+
+        let mut candidates = self.agent_index.list();
+        candidates
+            .sort_unstable_by(|a, b| (&a.display_name, &a.db_id).cmp(&(&b.display_name, &b.db_id)));
+        let mut summaries = Vec::new();
+        for target in candidates {
+            let db_id = target.db_id.to_string();
+            if target.db_id == caller.db_id
+                || target.pubkey == caller.pubkey
+                || self
+                    .agent_index
+                    .find_unique_by_name(&target.display_name)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(&target)
+                || self.resolve_job_target(&db_id).as_ref() != Some(&target)
+                || self
+                    .job_target_depth_ceiling(&parent, &target)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
+            if let Ok(meta) = self.registry.read_peer_agent_meta(&target).await {
+                summaries.push(PeerAgentSummary {
+                    display_name: target.display_name,
+                    db_id,
+                    description: meta.public_description(),
+                });
+            }
+        }
+        summaries
     }
 
     /// Prewritten requests are data, not execution authority. A malformed
