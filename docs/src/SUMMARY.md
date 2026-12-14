@@ -45,6 +45,7 @@
 - [Skills & Prompts](design/skills_and_prompts.md)
 - [Model Info Store](design/model_info_store.md)
 - [Checkpointed Job Waits](design/checkpointed_waits.md)
+- [Job Clarification](design/job_clarification.md)
 - [Automatic Compaction](design/autocompaction.md)
 - [Nested Tool Activity](design/tool_activity.md)
 - [Inspecting Worker Sessions](design/worker_sessions.md)
