@@ -455,6 +455,12 @@ impl SessionRegistry {
     /// delegation and the one prewritten Directive before using its fields.
     pub(crate) async fn read_job_request(db: &Database) -> anyhow::Result<JobRequest> {
         let txn = db.new_transaction().await?;
+        Self::read_job_request_in_txn(&txn).await
+    }
+
+    pub(crate) async fn read_job_request_in_txn(
+        txn: &eidetica::transaction::Transaction,
+    ) -> anyhow::Result<JobRequest> {
         let doc = txn
             .get_store::<DocStore>(JOB_REQUEST_STORE)
             .await?

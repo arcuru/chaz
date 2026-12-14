@@ -153,6 +153,10 @@ struct Process {
 
 impl Fixture {
     async fn new(name: &str) -> Self {
+        Self::with_config(name, AgentDbConfig::default()).await
+    }
+
+    async fn with_config(name: &str, config: AgentDbConfig) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join(format!("{name}.sock"));
         let (owner, mut user) = Instance::create_backend(
@@ -165,7 +169,7 @@ impl Fixture {
         let (agent_db, pubkey) = create_agent_db(
             &mut user,
             "default",
-            &AgentDbConfig::default(),
+            &config,
             &AgentMeta {
                 display_name: Some("default".into()),
                 ..Default::default()
@@ -261,6 +265,9 @@ impl Fixture {
         } else {
             server.tools.register(wait_tool);
         }
+        server.tools.register(crate::tools::JobReplyTool {
+            server: slot.clone(),
+        });
         server.tools.register(Effect {
             calls: self.effects.clone(),
             sessions: self.sessions.clone(),
@@ -2209,6 +2216,291 @@ fn assert_parent_dropped(fx: &Fixture) {
     assert!(!retained, "the live parent Session/context was retained");
 }
 
+async fn clarification_parent(fx: &Fixture, server: &Server) -> String {
+    let (parent, _) = server
+        .registry
+        .create_session(Some("clarifying-parent"))
+        .await
+        .unwrap();
+    server
+        .registry
+        .attach_agent_to_session(&parent.0, &fx.agent)
+        .await
+        .unwrap();
+    parent.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_clarification_unavailable_without_parent_tool_scope() {
+    let fx = Fixture::with_config(
+        "no-reply-scope",
+        AgentDbConfig {
+            tools: Some(vec!["job_wait".into()]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+    let process = fx.start_with(mock.clone()).await;
+    let server = &process.server;
+    let parent = clarification_parent(&fx, server).await;
+    let child = server
+        .submit_agent_job(&parent, "default", "ask a question")
+        .await
+        .unwrap();
+    let message = "job clarification unavailable: direct parent tool scope lacks job_reply";
+    assert_eq!(
+        server
+            .wait_job(&child, ASYNC_TEST_TIMEOUT)
+            .await
+            .unwrap()
+            .state,
+        JobState::Failed {
+            message: message.into()
+        }
+    );
+    let (_, db) = server.registry.open_session(&child).await.unwrap();
+    let accepted = crate::session::jobs::read_accepted_job(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!accepted.parent_can_reply());
+    assert!(
+        !accepted
+            .definition
+            .allowed_tools
+            .iter()
+            .any(|name| name == "job_reply")
+    );
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].messages.iter().any(|message| matches!(message,
+        runtime::RuntimeMessage::System(text) if text.contains("chaz_needs_input"))));
+    assert_eq!(
+        server
+            .reply_agent_job(&parent, &child, "no-question", "answer")
+            .await
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_clarification_invalid_or_ninth_question_fails_durably() {
+    let fx = Fixture::new("bounded-job-questions").await;
+    let mock = Arc::new(MockBackend::new());
+    let process = fx.start_with(mock.clone()).await;
+    let server = &process.server;
+    let parent = clarification_parent(&fx, server).await;
+    for question in ["  ".to_owned(), "é".repeat(2049)] {
+        mock.push_text(serde_json::json!({"chaz_needs_input":question}).to_string());
+        let child = server
+            .submit_agent_job(&parent, "default", "ask a question")
+            .await
+            .unwrap();
+        assert_eq!(server.wait_job(&child, ASYNC_TEST_TIMEOUT).await.unwrap().state,
+            JobState::Failed { message: "invalid job clarification: question must be nonblank and at most 4096 UTF-8 bytes".into() });
+    }
+
+    mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+    let child = server
+        .submit_agent_job(&parent, "default", "ask repeatedly")
+        .await
+        .unwrap();
+    let mut previous = None;
+    for _ in 0..8 {
+        let JobState::NeedsInput { question_id, .. } = server
+            .wait_job(&child, ASYNC_TEST_TIMEOUT)
+            .await
+            .unwrap()
+            .state
+        else {
+            panic!("expected one of the eight allowed pauses");
+        };
+        assert_ne!(previous.as_ref(), Some(&question_id));
+        mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+        server
+            .reply_agent_job(&parent, &child, &question_id, "Blue")
+            .await
+            .unwrap();
+        previous = Some(question_id);
+    }
+    let failed = JobState::Failed {
+        message: "invalid job clarification: exceeded maximum of 8 questions per job".into(),
+    };
+    assert_eq!(
+        server
+            .wait_job(&child, ASYNC_TEST_TIMEOUT)
+            .await
+            .unwrap()
+            .state,
+        failed
+    );
+    assert_eq!(mock.recorded_calls().len(), 11);
+    server.shutdown().await;
+    let restarted = fx.start().await;
+    assert_eq!(
+        restarted.server.job_status(&child).await.unwrap().state,
+        failed
+    );
+    assert_eq!(
+        restarted.server.process_session(&child).await.unwrap(),
+        None
+    );
+    assert!(restarted.child_mock.recorded_calls().is_empty());
+    restarted.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_clarification_keeps_ancestor_admission_retryable_and_holds_stale_receipt() {
+    use crate::session::jobs::{JobResult, JobTerminal, input::validate_directives_in_txn};
+    use eidetica::store::Table;
+
+    let fx = Fixture::new("clarification-ancestor").await;
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+    let process = fx.start_with(mock.clone()).await;
+    let server = &process.server;
+    let root = clarification_parent(&fx, server).await;
+    let parent = server
+        .submit_agent_job(&root, "default", "ancestor task")
+        .await
+        .unwrap();
+    let JobState::NeedsInput { question_id, .. } = server
+        .wait_job(&parent, ASYNC_TEST_TIMEOUT)
+        .await
+        .unwrap()
+        .state
+    else {
+        panic!("expected a paused ancestor");
+    };
+    await_no_processing(server, &parent).await;
+    // Keep the answer and descendant queued so no model can race the checks.
+    let _permits = server
+        .semaphore
+        .clone()
+        .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)
+        .unwrap();
+    let (_, db) = server.registry.open_session(&parent).await.unwrap();
+    let snapshot = db.snapshot().await.unwrap();
+    let accepted = crate::session::jobs::read_accepted_job(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let paused = Session::try_new_at(ConversationId(parent.clone()), db.clone(), &snapshot)
+        .await
+        .unwrap();
+    let attempts = paused.attempts_for_test().await;
+    assert_eq!(attempts.len(), 1);
+
+    // A stray Directive, even with the original sender, is not an answer.
+    let txn = db.new_transaction().await.unwrap();
+    let id = txn
+        .get_store::<Table<SessionEntry>>("entries")
+        .await
+        .unwrap()
+        .insert(SessionEntry {
+            sender: "submitter".into(),
+            content: "unlinked".into(),
+            timestamp: Utc::now() - chrono::Duration::days(1),
+            entry_type: EntryType::Directive,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let child = server
+        .submit_agent_job(&parent, "default", "descendant task")
+        .await
+        .unwrap();
+    let (_, child_db) = server.registry.open_session(&child).await.unwrap();
+    let error = server.register_accepted_job(&child_db).await.unwrap_err();
+    assert_eq!(error.to_string(), "job parent validation failed");
+    assert!(format!("{error:#}").contains("unauthorized Directive"));
+    assert_eq!(
+        server.job_status(&child).await.unwrap().state,
+        JobState::Pending
+    );
+
+    let txn = db.new_transaction().await.unwrap();
+    assert!(
+        txn.get_store::<Table<SessionEntry>>("entries")
+            .await
+            .unwrap()
+            .delete(id)
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
+    server
+        .reply_agent_job(&root, &parent, &question_id, "Blue")
+        .await
+        .unwrap();
+    assert_eq!(
+        server.job_status(&parent).await.unwrap().state,
+        JobState::Queued
+    );
+    let txn = db.new_transaction_at(&snapshot).await.unwrap();
+    let old_answers: Vec<_> = paused
+        .entries_with_ids()
+        .filter(|(id, entry)| {
+            entry.entry_type == EntryType::Directive && id.as_str() != accepted.directive_id
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert!(old_answers.is_empty());
+    validate_directives_in_txn(&txn, &accepted, &old_answers)
+        .await
+        .unwrap();
+    assert!(
+        validate_directives_in_txn(
+            &db.new_transaction().await.unwrap(),
+            &accepted,
+            &old_answers
+        )
+        .await
+        .is_err()
+    );
+    assert!(server.adopt_indexed_job(&child).await.unwrap());
+    assert_eq!(
+        server.job_status(&child).await.unwrap().state,
+        JobState::Queued
+    );
+
+    // Simulate a competing terminal receipt from the earlier turn arriving
+    // after the answer. It must not be attached to the queued answer.
+    let txn = db.new_transaction().await.unwrap();
+    crate::session::jobs::write_job_result_in_txn(
+        &txn,
+        &JobResult {
+            attempt_id: attempts[0].attempt_id.clone(),
+            terminal: JobTerminal::Success { text: None },
+            execution_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    for error in [
+        server.job_status(&parent).await.unwrap_err(),
+        server
+            .reply_agent_job(&root, &parent, &question_id, "Again")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            format!("{error:#}")
+                .contains("job terminal receipt is inconsistent with current Directive")
+        );
+    }
+    assert_eq!(mock.recorded_calls().len(), 1);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     let fx = Fixture::new("wait-needs-input").await;
@@ -2245,6 +2537,13 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     };
     assert!(!question_id.is_empty());
     assert_eq!(question, "Which?");
+    assert!(
+        parent.process.child_mock.recorded_calls()[0]
+            .messages
+            .iter()
+            .any(|message| matches!(message,
+        runtime::RuntimeMessage::System(text) if text.contains("chaz_needs_input")))
+    );
     let result = wait_result(&parent.mock.recorded_calls()[1]);
     assert_eq!(
         result,
@@ -2263,6 +2562,21 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     assert_eq!(checkpoints(&parent.db).await, retired);
     assert_eq!(server.job_status(&child).await.unwrap(), status);
     assert!(restarted.child_mock.recorded_calls().is_empty());
+
+    let child_session = Session::new(ConversationId(child.clone()), child_db.clone()).await;
+    child_session
+        .update_meta(|meta| meta.agents[0].home_pubkey = None)
+        .await
+        .unwrap();
+    let error = server
+        .reply_agent_job(&parent.sid, &child, question_id, "no home")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("accepted job Agent/home or scope differs"));
+    child_session
+        .update_meta(|meta| meta.agents[0].home_pubkey = Some(fx.agent.pubkey.to_string()))
+        .await
+        .unwrap();
 
     let (other, _) = server
         .registry

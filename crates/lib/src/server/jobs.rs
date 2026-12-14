@@ -197,7 +197,7 @@ impl Server {
     async fn inspect_published_job(
         &self,
         db: &eidetica::Database,
-    ) -> anyhow::Result<(JobRequest, String)> {
+    ) -> anyhow::Result<(JobRequest, String, Option<AcceptedAgentJob>)> {
         let id = db.root_id().to_string();
         let label = format!("job-stage:submitter:{id}");
         let txn = self.registry.chaz_group().new_transaction().await?;
@@ -220,7 +220,8 @@ impl Server {
                     && row.status == SessionStatus::Active),
             "invalid published job: catalog differs"
         );
-        let txn = db.new_transaction().await?;
+        let snapshot = db.snapshot().await?;
+        let txn = db.new_transaction_at(&snapshot).await?;
         let marker = txn.get_store::<DocStore>("meta").await?.get_all().await?;
         let kind: Option<String> = marker.get("kind").map(|v| v.try_into()).transpose()?;
         let name: Option<String> = marker
@@ -232,7 +233,7 @@ impl Server {
                 && name.as_deref() == Some(label.as_str()),
             "invalid published job: marker differs"
         );
-        let request = crate::session::SessionRegistry::read_job_request(db).await?;
+        let request = crate::session::SessionRegistry::read_job_request_in_txn(&txn).await?;
         anyhow::ensure!(
             !request.parent_id.is_empty()
                 && !request.target.is_empty()
@@ -262,21 +263,31 @@ impl Server {
                 && delegation.permission_bounds.min.is_none(),
             "invalid published job: parent delegation differs"
         );
-        let child = Session::new(ConversationId(id), db.clone()).await;
+        let child = Box::pin(Session::try_new_at(
+            ConversationId(id),
+            db.clone(),
+            &snapshot,
+        ))
+        .await?;
+        let accepted = crate::session::jobs::read_accepted_job_in_txn(&txn).await?;
         let mut entries = child.entries_with_ids();
-        let (directive_id, first) = entries
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("invalid published job: missing Directive"))?;
-        let remaining = entries.collect::<Vec<_>>();
-        let accepted = read_accepted_job(db).await?;
+        let (directive_id, first) = match accepted.as_ref() {
+            Some(job) => entries.find(|(id, _)| id.as_str() == job.directive_id),
+            None => entries.next(),
+        }
+        .ok_or_else(|| anyhow::anyhow!("invalid published job: missing Directive"))?;
+        let remaining = || {
+            child
+                .entries_with_ids()
+                .filter(|(id, _)| *id != directive_id)
+        };
         if let Some(job) = &accepted {
-            let ids: Vec<_> = remaining
-                .iter()
-                .filter(|(_, e)| e.entry_type == EntryType::Directive)
+            let ids: Vec<_> = remaining()
+                .filter(|(_, entry)| entry.entry_type == EntryType::Directive)
                 .map(|(id, _)| id.as_str())
                 .collect();
-            Box::pin(crate::session::jobs::input::validate_directives(
-                db, job, &ids,
+            Box::pin(crate::session::jobs::input::validate_directives_in_txn(
+                &txn, job, &ids,
             ))
             .await?;
         }
@@ -284,18 +295,18 @@ impl Server {
             first.entry_type == EntryType::Directive
                 && first.content == request.task
                 && first.sender == "submitter"
-                && (accepted.is_some() || remaining.is_empty())
-                && !remaining
-                    .iter()
-                    .any(|(_, entry)| entry.entry_type == EntryType::Message
-                        && entry.sender != request.target),
+                && (accepted.is_some() || remaining().next().is_none())
+                && !remaining().any(|(_, entry)| entry.entry_type == EntryType::Message
+                    && entry.sender != request.target),
             "invalid published job: altered or multiple Directives"
         );
-        Ok((request, directive_id.as_str().to_string()))
+        Ok((request, directive_id.as_str().to_string(), accepted))
     }
 
     /// Complete the parent's admission check before deriving a nested child's
     /// authority, rather than nesting two large validators on one poll stack.
+    /// Ancestor validation failures hold rather than permanently rejecting a
+    /// descendant so transient parent/ancestor read errors remain retryable.
     async fn validate_job_parent(&self, parent_id: &str) -> anyhow::Result<()> {
         let (_, parent_db) = self.registry.open_session(parent_id).await?;
         let parent_is_job = self.registry.list_sessions().await?.iter().any(|row| {
@@ -307,7 +318,10 @@ impl Server {
         });
         if parent_is_job {
             anyhow::ensure!(
-                self.validate_accepted_job(&parent_db).await?.is_some(),
+                Box::pin(self.validate_accepted_job(&parent_db))
+                    .await
+                    .with_context(|| "job parent validation failed")?
+                    .is_some(),
                 "job parent is not accepted"
             );
         }
@@ -316,8 +330,8 @@ impl Server {
 
     async fn accept_published_job(&self, db: &eidetica::Database) -> anyhow::Result<()> {
         anyhow::ensure!(self.executor_authorized, "client cannot admit agent jobs");
-        let (request, directive_id) = self.inspect_published_job(db).await?;
-        self.validate_job_parent(&request.parent_id).await?;
+        let (request, directive_id, _) = Box::pin(self.inspect_published_job(db)).await?;
+        Box::pin(self.validate_job_parent(&request.parent_id)).await?;
         let (definition, _, target) = self
             .derive_job_definition(&request.parent_id, &request.target, &request.task)
             .await
@@ -513,20 +527,19 @@ impl Server {
         &self,
         child_db: &eidetica::Database,
     ) -> anyhow::Result<AcceptedAgentJob> {
-        let original = read_accepted_job(child_db)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("job has no acceptance"))?;
+        let mut original = None;
         let mut current = child_db.clone();
         for _ in 0..128 {
-            let accepted = read_accepted_job(&current)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("job ancestor has no acceptance"))?;
+            let (request, directive_id, accepted) =
+                Box::pin(self.inspect_published_job(&current)).await?;
+            let accepted =
+                accepted.ok_or_else(|| anyhow::anyhow!("job ancestor has no acceptance"))?;
+            original.get_or_insert_with(|| accepted.clone());
             anyhow::ensure!(
                 (1..=128).contains(&accepted.definition.call_depth)
                     && accepted.definition.call_depth <= accepted.definition.max_call_depth,
                 "accepted job has invalid depth"
             );
-            let (request, directive_id) = self.inspect_published_job(&current).await?;
             anyhow::ensure!(
                 request.parent_id == accepted.parent_id && directive_id == accepted.directive_id,
                 "accepted job request differs"
@@ -592,7 +605,7 @@ impl Server {
                 .as_deref()
                 .is_some_and(|source| source.starts_with("job-stage:submitter:"))
             {
-                return Ok(original);
+                return original.ok_or_else(|| anyhow::anyhow!("job has no acceptance"));
             }
             current = parent_db;
         }
@@ -607,7 +620,9 @@ impl Server {
         if read_accepted_job(child_db).await?.is_none() {
             return Ok(None);
         }
-        Ok(Some(self.validate_published_chain(child_db).await?))
+        Ok(Some(
+            Box::pin(self.validate_published_chain(child_db)).await?,
+        ))
     }
 }
 
@@ -707,6 +722,10 @@ impl Server {
         let accepted = Box::pin(self.validate_accepted_job(&db))
             .await?
             .ok_or_else(|| anyhow::anyhow!("job not accepted"))?;
+        anyhow::ensure!(
+            accepted.parent_can_reply(),
+            "job clarification unavailable: direct parent tool scope lacks job_reply"
+        );
         anyhow::ensure!(
             accepted.parent_id == parent_id
                 && self

@@ -1141,6 +1141,8 @@ New job requests and terminal receipts use native Eidetica records. Compatible C
 
 An accepted Agent job can ask its direct parent a question instead of finishing. To pause, the child must return `{"chaz_needs_input":"Which?"}` as its entire final response: no Markdown fence or surrounding prose. The question must be nonblank and at most 4,096 UTF-8 bytes. A job can pause up to eight times. Workers do not support this protocol. Use it only in trusted local setups, and upgrade all participating peers before using it.
 
+The child is offered this protocol only if its direct parent's pinned tool scope includes `job_reply`. It does not grant the tool to an older or narrower parent. An explicit clarification request when unavailable, a blank or oversized question, or a ninth question ends the job with a `Failed` diagnostic. A parent with that scope can still need approval to answer.
+
 The question is persisted in the child session DB. `job_status` and `job_wait` both report `NeedsInput` with the same `question_id` and `question`. A wait stops observing as soon as it sees the pause; normal checkpoint retirement and slot reacquisition still apply before the parent can continue.
 
 Only the direct parent, from a persisted turn, can answer with [`job_reply`](tools.md#job_reply). The reply submits a new Directive in the same child DB, correlated with the question. Execution stays on the job's original home peer and under its original authority. There is no automatic replay of the reply or of a follow-up turn whose execution is uncertain. If interrupted or unsure whether a reply took effect, inspect `job_status` and the child transcript before trying again.

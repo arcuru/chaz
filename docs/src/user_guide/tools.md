@@ -375,7 +375,7 @@ Answers the current question of an accepted Agent job. Only the direct parent ca
 }
 ```
 
-All three arguments are required. Use the `session_db_id` from `spawn_agent` and the `question_id` from `NeedsInput`. The reply must be nonblank and at most 4,096 UTF-8 bytes. On success the tool returns `{"session_db_id":"<child DB ID>","state":"submitted"}`; call `job_wait` again to observe what happens next. A stale or duplicate reply fails with `stale or unknown job question`. If submission is uncertain, inspect status and the child transcript before retrying. See [Pausing an Agent job for clarification](agents.md#pausing-an-agent-job-for-clarification) for the protocol and a walkthrough.
+The direct parent's pinned tool scope must include `job_reply`; this protocol does not add it to older jobs or narrower scopes. All three arguments are required. Use the `session_db_id` from `spawn_agent` and the `question_id` from `NeedsInput`. The reply must be nonblank and at most 4,096 UTF-8 bytes. On success the tool returns `{"session_db_id":"<child DB ID>","state":"submitted"}`; call `job_wait` again to observe what happens next. A stale or duplicate reply fails with `stale or unknown job question`. If submission is uncertain, inspect status and the child transcript before retrying. See [Pausing an Agent job for clarification](agents.md#pausing-an-agent-job-for-clarification) for the protocol and a walkthrough.
 
 ### spawn_worker
 
