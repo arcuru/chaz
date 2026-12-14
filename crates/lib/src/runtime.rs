@@ -2615,7 +2615,11 @@ async fn run_prepared_turn(
                             });
                             messages.push(RuntimeMessage::ToolResult {
                                 call_id: tool_calls[0].id.clone(),
-                                content: output.into(),
+                                content: if silent {
+                                    output.into()
+                                } else {
+                                    wrap_tool_output(&tool_calls[0].name, output)
+                                },
                             });
                         }
                         projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
@@ -2679,7 +2683,7 @@ async fn run_prepared_turn(
                             model_sequence,
                             call_index,
                             call,
-                            format!("Tool error: {error}"),
+                            format!("Tool error: {error}").into(),
                             &mut matrix_send_queued,
                         )
                         .await?;
