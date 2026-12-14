@@ -2071,7 +2071,16 @@ struct WaitingParent {
 }
 
 async fn waiting_parent(fx: &Fixture, seconds: u64, worker: bool, hints: bool) -> WaitingParent {
-    let process = fx.start().await;
+    waiting_parent_on(fx, fx.start().await, seconds, worker, hints).await
+}
+
+async fn waiting_parent_on(
+    fx: &Fixture,
+    process: Process,
+    seconds: u64,
+    worker: bool,
+    hints: bool,
+) -> WaitingParent {
     process
         .server
         .suspended_wait_hints
@@ -2198,6 +2207,130 @@ fn assert_parent_dropped(fx: &Fixture) {
     };
     assert_eq!(count, 1, "the earlier tool ran once");
     assert!(!retained, "the live parent Session/context was retained");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
+    let fx = Fixture::new("wait-needs-input").await;
+    let child_mock = Arc::new(MockBackend::new());
+    child_mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+    let process = fx.start_with(child_mock).await;
+    let parent = waiting_parent_on(&fx, process, 240, false, true).await;
+    await_unloaded(&parent).await;
+    await_pending_reconciliation(&parent.process.server).await;
+    assert_eq!(parent.mock.recorded_calls().len(), 1, "still waiting");
+
+    let child_db = parent.child.db.clone();
+    let child = parent
+        .process
+        .server
+        .registry
+        .publish_agent_job(parent.child)
+        .await
+        .unwrap()
+        .0;
+    await_calls(&parent.mock, 2).await;
+    await_no_processing(&parent.process.server, &parent.sid).await;
+    assert!(
+        Utc::now() < parent.checkpoint.deadline,
+        "not a wait timeout"
+    );
+    let status = parent.process.server.job_status(&child).await.unwrap();
+    let JobState::NeedsInput {
+        question_id,
+        question,
+    } = &status.state
+    else {
+        panic!("expected a paused child: {status:?}");
+    };
+    assert!(!question_id.is_empty());
+    assert_eq!(question, "Which?");
+    let result = wait_result(&parent.mock.recorded_calls()[1]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        serde_json::to_value(&status).unwrap(),
+        "the parent receives the question and reply handle"
+    );
+    let retired = [finished_checkpoint(parent.checkpoint)];
+    assert_eq!(checkpoints(&parent.db).await, retired);
+    parent.process.server.shutdown().await;
+    drop(parent.process);
+
+    let restarted = fx.start().await;
+    let server = &restarted.server;
+    assert_eq!(server.process_session(&parent.sid).await.unwrap(), None);
+    await_no_processing(server, &parent.sid).await;
+    assert_eq!(checkpoints(&parent.db).await, retired);
+    assert_eq!(server.job_status(&child).await.unwrap(), status);
+    assert!(restarted.child_mock.recorded_calls().is_empty());
+
+    let (other, _) = server
+        .registry
+        .create_session(Some("other-parent"))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .reply_agent_job(&other.0, &child, question_id, "wrong parent answer")
+            .await
+            .is_err(),
+        "an unrelated session cannot answer the question"
+    );
+    assert!(
+        server
+            .reply_agent_job(&parent.sid, &child, "stale-question-id", "stale answer")
+            .await
+            .is_err(),
+        "the parent must answer the current question ID"
+    );
+    assert_eq!(server.job_status(&child).await.unwrap(), status);
+
+    let reply = "Use the blue folder.";
+    let gate = restarted.child_mock.block_next_call();
+    server
+        .reply_agent_job(&parent.sid, &child, question_id, reply)
+        .await
+        .unwrap();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
+        .await
+        .expect("the reply must start the next child turn");
+    assert!(
+        server
+            .reply_agent_job(&parent.sid, &child, question_id, "duplicate answer")
+            .await
+            .is_err(),
+        "an answered question cannot accept another reply"
+    );
+    let session = Session::new(ConversationId(child.clone()), child_db).await;
+    let directives: Vec<_> = session
+        .entries()
+        .iter()
+        .filter(|entry| entry.entry_type == EntryType::Directive)
+        .map(|entry| entry.content.as_str())
+        .collect();
+    assert_eq!(directives.len(), 2, "only the valid reply adds a Directive");
+    assert_eq!(directives[0], "child task");
+    assert!(directives[1].contains(reply), "{directives:?}");
+    let calls = restarted.child_mock.recorded_calls();
+    assert_eq!(calls.len(), 1, "only the new child turn reaches the model");
+    assert!(calls[0].messages.iter().any(
+        |message| matches!(message, runtime::RuntimeMessage::User(text) if text.contains(reply))
+    ));
+
+    gate.release();
+    assert_eq!(
+        server
+            .wait_job(&child, ASYNC_TEST_TIMEOUT)
+            .await
+            .unwrap()
+            .state,
+        JobState::Succeeded {
+            text: Some("finished".into())
+        }
+    );
+    assert_eq!(job_count(server).await, 1, "no replacement child DB");
+    assert_eq!(checkpoints(&parent.db).await, retired);
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
