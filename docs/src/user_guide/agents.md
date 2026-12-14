@@ -1163,10 +1163,18 @@ For a declared `researcher` Worker:
 
 ## Following up with a Worker
 
-Follow-ups are off by default. Add `worker_send` to the **parent Agent's** `tools:` list and keep the `core` extension active. If the Agent previously had no list, include every other tool it still needs: an explicit list replaces the default scope. For the walkthrough below, this is enough for the parent:
+Follow-ups are off by default. Add `worker_send` to the **parent Agent's** `tools:` list and keep the `core` extension active. An explicit list replaces the default scope, so keep the tools the parent uses and those its Workers need. A Worker can only use tools allowed by both the parent and the Worker's own tool list. For the walkthrough below, the parent's list includes all five tools from the `researcher` template above:
 
 ```yaml
-tools: [spawn_worker, worker_wait, worker_send]
+tools:
+  - spawn_worker
+  - worker_wait
+  - worker_send
+  - web_fetch
+  - calculate
+  - get_time
+  - remember
+  - recall
 ```
 
 A Worker template, preset, or inline tool list can narrow access but cannot add `worker_send` if the parent lacks it. One-shot spawns and waits do not need `worker_send`.
