@@ -351,12 +351,17 @@ impl ServiceGeneration for BridgeGeneration {
         self.built.server.startup_reconciled()
     }
 
-    fn fence(&self) {
-        self.shutdown.notify_waiters();
-        for task in &self.tasks {
-            task.abort();
+    fn fence_handle(&self) -> impl FnOnce() + use<> {
+        let shutdown = self.shutdown.clone();
+        let tasks: Vec<_> = self.tasks.iter().map(|task| task.abort_handle()).collect();
+        let fence = self.built.fence_handle();
+        move || {
+            shutdown.notify_waiters();
+            for task in tasks {
+                task.abort();
+            }
+            fence();
         }
-        self.built.fence();
     }
 
     async fn abandon(&mut self) -> Result<(), String> {

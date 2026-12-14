@@ -267,10 +267,12 @@ pub trait ServiceGeneration: Sized {
         true
     }
 
-    /// Synchronously stop admitting work and cancel owned tasks without
-    /// awaiting them. Runs before the connection is retired so nothing acts
-    /// on the resulting read failures.
-    fn fence(&self) {}
+    /// Return a synchronous stop-admission and cancellation action to run
+    /// before retiring the connection. Independent handles let supervision
+    /// fence work while shutdown still owns the writes and task joins.
+    fn fence_handle(&self) -> impl FnOnce() + use<Self> {
+        || {}
+    }
 
     /// Cleanup after the connection has been retired. Must not depend on
     /// further database reads or writes; best-effort database-backed hooks
@@ -291,7 +293,7 @@ pub trait ServiceGeneration: Sized {
     /// Abnormal-path teardown: fence, retire the connection so stalled and
     /// started requests settle with native errors, then clean up locally.
     async fn abandon_complete(&mut self) {
-        self.fence();
+        self.fence_handle()();
         retire_service_connection(&self.instance());
         while let Err(error) = self.abandon().await {
             tracing::warn!(%error, "Faulted generation cleanup incomplete; retaining ownership for retry");
@@ -313,8 +315,8 @@ impl ServiceGeneration for crate::server::BuiltServer {
     fn reconciled(&self) -> bool {
         self.server.startup_reconciled()
     }
-    fn fence(&self) {
-        crate::server::BuiltServer::fence(self);
+    fn fence_handle(&self) -> impl FnOnce() + use<> {
+        crate::server::BuiltServer::fence_handle(self)
     }
     async fn abandon(&mut self) -> Result<(), String> {
         self.try_abandon().await
@@ -372,12 +374,14 @@ where
     let mut rebuilt_unreconciled = false;
     loop {
         let instance = generation.instance();
-        let probe = async {
+        let probe = || async {
             probe_service_within(&instance, read_deadline).await?;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Ok::<(), ConnectError>(())
         };
-        tokio::select! {
+        let current = probe();
+        tokio::pin!(current);
+        let (cause, result) = tokio::select! {
             signal = shutdown() => {
                 let cause = if let Some(signal) = signal {
                     signal.log_accepted("steady_state");
@@ -385,19 +389,16 @@ where
                 } else {
                     CleanupCause::ShutdownListenerEnded
                 };
-                generation.shutdown_complete(cause).await;
-                return Ok(());
+                (cause, Ok(()))
             }
-            result = generation.finished() => {
-                generation.shutdown_complete(CleanupCause::GenerationFinished).await;
-                return result;
-            }
-            result = probe => match result {
+            result = generation.finished() => (CleanupCause::GenerationFinished, result),
+            result = &mut current => match result {
                 Ok(()) => {
                     if generation.reconciled() {
                         reconnect_attempt = 0;
                         rebuilt_unreconciled = false;
                     }
+                    continue;
                 }
                 Err(error) if error.is_transient_service() && !rebuilt_unreconciled => {
                     tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
@@ -428,6 +429,7 @@ where
                         }
                     }).await?;
                     rebuilt_unreconciled = true;
+                    continue;
                 }
                 Err(error @ ConnectError::Unresponsive { .. }) => {
                     return fault_generation(generation, &shutdown, error.into()).await;
@@ -438,11 +440,37 @@ where
                     return fault_generation(generation, &shutdown, error).await;
                 }
                 Err(error) => {
-                    generation.shutdown_complete(CleanupCause::ServiceProbeFailed).await;
-                    return Err(error.into());
+                    current.set(probe());
+                    (CleanupCause::ServiceProbeFailed, Err(error.into()))
                 }
             }
+        };
+
+        // Keep the pending probe's original deadline, then keep probing even
+        // if the socket only stalls partway through session shutdown hooks.
+        let failure = async {
+            loop {
+                if let Err(error) = (&mut current).await {
+                    break error;
+                }
+                current.set(probe());
+            }
+        };
+        let fence = generation.fence_handle();
+        let cleanup = generation.shutdown_complete(cause);
+        tokio::pin!(cleanup);
+        tokio::select! {
+            () = &mut cleanup => {}
+            error = failure => {
+                tracing::error!(%error, cause = cause.as_str(),
+                    "Service failed during cleanup; retiring connection. Started writes may have committed and are not replayed");
+                fence();
+                retire_service_connection(&instance);
+                // Don't drop in-flight writes, drained joins or MCP retries.
+                cleanup.await;
+            }
         }
+        return result;
     }
 }
 
@@ -1677,12 +1705,22 @@ eidetica:
         task.await.unwrap().unwrap();
     }
 
-    /// The real executor runtime over a wedged service socket. Ordinary
-    /// shutdown stalls in database-backed deregistration (the incident's
-    /// cleanup coupling); the fault path fences, retires the connection,
-    /// joins owned work and removes the session locally.
+    #[tokio::test]
+    async fn wedged_cleanup_after_shutdown_signal() {
+        wedged_cleanup(CleanupCause::TerminalShutdown).await;
+    }
+
+    #[tokio::test]
+    async fn wedged_cleanup_after_bridge_finishes() {
+        wedged_cleanup(CleanupCause::GenerationFinished).await;
+    }
+
     #[tokio::test]
     async fn faulted_runtime_cleanup_completes_over_a_wedged_connection() {
+        wedged_cleanup(CleanupCause::ServiceProbeFailed).await;
+    }
+
+    async fn wedged_cleanup(cause: CleanupCause) {
         let (dir, shutdown, task, _owner, _url) = service_fixture("wedged").await;
         let (proxy_url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
         let connected = connect_with(
@@ -1741,28 +1779,79 @@ eidetica:
             stuck_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
 
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), built.try_shutdown())
-                .await
-                .is_err(),
-            "ordinary shutdown waits on a database read over the wedged connection"
-        );
-
-        tokio::time::timeout(std::time::Duration::from_secs(10), built.abandon_complete())
+        let server = built.server.clone();
+        let instance = built.instance();
+        let deadline = std::time::Duration::from_millis(500);
+        let exit = async {
+            if cause == CleanupCause::GenerationFinished {
+                let mut generation = crate::bridge::process::BridgeGeneration::new(
+                    built,
+                    std::sync::Arc::new(tokio::sync::Notify::new()),
+                );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                generation.spawn(async move {
+                    rx.await.unwrap();
+                    anyhow::bail!("transport ended")
+                });
+                let supervisor = supervise_service_within(
+                    &mut generation,
+                    || async { panic!("unexpected reconnect") },
+                    std::future::pending,
+                    deadline,
+                );
+                tokio::pin!(supervisor);
+                assert!(futures::poll!(&mut supervisor).is_pending());
+                tx.send(()).unwrap();
+                assert_eq!(supervisor.await.unwrap_err().to_string(), "transport ended");
+            } else {
+                let (tx, stop) = stop_signal();
+                let supervisor = supervise_service_within(
+                    &mut built,
+                    || async { panic!("unexpected reconnect") },
+                    stop,
+                    deadline,
+                );
+                tokio::pin!(supervisor);
+                assert!(futures::poll!(&mut supervisor).is_pending());
+                if cause == CleanupCause::ServiceProbeFailed {
+                    // Let the probe expire first. Fault cleanup must finish
+                    // before the supervisor receives a shutdown signal.
+                    tokio::select! {
+                        result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                        () = async {
+                            while !server.registered_session_ids().await.is_empty() {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        } => {}
+                    }
+                    tx.send(true).unwrap();
+                    assert!(
+                        supervisor
+                            .await
+                            .unwrap_err()
+                            .to_string()
+                            .contains("unresponsive")
+                    );
+                } else {
+                    tx.send(true).unwrap();
+                    supervisor.await.unwrap();
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), exit)
             .await
-            .expect("fault cleanup must complete without the service answering");
-        assert!(built.server.registered_session_ids().await.is_empty());
+            .expect("terminal cleanup must complete without a second signal or service reply");
+        assert!(server.registered_session_ids().await.is_empty());
         assert!(
             !stuck_finished.load(std::sync::atomic::Ordering::SeqCst),
             "cancelled work must not resume on the retired connection's error"
         );
         assert!(
-            probe_service_within(&built.instance(), std::time::Duration::from_secs(5))
+            probe_service_within(&instance, std::time::Duration::from_secs(5))
                 .await
                 .unwrap_err()
                 .is_transient_service()
         );
-        drop(built);
         drop(shutdown);
         task.await.unwrap().unwrap();
     }
