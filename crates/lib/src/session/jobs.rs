@@ -132,6 +132,10 @@ impl JobState {
 pub struct JobStatus {
     pub session_db_id: String,
     pub state: JobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_error: Option<&'static str>,
 }
 
 const JOB_REJECTION: &str = "job_rejection";
@@ -320,7 +324,10 @@ async fn status_at(
 ) -> anyhow::Result<JobStatus> {
     let txn = db.new_transaction_at(snapshot).await?;
     let accepted = read_accepted_job_in_txn(&txn).await?;
+    let mut artifact = None;
+    let mut contract_error = None;
     let state = if let Some(accepted) = accepted {
+        let contract = crate::output_contract::read(&txn, &accepted.directive_id).await?;
         // The TUI supplies its pinned transcript; other observers hydrate it once.
         let loaded;
         let session = if let Some(session) = session {
@@ -415,7 +422,21 @@ async fn status_at(
                     "job receipt attempt differs"
                 );
                 match receipt.terminal {
-                    JobTerminal::Success { text } => JobState::Succeeded { text },
+                    JobTerminal::Success { text } => match contract {
+                        Some(contract) => match contract.validate(text.as_deref()) {
+                            Ok(value) => {
+                                artifact = Some(value);
+                                JobState::Succeeded { text: None }
+                            }
+                            Err(code) => {
+                                contract_error = Some(code);
+                                JobState::Failed {
+                                    message: format!("Output contract violation: {code}"),
+                                }
+                            }
+                        },
+                        None => JobState::Succeeded { text },
+                    },
                     JobTerminal::Failure { message } => JobState::Failed { message },
                 }
             }
@@ -457,6 +478,8 @@ async fn status_at(
     Ok(JobStatus {
         session_db_id: db.root_id().to_string(),
         state,
+        artifact,
+        contract_error,
     })
 }
 

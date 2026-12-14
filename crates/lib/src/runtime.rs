@@ -2118,7 +2118,7 @@ async fn run_prepared_turn(
                     content,
                     provider_extra,
                     metadata,
-                } if !content.trim().is_empty() => {
+                } if tool_ctx.require_final_reply || !content.trim().is_empty() => {
                     let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                     record_runtime(
                         &recorder,
@@ -2387,7 +2387,9 @@ async fn run_prepared_turn(
 
         match response {
             LLMResponse::Text { ref content, .. }
-                if tool_ctx.allow_no_reply && content.trim().is_empty() =>
+                if !tool_ctx.require_final_reply
+                    && tool_ctx.allow_no_reply
+                    && content.trim().is_empty() =>
             {
                 return Err("opted-in turn returned empty text without calling no_reply".into());
             }
@@ -2395,7 +2397,7 @@ async fn run_prepared_turn(
                 content,
                 provider_extra,
                 metadata,
-            } if !content.trim().is_empty() => {
+            } if tool_ctx.require_final_reply || !content.trim().is_empty() => {
                 let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                 record_runtime(
                     &recorder,

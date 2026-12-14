@@ -2290,6 +2290,7 @@ impl Server {
         parent: &eidetica::Database,
         directive: SessionEntry,
         call: Option<crate::session::worker_links::WorkerCallSite>,
+        contract: Option<&crate::output_contract::Contract>,
         agent_name: &str,
         backend: BackendManager,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
@@ -2326,8 +2327,8 @@ impl Server {
             .await?;
         let id = child.root_id().to_string();
         let setup = async {
-            let directive_id = Session::prepare_worker_directive(
-                &child, parent, &spawn_id, directive, call.is_some(),
+            let directive_id = Session::prepare_worker_directive_with_contract(
+                &child, parent, &spawn_id, directive, call.is_some(), contract,
             ).await?;
             if let Some(call) = call {
                 crate::session::worker_links::publish_spawn(parent, &child, &spawn_id, directive_id.clone(), call).await?;
@@ -4053,6 +4054,21 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     }
                 }
             };
+            let require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+                let contract = async {
+                    let txn = claim_db.new_transaction().await?;
+                    crate::output_contract::read(&txn, attempt.request_id.as_str()).await
+                }.await;
+                match contract {
+                    Ok(contract) => contract.is_some(),
+                    Err(error) => {
+                        warn!(%error, session_db_id, "Cannot load spawn output contract");
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
                 agent_identity,
@@ -4068,6 +4084,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 tools: scoped_tools,
                 profile,
                 allow_no_reply: attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                require_final_reply,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4302,8 +4319,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 if error.contains(EXECUTION_YIELDED) || error.starts_with(runtime::JOB_EXECUTION_YIELDED));
             let mut reply_preflight_failed = false;
             let (final_entry, outbound) = match result {
-                Ok(outcome) if tool_ctx.allow_no_reply && outcome.body.trim().is_empty() => {
-                    // The terminal no_reply was recorded as the turn's model fact.
+                Ok(outcome) if (tool_ctx.allow_no_reply || tool_ctx.require_final_reply) && outcome.body.trim().is_empty() => {
+                    // The terminal empty reply was recorded as the turn's model fact.
                     (None, None)
                 }
                 Ok(outcome) => {

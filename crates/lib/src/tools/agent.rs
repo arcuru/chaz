@@ -1,3 +1,4 @@
+use crate::output_contract;
 use crate::tool::{ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolPolicy};
 use serde_json::Value;
 use std::future::Future;
@@ -17,6 +18,7 @@ impl Tool for SpawnAgent {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "output_schema": output_contract::parameter(),
                     "agent_ref": {
                         "type": "string",
                         "description": "Target Agent display name or DB ID hosted on this executor."
@@ -65,10 +67,12 @@ impl Tool for SpawnAgent {
             let args = arguments
                 .as_object()
                 .ok_or_else(|| "spawn_agent needs an object".to_string())?;
-            if let Some(unknown) = args
-                .keys()
-                .find(|key| !matches!(key.as_str(), "agent_ref" | "agent" | "task" | "context"))
-            {
+            if let Some(unknown) = args.keys().find(|key| {
+                !matches!(
+                    key.as_str(),
+                    "agent_ref" | "agent" | "task" | "context" | "output_schema"
+                )
+            }) {
                 return Err(format!(
                     "Unsupported spawn_agent argument '{unknown}': narrow/workspace scope, overrides and synchronous execution are unavailable"
                 )
@@ -85,10 +89,14 @@ impl Tool for SpawnAgent {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| "Missing 'task' argument".to_string())?;
-            let directive = match args.get("context").and_then(Value::as_str) {
+            let contract = output_contract::parse(args.get("output_schema"))?;
+            let mut directive = match args.get("context").and_then(Value::as_str) {
                 Some(context) if !context.is_empty() => format!("{task}\n\nContext: {context}"),
                 _ => task.to_string(),
             };
+            if let Some(contract) = &contract {
+                contract.instruct(&mut directive);
+            }
             let turn_id = ctx
                 .turn_request_id
                 .as_ref()
@@ -102,7 +110,12 @@ impl Tool for SpawnAgent {
                 session.database().root_id().to_string()
             };
             let session_db_id = server
-                .submit_agent_job(&parent_id, agent_ref, &directive)
+                .submit_agent_job_with_contract(
+                    &parent_id,
+                    agent_ref,
+                    &directive,
+                    contract.as_ref(),
+                )
                 .await
                 .map_err(|error| format!("Job submission failed: {error}"))?;
             Ok(serde_json::json!({
