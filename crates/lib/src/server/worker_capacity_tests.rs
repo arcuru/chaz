@@ -720,8 +720,75 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
             .unwrap()
             .is_none()
     );
+    // A stored contract may be unreadable both before an outcome and after
+    // a reply exists. Neither may be mistaken for an ordinary text spawn.
+    let wait = crate::tools::WorkerWait {
+        server: slot.clone(),
+    };
+    let mut ctx = tool_context(
+        Arc::new(Mutex::new(Session::new(sid.clone(), db.clone()).await)),
+        server.tools.clone(),
+    );
+    ctx.agent_name = "default".into();
+    ctx.tool_call_site = Some(first[0].call.clone());
+    let args =
+        serde_json::json!({"session_db_id": first[0].child_session_id, "timeout_seconds": 30});
+    let mut valid_pending = args.clone();
+    valid_pending["timeout_seconds"] = 1.into();
+    assert_eq!(
+        crate::tool::Tool::execute(&wait, valid_pending, &ctx)
+            .await
+            .unwrap(),
+        r#"{"state":"pending"}"#
+    );
+    let expect_unavailable = || async {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::tool::Tool::execute(&wait, args.clone(), &ctx),
+        )
+        .await
+        .expect("invalid stored contract must not wait for an outcome");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Worker result unavailable for this invocation"
+        );
+    };
+    let set_invalid_contract = |invalid| async {
+        let txn = child_db.new_transaction().await.unwrap();
+        txn.get_store::<eidetica::store::Table<serde_json::Value>>("spawn_output_contracts")
+            .await
+            .unwrap()
+            .set(first[0].directive_id.as_str(), invalid)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    };
+    let unsupported = serde_json::json!({"version": 2, "schema": {"type": "object"}});
+    for invalid in [unsupported.clone(), serde_json::json!({"version": 1})] {
+        set_invalid_contract(invalid).await;
+        expect_unavailable().await;
+    }
+    // Restore the ordinary spawn before its synchronous parent reads the reply.
+    let txn = child_db.new_transaction().await.unwrap();
+    assert!(
+        txn.get_store::<eidetica::store::Table<serde_json::Value>>("spawn_output_contracts")
+            .await
+            .unwrap()
+            .delete(first[0].directive_id.as_str())
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
     gate.release();
     await_no_processing(&server, &sid.0).await;
+    assert!(
+        latest_worker_outcome(&child_db, &first[0].directive_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    set_invalid_contract(unsupported).await;
+    expect_unavailable().await;
     let mut links = worker_spawns(&db).await.unwrap();
     links.sort_by_key(|link| link.call.model_sequence);
     assert_eq!(links.len(), 2);

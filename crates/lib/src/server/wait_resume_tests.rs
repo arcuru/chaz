@@ -790,6 +790,82 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work() {
+    use crate::session::jobs::{JobTerminal, read_job_result};
+    use serde_json::{Value, json};
+
+    let fx = Fixture::new("invalid-stored-contract").await;
+    let process = fx.start().await;
+    let registry = &process.server.registry;
+    let (sid, _) = registry
+        .create_session(Some("contract-parent"))
+        .await
+        .unwrap();
+    registry
+        .attach_agent_to_session(&sid.0, &fx.agent)
+        .await
+        .unwrap();
+    let contract = crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+    for invalid in [
+        json!({"version": 2, "schema": {"type": "object"}}),
+        json!({"version": 1}),
+    ] {
+        let prepared = registry
+            .prepare_agent_job_with_contract(&sid.0, "default", "child task", contract.as_ref())
+            .await
+            .unwrap();
+        let db = prepared.db.clone();
+        let txn = db.new_transaction().await.unwrap();
+        let directives = txn
+            .get_store::<eidetica::store::Table<SessionEntry>>("entries")
+            .await
+            .unwrap()
+            .search(|entry| entry.entry_type == EntryType::Directive)
+            .await
+            .unwrap();
+        let [(directive, _)] = directives.as_slice() else {
+            panic!("expected one staged Directive")
+        };
+        txn.get_store::<eidetica::store::Table<Value>>("spawn_output_contracts")
+            .await
+            .unwrap()
+            .set(directive, invalid)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let child = registry.publish_agent_job(prepared).await.unwrap();
+        let receipt = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(receipt) = read_job_result(&db).await.unwrap() {
+                    break receipt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("invalid stored contract left the attempt without a terminal receipt");
+        assert_eq!(
+            receipt.terminal,
+            JobTerminal::Failure {
+                message: "Error: Cannot load spawn output contract".into()
+            }
+        );
+        assert!(receipt.execution_id.is_some());
+        let session = Session::new(child.clone(), db).await;
+        let attempts = session.attempts_for_test().await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].attempt_id, receipt.attempt_id);
+        assert_eq!(
+            attempts[0].status,
+            crate::session::TurnAttemptStatus::Completed
+        );
+        assert!(process.server.job_status(&child.0).await.is_err());
+        assert!(process.child_mock.recorded_calls().is_empty());
+    }
+    process.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_restart() {
     use serde_json::json;
     let fx = Fixture::new("structured-wait").await;
