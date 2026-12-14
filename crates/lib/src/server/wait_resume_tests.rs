@@ -2064,6 +2064,132 @@ async fn user_stop_during_resumed_job_wait_pairs_history_and_preserves_monitor_d
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_structured_replies_match_live_context_after_wait_restart() {
+    use crate::session::steering::JobInputRequest;
+    use runtime::{LLMResponse, RuntimeMessage, ToolCallRequest};
+    use serde_json::json;
+
+    let fx = Fixture::new("structured-steered-wait").await;
+    let live = Arc::new(MockBackend::new());
+    let a = fx.start_with(live.clone()).await;
+    let registry = a.server.registry.clone();
+    let (root, _) = registry.create_session(Some("root")).await.unwrap();
+    registry
+        .attach_agent_to_session(&root.0, &fx.agent)
+        .await
+        .unwrap();
+    let contract = crate::output_contract::parse(Some(&json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"]
+    })))
+    .unwrap()
+    .unwrap();
+    let mut task = "orchestrate".to_string();
+    contract.instruct(&mut task);
+    let parent = registry
+        .prepare_agent_job_with_contract(&root.0, "default", &task, Some(&contract))
+        .await
+        .unwrap();
+    let db = parent.db.clone();
+    let job = db.root_id().to_string();
+    let child = registry
+        .prepare_agent_job(&job, "default", "child task")
+        .await
+        .unwrap();
+
+    let gates: Vec<_> = (0..4).map(|_| live.block_next_call()).collect();
+    live.push_tool_calls([(
+        "superseded".into(),
+        "finish".into(),
+        r#"{"approved":true}"#.into(),
+    )]);
+    live.push_text(" \n");
+    live.push_response(Ok(LLMResponse::Text {
+        content: String::new(),
+        provider_extra: serde_json::Map::from_iter([(
+            "reasoning_content".into(),
+            json!("reconsider"),
+        )]),
+        metadata: None,
+    }));
+    live.push_text("");
+    live.push_tool_calls([("rejected".into(), "finish".into(), "{}".into())]);
+    live.push_tool_calls([wait_call(&child.db.root_id().to_string(), 240)]);
+    registry.publish_agent_job(parent).await.unwrap();
+    for (sequence, gate) in gates.into_iter().enumerate() {
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
+            .await
+            .unwrap();
+        let attempt = Session::steering_attempts(&db)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        a.server
+            .submit_job_input(
+                &job,
+                JobInputRequest::new(attempt, format!("correction {sequence}")),
+            )
+            .await
+            .unwrap();
+        gate.release();
+    }
+    let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        loop {
+            if let Some(checkpoint) = checkpoints(&db).await.pop() {
+                break checkpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("structured job must checkpoint the wait after steering");
+    let live_calls = live.recorded_calls();
+    assert_eq!(live_calls.len(), 6);
+    assert_eq!(checkpoint.model_sequence, 5);
+    a.server.shutdown().await;
+    drop(a);
+
+    let replay = Arc::new(MockBackend::new());
+    replay.push_text("child complete");
+    replay.push_tool_calls([(
+        "final".into(),
+        "finish".into(),
+        r#"{"approved":false}"#.into(),
+    )]);
+    let b = fx.start_with(replay.clone()).await;
+    await_resumed(&b, &checkpoint.attempt_id).await;
+    registry.publish_agent_job(child).await.unwrap();
+    let status = b.server.wait_job(&job, ASYNC_TEST_TIMEOUT).await.unwrap();
+    b.server.shutdown().await;
+
+    let calls = replay.recorded_calls();
+    let [_, continuation] = calls.as_slice() else {
+        panic!("expected one child response and one resumed call");
+    };
+    let [prefix @ .., wait, result] = continuation.messages.as_slice() else {
+        panic!("missing paired wait exchange");
+    };
+    assert!(
+        matches!(wait, RuntimeMessage::AssistantToolCalls { tool_calls, .. }
+        if matches!(tool_calls.as_slice(), [ToolCallRequest { id, .. }] if id == "wait"))
+    );
+    assert!(
+        matches!(result, RuntimeMessage::ToolResult { call_id, content }
+        if call_id == "wait" && content.contains("child complete"))
+    );
+    assert_eq!(
+        prefix, live_calls[5].messages,
+        "replay changed the model's pre-wait context"
+    );
+    assert!(!prefix.contains(&RuntimeMessage::Assistant(String::new())));
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["artifact"],
+        json!({"approved": false})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpointed_wait_restores_prior_steering_without_model_or_effect_replay() {
     let fx = Fixture::new("wait-prior-steering").await;
     let crashed = crash_while_waiting_with_input(&fx, 240, ChildAtCrash::Unpublished, true).await;

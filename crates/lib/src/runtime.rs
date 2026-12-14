@@ -2034,7 +2034,7 @@ async fn run_prepared_turn(
                         acc.record(m);
                     }
                     if !pending.is_empty() {
-                        if !content.trim().is_empty() {
+                        if !content.is_empty() || !provider_extra.is_empty() {
                             projector.note_exchange(messages.len(), model_sequence);
                             messages.push(RuntimeMessage::assistant(content, provider_extra));
                         }
@@ -2317,7 +2317,8 @@ async fn run_prepared_turn(
                     acc.record(m);
                 }
                 if !pending.is_empty() {
-                    if !content.trim().is_empty() {
+                    // Match exact wait replay: only omit wholly empty assistant output.
+                    if !content.is_empty() || !provider_extra.is_empty() {
                         projector.note_exchange(messages.len(), model_sequence);
                         messages.push(RuntimeMessage::assistant(content, provider_extra));
                     }
@@ -2498,7 +2499,11 @@ async fn run_prepared_turn(
                             });
                             messages.push(RuntimeMessage::ToolResult {
                                 call_id: tool_calls[0].id.clone(),
-                                content: output.into(),
+                                content: if silent {
+                                    output.into()
+                                } else {
+                                    wrap_tool_output(&tool_calls[0].name, output)
+                                },
                             });
                         }
                         projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
