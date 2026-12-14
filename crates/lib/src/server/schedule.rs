@@ -890,6 +890,10 @@ impl Server {
                 .prepare_durable_context(&s, agent_name, None, &active_extensions)
                 .await?;
             let roster: Vec<String> = meta.agents.iter().map(|a| a.display_name.clone()).collect();
+            let descriptions = self
+                .registry
+                .room_descriptions(session_db, &self.agent_index, &meta.agents, agent_name)
+                .await;
             let mut builder = ContextBuilder::from_history(
                 &view,
                 agent_name,
@@ -903,6 +907,7 @@ impl Server {
                 .with_tools(&tool_defs)
                 .with_max_tokens_override(max_tokens_override)
                 .with_room_participants(&roster)
+                .with_room_descriptions(&descriptions)
                 .with_extension_hub(self.extensions.clone())
                 .with_session_db(session_db)
                 .with_agent_identity(tool_ctx.agent_identity.as_ref())
