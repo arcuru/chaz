@@ -19,7 +19,7 @@ declares — `Tool` and `Command` are registrations; the other hook kinds run at
 | ------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_prune`     | Tool, _(context projection)_ | Opt-in historical pointers and `tool_history_query`; see [Pointers instead of old tool payloads](#pointers-instead-of-old-tool-payloads).            |
 | `baseline_context`  | _(context strategy)_         | Required default history/layout selection; see [One required context strategy](#one-required-context-strategy).                                      |
-| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`. Core execution and orchestration tools.                                 |
+| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`, `worker_wait`, and opt-in [`worker_send`](tools.md#worker_send).        |
 | `system`            | Tool                         | `get_time`, `calculate`, `describe_tool`. Small dependency-free helpers.                                                                             |
 | `fs`                | Tool                         | `read_file`, `write_file`, `edit_file`.                                                                                                              |
 | `web`               | Tool                         | `web_fetch`, `web_search`.                                                                                                                           |
@@ -38,6 +38,8 @@ Disabling an extension hides its tools from the LLM and stops its activation-gat
 extensions are practical floors — chaz still runs without them, but
 agents lose `shell`, `spawn_agent`, `get_time`, etc. The configured context
 strategy is different: disabling it stops model dispatch, rather than hiding tools.
+
+Enabling `core` alone does not enable Worker follow-ups. The parent Agent must also name `worker_send` in its `tools:` list. See [Following up with a Worker](agents.md#following-up-with-a-worker) for setup and an example.
 
 ## Listing extensions
 

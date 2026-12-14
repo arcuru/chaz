@@ -2,7 +2,7 @@
 
 Chaz Agents have persistent identity as _Living Agents_ — each Agent is its own eidetica database signed by a per-Agent key. Whoever holds the key hosts the Agent. Sessions declare participating Agents by listing their pubkeys in the session's AuthSettings; routing follows key possession.
 
-An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a child session with no keys or persistent identity of its own, created by `spawn_worker` and continued with `worker_send`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
+An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a child session with no keys or persistent identity of its own, created by `spawn_worker` and optionally continued with `worker_send`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
 
 Agents are created through administration, not root configuration: `/agent new` creates an Agent DB on this peer and `/agent import` joins one shared from another peer. Root `config.yaml` holds only local runner settings (backends, connections, paths, bridges) plus runner preferences such as `default_agents` that _name_ hosted agents. Worker templates declared under an Agent travel with that Agent's DB as part of its config. See [Startup and the first agent](#startup-and-the-first-agent) and [The Agent DB decides](#the-agent-db-decides).
 
@@ -222,20 +222,20 @@ An agent that still needs its one-time [migration](#migration-and-writer-compati
 
 Reload replaces this complete editable scope, not the whole Agent DB. **Omitting restrictions resets them too**; defaults are not inferred from whether a value looks deliberate.
 
-| Field                                | Default when omitted                                        |
-| ------------------------------------ | ----------------------------------------------------------- |
-| `version`, `agent_id`                | Required format version and full stable identity            |
-| `system_prompt`                      | Empty inline text                                           |
-| `system_prompt_files`                | `[]`; ordered relative source paths inside this folder      |
-| `model`                              | `null`; use normal model resolution                         |
-| `tools`                              | `null`; no agent-specific tool allowlist (`[]` allows none) |
-| `workers`                            | `[]`; remove all templates                                  |
-| `max_spawn_depth`                    | `null`; runtime default 10                                  |
-| `autonomous`                         | `false`                                                     |
-| `presets`                            | `{}`                                                        |
-| `tool_profile`, `max_context_tokens` | `null`; normal defaults                                     |
-| `capabilities`                       | `{}`; no agent-specific capability ceiling                  |
-| `grants`                             | `{}`; no agent-specific per-tool grants                     |
+| Field                                | Default when omitted                                                 |
+| ------------------------------------ | -------------------------------------------------------------------- |
+| `version`, `agent_id`                | Required format version and full stable identity                     |
+| `system_prompt`                      | Empty inline text                                                    |
+| `system_prompt_files`                | `[]`; ordered relative source paths inside this folder               |
+| `model`                              | `null`; use normal model resolution                                  |
+| `tools`                              | `null`; default tool scope excludes `worker_send` (`[]` allows none) |
+| `workers`                            | `[]`; remove all templates                                           |
+| `max_spawn_depth`                    | `null`; runtime default 10                                           |
+| `autonomous`                         | `false`                                                              |
+| `presets`                            | `{}`                                                                 |
+| `tool_profile`, `max_context_tokens` | `null`; normal defaults                                              |
+| `capabilities`                       | `{}`; no agent-specific capability ceiling                           |
+| `grants`                             | `{}`; no agent-specific per-tool grants                              |
 
 `false`, empty lists and values equal to a default are real values. Nullable fields also accept explicit `null`. Existing host/tool/session restrictions and capability attenuation still apply after an agent-specific restriction is removed.
 
@@ -1068,10 +1068,10 @@ use the tool when you need a Fresh target.
 
 Tool access is controlled at two levels:
 
-1. **Agent / Worker definition**: the `tools:` field restricts which tools an Agent (or a Worker template under it) can see. Supports exact names and glob patterns (`"filesystem__*"` matches all tools from that MCP server namespace — the `__` separator matches the namespacing chaz uses for discovered MCP tools). `tools: null` (or omitted) means "inherit from parent" on a Worker; on an Agent it means "all tools".
+1. **Agent / Worker definition**: the `tools:` field restricts which tools an Agent (or a Worker template under it) can see. Supports exact names and glob patterns (`"filesystem__*"` matches all tools from that MCP server namespace — the `__` separator matches the namespacing chaz uses for discovered MCP tools). `tools: null` (or omitted) means "inherit from parent" on a Worker; on an Agent it allows tools from active extensions and registered MCP tools, except `worker_send`.
 2. **Transitive narrowing**: An Agent job pins the parent's effective tool/grant ceiling at admission and intersects it with the target Agent's scope at execution. `spawn_worker` keeps its own synchronous Worker-template scoping.
 
-A child cannot widen its parent's tool authority. Agent jobs exclude `spawn_worker` from their inherited tools.
+A child cannot widen its parent's tool authority. Agent jobs exclude `spawn_worker` and `worker_send` from their inherited tools.
 
 ## Spawn Permissions
 
@@ -1162,6 +1162,14 @@ For a declared `researcher` Worker:
 3. A short wait can return `{"state":"pending"}`. Wait again in the same turn; it did not cancel or resubmit anything. If a later turn tries the same handle, it gets `Tool error: Worker result unavailable for this invocation`. Inspect the Worker in the session UI if you have access rather than submitting it again on the basis of that error.
 
 ## Following up with a Worker
+
+Follow-ups are off by default. Add `worker_send` to the **parent Agent's** `tools:` list and keep the `core` extension active. If the Agent previously had no list, include every other tool it still needs: an explicit list replaces the default scope. For the walkthrough below, this is enough for the parent:
+
+```yaml
+tools: [spawn_worker, worker_wait, worker_send]
+```
+
+A Worker template, preset, or inline tool list can narrow access but cannot add `worker_send` if the parent lacks it. One-shot spawns and waits do not need `worker_send`.
 
 Only the original Agent in the original parent session can ask a follow-up, including on a later turn. The executor keeps the Worker's prompt, model selection, depth, concrete tool list and per-tool grant ceilings in memory. A new turn uses the same child transcript, subject to context limits. Current restrictions can narrow access but editing the parent cannot raise those ceilings. A restart leaves the transcript available for inspection, not execution.
 

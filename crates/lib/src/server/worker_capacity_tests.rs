@@ -11,7 +11,7 @@ async fn worker_fixture() -> (
     Arc<MockBackend>,
 ) {
     let (owner, server, registry) = server_fixture().await;
-    let (slot, child) = install_worker_fixture(&server, &registry, &[]).await;
+    let (slot, child) = install_worker_fixture(&server, &registry, &[], None).await;
     (owner, server, slot, child)
 }
 
@@ -19,9 +19,11 @@ async fn install_worker_fixture(
     server: &Arc<Server>,
     registry: &crate::session::SessionRegistry,
     tools: &[&str],
+    parent_tools: Option<&[&str]>,
 ) -> (crate::instance::ServerSlot, Arc<MockBackend>) {
     let (_, adb) = seed_agent(server, registry, "default").await;
     adb.write_config(&AgentDbConfig {
+        tools: parent_tools.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
         workers: vec![crate::agent_db::WorkerDbConfig {
             name: "helper".into(),
             tools: Some(tools.iter().map(|name| (*name).to_owned()).collect()),
@@ -656,7 +658,7 @@ async fn worker_stop_observation_and_reacquisition(user_stop: bool) {
 async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     use crate::session::worker_links::*;
     let (_owner, server, registry) = server_fixture().await;
-    let (slot, child) = install_worker_fixture(&server, &registry, &["worker_wait"]).await;
+    let (slot, child) = install_worker_fixture(&server, &registry, &["worker_wait"], None).await;
     child.push_text("first child result");
     child.push_text(r#"{"count":"wrong"}"#);
     child.push_text(r#"{ "count": 2 }"#);
@@ -994,7 +996,13 @@ async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
         }
     }
     server.tools.register(GrantProbe);
-    let (slot, child) = install_worker_fixture(&server, &registry, &["grant_probe"]).await;
+    let (slot, child) = install_worker_fixture(
+        &server,
+        &registry,
+        &["grant_probe"],
+        Some(&["spawn_worker", "worker_send", "worker_wait", "grant_probe"]),
+    )
+    .await;
     let parent = Arc::new(MockBackend::new());
     let backend =
         BackendManager::with_mock(parent.clone(), crate::test_support::empty_secrets().await);
@@ -1241,7 +1249,7 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         &["spawn_worker"],
     )
     .await;
-    let (slot, children_mock) = install_worker_fixture(&server, &registry, &[]).await;
+    let (slot, children_mock) = install_worker_fixture(&server, &registry, &[], None).await;
     let owner = server.agent_index.find_by_name("default").unwrap();
     let adb = server.open_agent_db_by_name("default").await.unwrap();
     let (sid, db) = registry.create_session(Some("tui")).await.unwrap();

@@ -384,6 +384,8 @@ By default, `spawn_worker` waits for the answer. It keeps the Agent's execution 
 
 ### worker_send
 
+Off by default, even when the Agent's `tools:` list is omitted. Include `worker_send` by name in the parent Agent's list and keep `core` active. An explicit list replaces the default scope, so include any other tools the parent needs, such as `spawn_worker` and `worker_wait`.
+
 Pass the exact `session_db_id` from an asynchronous spawn and a nonempty `message`. The default is to return the reply inline. `async: true` returns after submission; `worker_wait` then observes this request. Optional `output_schema` works as for `spawn_worker` and applies only to this answer. Model, preset, tools and grants cannot be overridden. See [Following up with a Worker](agents.md#following-up-with-a-worker).
 
 ### worker_wait

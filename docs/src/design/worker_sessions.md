@@ -81,6 +81,8 @@ in the child. Inspect the existing records before considering another spawn.
 
 ## Following up without restoring authority
 
+`worker_send` belongs to `core` but is not in the default tool scope. The parent Agent must name it in its `tools:` allowlist. Child scopes can retain or remove that permission, not introduce it. This changes neither one-shot spawning nor the format of any Worker records. See [Following up with a Worker](../user_guide/agents.md#following-up-with-a-worker) for setup.
+
 `worker_send` serializes submission against the live child runtime. It checks the parent session and Agent, current participation and writer, reciprocal spawn and native call, and the previous Directive's terminal outcome. The parent records the new call and Directive ID before the child transaction commits and wakes execution. A partial write can leave a reference without a Directive; it does not authorize replay. Each answer uses the existing per-Directive outcome protocol. Waits select the newest request for that child in the caller's invocation, not an arbitrary later message.
 
 The runtime captures concrete tool names and effective grant ceilings at spawn. Each turn still applies current restrictions. Neither the stored references nor a new template lookup can recreate this runtime.
