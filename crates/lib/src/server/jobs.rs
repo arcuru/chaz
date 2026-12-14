@@ -3,7 +3,7 @@
 use super::Server;
 use crate::grants::Grants;
 use crate::session::JobRequest;
-use crate::session::jobs::{AcceptedAgentJob, StagedAgentDefinition, read_accepted_job};
+use crate::session::jobs::{AcceptedAgentJob, JobState, StagedAgentDefinition, read_accepted_job};
 use crate::session::{EntryType, Session, SessionCatalogEntry, SessionStatus};
 use crate::tool::ScopedTools;
 use crate::types::ConversationId;
@@ -11,6 +11,14 @@ use anyhow::Context as _;
 use eidetica::entry::ID;
 use eidetica::store::DocStore;
 use std::collections::BTreeMap;
+
+pub(super) fn job_wait_ready(state: &JobState) -> bool {
+    state.is_terminal()
+        || matches!(
+            state,
+            JobState::Interrupted { .. } | JobState::NeedsInput { .. }
+        )
+}
 
 impl Server {
     /// Job authority cannot use the permissive per-turn hydrator: an unreadable
@@ -695,12 +703,7 @@ impl Server {
         let observation = async {
             loop {
                 let status = self.job_status(session_db_id).await?;
-                if status.state.is_terminal()
-                    || matches!(
-                        status.state,
-                        crate::session::jobs::JobState::Interrupted { .. }
-                    )
-                {
+                if job_wait_ready(&status.state) {
                     return Ok(status);
                 }
                 tokio::select! {
