@@ -405,13 +405,22 @@ impl BuiltServer {
     /// task before the connection is retired, so no task resumes on a failed
     /// read. Joining happens in [`Self::try_abandon`].
     pub fn fence(&self) {
-        let _ = self.server.mcp_registry().begin_close();
-        self.server_slot.clear();
-        self.server.begin_shutdown();
-        for slot in &self.tasks {
-            if let Ok(slot) = slot.try_lock()
-                && let Some(task) = slot.as_ref()
-            {
+        self.fence_handle()();
+    }
+
+    pub(crate) fn fence_handle(&self) -> impl FnOnce() + use<> {
+        let server = self.server.clone();
+        let slot = self.server_slot.clone();
+        let tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter_map(|task| Some(task.try_lock().ok()?.as_ref()?.abort_handle()))
+            .collect();
+        move || {
+            let _ = server.mcp_registry().begin_close();
+            slot.clear();
+            server.begin_shutdown();
+            for task in tasks {
                 task.abort();
             }
         }
