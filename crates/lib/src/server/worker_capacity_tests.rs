@@ -1022,6 +1022,7 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     assert_eq!(mock.recorded_calls().len(), 4);
     let calls = child.recorded_calls();
     assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call.tools.iter().any(|t| t.name == "finish" && t.parameters["properties"]["approved"]["type"] == "boolean")));
     assert!(calls[2].messages.iter().any(|m| matches!(m, runtime::RuntimeMessage::ToolResult {call_id,content} if call_id == "invalid" && content.contains("schema_mismatch"))));
     let tool_results: Vec<_> = mock
         .recorded_calls()
@@ -1172,7 +1173,8 @@ async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
     assert_eq!(child_calls.len(), 2);
     // A Worker inherits its parent's Agent identity, so its Directive
     // is rendered as an assistant message in the model context.
-    assert!(child_calls[0].messages.iter().any(|m| matches!(m, runtime::RuntimeMessage::Assistant(text) if text.contains("Reply with only one JSON object"))));
+    assert!(child_calls[0].tools.iter().any(|t| t.name == "finish"));
+    assert!(!child_calls[1].tools.iter().any(|t| t.name == "finish"));
     assert!(
         child_calls[1]
             .messages
@@ -1426,7 +1428,11 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         } else {
             "interactive parent final"
         };
-        children_mock.push_text(first_reply);
+        if is_schedule {
+            children_mock.push_tool_calls([("submit".into(), "finish".into(), first_reply.into())]);
+        } else {
+            children_mock.push_text(first_reply);
+        }
         children_mock.push_err(crate::error::LlmError::Configuration {
             message: "exact second failure".into(),
         });

@@ -1052,6 +1052,8 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
         .unwrap();
     assert_eq!(node.artifact.as_ref(), Some(&artifact));
     let calls = mock.recorded_calls();
+    assert!(calls[0].tools.iter().any(|t| t.name == "finish" && &t.parameters == contract.schema()));
+    assert!(calls[1..].iter().all(|call| !call.tools.iter().any(|t| t.name == "finish")));
     let session = Session::new(ConversationId(crashed.sid.clone()), crashed.db.clone()).await;
     let rows = session
         .turn_transcript(&crashed.checkpoint.attempt_id)
@@ -2101,7 +2103,7 @@ async fn superseded_structured_replies_match_live_context_after_wait_restart() {
 
     let mock = Arc::new(MockBackend::new());
     mock.push_text("grandchild finished");
-    mock.push_text(r#"{"done":true}"#);
+    mock.push_tool_calls([("submit".into(), "finish".into(),r#"{"done":true}"#.into())]);
     let b = fx.start_with(mock.clone()).await;
     await_resumed(&b, &crashed.checkpoint.attempt_id).await;
     crashed
@@ -2168,7 +2170,7 @@ async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
     faults.fail_store_reads(None);
     let mock = Arc::new(MockBackend::new());
     mock.push_text("grandchild finished");
-    mock.push_text(r#"{"done":true}"#);
+    mock.push_tool_calls([("submit".into(), "finish".into(),r#"{"done":true}"#.into())]);
     let recovered = fx.start_with(mock.clone()).await;
     await_branches(&crashed.parent_db, 3).await;
     crashed
@@ -2544,6 +2546,132 @@ async fn user_stop_during_resumed_job_wait_pairs_history_and_preserves_monitor_d
             .is_empty()
     );
     c.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_finish_and_rejections_match_live_context_after_wait_restart() {
+    use crate::session::steering::JobInputRequest;
+    use runtime::{LLMResponse, RuntimeMessage, ToolCallRequest};
+    use serde_json::json;
+
+    let fx = Fixture::new("structured-steered-wait").await;
+    let live = Arc::new(MockBackend::new());
+    let a = fx.start_with(live.clone()).await;
+    let registry = a.server.registry.clone();
+    let (root, _) = registry.create_session(Some("root")).await.unwrap();
+    registry
+        .attach_agent_to_session(&root.0, &fx.agent)
+        .await
+        .unwrap();
+    let contract = crate::output_contract::parse(Some(&json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"]
+    })))
+    .unwrap()
+    .unwrap();
+    let mut task = "orchestrate".to_string();
+    contract.instruct(&mut task);
+    let parent = registry
+        .prepare_agent_job_with_contract(&root.0, "default", &task, Some(&contract))
+        .await
+        .unwrap();
+    let db = parent.db.clone();
+    let job = db.root_id().to_string();
+    let child = registry
+        .prepare_agent_job(&job, "default", "child task")
+        .await
+        .unwrap();
+
+    let gates: Vec<_> = (0..4).map(|_| live.block_next_call()).collect();
+    live.push_tool_calls([(
+        "superseded".into(),
+        "finish".into(),
+        r#"{"approved":true}"#.into(),
+    )]);
+    live.push_text(" \n");
+    live.push_response(Ok(LLMResponse::Text {
+        content: String::new(),
+        provider_extra: serde_json::Map::from_iter([(
+            "reasoning_content".into(),
+            json!("reconsider"),
+        )]),
+        metadata: None,
+    }));
+    live.push_text("");
+    live.push_tool_calls([("rejected".into(), "finish".into(), "{}".into())]);
+    live.push_tool_calls([wait_call(&child.db.root_id().to_string(), 240)]);
+    registry.publish_agent_job(parent).await.unwrap();
+    for (sequence, gate) in gates.into_iter().enumerate() {
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
+            .await
+            .unwrap();
+        let attempt = Session::steering_attempts(&db)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        a.server
+            .submit_job_input(
+                &job,
+                JobInputRequest::new(attempt, format!("correction {sequence}")),
+            )
+            .await
+            .unwrap();
+        gate.release();
+    }
+    let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        loop {
+            if let Some(checkpoint) = checkpoints(&db).await.pop() {
+                break checkpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("structured job must checkpoint the wait after steering");
+    let live_calls = live.recorded_calls();
+    assert_eq!(live_calls.len(), 6);
+    assert_eq!(checkpoint.model_sequence, 5);
+    a.server.shutdown().await;
+    drop(a);
+
+    let replay = Arc::new(MockBackend::new());
+    replay.push_text("child complete");
+    replay.push_tool_calls([(
+        "final".into(),
+        "finish".into(),
+        r#"{"approved":false}"#.into(),
+    )]);
+    let b = fx.start_with(replay.clone()).await;
+    await_resumed(&b, &checkpoint.attempt_id).await;
+    registry.publish_agent_job(child).await.unwrap();
+    let status = b.server.wait_job(&job, ASYNC_TEST_TIMEOUT).await.unwrap();
+    b.server.shutdown().await;
+
+    let calls = replay.recorded_calls();
+    let [_, continuation] = calls.as_slice() else {
+        panic!("expected one child response and one resumed call");
+    };
+    let [prefix @ .., wait, result] = continuation.messages.as_slice() else {
+        panic!("missing paired wait exchange");
+    };
+    assert!(
+        matches!(wait, RuntimeMessage::AssistantToolCalls { tool_calls, .. }
+        if matches!(tool_calls.as_slice(), [ToolCallRequest { id, .. }] if id == "wait"))
+    );
+    assert!(
+        matches!(result, RuntimeMessage::ToolResult { call_id, content }
+        if call_id == "wait" && content.contains("child complete"))
+    );
+    assert_eq!(
+        prefix, live_calls[5].messages,
+        "replay changed the model's pre-wait context"
+    );
+    assert!(!prefix.contains(&RuntimeMessage::Assistant(String::new())));
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["artifact"],
+        json!({"approved": false})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3342,11 +3470,8 @@ async fn structured_job_requires_finish_after_clarification() {
 async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     use serde_json::json;
     // A valid artifact can look exactly like a clarification question.
-    let schema = json!({
-        "type": "object",
-        "properties": {"chaz_needs_input": {"type": "string"}},
-        "additionalProperties": false
-    });
+    // Explicit singleton string schemas are reserved, but a broad schema can carry one.
+    let schema = json!({"type":"object"});
     let contract = crate::output_contract::parse(use_finish.map(|_| &schema)).unwrap();
     let artifact = json!({"chaz_needs_input": "This is data."});
     let fx = Fixture::new("wait-needs-input").await;
@@ -3409,7 +3534,7 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
             mock.push_tool_calls([(
                 "invalid".into(),
                 "finish".into(),
-                r#"{"chaz_needs_input":false}"#.into(),
+                "[]".into(),
             )]);
             mock.push_tool_calls([("valid".into(), "finish".into(), artifact.to_string())]);
         }
