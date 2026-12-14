@@ -346,7 +346,7 @@ For both spawn tools, optional `output_schema` requests a single JSON object ins
 | `artifact`       | Validated final JSON object (up to 16384 reply bytes). Replaces the Worker `result` or leaves Agent `Succeeded.text` null.       |
 | `contract_error` | `empty_reply`, `too_large`, `invalid_json`, or `schema_mismatch`. Returned with failed state and no artifact or offending reply. |
 
-Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission.
+Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact.
 
 Creates one child session DB with its Directive, publishes its ID to the watched catalog, and returns that handle before the executor accepts or runs it; use `job_status` or `job_wait` to observe completion. See [Agents](agents.md).
 
