@@ -368,7 +368,11 @@ For a paused job, both tools return `state` as `{"NeedsInput":{"question_id":"<q
 Answers the current question of an accepted Agent job. Only the direct parent can call this tool, and only from a persisted turn. A job or question ID alone is not authorization. This tool does not apply to Workers.
 
 ```json
-{"session_db_id":"<child DB ID>","question_id":"<question ID>","reply":"The second edition."}
+{
+  "session_db_id": "<child DB ID>",
+  "question_id": "<question ID>",
+  "reply": "The second edition."
+}
 ```
 
 All three arguments are required. Use the `session_db_id` from `spawn_agent` and the `question_id` from `NeedsInput`. The reply must be nonblank and at most 4,096 UTF-8 bytes. On success the tool returns `{"session_db_id":"<child DB ID>","state":"submitted"}`; call `job_wait` again to observe what happens next. A stale or duplicate reply fails with `stale or unknown job question`. If submission is uncertain, inspect status and the child transcript before retrying. See [Pausing an Agent job for clarification](agents.md#pausing-an-agent-job-for-clarification) for the protocol and a walkthrough.

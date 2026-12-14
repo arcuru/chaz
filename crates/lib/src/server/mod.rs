@@ -2643,10 +2643,16 @@ impl Server {
         let Some((request, existing_attempt_id)) = queued.or(agent_mention) else {
             return Ok(None);
         };
-        if let Some(job) = &job_authority
-            && request.id.as_str() != job.directive_id
-        {
-            anyhow::bail!("job session contains an unauthorized turn request");
+        if let Some(job) = &job_authority {
+            let progress = crate::session::jobs::input::Progress::read(&session_db, job).await?;
+            if progress.pending.is_some() {
+                // The question Message is not a new agent-to-agent request.
+                return Ok(None);
+            }
+            anyhow::ensure!(
+                progress.permits(request.id.as_str()),
+                "job session contains an unauthorized turn request"
+            );
         }
         if let Some(job) = &job_authority
             && !self.participate_in_accepted_job(&session_db, job).await?
@@ -3087,7 +3093,10 @@ impl Server {
                 hold("job sessions cannot resume Matrix history");
                 return Ok(None);
             }
-            if request.id.as_str() != job.directive_id {
+            if !crate::session::jobs::input::Progress::read(session_db, job)
+                .await?
+                .permits(request.id.as_str())
+            {
                 hold("job session request is not its accepted Directive");
                 return Ok(None);
             }
@@ -3332,7 +3341,9 @@ impl Server {
             || crate::session::jobs::read_job_result(db).await?.is_some()
             || !self.peer_is_home_for(&sid, &job.definition.target).await
             || agent.name != job.definition.target
-            || request_id.as_str() != job.directive_id
+            || !crate::session::jobs::input::Progress::read(db, &job)
+                .await?
+                .permits(request_id.as_str())
             || !self.sessions.lock().await.contains_key(&sid)
         {
             return Ok(false);
@@ -3762,7 +3773,7 @@ impl Server {
         // the only producer of `worker_prompt`, and it is always `Some`
         // (possibly empty) from `spawn_worker`; a suffix without a prompt
         // still stands on its own rather than pulling the parent's prompt in.
-        let system_prompt = match (
+        let mut system_prompt = match (
             spawn.worker_prompt.clone(),
             spawn.worker_role_suffix.as_deref(),
         ) {
@@ -3784,6 +3795,9 @@ impl Server {
         let agent_capabilities = agent.capabilities.clone();
         let mut agent_grants = agent.grants.clone();
         if let Some(job) = &spawn.job_authority {
+            system_prompt.push_str(r#"
+
+If you need clarification from your parent, end this turn with ONLY {"chaz_needs_input":"your question"} (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job. Continue from the answer in the next Directive; do not repeat completed work."#);
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
                 let effective = parent_ceiling.attenuate(agent_grants.get(name));
                 agent_grants.insert(name.clone(), effective);

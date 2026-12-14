@@ -19,8 +19,8 @@ use crate::mcp::McpServerStatus;
 use crate::security::SecurityContext;
 use crate::tool::ToolPolicyRegistry;
 use crate::tools::{
-    ChazTool, Compact, JobReplyTool, JobStatusTool, JobWaitTool, ShellExec, SpawnAgent, SpawnWorker,
-    WorkerWait,
+    ChazTool, Compact, JobReplyTool, JobStatusTool, JobWaitTool, ShellExec, SpawnAgent,
+    SpawnWorker, WorkerWait,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;

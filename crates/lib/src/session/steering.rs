@@ -142,7 +142,9 @@ impl Session {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!(InputRefused("job attempt missing")))?;
             anyhow::ensure!(
-                attempt.request_id.as_str() == accepted.directive_id,
+                super::jobs::input::Progress::read(&self.database, &accepted)
+                    .await?
+                    .permits(attempt.request_id.as_str()),
                 InputRefused("input must name the accepted job's attempt")
             );
         }
