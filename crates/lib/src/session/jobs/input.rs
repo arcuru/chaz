@@ -18,6 +18,10 @@ struct Ask {
     chaz_needs_input: String,
 }
 
+pub(crate) fn is_question(text: &str) -> bool {
+    serde_json::from_str::<Ask>(text).is_ok()
+}
+
 fn bounded(text: &str) -> bool {
     text.len() <= 4096 && !text.trim().is_empty()
 }
