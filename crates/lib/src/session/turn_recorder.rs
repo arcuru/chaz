@@ -207,6 +207,18 @@ impl TurnRecorder {
         self.explicit_bridge_send.load(Ordering::Acquire)
     }
 
+    /// Recover a question candidate from the model fact even when the runtime
+    /// suppressed the visible text because the turn requires `finish`.
+    pub(crate) fn terminal_question(&self) -> Option<String> {
+        self.terminal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(TurnTranscriptRecord::terminal_model_text)
+            .filter(|text| jobs::input::is_question(text))
+            .map(str::to_owned)
+    }
+
     /// Settle using the caller's existing lock on this recorder's Session,
     /// held across any reply preflight and the commit.
     pub(crate) async fn complete(

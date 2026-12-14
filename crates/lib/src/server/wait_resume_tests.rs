@@ -2802,7 +2802,7 @@ struct WaitingParent {
 }
 
 async fn waiting_parent(fx: &Fixture, seconds: u64, worker: bool, hints: bool) -> WaitingParent {
-    waiting_parent_on(fx, fx.start().await, seconds, worker, hints).await
+    waiting_parent_on(fx, fx.start().await, seconds, worker, hints, None).await
 }
 
 async fn waiting_parent_on(
@@ -2811,6 +2811,7 @@ async fn waiting_parent_on(
     seconds: u64,
     worker: bool,
     hints: bool,
+    contract: Option<&crate::output_contract::Contract>,
 ) -> WaitingParent {
     process
         .server
@@ -2826,7 +2827,7 @@ async fn waiting_parent_on(
         .await
         .unwrap();
     let child = registry
-        .prepare_agent_job(&sid.0, "default", "child task")
+        .prepare_agent_job_with_contract(&sid.0, "default", "child task", contract)
         .await
         .unwrap();
     let mock = Arc::new(MockBackend::new());
@@ -3325,11 +3326,34 @@ async fn job_clarification_keeps_ancestor_admission_retryable_and_holds_stale_re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
+    assert_pause_resume_after_restart(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_pauses_resumes_and_finishes_with_artifact() {
+    assert_pause_resume_after_restart(Some(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_requires_finish_after_clarification() {
+    assert_pause_resume_after_restart(Some(false)).await;
+}
+
+async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
+    use serde_json::json;
+    // A valid artifact can look exactly like a clarification question.
+    let schema = json!({
+        "type": "object",
+        "properties": {"chaz_needs_input": {"type": "string"}},
+        "additionalProperties": false
+    });
+    let contract = crate::output_contract::parse(use_finish.map(|_| &schema)).unwrap();
+    let artifact = json!({"chaz_needs_input": "This is data."});
     let fx = Fixture::new("wait-needs-input").await;
     let child_mock = Arc::new(MockBackend::new());
     child_mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
     let process = fx.start_with(child_mock).await;
-    let parent = waiting_parent_on(&fx, process, 240, false, true).await;
+    let parent = waiting_parent_on(&fx, process, 240, false, true, contract.as_ref()).await;
     await_unloaded(&parent).await;
     await_pending_reconciliation(&parent.process.server).await;
     assert_eq!(parent.mock.recorded_calls().len(), 1, "still waiting");
@@ -3357,6 +3381,8 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     else {
         panic!("expected a paused child: {status:?}");
     };
+    assert_eq!(status.contract_error, None);
+    assert_eq!(status.artifact, None);
     assert!(!question_id.is_empty());
     assert_eq!(question, "Which?");
     assert!(
@@ -3377,7 +3403,20 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     parent.process.server.shutdown().await;
     drop(parent.process);
 
-    let restarted = fx.start().await;
+    let mock = Arc::new(MockBackend::new());
+    match use_finish {
+        Some(true) => {
+            mock.push_tool_calls([(
+                "invalid".into(),
+                "finish".into(),
+                r#"{"chaz_needs_input":false}"#.into(),
+            )]);
+            mock.push_tool_calls([("valid".into(), "finish".into(), artifact.to_string())]);
+        }
+        Some(false) => mock.push_text("{}"),
+        None => mock.push_text("finished"),
+    }
+    let restarted = fx.start_with(mock).await;
     let server = &restarted.server;
     assert_eq!(server.process_session(&parent.sid).await.unwrap(), None);
     await_no_processing(server, &parent.sid).await;
@@ -3453,7 +3492,7 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
             .is_err(),
         "an answered question cannot accept another reply"
     );
-    let session = Session::new(ConversationId(child.clone()), child_db).await;
+    let session = Session::new(ConversationId(child.clone()), child_db.clone()).await;
     let directives: Vec<_> = session
         .entries()
         .iter()
@@ -3469,17 +3508,56 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
         |message| matches!(message, runtime::RuntimeMessage::User(text) if text.contains(reply))
     ));
 
-    gate.release();
+    let finish = calls[0].tools.iter().find(|tool| tool.name == "finish");
     assert_eq!(
-        server
-            .wait_job(&child, ASYNC_TEST_TIMEOUT)
-            .await
-            .unwrap()
-            .state,
-        JobState::Succeeded {
-            text: Some("finished".into())
-        }
+        finish.map(|tool| &tool.parameters),
+        contract.as_ref().map(|c| c.schema())
     );
+    gate.release();
+    let final_status = server.wait_job(&child, ASYNC_TEST_TIMEOUT).await.unwrap();
+    match use_finish {
+        Some(true) => {
+            let calls = restarted.child_mock.recorded_calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].messages.iter().any(|message| matches!(message,
+                runtime::RuntimeMessage::ToolResult { call_id, content }
+                    if call_id == "invalid" && content.contains("schema_mismatch"))));
+            assert_eq!(final_status.contract_error, None);
+            assert_eq!(final_status.state, JobState::Succeeded { text: None });
+            assert_eq!(final_status.artifact, Some(artifact));
+        }
+        Some(false) => {
+            assert_eq!(final_status.contract_error, Some("empty_reply"));
+            assert!(matches!(final_status.state, JobState::Failed { .. }));
+            assert_eq!(final_status.artifact, None);
+        }
+        None => {
+            assert_eq!(final_status.contract_error, None);
+            assert_eq!(final_status.artifact, None);
+            assert_eq!(
+                final_status.state,
+                JobState::Succeeded {
+                    text: Some("finished".into())
+                }
+            );
+        }
+    }
+    let attempts = session.attempts_for_test().await;
+    assert_eq!(attempts.len(), 2);
+    let accepted = crate::session::jobs::read_accepted_job(&child_db)
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = crate::session::jobs::read_job_result(&child_db)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = attempts
+        .iter()
+        .find(|attempt| attempt.attempt_id == receipt.attempt_id)
+        .unwrap();
+    assert_ne!(settled.request_id.as_str(), accepted.directive_id);
+    assert_eq!(settled.status, crate::session::TurnAttemptStatus::Completed);
     assert_eq!(job_count(server).await, 1, "no replacement child DB");
     assert_eq!(checkpoints(&parent.db).await, retired);
     server.shutdown().await;

@@ -121,7 +121,7 @@ impl Contract {
     pub(crate) fn instruct(&self, directive: &mut String) {
         write!(
             directive,
-            "\n\nCall finish alone with the final object as its arguments. Correct validation errors and retry. Text replies do not count. Schema:\n{}\n",
+            "\n\nCall finish alone with the final object as its arguments. Correct validation errors and retry. Text does not submit a result. Schema:\n{}\n",
             self.schema()
         )
         .expect("writing to a String cannot fail");
