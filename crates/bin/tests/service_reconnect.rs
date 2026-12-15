@@ -266,8 +266,26 @@ async fn service_and_executor_restarts_each_still_reply_exactly_once() {
     write_user_message(&registry, &sid, "second").await;
     await_replies(&registry, &sid, 2, dir.path()).await;
 
-    // A second service restart: the rebuilt runtime finished reconciliation,
-    // so recovery is re-armed rather than treated as a repeated failure.
+    // A reply does not confirm recovery. Wait for the supervisor to re-arm
+    // after a successful probe started after startup reconciliation.
+    let stdout = dir.path().join("daemon-1.stdout");
+    let confirmation = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if std::fs::read_to_string(&stdout)
+                .unwrap()
+                .contains("Eidetica service recovery confirmed; reconnect re-armed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        confirmation.is_ok(),
+        "no recovery confirmation before the second service restart\n{}",
+        diagnostics(dir.path())
+    );
     drop(registry);
     service.stop().await;
     let service = start_service(&owner, &socket).await;
