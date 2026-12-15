@@ -68,8 +68,27 @@ pub(crate) async fn persist(
     invocation: &str,
     branch: Option<&str>,
     agent: &str,
-    call: CallObservation,
+    mut call: CallObservation,
 ) -> Result<(), String> {
+    // Keep the existing wire shape, but never copy arbitrary provider fields
+    // or reasoning text from transcript metadata into accounting rows.
+    call.metadata = call.metadata.map(|metadata| {
+        let mut extra = serde_json::Map::new();
+        if metadata.extra.contains_key(USAGE_FIELDS) {
+            let (prompt, completion) = reported_fields(Some(&metadata));
+            mark_usage_fields(&mut extra, prompt, completion);
+        }
+        ResponseMetadata {
+            model: metadata.model,
+            provider: metadata.provider,
+            response_id: metadata.response_id,
+            usage: metadata.usage,
+            turn_attempt_id: metadata.turn_attempt_id,
+            context_tokens: metadata.context_tokens,
+            extra,
+            ..Default::default()
+        }
+    });
     let key = serde_json::to_string(&(invocation, branch, call.model_sequence))
         .map_err(|e| e.to_string())?;
     let txn = db.new_transaction().await.map_err(|e| e.to_string())?;
@@ -217,6 +236,91 @@ mod tests {
         telemetry_at_snapshot(db, &snapshot, &entries)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn telemetry_persists_only_accounting_metadata() {
+        use serde_json::{Value, json};
+
+        let (_instance, _user, db) = crate::session::test_helpers::test_session_db().await;
+        let response = LLMResponse::Text {
+            content: "fixture answer".into(),
+            provider_extra: serde_json::Map::from_iter([("output".into(), json!("fixture wire"))]),
+            metadata: Some(ResponseMetadata {
+                model: "wire-model".into(),
+                provider: Some("wire-provider".into()),
+                response_id: Some("wire-id".into()),
+                usage: TokenUsage {
+                    prompt_tokens: 0,
+                    cached_tokens: Some(0),
+                    reasoning_tokens: Some(12),
+                    cost_usd: Some(0.0),
+                    ..Default::default()
+                },
+                turn_attempt_id: Some("attempt".into()),
+                context_tokens: Some(0),
+                reasoning_summary: Some("fixture reasoning".into()),
+                extra: serde_json::Map::from_iter([
+                    (
+                        "output".into(),
+                        json!({"reasoning": "fixture opaque output"}),
+                    ),
+                    (
+                        USAGE_FIELDS.into(),
+                        json!({"prompt": true, "completion": false, "opaque": "fixture"}),
+                    ),
+                ]),
+            }),
+        };
+        let mut call = call();
+        call.model_sequence = 2;
+        call.response(&response);
+        let output_tokens = call.output_tokens.unwrap();
+        assert!(output_tokens > 0);
+        assert_eq!(
+            call.metadata.as_ref().unwrap().reasoning_summary.as_deref(),
+            Some("fixture reasoning"),
+            "the unprojected response still carries transcript metadata"
+        );
+        persist(&db, "attempt", Some("branch"), "agent", call)
+            .await
+            .unwrap();
+
+        let txn = db.new_transaction().await.unwrap();
+        let rows = txn
+            .get_store::<eidetica::store::Table<Value>>(STORE)
+            .await
+            .unwrap()
+            .search(|_| true)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (key, row) = &rows[0];
+        assert_eq!(key, r#"["attempt","branch",2]"#);
+        assert_eq!(row["invocation"], "attempt");
+        assert_eq!(row["branch"], "branch");
+        assert_eq!(row["agent"], "agent");
+        assert_eq!(row["call"]["model_sequence"], 2);
+        assert_eq!(row["call"]["requested_model"], "alias");
+        assert_eq!(row["call"]["responded"], true);
+        assert_eq!(row["call"]["output_tokens"], output_tokens);
+        assert_eq!(
+            row["call"]["metadata"],
+            json!({
+                "model": "wire-model", "provider": "wire-provider", "response_id": "wire-id",
+                "turn_attempt_id": "attempt", "context_tokens": 0,
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                          "cached_tokens": 0, "reasoning_tokens": 12, "cost_usd": 0.0},
+                "extra": {(USAGE_FIELDS): {"prompt": true, "completion": false}}
+            })
+        );
+        assert!(has_admission_after(&txn, "attempt", 1).await.unwrap());
+        assert!(!has_admission_after(&txn, "attempt", 2).await.unwrap());
+        let totals = observe(&db).await.totals;
+        assert_eq!(totals.coverage.prompt_reported, 1);
+        assert_eq!(totals.coverage.completion_reported, 0);
+        assert_eq!(totals.coverage.cost_reported, 1);
+        assert_eq!(totals.estimated.completion_tokens, output_tokens);
     }
 
     #[tokio::test]
