@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -621,13 +622,35 @@ impl ToolOutput {
     }
 }
 
+static TOOL_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_tool_revision() -> u64 {
+    TOOL_REVISION.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub(crate) fn tool_revision_high_water() -> u64 {
+    TOOL_REVISION.load(Ordering::Relaxed)
+}
+
+/// One version of a dynamic tool, bound to its dispatch check.
+pub struct ToolInvocationSnapshot {
+    pub tool: Arc<dyn Tool>,
+    pub revision: u64,
+}
+
 /// A tool that can be invoked by the LLM during a ReAct loop.
 ///
 /// Tools are object-safe via boxed futures. Implement this trait to add
 /// new capabilities to the agent.
 pub trait Tool: Send + Sync {
-    /// Static metadata: name, description, JSON Schema parameters.
+    /// Metadata: name, description, JSON Schema parameters.
     fn descriptor(&self) -> ToolDescriptor;
+
+    /// Pin a dynamic definition for policy resolution and dispatch. Static tools
+    /// return `None`. A pinned tool must reject dispatch if its revision is stale.
+    fn invocation_snapshot(&self) -> Result<Option<ToolInvocationSnapshot>, ToolError> {
+        Ok(None)
+    }
 
     /// Execute the tool with the given arguments and runtime context.
     fn execute<'a>(

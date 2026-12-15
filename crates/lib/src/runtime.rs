@@ -2205,7 +2205,7 @@ async fn run_prepared_turn(
 
     // ApproveAll is never carried across a restart: a resumed turn starts
     // without it, and a turn holding it does not checkpoint.
-    let mut approve_all = false; // tracks if user chose "approve all" this turn
+    let mut approve_all = None; // Dynamic definitions newer than this cutoff need evaluation.
     let mut rate_limiter = RateLimiter::new();
     let mut matrix_send_queued = false;
 
@@ -2639,7 +2639,37 @@ async fn run_prepared_turn(
                     }
                     let result = match tools.get(&call.name) {
                         Some(tool) => {
-                            let tool: &dyn crate::tool::Tool = &*tool;
+                            // Capture the blanket-approval ceiling before pinning this call,
+                            // never after a user has spent time answering the prompt.
+                            let approval_cutoff = crate::tool::tool_revision_high_water();
+                            let snapshot = match tool.invocation_snapshot() {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    let result = format!("Tool error: {error}");
+                                    record_tool_result(
+                                        &recorder,
+                                        model_sequence,
+                                        call_index,
+                                        call,
+                                        &result,
+                                        ToolResultOutcome::Error,
+                                    )
+                                    .await?;
+                                    messages.push(RuntimeMessage::ToolResult {
+                                        call_id: call.id.clone(),
+                                        content: wrap_tool_output(&call.name, &result),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let tool = snapshot
+                                .as_ref()
+                                .map_or(tool.as_ref(), |snapshot| snapshot.tool.as_ref());
+                            let covered_by_approve_all = approve_all.is_some_and(|cutoff| {
+                                snapshot
+                                    .as_ref()
+                                    .is_none_or(|snapshot| snapshot.revision <= cutoff)
+                            });
                             let native_history =
                                 tools.permits_matrix_history() && call.name == MATRIX_HISTORY_TOOL;
                             let policy = policies.resolve(tool);
@@ -2694,7 +2724,7 @@ async fn run_prepared_turn(
 
                             // --- Security: approval gate ---
                             if !native_history
-                                && !approve_all
+                                && !covered_by_approve_all
                                 && security.needs_approval(&call.name, &policy.approval)
                             {
                                 let sensitive_refs: Vec<&str> =
@@ -2729,7 +2759,7 @@ async fn run_prepared_turn(
                                 let failure = match decision {
                                     Ok(ApprovalDecision::Approve) => None,
                                     Ok(ApprovalDecision::ApproveAll) => {
-                                        approve_all = true; // skip approval for rest of turn
+                                        approve_all = Some(approval_cutoff);
                                         None
                                     }
                                     Ok(ApprovalDecision::Deny) => Some((
@@ -2848,7 +2878,7 @@ async fn run_prepared_turn(
                             call_ctx.grants = call_grants;
                             if native_history {
                                 if call_index + 1 == tool_calls.len()
-                                    && !approve_all
+                                    && approve_all.is_none()
                                     && !security
                                         .needs_approval(MATRIX_HISTORY_TOOL, &policy.approval)
                                     && !hooks_injected
@@ -2936,7 +2966,7 @@ async fn run_prepared_turn(
                                 // resumable. Anything else stays held.
                                 if call_index + 1 == tool_calls.len()
                                     && projector.matrix_release.is_none()
-                                    && !approve_all
+                                    && approve_all.is_none()
                                     && !hooks_injected
                                     && let Some(timeout) = timeout
                                     && let Some(recorder) = &recorder
