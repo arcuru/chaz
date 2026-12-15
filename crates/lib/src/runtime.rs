@@ -1976,13 +1976,16 @@ async fn run_prepared_turn(
         routine_engine: tool_ctx.routine_engine.clone(),
     });
 
-    if resume.is_some() && ((tools.is_empty() && !tool_ctx.allow_no_reply) || !supports_tools) {
+    let contract = tool_ctx.output_contract.as_ref();
+    let tool_free =
+        (tools.is_empty() && !tool_ctx.allow_no_reply && contract.is_none()) || !supports_tools;
+    if resume.is_some() && tool_free {
         return Err("checkpointed turn requires a tool-capable model and scope".into());
     }
 
     // Tool-free jobs have the same next-call/closing boundary without adding
     // tool authority or changing standalone callers' single-shot behavior.
-    if (tools.is_empty() && !tool_ctx.allow_no_reply) || !supports_tools {
+    if tool_free {
         let mut messages = initial_messages;
         loop {
             projector.append_boundary_input(
@@ -2013,7 +2016,7 @@ async fn run_prepared_turn(
                     content,
                     provider_extra,
                     metadata,
-                } if tool_ctx.require_final_reply || !content.trim().is_empty() => {
+                } if contract.is_some() || !content.trim().is_empty() => {
                     let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                     record_runtime(
                         &recorder,
@@ -2031,8 +2034,10 @@ async fn run_prepared_turn(
                         acc.record(m);
                     }
                     if !pending.is_empty() {
-                        projector.note_exchange(messages.len(), model_sequence);
-                        messages.push(RuntimeMessage::assistant(content, provider_extra));
+                        if !content.is_empty() || !provider_extra.is_empty() {
+                            projector.note_exchange(messages.len(), model_sequence);
+                            messages.push(RuntimeMessage::assistant(content, provider_extra));
+                        }
                         projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
                         model_sequence += 1;
                         continue;
@@ -2041,7 +2046,11 @@ async fn run_prepared_turn(
                         ambient_hub,
                         (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                         RuntimeOutcome {
-                            body: content,
+                            body: if contract.is_some() {
+                                String::new()
+                            } else {
+                                content
+                            },
                             metadata: acc.finalize(),
                         },
                         Some(projector.last_request(&messages, &[])),
@@ -2282,9 +2291,7 @@ async fn run_prepared_turn(
 
         match response {
             LLMResponse::Text { ref content, .. }
-                if !tool_ctx.require_final_reply
-                    && tool_ctx.allow_no_reply
-                    && content.trim().is_empty() =>
+                if contract.is_none() && tool_ctx.allow_no_reply && content.trim().is_empty() =>
             {
                 return Err("opted-in turn returned empty text without calling no_reply".into());
             }
@@ -2292,7 +2299,7 @@ async fn run_prepared_turn(
                 content,
                 provider_extra,
                 metadata,
-            } if tool_ctx.require_final_reply || !content.trim().is_empty() => {
+            } if contract.is_some() || !content.trim().is_empty() => {
                 let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                 record_runtime(
                     &recorder,
@@ -2310,8 +2317,11 @@ async fn run_prepared_turn(
                     acc.record(m);
                 }
                 if !pending.is_empty() {
-                    projector.note_exchange(messages.len(), model_sequence);
-                    messages.push(RuntimeMessage::assistant(content, provider_extra));
+                    // Match exact wait replay: only omit wholly empty assistant output.
+                    if !content.is_empty() || !provider_extra.is_empty() {
+                        projector.note_exchange(messages.len(), model_sequence);
+                        messages.push(RuntimeMessage::assistant(content, provider_extra));
+                    }
                     boundary_input_seen = true;
                     projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
                     model_sequence += 1;
@@ -2324,7 +2334,12 @@ async fn run_prepared_turn(
                     ambient_hub,
                     (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                     RuntimeOutcome {
-                        body: content,
+                        // Even schema-valid text is not a finish submission.
+                        body: if contract.is_some() {
+                            String::new()
+                        } else {
+                            content
+                        },
                         metadata: acc.finalize(),
                     },
                     projector.turn_complete_request(&messages, &tool_defs),
@@ -2395,9 +2410,21 @@ async fn run_prepared_turn(
                 provider_extra,
                 metadata,
             } => {
-                if tool_ctx.allow_no_reply
-                    && tool_calls.iter().any(|call| call.name == NO_REPLY_TOOL)
-                {
+                // Terminal actions are reply syntax, not registry capabilities.
+                // Reject the entire batch before dispatching any sibling effects.
+                let finish = contract
+                    .filter(|_| {
+                        tool_calls
+                            .iter()
+                            .any(|call| call.name == crate::output_contract::FINISH)
+                    })
+                    .map(|contract| match tool_calls.as_slice() {
+                        [call] => contract.finish(&call.arguments),
+                        _ => Err("Batch rejected: retry finish as the sole tool call"),
+                    });
+                let silent = tool_ctx.allow_no_reply
+                    && tool_calls.iter().any(|call| call.name == NO_REPLY_TOOL);
+                if silent {
                     if tool_calls.len() != 1
                         || content
                             .as_deref()
@@ -2412,19 +2439,27 @@ async fn run_prepared_turn(
                     if matrix_send_queued {
                         return Err("no_reply cannot retract a queued Matrix send".into());
                     }
+                }
+                let (terminal, rejection) = match finish {
+                    Some(Ok(body)) => (Some(body), None),
+                    Some(Err(error)) => (None, Some(error)),
+                    None => (silent.then(String::new), None),
+                };
+                if let Some(body) = terminal {
                     let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                     let native = provider_extra.contains_key(crate::responses::OUTPUT_ITEMS);
+                    let keep_call = native || !silent;
                     record_runtime(
                         &recorder,
                         RuntimeRecord::ModelResponse {
                             model_sequence,
                             content: None,
-                            tool_calls: if pending.is_empty() || native {
+                            tool_calls: if pending.is_empty() || keep_call {
                                 tool_calls.clone()
                             } else {
                                 Vec::new()
                             },
-                            provider_extra: if pending.is_empty() || native {
+                            provider_extra: if pending.is_empty() || keep_call {
                                 provider_extra.clone()
                             } else {
                                 Default::default()
@@ -2438,15 +2473,20 @@ async fn run_prepared_turn(
                         acc.record(m);
                     }
                     if !pending.is_empty() {
-                        if native {
-                            // The host fulfilled silence without an external effect.
-                            // Stateless continuation still needs its native call/output pair.
+                        if keep_call {
+                            // A superseded submission needs a paired result for replay.
+                            let output = if silent {
+                                ""
+                            } else {
+                                "New input arrived. Review it and call finish again."
+                            };
+                            boundary_input_seen = true;
                             record_tool_result(
                                 &recorder,
                                 model_sequence,
                                 0,
                                 &tool_calls[0],
-                                "",
+                                output,
                                 ToolResultOutcome::Success,
                             )
                             .await?;
@@ -2459,7 +2499,11 @@ async fn run_prepared_turn(
                             });
                             messages.push(RuntimeMessage::ToolResult {
                                 call_id: tool_calls[0].id.clone(),
-                                content: String::new(),
+                                content: if silent {
+                                    output.into()
+                                } else {
+                                    wrap_tool_output(&tool_calls[0].name, output)
+                                },
                             });
                         }
                         projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
@@ -2470,7 +2514,7 @@ async fn run_prepared_turn(
                         ambient_hub,
                         (hook_ctx.as_ref(), tool_ctx.agent_identity.as_ref()),
                         RuntimeOutcome {
-                            body: String::new(),
+                            body,
                             metadata: acc.finalize(),
                         },
                         projector.turn_complete_request(&messages, &tool_defs),
@@ -2515,6 +2559,19 @@ async fn run_prepared_turn(
                         record_cancelled_calls(&recorder, model_sequence, call_index, &tool_calls)
                             .await?;
                         return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
+                    }
+                    if let Some(error) = rejection {
+                        settle_tool_result(
+                            &recorder,
+                            &mut messages,
+                            model_sequence,
+                            call_index,
+                            call,
+                            format!("Tool error: {error}"),
+                            &mut matrix_send_queued,
+                        )
+                        .await?;
+                        continue;
                     }
                     let result = match tools.get(&call.name) {
                         Some(tool) => {

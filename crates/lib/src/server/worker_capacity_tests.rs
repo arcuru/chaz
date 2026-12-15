@@ -633,19 +633,32 @@ async fn worker_stop_observation_and_reacquisition(user_stop: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     use crate::session::worker_links::*;
+    use serde_json::json;
+
     let (_owner, server, slot, child) = worker_fixture().await;
+    let schema = json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"], "additionalProperties": false
+    });
     child.push_text("first child result");
-    child.push_text(r#"{"approved":"not a boolean"}"#);
+    child.push_tool_calls([(
+        "invalid-finish".into(),
+        "finish".into(),
+        r#"{"approved":"not a boolean"}"#.into(),
+    )]);
+    child.push_tool_calls([(
+        "valid-finish".into(),
+        "finish".into(),
+        r#"{ "approved" : true }"#.into(),
+    )]);
     let gate = child.block_next_call();
     let mock = Arc::new(MockBackend::new());
     for task in ["first assignment", "second assignment"] {
         // Providers may reuse a call ID in another model response. The full
         // native call site must keep these two creations distinct.
-        let mut arguments = serde_json::json!({"name":"helper","task":task});
+        let mut arguments = json!({"name":"helper","task":task});
         if task == "second assignment" {
-            arguments["output_schema"] = serde_json::json!({
-                "type":"object", "properties":{"approved":{"type":"boolean"}}
-            });
+            arguments["output_schema"] = schema.clone();
         }
         mock.push_tool_calls([(
             "reused-call".into(),
@@ -843,11 +856,30 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         }
         assert_eq!(
             result.unwrap().content,
-            ["first child result", r#"{"approved":"not a boolean"}"#][index]
+            ["first child result", r#"{"approved":true}"#][index]
         );
     }
+    let child_calls = child.recorded_calls();
+    let [unstructured, structured, retry] = child_calls.as_slice() else {
+        panic!("expected one text call and two structured calls (no call after valid finish)");
+    };
+    assert!(!unstructured.tools.iter().any(|tool| tool.name == "finish"));
+    for call in [structured, retry] {
+        let finish = call
+            .tools
+            .iter()
+            .find(|tool| tool.name == "finish")
+            .unwrap();
+        assert_eq!(finish.parameters, schema);
+    }
+    assert!(retry.messages.iter().any(|message| matches!(
+        message,
+        runtime::RuntimeMessage::ToolResult { call_id, content }
+            if call_id == "invalid-finish"
+                && content.contains("Tool error:")
+                && content.contains("schema_mismatch")
+    )));
     assert_eq!(mock.recorded_calls().len(), 4);
-    assert_eq!(child.recorded_calls().len(), 2);
     let tool_results: Vec<_> = mock
         .recorded_calls()
         .last()
@@ -864,7 +896,7 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
         tool_results[1],
         runtime::wrap_tool_output(
             "spawn_worker",
-            &serde_json::json!({"state":"failed","contract_error":"schema_mismatch"}).to_string()
+            &json!({"state":"completed","artifact":{"approved":true}}).to_string()
         ),
     );
     assert!(tool_results[2].contains("unsupported schema keyword"));
@@ -1108,7 +1140,11 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         } else {
             "interactive parent final"
         };
-        children_mock.push_text(first_reply);
+        if is_schedule {
+            children_mock.push_tool_calls([("finish".into(), "finish".into(), first_reply.into())]);
+        } else {
+            children_mock.push_text(first_reply);
+        }
         children_mock.push_err(crate::error::LlmError::Configuration {
             message: "exact second failure".into(),
         });

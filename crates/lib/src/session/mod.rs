@@ -778,6 +778,20 @@ pub struct TurnTranscriptRecord {
     pub message: TurnTranscriptMessage,
 }
 
+impl TurnTranscriptRecord {
+    fn terminal_model_text(&self) -> Option<&str> {
+        match &self.message {
+            TurnTranscriptMessage::ModelResponse {
+                terminal: true,
+                content: Some(text),
+                tool_calls,
+                ..
+            } if tool_calls.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnCallIdentity {
     pub agent: String,
@@ -1832,12 +1846,20 @@ impl Session {
                 jobs::read_job_result_in_txn(&txn).await?.is_none(),
                 "job already settled by another execution"
             );
+            // Only actual model text can ask a question. Validated finish data
+            // and fallback tool output can have the same shape without pausing.
+            let model_text = transcript
+                .as_ref()
+                .and_then(TurnTranscriptRecord::terminal_model_text);
+            let question_entry = final_entry
+                .as_ref()
+                .filter(|entry| Some(entry.content.as_str()) == model_text);
             let decision = Box::pin(jobs::input::pause_in_txn(
                 &txn,
                 &accepted,
                 attempt,
                 branch,
-                final_entry.as_ref(),
+                question_entry,
             ))
             .await?;
             match decision {

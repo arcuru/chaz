@@ -375,8 +375,8 @@ pub struct ToolContext {
     pub profile: ToolProfile,
     /// Stable for every turn in a session attached to Matrix.
     pub allow_no_reply: bool,
-    /// A contracted spawn must observe empty model text, never fall back to tool output.
-    pub require_final_reply: bool,
+    /// Terminal reply action for this exact spawn directive, never inherited via ScopedTools.
+    pub(crate) output_contract: Option<crate::output_contract::Contract>,
     /// Handle to the current session (for tools that need to write entries, e.g. compact)
     pub session: std::sync::Arc<tokio::sync::Mutex<crate::session::Session>>,
     /// Per-session active-extension set, used by `HookContext` to filter
@@ -467,7 +467,15 @@ impl ToolContext {
     /// Mirror the terminal action into context budgeting and the model request.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.tools.definitions(&self.profile);
-        if self.allow_no_reply {
+        if let Some(contract) = &self.output_contract {
+            defs.retain(|def| def.name != crate::output_contract::FINISH);
+            defs.push(ToolDefinition {
+                name: crate::output_contract::FINISH.into(),
+                description: "Submit the final object as the arguments of this sole call. Correct any validation error and retry.".into(),
+                parameters: contract.schema().clone(),
+                strict: false,
+            });
+        } else if self.allow_no_reply {
             defs.push(ToolDefinition {
                 name: NO_REPLY_TOOL.into(),
                 description: "End this turn without a final message. A normal final from a Matrix-origin turn reaches the room; a local-origin final stays local. Call only as a sole action with {} when you have nothing useful to add.".into(),

@@ -1087,9 +1087,10 @@ Spawn depth is bounded by the call-depth cap (a hard recursion limit), set by `m
 
 ## How a turn ends
 
-A turn keeps calling tools for as long as the model asks for them, the same way Pi's agent loop does. Every model request in the turn offers the Agent's tools, and the turn ends only when:
+A turn keeps calling tools for as long as the model asks for them, the same way Pi's agent loop does. The runtime offers the tools in scope for the turn, and the turn ends when:
 
-- the model returns a response with no native tool calls — that response is the reply;
+- the model returns a response with no native tool calls — ordinarily that response is the reply;
+- the model uses an allowed terminal action, such as `no_reply` for an eligible conversation or `finish` for a [structured spawn](#structured-spawn-results);
 - a model request fails after the backend's bounded retries (`max_retries`) — the turn fails with that error, and nothing is retried without tools;
 - the executor stops (shutdown or crash) — the turn is interrupted and shows up in `/interrupted` for an explicit `/retry`. The one exception is a turn stopped inside a checkpointed `job_wait`, which the restarted executor resumes; see [Resuming a checkpointed wait after restart](#resuming-a-checkpointed-wait-after-restart).
 
@@ -1145,7 +1146,7 @@ The child is offered this protocol only if its direct parent's pinned tool scope
 
 The question is persisted in the child session DB. `job_status` and `job_wait` both report `NeedsInput` with the same `question_id` and `question`. A wait stops observing as soon as it sees the pause; normal checkpoint retirement and slot reacquisition still apply before the parent can continue.
 
-Only the direct parent, from a persisted turn, can answer with [`job_reply`](tools.md#job_reply). The reply submits a new Directive in the same child DB, correlated with the question. Execution stays on the job's original home peer and under its original authority. There is no automatic replay of the reply or of a follow-up turn whose execution is uncertain. If interrupted or unsure whether a reply took effect, inspect `job_status` and the child transcript before trying again.
+Only the direct parent, from a persisted turn, can answer with [`job_reply`](tools.md#job_reply). The reply submits a new Directive in the same child DB, correlated with the question. Execution stays on the job's original home peer and under its original authority. If the job has an `output_schema`, the pause returns neither an artifact nor a contract error, and the new turn still requires `finish` to submit a result under the same schema. There is no automatic replay of the reply or of a follow-up turn whose execution is uncertain. If interrupted or unsure whether a reply took effect, inspect `job_status` and the child transcript before trying again.
 
 1. Submit a `researcher` job to find a reference. The child needs to know which edition to search and ends its turn with `{"chaz_needs_input":"Which edition?"}`. `job_wait` returns `{"session_db_id":"<child DB ID>","state":{"NeedsInput":{"question_id":"<question ID>","question":"Which edition?"}}}`.
 2. The direct parent answers with `job_reply({"session_db_id":"<child DB ID>","question_id":"<question ID>","reply":"The second edition."})`, with approval if prompted. The result is `{"session_db_id":"<child DB ID>","state":"submitted"}`. This acknowledges the reply, not completion of the job.
@@ -1181,15 +1182,16 @@ For a declared `researcher` Worker:
 
 ## Structured spawn results
 
-Use `output_schema` when the parent needs data, not a conversational answer. The child is instructed to reply with one JSON object. Chaz checks the whole final reply against the schema committed with that child's Directive. It does not extract JSON from prose or retry a failed reply. The original transcript is available separately for inspection, and a valid artifact is still untrusted model output.
+Use `output_schema` when the parent needs data, not a conversational answer. Chaz saves the schema with the child's original Directive and offers [`finish`](tools.md#finish) for contracted child turns, including turns started by a clarification reply. Like `no_reply`, it is a runtime terminal action, not a registered tool or a grant. The child needs a tool-capable model, even if it has no ordinary tools. A valid `finish` ends the turn immediately; the compact JSON goes through the usual result observation. The original transcript is available separately for inspection, and a valid artifact is still untrusted model output.
 
-Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` returns the outcome directly, or use `worker_wait` in the same invocation for a background Worker. Omitting the schema preserves ordinary replies. Upgrade executors and observers before using `output_schema`. An older executor can substitute its last tool result for an empty reply, and an older observer can expose the raw execution outcome instead of validating it.
+Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` returns the outcome directly, or use `worker_wait` in the same invocation for a background Worker. Omitting the schema preserves ordinary text and no-reply behavior. Previously recorded outcomes are observed as before. Upgrade executors and observers before relying on `finish`: an older executor can expect a JSON text reply, and an observer that predates output contracts can expose the raw execution outcome.
 
-1. Ask a `reviewer` Worker to return a verdict: `spawn_worker({"name":"reviewer","task":"Review the proposed edit","output_schema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}})`.
-2. A valid reply returns `{"artifact":{"approved":true},"state":"completed"}`. For an Agent job with the same schema, `job_status` or `job_wait` returns `{"session_db_id":"<child DB ID>","state":{"Succeeded":{"text":null}},"artifact":{"approved":true}}` (inside `status` if there are ordering corrections).
-3. If the Worker returns `{"approved":"yes"}`, the parent sees `{"contract_error":"schema_mismatch","state":"failed"}`. Treat the verdict as missing. Inspect the transcript and decide whether to submit a new request with clearer instructions; do not read an approval out of the rejected reply.
+1. With a tool-capable model configured for `reviewer`, ask the Worker to return a verdict with no ordinary tools: `spawn_worker({"name":"reviewer","task":"Does the heading 'Setup' match a section about installation?","tools":[],"output_schema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}})`.
+2. If the Worker calls `finish({"approved":"yes"})`, it gets `schema_mismatch: check required fields, types and extra properties; retry finish`. This is feedback to the Worker, not a terminal failure for the parent. The Worker retries in the same turn with `finish({"approved":true})` as its sole call. The fields are the call's arguments directly; there is no `artifact` wrapper.
+3. The valid call ends the turn immediately. The parent sees `{"artifact":{"approved":true},"state":"completed"}`. For an Agent job with the same schema, `job_status` or `job_wait` returns `{"session_db_id":"<child DB ID>","state":{"Succeeded":{"text":null}},"artifact":{"approved":true}}` (inside `status` if there are ordering corrections).
+4. If the Worker instead writes `{"approved":true}` as a plain final response, the parent sees `{"contract_error":"empty_reply","state":"failed"}`. Treat the verdict as missing. Check the child's model and transcript before deciding whether to submit again; don't recover a verdict by parsing its text.
 
-See the [tool reference](tools.md#spawn_agent) for supported schema keywords and limits.
+See the [`output_schema` reference](tools.md#spawn_agent) for supported schema keywords and limits.
 
 ## Resuming a checkpointed wait after restart
 

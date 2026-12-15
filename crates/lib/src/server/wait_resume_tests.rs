@@ -720,17 +720,17 @@ async fn await_calls(mock: &MockBackend, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_replies() {
+async fn structured_spawn_agent_rejects_invalid_schemas_and_replies_without_finish() {
     use crate::tool::Tool as _;
     use serde_json::{Value, json};
 
     let fx = Fixture::new("structured-agent").await;
     let mock = Arc::new(MockBackend::new());
-    // The last tool result must not substitute for an empty reply.
+    // Neither a previous tool result nor valid JSON in plain text is a finish.
     mock.push_tool_calls([("effect".into(), "effect".into(), "{}".into())]);
     mock.push_text(" ");
-    mock.push_text("not JSON");
-    let process = fx.start_with(mock).await;
+    mock.push_text(r#"{"approved":true}"#);
+    let process = fx.start_with(mock.clone()).await;
     let registry = &process.server.registry;
     let (sid, db) = registry
         .create_session(Some("contract-parent"))
@@ -771,8 +771,12 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
     );
     assert_eq!(job_count(&process.server).await, 0);
 
-    args["output_schema"] = json!({"type":"object"});
-    for code in ["empty_reply", "invalid_json"] {
+    let schema = json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"], "additionalProperties": false
+    });
+    args["output_schema"] = schema.clone();
+    for _ in 0..2 {
         let response: Value =
             serde_json::from_str(&tool.execute(args.clone(), &ctx).await.unwrap()).unwrap();
         let id = response["session_db_id"].as_str().unwrap();
@@ -781,11 +785,21 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
             .wait_job(id, ASYNC_TEST_TIMEOUT)
             .await
             .unwrap();
-        assert_eq!(status.contract_error, Some(code), "{status:?}");
+        assert_eq!(status.contract_error, Some("empty_reply"), "{status:?}");
         assert!(matches!(status.state, JobState::Failed { .. }));
         assert!(status.artifact.is_none());
     }
     assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        let finish = call
+            .tools
+            .iter()
+            .find(|tool| tool.name == "finish")
+            .unwrap();
+        assert_eq!(finish.parameters, schema);
+    }
     process.server.shutdown().await;
 }
 
@@ -884,7 +898,11 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     )
     .await;
     let mock = Arc::new(MockBackend::new());
-    mock.push_text(r#"{"approved":true}"#);
+    mock.push_tool_calls([(
+        "finish".into(),
+        "finish".into(),
+        r#"{ "approved" : true }"#.into(),
+    )]);
     mock.push_text("parent complete");
     let restarted = fx.start_with(mock.clone()).await;
     await_resumed(&restarted, &crashed.checkpoint.attempt_id).await;
@@ -903,8 +921,19 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     });
     let status = restarted.server.job_status(&crashed.child).await.unwrap();
     assert_eq!(serde_json::to_value(&status).unwrap(), expected);
+    let calls = mock.recorded_calls();
+    let [child_call, parent_call] = calls.as_slice() else {
+        panic!("expected one child finish call and one parent continuation");
+    };
+    let finish = child_call
+        .tools
+        .iter()
+        .find(|tool| tool.name == "finish")
+        .unwrap();
+    assert_eq!(&finish.parameters, contract.schema());
+    assert!(!parent_call.tools.iter().any(|tool| tool.name == "finish"));
     assert_eq!(
-        wait_result(&mock.recorded_calls()[1]),
+        wait_result(parent_call),
         runtime::wrap_tool_output("job_wait", &serde_json::to_string(&status).unwrap())
     );
     assert_eq!(
@@ -969,6 +998,7 @@ async fn restart_resumes_only_the_same_wait_and_survives_a_second_crash() {
     );
     let calls = c.child_mock.recorded_calls();
     assert_eq!(calls.len(), 2, "one child turn and one parent continuation");
+    assert!(!calls[0].tools.iter().any(|tool| tool.name == "finish"));
     let result = wait_result(&calls[1]);
     assert!(
         result.contains("Succeeded") && result.contains("finished"),
@@ -2034,6 +2064,132 @@ async fn user_stop_during_resumed_job_wait_pairs_history_and_preserves_monitor_d
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_structured_replies_match_live_context_after_wait_restart() {
+    use crate::session::steering::JobInputRequest;
+    use runtime::{LLMResponse, RuntimeMessage, ToolCallRequest};
+    use serde_json::json;
+
+    let fx = Fixture::new("structured-steered-wait").await;
+    let live = Arc::new(MockBackend::new());
+    let a = fx.start_with(live.clone()).await;
+    let registry = a.server.registry.clone();
+    let (root, _) = registry.create_session(Some("root")).await.unwrap();
+    registry
+        .attach_agent_to_session(&root.0, &fx.agent)
+        .await
+        .unwrap();
+    let contract = crate::output_contract::parse(Some(&json!({
+        "type": "object", "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"]
+    })))
+    .unwrap()
+    .unwrap();
+    let mut task = "orchestrate".to_string();
+    contract.instruct(&mut task);
+    let parent = registry
+        .prepare_agent_job_with_contract(&root.0, "default", &task, Some(&contract))
+        .await
+        .unwrap();
+    let db = parent.db.clone();
+    let job = db.root_id().to_string();
+    let child = registry
+        .prepare_agent_job(&job, "default", "child task")
+        .await
+        .unwrap();
+
+    let gates: Vec<_> = (0..4).map(|_| live.block_next_call()).collect();
+    live.push_tool_calls([(
+        "superseded".into(),
+        "finish".into(),
+        r#"{"approved":true}"#.into(),
+    )]);
+    live.push_text(" \n");
+    live.push_response(Ok(LLMResponse::Text {
+        content: String::new(),
+        provider_extra: serde_json::Map::from_iter([(
+            "reasoning_content".into(),
+            json!("reconsider"),
+        )]),
+        metadata: None,
+    }));
+    live.push_text("");
+    live.push_tool_calls([("rejected".into(), "finish".into(), "{}".into())]);
+    live.push_tool_calls([wait_call(&child.db.root_id().to_string(), 240)]);
+    registry.publish_agent_job(parent).await.unwrap();
+    for (sequence, gate) in gates.into_iter().enumerate() {
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
+            .await
+            .unwrap();
+        let attempt = Session::steering_attempts(&db)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        a.server
+            .submit_job_input(
+                &job,
+                JobInputRequest::new(attempt, format!("correction {sequence}")),
+            )
+            .await
+            .unwrap();
+        gate.release();
+    }
+    let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        loop {
+            if let Some(checkpoint) = checkpoints(&db).await.pop() {
+                break checkpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("structured job must checkpoint the wait after steering");
+    let live_calls = live.recorded_calls();
+    assert_eq!(live_calls.len(), 6);
+    assert_eq!(checkpoint.model_sequence, 5);
+    a.server.shutdown().await;
+    drop(a);
+
+    let replay = Arc::new(MockBackend::new());
+    replay.push_text("child complete");
+    replay.push_tool_calls([(
+        "final".into(),
+        "finish".into(),
+        r#"{"approved":false}"#.into(),
+    )]);
+    let b = fx.start_with(replay.clone()).await;
+    await_resumed(&b, &checkpoint.attempt_id).await;
+    registry.publish_agent_job(child).await.unwrap();
+    let status = b.server.wait_job(&job, ASYNC_TEST_TIMEOUT).await.unwrap();
+    b.server.shutdown().await;
+
+    let calls = replay.recorded_calls();
+    let [_, continuation] = calls.as_slice() else {
+        panic!("expected one child response and one resumed call");
+    };
+    let [prefix @ .., wait, result] = continuation.messages.as_slice() else {
+        panic!("missing paired wait exchange");
+    };
+    assert!(
+        matches!(wait, RuntimeMessage::AssistantToolCalls { tool_calls, .. }
+        if matches!(tool_calls.as_slice(), [ToolCallRequest { id, .. }] if id == "wait"))
+    );
+    assert!(
+        matches!(result, RuntimeMessage::ToolResult { call_id, content }
+        if call_id == "wait" && content.contains("child complete"))
+    );
+    assert_eq!(
+        prefix, live_calls[5].messages,
+        "replay changed the model's pre-wait context"
+    );
+    assert!(!prefix.contains(&RuntimeMessage::Assistant(String::new())));
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["artifact"],
+        json!({"approved": false})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpointed_wait_restores_prior_steering_without_model_or_effect_replay() {
     let fx = Fixture::new("wait-prior-steering").await;
     let crashed = crash_while_waiting_with_input(&fx, 240, ChildAtCrash::Unpublished, true).await;
@@ -2289,7 +2445,7 @@ struct WaitingParent {
 }
 
 async fn waiting_parent(fx: &Fixture, seconds: u64, worker: bool, hints: bool) -> WaitingParent {
-    waiting_parent_on(fx, fx.start().await, seconds, worker, hints).await
+    waiting_parent_on(fx, fx.start().await, seconds, worker, hints, None).await
 }
 
 async fn waiting_parent_on(
@@ -2298,6 +2454,7 @@ async fn waiting_parent_on(
     seconds: u64,
     worker: bool,
     hints: bool,
+    contract: Option<&crate::output_contract::Contract>,
 ) -> WaitingParent {
     process
         .server
@@ -2313,7 +2470,7 @@ async fn waiting_parent_on(
         .await
         .unwrap();
     let child = registry
-        .prepare_agent_job(&sid.0, "default", "child task")
+        .prepare_agent_job_with_contract(&sid.0, "default", "child task", contract)
         .await
         .unwrap();
     let mock = Arc::new(MockBackend::new());
@@ -2714,11 +2871,34 @@ async fn job_clarification_keeps_ancestor_admission_retryable_and_holds_stale_re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
+    assert_pause_resume_after_restart(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_pauses_resumes_and_finishes_with_artifact() {
+    assert_pause_resume_after_restart(Some(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_requires_finish_after_clarification() {
+    assert_pause_resume_after_restart(Some(false)).await;
+}
+
+async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
+    use serde_json::json;
+    // A valid artifact can look exactly like a clarification question.
+    let schema = json!({
+        "type": "object",
+        "properties": {"chaz_needs_input": {"type": "string"}},
+        "additionalProperties": false
+    });
+    let contract = crate::output_contract::parse(use_finish.map(|_| &schema)).unwrap();
+    let artifact = json!({"chaz_needs_input": "This is data."});
     let fx = Fixture::new("wait-needs-input").await;
     let child_mock = Arc::new(MockBackend::new());
     child_mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
     let process = fx.start_with(child_mock).await;
-    let parent = waiting_parent_on(&fx, process, 240, false, true).await;
+    let parent = waiting_parent_on(&fx, process, 240, false, true, contract.as_ref()).await;
     await_unloaded(&parent).await;
     await_pending_reconciliation(&parent.process.server).await;
     assert_eq!(parent.mock.recorded_calls().len(), 1, "still waiting");
@@ -2746,6 +2926,8 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     else {
         panic!("expected a paused child: {status:?}");
     };
+    assert_eq!(status.contract_error, None);
+    assert_eq!(status.artifact, None);
     assert!(!question_id.is_empty());
     assert_eq!(question, "Which?");
     assert!(
@@ -2766,7 +2948,20 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
     parent.process.server.shutdown().await;
     drop(parent.process);
 
-    let restarted = fx.start().await;
+    let mock = Arc::new(MockBackend::new());
+    match use_finish {
+        Some(true) => {
+            mock.push_tool_calls([(
+                "invalid".into(),
+                "finish".into(),
+                r#"{"chaz_needs_input":false}"#.into(),
+            )]);
+            mock.push_tool_calls([("valid".into(), "finish".into(), artifact.to_string())]);
+        }
+        Some(false) => mock.push_text("{}"),
+        None => mock.push_text("finished"),
+    }
+    let restarted = fx.start_with(mock).await;
     let server = &restarted.server;
     assert_eq!(server.process_session(&parent.sid).await.unwrap(), None);
     await_no_processing(server, &parent.sid).await;
@@ -2842,7 +3037,7 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
             .is_err(),
         "an answered question cannot accept another reply"
     );
-    let session = Session::new(ConversationId(child.clone()), child_db).await;
+    let session = Session::new(ConversationId(child.clone()), child_db.clone()).await;
     let directives: Vec<_> = session
         .entries()
         .iter()
@@ -2858,17 +3053,56 @@ async fn job_wait_wakes_for_input_and_reply_continues_child_after_restart() {
         |message| matches!(message, runtime::RuntimeMessage::User(text) if text.contains(reply))
     ));
 
-    gate.release();
+    let finish = calls[0].tools.iter().find(|tool| tool.name == "finish");
     assert_eq!(
-        server
-            .wait_job(&child, ASYNC_TEST_TIMEOUT)
-            .await
-            .unwrap()
-            .state,
-        JobState::Succeeded {
-            text: Some("finished".into())
-        }
+        finish.map(|tool| &tool.parameters),
+        contract.as_ref().map(|c| c.schema())
     );
+    gate.release();
+    let final_status = server.wait_job(&child, ASYNC_TEST_TIMEOUT).await.unwrap();
+    match use_finish {
+        Some(true) => {
+            let calls = restarted.child_mock.recorded_calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].messages.iter().any(|message| matches!(message,
+                runtime::RuntimeMessage::ToolResult { call_id, content }
+                    if call_id == "invalid" && content.contains("schema_mismatch"))));
+            assert_eq!(final_status.contract_error, None);
+            assert_eq!(final_status.state, JobState::Succeeded { text: None });
+            assert_eq!(final_status.artifact, Some(artifact));
+        }
+        Some(false) => {
+            assert_eq!(final_status.contract_error, Some("empty_reply"));
+            assert!(matches!(final_status.state, JobState::Failed { .. }));
+            assert_eq!(final_status.artifact, None);
+        }
+        None => {
+            assert_eq!(final_status.contract_error, None);
+            assert_eq!(final_status.artifact, None);
+            assert_eq!(
+                final_status.state,
+                JobState::Succeeded {
+                    text: Some("finished".into())
+                }
+            );
+        }
+    }
+    let attempts = session.attempts_for_test().await;
+    assert_eq!(attempts.len(), 2);
+    let accepted = crate::session::jobs::read_accepted_job(&child_db)
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = crate::session::jobs::read_job_result(&child_db)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = attempts
+        .iter()
+        .find(|attempt| attempt.attempt_id == receipt.attempt_id)
+        .unwrap();
+    assert_ne!(settled.request_id.as_str(), accepted.directive_id);
+    assert_eq!(settled.status, crate::session::TurnAttemptStatus::Completed);
     assert_eq!(job_count(server).await, 1, "no replacement child DB");
     assert_eq!(checkpoints(&parent.db).await, retired);
     server.shutdown().await;

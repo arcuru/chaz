@@ -3799,7 +3799,7 @@ impl Server {
             if job.parent_can_reply() {
                 system_prompt.push_str(r#"
 
-If you need clarification from your parent, end this turn with ONLY {"chaz_needs_input":"your question"} (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job. Continue from the answer in the next Directive; do not repeat completed work."#);
+If you need clarification from your parent, send ONLY {"chaz_needs_input":"your question"} as your final text, not as a tool call (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job without submitting any output. Continue from the answer in the next Directive; do not repeat completed work."#);
             }
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
                 let effective = parent_ceiling.attenuate(agent_grants.get(name));
@@ -4051,13 +4051,18 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             let recorder;
             let allow_empty_reply;
             let result = 'dispatch: {
-            let require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+            let output_contract = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
                 let contract = async {
                     let txn = claim_db.new_transaction().await?;
-                    crate::output_contract::read(&txn, attempt.request_id.as_str()).await
+                    // Linked replies have their own attempt IDs, but the
+                    // accepted job's original Directive owns its contract.
+                    let directive_id = spawn.job_authority.as_ref().map_or(
+                        attempt.request_id.as_str(), |job| job.directive_id.as_str(),
+                    );
+                    crate::output_contract::read(&txn, directive_id).await
                 }.await;
                 match contract {
-                    Ok(contract) => contract.is_some(),
+                    Ok(contract) => contract,
                     Err(error) => {
                         warn!(%error, session_db_id, "Cannot load spawn output contract");
                         // No model or tool work ran. Settle the claimed attempt
@@ -4068,7 +4073,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     }
                 }
             } else {
-                false
+                None
             };
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
@@ -4084,8 +4089,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 max_call_depth,
                 tools: scoped_tools,
                 profile,
-                allow_no_reply: attachment.as_ref().is_some_and(|a| a.conversational_replies),
-                require_final_reply,
+                allow_no_reply: output_contract.is_none() && attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                output_contract,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4216,7 +4221,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             }
 
             recorder = make_recorder(effective_model.as_deref(), context_snapshot);
-            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.require_final_reply;
+            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.output_contract.is_some();
 
             let scope = runtime::ModelCallScope {
                 cache: assembled.cache,
@@ -4300,6 +4305,14 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             let stopped_by_yield = matches!(&result, Err(runtime::TurnError::Failed(error))
                 if error.contains(EXECUTION_YIELDED) || error.starts_with(runtime::JOB_EXECUTION_YIELDED));
             let mut reply_preflight_failed = false;
+            let result = result.map(|mut outcome| {
+                if spawn.job_authority.is_some() && outcome.body.is_empty()
+                    && let Some(question) = recorder.terminal_question()
+                {
+                    outcome.body = question;
+                }
+                outcome
+            });
             let (final_entry, outbound) = match result {
                 Ok(outcome) if allow_empty_reply && outcome.body.trim().is_empty() => {
                     // The terminal empty reply was recorded as the turn's model fact.
