@@ -459,7 +459,7 @@ async fn main() -> anyhow::Result<()> {
                     let context = context.clone();
                     let startup = reconnect_startup.clone();
                     async move {
-                        let connected = instance::connect(&context.config).await?;
+                        let connected = startup.connect(&context.config).await?;
                         let mut config = context.config.clone();
                         build_generation(
                             &startup,

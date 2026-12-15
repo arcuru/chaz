@@ -355,7 +355,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let t = Instant::now();
-    let connected = instance::connect(&config).await?;
+    let startup = instance::ServiceStartup::default();
+    let connected = if daemon_mode {
+        startup.connect(&config).await?
+    } else {
+        instance::connect(&config).await?
+    };
     let capabilities = connected.capabilities;
     info!(
         elapsed_ms = t.elapsed().as_millis() as u64,
@@ -419,7 +424,6 @@ async fn main() -> anyhow::Result<()> {
             server::McpReadiness::Deferred,
         )
     };
-    let startup = instance::ServiceStartup::default();
     let instance = connected.instance.clone();
     let build = server::build(
         &mut config,
@@ -513,7 +517,7 @@ async fn supervise_daemon_service(
             let config_path = config_path.clone();
             let startup = startup.clone();
             async move {
-                let connected = instance::connect(&config).await?;
+                let connected = startup.connect(&config).await?;
                 // A rebuild applies the same first-boot reconcile to a fresh
                 // copy of the parsed configuration; nothing here mutates the
                 // file or the previous generation's view of it.

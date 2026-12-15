@@ -15,11 +15,14 @@ runtime, then rebuild hooks and reconcile durable request state.
 read with a deadline (`SERVICE_READ_DEADLINE`); expiry is a typed
 `ConnectError::Unresponsive` generation fault, not a transient disconnect,
 because one ordered service connection cannot make progress past a stuck
-response. After login, `ServiceStartup` probes during cold and replacement
-construction, including catalog reads and bridge login publication. It shares
-one shutdown listener with supervision. The deadline bounds each probe, not
-the entire build. On a fault it retains the build until pending operations
-settle and cleans up any late generation without handing it to the gateway.
+response. After the transport handshake, `ServiceStartup` probes during daemon
+login and replacement bridge login, including the account-state operations
+that follow authentication. It also probes during runtime construction,
+including catalog reads and bridge login publication. These phases share one
+shutdown listener with supervision. The deadline bounds each probe, not the
+entire login or build. On a fault it waits for pending operations to settle
+and discards any late connection or cleans up any late generation without
+handing it to the gateway.
 
 A fault fences an existing runtime synchronously (the action returned by
 `ServiceGeneration::fence_handle` stops admission and aborts owned tasks
