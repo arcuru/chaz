@@ -29,10 +29,12 @@ use chaz_core::instance::{self, ConnectedInstance, InstanceOwnership};
 use chaz_core::server;
 
 use chaz_matrix_bridge::login_state::Resolution;
+use chaz_matrix_bridge::service_settings;
 use chaz_matrix_bridge::{MatrixBridge, MatrixBridgeConfig, MatrixCredentials};
 
 use clap::Parser;
 use eidetica::auth::crypto::PublicKey;
+use eidetica::entry::ID;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
@@ -47,7 +49,8 @@ struct Args {
     config: Option<PathBuf>,
 
     /// Print this bridge's public key and exit, generating it if this is the
-    /// first run.
+    /// first run as a direct owner. Service clients use the identity already
+    /// provisioned by `settings init`.
     ///
     /// This is the identity the owning peer authorizes — feed it to `chaz cmd
     /// '/agent invite <agent> <pubkey> write'` to pre-grant access, and the
@@ -68,6 +71,17 @@ enum Command {
     Rooms(RoomsArgs),
     /// Manage encryption keys with the bridge stopped (no chaz database access).
     Keys(chaz_matrix_bridge::keys::KeysArgs),
+    /// Provision or repair Matrix settings on an Eidetica service connection.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
+}
+
+#[derive(clap::Subcommand)]
+enum SettingsCommand {
+    /// Adopt or create and seed settings. Stop all bridges sharing the account and label first.
+    Init,
+    /// Rebind to the verified original settings root without touching credentials or keys.
+    Repair { full_id: String },
 }
 
 #[derive(clap::Args)]
@@ -158,6 +172,10 @@ struct ReadyLogin {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    anyhow::ensure!(
+        !args.print_pubkey || !matches!(args.command, Some(Command::Settings(_))),
+        "`--print-pubkey` cannot be combined with `settings`"
+    );
 
     if let Some(Command::Keys(keys)) = &args.command {
         // SDK tracing may include secret-storage progress. Maintenance emits
@@ -251,7 +269,11 @@ async fn main() -> anyhow::Result<()> {
     // Resolve every login's Matrix state directory before anything else
     // touches disk. An ambiguous or unsafe directory refuses the whole bridge
     // here, having written nothing.
-    let state_dirs = bridge_cfg.login_state_dirs()?;
+    let state_dirs = if matches!(args.command, Some(Command::Settings(_))) {
+        Vec::new()
+    } else {
+        bridge_cfg.login_state_dirs()?
+    };
     for (entry, resolution) in bridge_cfg.logins.iter().zip(&state_dirs) {
         match resolution {
             Resolution::New(path) => {
@@ -280,24 +302,65 @@ async fn main() -> anyhow::Result<()> {
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
     let mut connected = process::connect(&config, process::MATRIX, &base).await?;
+    let ownership = connected.capabilities.ownership();
+
+    if let Some(Command::Settings(settings)) = args.command {
+        anyhow::ensure!(
+            ownership == InstanceOwnership::Service,
+            "`settings` requires an Eidetica service connection"
+        );
+        match settings {
+            SettingsCommand::Init => {
+                anyhow::ensure!(
+                    bridge_cfg.matrix_history_serving.is_none(),
+                    "Matrix history serving requires a direct peer"
+                );
+                let id = service_settings::initialize(&mut connected.user, &bridge_cfg).await?;
+                println!("Matrix service settings initialized: {id}");
+            }
+            SettingsCommand::Repair { full_id } => {
+                let id = ID::parse(&full_id)?;
+                service_settings::repair(&connected.user, &bridge_cfg.label, &id).await?;
+                println!("Matrix service settings reference repaired: {id}");
+            }
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all(&base)?;
 
     // `--print-pubkey` resolves the bridge's identity and stops here.
     if args.print_pubkey {
-        let key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
+        let key = match ownership {
+            InstanceOwnership::Direct => {
+                ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?
+            }
+            InstanceOwnership::Service => service_settings::existing_identity(&connected.user)?,
+        };
         println!("{key}");
         return Ok(());
     }
 
-    // Bridge identity + its own settings DB, then seed credentials (idempotent).
-    let bridge_key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
-    let (bridge_db, _) = match find_bridge_db(&connected.user, &bridge_cfg.label).await {
-        Some(found) => found,
-        None => create_bridge_db(&mut connected.user, &bridge_cfg.label).await?,
+    let (bridge_db_id, bridge_key, direct_settings, mut service_creds) = match ownership {
+        InstanceOwnership::Direct => {
+            let key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
+            let (db, _) = match find_bridge_db(&connected.user, &bridge_cfg.label).await {
+                Some(found) => found,
+                None => create_bridge_db(&mut connected.user, &bridge_cfg.label).await?,
+            };
+            bridge_cfg.seed_into(&db).await?;
+            let unlock = bridge_cfg.resolve_unlock_password()?;
+            (
+                db.id().to_string(),
+                key,
+                Some((db, unlock)),
+                Vec::new().into_iter(),
+            )
+        }
+        InstanceOwnership::Service => {
+            let (id, key, creds) = service_settings::load(&connected.user, &bridge_cfg).await?;
+            (id.to_string(), key, None, creds.into_iter())
+        }
     };
-    bridge_cfg.seed_into(&bridge_db).await?;
-    let unlock = bridge_cfg.resolve_unlock_password()?;
-    let bridge_db_id = bridge_db.id().to_string();
 
     // Bring each configured login online. A direct owner ticket-bootstraps
     // Write on its agent DB and publishes where its sync identity is
@@ -316,6 +379,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut ready: Vec<ReadyLogin> = Vec::new();
     for (entry, resolution) in bridge_cfg.logins.iter().zip(&state_dirs) {
+        let preloaded = service_creds.next();
         let spec = LoginSpec {
             login_id: entry.login.login_id().to_string(),
             agent: entry.agent.clone(),
@@ -332,12 +396,18 @@ async fn main() -> anyhow::Result<()> {
         .await?
         {
             LoginOutcome::Ready => {
-                let creds: MatrixCredentials = bridge_db
-                    .read_credentials(&spec.login_id, &unlock)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("no seeded credentials found for login {}", spec.login_id)
-                    })?;
+                let creds = if let Some((db, unlock)) = &direct_settings {
+                    db.read_credentials(&spec.login_id, unlock)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "no seeded credentials found for login {}",
+                                spec.login_id
+                            )
+                        })?
+                } else {
+                    preloaded.expect("preloaded credentials for every service login")
+                };
                 let state_dir = resolution
                     .path()
                     .expect("resolved state directory")
@@ -371,7 +441,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let ownership = connected.capabilities.ownership();
     let mut generation = build_generation(
         &mut config,
         &config_path,
@@ -529,6 +598,23 @@ fn resolve_config_path(explicit: Option<&std::path::Path>) -> anyhow::Result<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_commands_require_an_explicit_operation_and_repair_id() {
+        let init =
+            Args::try_parse_from(["chaz-matrix", "-c", "bridge.yaml", "settings", "init"]).unwrap();
+        assert!(matches!(
+            init.command,
+            Some(Command::Settings(SettingsCommand::Init))
+        ));
+        let id = ID::from_dagcbor_bytes(b"synthetic-id").to_string();
+        let repair = Args::try_parse_from(["chaz-matrix", "settings", "repair", &id]).unwrap();
+        assert!(
+            matches!(repair.command, Some(Command::Settings(SettingsCommand::Repair { full_id })) if full_id == id)
+        );
+        assert!(Args::try_parse_from(["chaz-matrix", "settings"]).is_err());
+        assert!(Args::try_parse_from(["chaz-matrix", "settings", "repair"]).is_err());
+    }
 
     #[test]
     fn key_maintenance_requires_specific_targets_and_has_no_secret_argv_or_autoapproval() {
