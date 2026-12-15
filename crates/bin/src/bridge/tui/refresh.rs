@@ -1,7 +1,7 @@
 //! Pinned session hydration and in-memory application of the session projection.
 
 use super::*;
-use chaz_core::session::TurnActivity;
+use chaz_core::session::{TurnActivity, steps::Step};
 
 /// Backend-derived per-tab state plus its refresh bookkeeping. Grouped so a
 /// `Tab` literal only needs `live: TabLive::default()`.
@@ -29,10 +29,12 @@ pub(super) struct TabLive {
     /// Last extension status segments read for this session. Shown as-is
     /// while a refresh is pending; never borrowed from another tab.
     pub(super) status_segments: Vec<String>,
+    pub(super) steps: Vec<Step>,
+    pub(super) steps_collapsed: bool,
     /// An unresolved binding or per-kind read failure. A successful unrelated
     /// read cannot clear it or make cached data pass for fresh data.
     pub(super) error: Option<String>,
-    errors: [Option<String>; 4],
+    errors: [Option<String>; 5],
     pub(super) meta: SessionMeta,
     pub(super) writer_keys: Vec<eidetica::auth::crypto::PublicKey>,
     pub(super) agent_config_stale: bool,
@@ -96,6 +98,7 @@ pub(super) struct SessionSnapshot {
     pub(super) writer_keys: Vec<eidetica::auth::crypto::PublicKey>,
     pub(super) active_turns: Result<TurnActivity, String>,
     pub(super) status: Result<Vec<String>, String>,
+    pub(super) steps: Result<Vec<Step>, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +107,7 @@ pub(super) enum RefreshKind {
     Status,
     Activity,
     Job,
+    Steps,
 }
 
 pub(super) fn age_activity(app: &mut App, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -243,7 +247,7 @@ pub(super) async fn snapshot_from_session(
     let meta = chaz_core::session::try_read_meta_at(db, &tips).await?;
     let steering = Session::steering_view_at(db, &tips).await?;
     let writer_keys = chaz_core::session::SessionRegistry::direct_writer_keys_at(db, &tips).await?;
-    let status = load_status_at(db, &tips).await;
+    let (status, steps) = tokio::join!(load_status_at(db, &tips), load_steps_at(db, &tips));
     let now = chrono::Utc::now();
     let attempts = steering.attempts_at(now);
     Ok::<_, anyhow::Error>(SessionSnapshot {
@@ -254,6 +258,7 @@ pub(super) async fn snapshot_from_session(
         inputs: steering.inputs_at(now),
         active_turns: Ok(steering.activity().clone()),
         status,
+        steps,
         steering: Some(steering),
         tips,
         entries,
@@ -315,6 +320,15 @@ pub(super) async fn load_status_at(
     chaz_core::extension::try_read_extension_outputs_at(db, tips)
         .await
         .map(status_segments)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) async fn load_steps_at(
+    db: &eidetica::Database,
+    tips: &eidetica::Snapshot,
+) -> Result<Vec<Step>, String> {
+    chaz_core::session::steps::read_steps_at(db, tips)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -513,6 +527,16 @@ pub(super) fn replace_status(tab: &mut Tab, status: Result<Vec<String>, String>)
     }
 }
 
+pub(super) fn replace_steps(tab: &mut Tab, steps: Result<Vec<Step>, String>) {
+    match steps {
+        Ok(steps) => {
+            tab.live.steps = steps;
+            record_error(tab, RefreshKind::Steps, None);
+        }
+        Err(error) => record_error(tab, RefreshKind::Steps, Some(error)),
+    }
+}
+
 /// A failed transcript read doesn't hide independently readable turn evidence
 /// at the same frontier. The enclosing tab still displays the transcript error.
 pub(super) fn replace_steering(
@@ -546,10 +570,12 @@ fn apply_session_snapshot(app: &mut App, idx: usize, snapshot: SessionSnapshot) 
         writer_keys,
         active_turns,
         status,
+        steps,
     } = snapshot;
     let tab = &mut app.tabs[idx];
-    tab.live.covered = (active_turns.is_ok() && status.is_ok()).then_some(tips);
+    tab.live.covered = (active_turns.is_ok() && status.is_ok() && steps.is_ok()).then_some(tips);
     replace_status(tab, status);
+    replace_steps(tab, steps);
     tab.live.steering = steering;
     tab.live.input_attempt = input_attempt;
     tab.live.inputs = inputs;

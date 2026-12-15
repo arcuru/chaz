@@ -1,4 +1,4 @@
-//! Whole-record storage for Agent DB config and agent/bank display metadata.
+//! Native whole-record storage for Agent DB config, display metadata, and session checklists.
 
 use crate::native_doc::{WIDE_NUMBER, decode_field_key, field_key, wide_number};
 use anyhow::{Context, ensure};

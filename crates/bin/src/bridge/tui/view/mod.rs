@@ -55,6 +55,7 @@ mod list_tests;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
+mod steps;
 mod tool_activity;
 #[cfg(test)]
 mod tool_activity_tests;
@@ -789,13 +790,22 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
     let composer = composer::layout(&app.input, app.cursor, f.area().width.saturating_sub(2));
+    let observer = app.active().live.worker_observer;
+    let reserved_bars = approval_h + ext_status_h + backend_status_h;
+    // Leave room for a transcript row inside its borders and a usable composer.
+    let steps_h = steps::height(
+        &app.active().live.steps,
+        app.active().live.steps_collapsed,
+        f.area(),
+        8 + reserved_bars,
+    );
     // Reserve a transcript row even when the draft is taller than the screen.
     let composer_h = (composer.lines.len().min(u16::MAX as usize) as u16)
         .saturating_add(2)
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + approval_h + ext_status_h + backend_status_h)
+                .saturating_sub(3 + reserved_bars + steps_h + 2 * u16::from(steps_h > 0))
                 .max(3),
         );
     let chunks = Layout::vertical([
@@ -805,11 +815,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         Constraint::Length(ext_status_h),
         Constraint::Length(1),
         Constraint::Length(backend_status_h),
-        Constraint::Length(if app.active().live.worker_observer {
-            1
-        } else {
-            composer_h
-        }),
+        Constraint::Length(steps_h),
+        Constraint::Length(if observer { 1 } else { composer_h }),
     ])
     .split(f.area());
 
@@ -1215,8 +1222,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             .fg(Color::White),
     );
     f.render_widget(status, chunks[4]);
+    steps::render(f, chunks[6], &app.active().live.steps);
 
-    if app.active().live.worker_observer {
+    if observer {
         f.render_widget(
             Paragraph::new(if app.input.starts_with('/') {
                 app.input.clone()
@@ -1225,13 +1233,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                     .into()
             })
             .style(theme::dim()),
-            chunks[6],
+            chunks[7],
         );
         return;
     }
     render_composer(
         f,
-        chunks[6],
+        chunks[7],
         &composer,
         if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
@@ -1243,7 +1251,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    render_completion_popup(f, app, chunks[1], chunks[6]);
+    render_completion_popup(f, app, chunks[1], chunks[7]);
 }
 
 fn render_composer(

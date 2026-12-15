@@ -185,6 +185,7 @@ pub(super) struct Loaded {
 
 struct Partial {
     status: Result<Vec<String>, String>,
+    steps: Result<Vec<chaz_core::session::steps::Step>, String>,
     steering: Result<chaz_core::session::steering::SteeringView, String>,
 }
 
@@ -266,17 +267,20 @@ async fn load(db: &Database, tips: Snapshot, job: bool) -> Result<Loaded, String
         // frontier. Never bypass current native authority.
         let partial = match chaz_core::session::jobs::require_observer_write(db).await {
             Ok(_) => {
-                let (status, steering) = tokio::join!(
+                let (status, steps, steering) = tokio::join!(
                     refresh::load_status_at(db, &tips),
+                    refresh::load_steps_at(db, &tips),
                     Session::steering_view_at(db, &tips),
                 );
                 Partial {
                     status,
+                    steps,
                     steering: steering.map_err(|e| e.to_string()),
                 }
             }
             Err(error) => Partial {
                 status: Err(error.to_string()),
+                steps: Err(error.to_string()),
                 steering: Err(error.to_string()),
             },
         };
@@ -327,6 +331,7 @@ pub(super) fn apply_latest(app: &mut App, mut derive: impl FnMut(&mut App, usize
         }
         if let Some(partial) = loaded.partial {
             refresh::replace_status(&mut app.tabs[idx], partial.status);
+            refresh::replace_steps(&mut app.tabs[idx], partial.steps);
             refresh::replace_steering(app, idx, partial.steering);
         }
         let id = app.tabs[idx].session_db_id.clone();

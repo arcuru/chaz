@@ -186,6 +186,14 @@ The TUI has four main pieces:
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
 
+## Live checklist above the composer
+
+When the agent publishes a [step checklist](tools.md#live-step-checklists), it appears above the input box without adding chat messages.
+`Steps 1/2` means one of two steps is done; `▸` marks a step in progress.
+`F3` collapses the list to one line with the count and the first active step, or expands it again.
+This display preference is per tab. Reopening a session loads its latest published checklist, not any previous lists.
+The panel is hidden when the list is empty or the terminal is too small; when space is limited, it shows fewer rows so the transcript and input stay usable.
+
 ## Reading messages and tool output
 
 | Content / control              | Display or action                                                                                 |
@@ -607,6 +615,7 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Alt+Enter`           | Insert a line break in the draft instead of sending                   |
 | `Esc`                 | Dismiss overlay/completion first; otherwise stop busy turn, quit idle |
 | `F1`                  | Show contextual Help in a conversation or on the main Settings page   |
+| `F3`                  | Collapse or expand the live checklist in the active chat tab          |
 | `Ctrl+P`              | Open the session hub (in the hub: back to the open conversation)      |
 | `Ctrl+N`              | Open and focus a new session tab (chat or session hub)                |
 | `Ctrl+T`              | Toggle thinking summaries (chat only)                                 |
