@@ -15,9 +15,9 @@ use crate::config::{Config, EideticaConfig, EideticaLoginConfig, ExecutionRole};
 const SERVICE_RECONNECT_BASE: std::time::Duration = std::time::Duration::from_millis(250);
 const SERVICE_RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long a read-only service liveness read may take before the connection
-/// generation is declared unresponsive. A conservative operational failure
-/// threshold, not a latency guarantee; writes are never put under it.
+/// How long a service open or read-only liveness probe may take before the
+/// connection generation is declared unresponsive. A conservative operational
+/// failure threshold, not a latency guarantee; writes are never put under it.
 pub const SERVICE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Whether this process owns the embedded backend or uses a daemon-owned one.
@@ -345,11 +345,15 @@ impl ServiceStartup {
         self.shutdown.clone()
     }
 
-    /// Open the instance, then supervise account-session construction on its
-    /// service socket. The initial handshake precedes this guard.
+    /// Bound service open, then supervise account-session construction on the
+    /// opened socket. Login may write, so it uses a separate draining guard.
     pub async fn connect(&self, config: &Config) -> anyhow::Result<ConnectedInstance> {
         let (settings, execution) = required_settings(config)?;
-        let (instance, ownership) = open_instance(settings).await?;
+        let (instance, ownership) = if is_service_connection(&settings.connection) {
+            self.open_service(settings).await?
+        } else {
+            open_instance(settings).await?
+        };
         self.guard(
             instance.clone(),
             || {},
@@ -360,6 +364,37 @@ impl ServiceStartup {
             async |_| {},
         )
         .await
+    }
+
+    async fn open_service(
+        &self,
+        settings: &EideticaConfig,
+    ) -> anyhow::Result<(Instance, InstanceOwnership)> {
+        let shutdown = self.shutdown();
+        tokio::pin!(shutdown);
+        // The handshake and metadata read precede login. Cancelling the open
+        // drops the socket (or the last RemoteConnection handle after handshake)
+        // without leaving a write to drain.
+        let opened = tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                if let Some(signal) = signal {
+                    signal.log_accepted("service_startup");
+                }
+                anyhow::bail!("shutdown requested during Eidetica service open");
+            }
+            result = tokio::time::timeout(SERVICE_READ_DEADLINE, open_instance(settings)) => result,
+        };
+        match opened {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                let error = ConnectError::Unresponsive {
+                    operation: "service open (handshake and instance metadata)",
+                    elapsed: SERVICE_READ_DEADLINE,
+                };
+                fault_until_shutdown(async {}, shutdown, error.into()).await
+            }
+        }
     }
 
     /// Guard runtime construction, not the duration of a healthy catalog
