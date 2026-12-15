@@ -1,7 +1,7 @@
 //! A real `chaz daemon` against a disposable Eidetica service and model stub:
 //! repeated Eidetica service restarts and an ordinary executor restart each still
 //! produce exactly one actual reply per accepted message, with no replay.
-//! A wedged service during cold or replacement catalog build must fault without
+//! A wedged service during cold or replacement startup must fault without
 //! publishing a runtime and still honor a single shutdown signal.
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use chaz_core::types::ConversationId;
 use eidetica::backend::database::InMemory;
 use eidetica::service::ServiceServer;
 use eidetica::service::protocol::{
-    HandshakeAck, ServerFrame, ServiceResponse, read_frame, write_frame,
+    Handshake, HandshakeAck, ServerFrame, ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
 use eidetica::{Instance, NewAccount};
 use serde_json::json;
@@ -352,6 +352,7 @@ const FAULT: &str = "generation faulted";
 
 #[derive(Clone, Copy, Debug)]
 enum StallPhase {
+    InstanceMetadata,
     Login,
     HostedIndex,
 }
@@ -366,10 +367,9 @@ async fn wait_for_log(stdout: &Path, text: &str, within: Duration) -> bool {
     .is_ok()
 }
 
-/// Blackhole the first account-state reply after TrustedLoginOk (account
-/// session construction), or the first such reply after peer defaults
-/// (hosted-index construction), and all subsequent replies.
-/// Preserve the socket and keep forwarding requests, including probes.
+/// Forward the handshake, then withhold the selected startup reply and all
+/// subsequent replies while keeping the socket open. For the pre-login stall,
+/// accept only the one read-only metadata request before client EOF.
 async fn stall_startup(
     client: UnixStream,
     server: UnixStream,
@@ -392,14 +392,21 @@ async fn stall_startup(
                 continue;
             }
             if let ServerFrame::Response(reply) = &frame {
-                if login_forwarded
-                    && matches!(**reply, ServiceResponse::LocalAccountState(Some(_)))
-                    && (matches!(phase, StallPhase::Login)
-                        || std::fs::read_to_string(&stdout)?
-                            .matches(PEER_DEFAULTS)
-                            .count()
-                            > completed_builds)
-                {
+                let withhold = match phase {
+                    StallPhase::InstanceMetadata => {
+                        matches!(**reply, ServiceResponse::InstanceMetadata(Some(_)))
+                    }
+                    StallPhase::Login | StallPhase::HostedIndex => {
+                        login_forwarded
+                            && matches!(**reply, ServiceResponse::LocalAccountState(Some(_)))
+                            && (matches!(phase, StallPhase::Login)
+                                || std::fs::read_to_string(&stdout)?
+                                    .matches(PEER_DEFAULTS)
+                                    .count()
+                                    > completed_builds)
+                    }
+                };
+                if withhold {
                     let _ = stalled.take().unwrap().send(Instant::now());
                     continue;
                 }
@@ -409,17 +416,37 @@ async fn stall_startup(
         }
         anyhow::bail!("upstream closed the startup proxy")
     };
+    let requests = async {
+        if matches!(phase, StallPhase::InstanceMetadata) {
+            let handshake = read_frame::<_, Handshake>(&mut client_read)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("client closed before handshake"))?;
+            write_frame(&mut server_write, &handshake).await?;
+            let request = read_frame::<_, ServiceRequest>(&mut client_read).await?;
+            anyhow::ensure!(
+                matches!(request, Some(ServiceRequest::GetInstanceMetadata)),
+                "expected a pre-login metadata read, got {request:?}"
+            );
+            write_frame(&mut server_write, &ServiceRequest::GetInstanceMetadata).await?;
+            anyhow::ensure!(
+                read_frame::<_, ServiceRequest>(&mut client_read)
+                    .await?
+                    .is_none(),
+                "expected peer EOF without any further requests"
+            );
+        } else {
+            tokio::io::copy(&mut client_read, &mut server_write).await?;
+        }
+        Ok(())
+    };
     tokio::select! {
         biased;
-        eof = tokio::io::copy(&mut client_read, &mut server_write) => {
-            eof?;
-            Ok(())
-        }
+        result = requests => result,
         result = responses => result,
     }
 }
 
-async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
+async fn assert_startup_stall(replacement: bool, phase: StallPhase, stop_while_pending: bool) {
     let scenario = if replacement { "replacement" } else { "cold" };
     let startup_bound = Duration::from_secs(30);
     let exit_bound = Duration::from_secs(20);
@@ -510,27 +537,29 @@ async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
         completed_builds,
         "{at_stall}"
     );
-    eprintln!(
-        "{scenario}: forwarded TrustedLoginOk; withheld LocalAccountState reply during {phase:?}"
-    );
+    eprintln!("{scenario}: withheld reply during {phase:?}");
 
-    let fault_bound = SERVICE_READ_DEADLINE + Duration::from_secs(15);
-    let faulted = wait_for_log(
-        &stdout,
-        FAULT,
-        fault_bound.saturating_sub(stalled_at.elapsed()),
-    )
-    .await;
-    let fault_elapsed = stalled_at.elapsed();
-    let relay_end = if faulted {
-        timeout(exit_bound, relay.join_next()).await.ok().flatten()
-    } else {
-        relay.try_join_next()
-    };
-    let retired = matches!(relay_end, Some(Ok(Ok(()))));
-    eprintln!(
-        "{scenario}: fault_logged={faulted} after {fault_elapsed:.2?} (bound {fault_bound:?}); socket_retired={retired}; relay_end={relay_end:?}"
-    );
+    let mut retired = false;
+    let mut faulted = false;
+    if !stop_while_pending {
+        let fault_bound = SERVICE_READ_DEADLINE + Duration::from_secs(15);
+        faulted = wait_for_log(
+            &stdout,
+            FAULT,
+            fault_bound.saturating_sub(stalled_at.elapsed()),
+        )
+        .await;
+        let fault_elapsed = stalled_at.elapsed();
+        let relay_end = if faulted {
+            timeout(exit_bound, relay.join_next()).await.ok().flatten()
+        } else {
+            relay.try_join_next()
+        };
+        retired = matches!(relay_end, Some(Ok(Ok(()))));
+        eprintln!(
+            "{scenario}: fault_logged={faulted} after {fault_elapsed:.2?} (bound {fault_bound:?}); socket_retired={retired}; relay_end={relay_end:?}"
+        );
+    }
 
     // Collect shutdown evidence even when the fault assertion is red. Do not
     // release the withheld replies to help either phase complete.
@@ -553,6 +582,11 @@ async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
         daemon.start_kill().unwrap();
         timeout(exit_bound, daemon.wait()).await.unwrap().unwrap();
     }
+    if stop_while_pending {
+        let relay_end = timeout(exit_bound, relay.join_next()).await.ok().flatten();
+        retired = matches!(relay_end, Some(Ok(Ok(()))));
+        eprintln!("{scenario}: socket_retired={retired}; relay_end={relay_end:?}");
+    }
     // A reconnect anywhere during the fault/shutdown would be queued here.
     let retried = timeout(Duration::from_millis(100), listener.accept())
         .await
@@ -566,10 +600,14 @@ async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
     );
     assert_eq!(chats, 0, "{scenario}: unexpected model chat\n{logs}");
 
+    let expected_fault = !stop_while_pending;
     assert!(
-        faulted
-            && logs.matches(FAULT).count() == 1
-            && logs.contains("unresponsive")
+        faulted == expected_fault
+            && logs.matches(FAULT).count() == usize::from(expected_fault)
+            && (!expected_fault || logs.contains("unresponsive"))
+            && (!expected_fault
+                || !matches!(phase, StallPhase::InstanceMetadata)
+                || logs.contains("service open (handshake and instance metadata)"))
             && retired
             && logs.matches(READY).count() == completed_builds
             && logs.matches(PEER_DEFAULTS).count() == expected_peer_defaults
@@ -577,27 +615,42 @@ async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
             && !logs.contains("Eidetica service recovery confirmed")
             && status.and_then(|status| status.code()).is_some()
             && accepted == 1,
-        "{scenario}: expected bounded {phase:?} fault, socket retirement without retry or readiness, \
-         and normal process exit after one accepted SIGTERM\n{logs}"
+        "{scenario}: expected fault={expected_fault} at {phase:?}, socket EOF without retry or \
+         readiness, and normal process exit after one accepted SIGTERM\n{logs}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_daemon_faults_when_service_withholds_catalog_reply() {
-    assert_startup_stall_faults(false, StallPhase::HostedIndex).await;
+    assert_startup_stall(false, StallPhase::HostedIndex, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replacement_daemon_faults_when_service_withholds_catalog_reply() {
-    assert_startup_stall_faults(true, StallPhase::HostedIndex).await;
+    assert_startup_stall(true, StallPhase::HostedIndex, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_daemon_faults_when_service_withholds_login_reply() {
-    assert_startup_stall_faults(false, StallPhase::Login).await;
+    assert_startup_stall(false, StallPhase::Login, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replacement_daemon_faults_when_service_withholds_login_reply() {
-    assert_startup_stall_faults(true, StallPhase::Login).await;
+    assert_startup_stall(true, StallPhase::Login, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_daemon_faults_when_service_withholds_instance_metadata() {
+    assert_startup_stall(false, StallPhase::InstanceMetadata, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_daemon_faults_when_service_withholds_instance_metadata() {
+    assert_startup_stall(true, StallPhase::InstanceMetadata, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_daemon_stops_during_pending_instance_metadata() {
+    assert_startup_stall(true, StallPhase::InstanceMetadata, true).await;
 }

@@ -73,14 +73,19 @@ completed model/tool effect.
 
 ### When the Eidetica service stops answering
 
-| Condition                                           | What the daemon does                                     |
-| --------------------------------------------------- | -------------------------------------------------------- |
-| Socket closes                                       | Tear down, reconnect with bounded backoff, reconcile     |
-| A liveness read gets no answer within 120 seconds   | Generation fault: retire the connection, stop, stay down |
-| The socket fails again before recovery is confirmed | Generation fault: no further automatic rebuild           |
-| A probe started after reconciliation succeeds       | Recovery re-armed; a later disconnect reconnects again   |
+| Condition                                           | What the daemon does                                       |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| Socket closes                                       | Tear down, reconnect with bounded backoff, reconcile       |
+| Pre-login service open takes more than 120 seconds  | Generation fault: close the socket; do not log in or retry |
+| A liveness read gets no answer within 120 seconds   | Generation fault: retire the connection, stop, stay down   |
+| The socket fails again before recovery is confirmed | Generation fault: no further automatic rebuild             |
+| A probe started after reconciliation succeeds       | Recovery re-armed; a later disconnect reconnects again     |
 
-The daemon checks its service connection about once a second with a cheap
+At daemon startup or during reconnect, the socket open, handshake and first
+instance metadata read share one 120-second deadline. Shutdown can cancel this
+phase immediately because login and data writes have not started.
+
+After opening the socket, the daemon checks its service connection about once a second with a cheap
 read-only request. All requests share one ordered connection, so one stuck
 response can hold up later reads even while the daemon looks like it is still
 running. The 120-second deadline turns that into a visible fault. It is an
@@ -110,6 +115,13 @@ Recovering from a fault:
    ERROR chaz_core::instance: Eidetica service generation faulted; retiring connection. Queued requests fail; started writes may or may not have committed and are not replayed. Runtime stays stopped until restart error="Eidetica service unresponsive: instance metadata probe did not answer within 120s"
    WARN chaz_core::server::build: Faulted runtime cleaned up locally; session shutdown hooks skipped
    ERROR chaz_core::instance: Faulted generation cleaned up; degraded until restart
+   ```
+
+   If the fault happened before login, the error instead identifies the service
+   open. There is no runtime from that attempt to clean up:
+
+   ```text
+   error="Eidetica service unresponsive: service open (handshake and instance metadata) did not answer within 120s"
    ```
 
    A connection that keeps dropping while the rebuilt runtime starts reports
