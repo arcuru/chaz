@@ -302,136 +302,13 @@ impl Server {
             }
         };
 
-        let (session_db, is_fresh, session_db_id) = match &target {
-            ScheduleTarget::Fresh => {
-                let source = format!(
-                    "schedule:{}:{}",
-                    payload.owner_agent_db_id, payload.schedule_id
-                );
-                let (_conv, db) = match self.registry.create_session(Some(&source)).await {
-                    Ok(session) => session,
-                    Err(error) => {
-                        if !payload.one_shot {
-                            self.refund_schedule_fire_admission(
-                                &adb,
-                                &payload.schedule_id,
-                                Utc::now(),
-                            )
-                            .await?;
-                        }
-                        return Err(error);
-                    }
-                };
-                let sid = db.root_id().to_string();
-
-                // Attach the owner agent to the session so it has Write
-                // permission and the session meta records membership.
-                if let Err(error) = self
-                    .registry
-                    .attach_agent_to_session(&sid, &agent_entry)
-                    .await
-                {
-                    self.deregister_session(&sid).await;
-                    let _ = self.registry.mark_session_closed(&sid).await;
-                    if !payload.one_shot {
-                        self.refund_schedule_fire_admission(&adb, &payload.schedule_id, Utc::now())
-                            .await?;
-                    }
-                    return Err(error);
-                }
-
-                // Register with the server so the session has a
-                // SessionRuntime (backend + on_write callback) for any
-                // tools that need it (spawn_agent writes to the on_write
-                // path). The agent_override is set to the schedule owner so
-                // future interactive writes route to this agent.
-                if let Err(error) = self
-                    .register_session(
-                        &db,
-                        self.default_backend.clone(),
-                        Some(agent_name.clone()),
-                        None,
-                    )
-                    .await
-                {
-                    self.deregister_session(&sid).await;
-                    let _ = self.registry.mark_session_closed(&sid).await;
-                    if !payload.one_shot {
-                        self.refund_schedule_fire_admission(&adb, &payload.schedule_id, Utc::now())
-                            .await?;
-                    }
-                    return Err(error);
-                }
-
-                tracing::info!(
-                    session = %sid,
-                    agent = %agent_name,
-                    schedule = %payload.schedule_id,
-                    "Created Fresh session for agent schedule fire"
-                );
-
-                (db, true, sid)
-            }
-            ScheduleTarget::Pinned { session_db_id }
-            | ScheduleTarget::ScopedPinned { session_db_id, .. } => {
-                let (_conv, db) = match self.registry.open_session(session_db_id).await {
-                    Ok(session) => session,
-                    Err(error) => {
-                        if !payload.one_shot {
-                            self.refund_schedule_fire_admission(
-                                &adb,
-                                &payload.schedule_id,
-                                Utc::now(),
-                            )
-                            .await?;
-                        }
-                        return Err(error);
-                    }
-                };
-                let sid = session_db_id.clone();
-
-                // Idempotent attach: if the agent was detached after the
-                // schedule was created, the fire-time membership check
-                // catches it and re-attaches. If attach fails (session
-                // gone, auth broken), skip this fire.
-                let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
-                let meta = session.read_meta().await;
-                let already_member = meta
-                    .agents
-                    .iter()
-                    .any(|a| a.db_id == agent_entry.db_id.to_string());
-                if !already_member {
-                    if let Err(e) = self
-                        .registry
-                        .attach_agent_to_session(&sid, &agent_entry)
-                        .await
-                    {
-                        tracing::warn!(
-                            session = %sid,
-                            agent = %agent_name,
-                            schedule = %payload.schedule_id,
-                            "Pinned schedule: failed to re-attach agent to session: {e}"
-                        );
-                        if !payload.one_shot {
-                            self.refund_schedule_fire_admission(
-                                &adb,
-                                &payload.schedule_id,
-                                Utc::now(),
-                            )
-                            .await?;
-                        }
-                        return Ok(()); // self-skip
-                    }
-                    tracing::info!(
-                        session = %sid,
-                        agent = %agent_name,
-                        schedule = %payload.schedule_id,
-                        "Pinned schedule: re-attached agent to session"
-                    );
-                }
-
-                (db, false, sid)
-            }
+        // Finish polling setup before the runtime so debug worker stacks
+        // don't carry both frames at once.
+        let Some((session_db, is_fresh, session_db_id)) = self
+            .resolve_schedule_session(payload, &target, &adb, &agent_entry)
+            .await?
+        else {
+            return Ok(());
         };
 
         // 3. Acquire the processing lock (skip if session is busy).
@@ -570,6 +447,150 @@ impl Server {
 
         // Surface any runtime error
         outcome.map(|_| ())
+    }
+
+    async fn resolve_schedule_session(
+        &self,
+        payload: &crate::routine::AgentSchedulePayload,
+        target: &crate::agent_db::ScheduleTarget,
+        adb: &crate::agent_db::AgentDb,
+        agent_entry: &crate::hosted_index::DbEntry,
+    ) -> anyhow::Result<Option<(eidetica::Database, bool, String)>> {
+        use crate::agent_db::ScheduleTarget;
+
+        let agent_name = &agent_entry.display_name;
+        let resolved = match target {
+            ScheduleTarget::Fresh => {
+                let source = format!(
+                    "schedule:{}:{}",
+                    payload.owner_agent_db_id, payload.schedule_id
+                );
+                let (_conv, db) = match self.registry.create_session(Some(&source)).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        if !payload.one_shot {
+                            self.refund_schedule_fire_admission(
+                                adb,
+                                &payload.schedule_id,
+                                Utc::now(),
+                            )
+                            .await?;
+                        }
+                        return Err(error);
+                    }
+                };
+                let sid = db.root_id().to_string();
+
+                // Attach the owner agent to the session so it has Write
+                // permission and the session meta records membership.
+                if let Err(error) = self
+                    .registry
+                    .attach_agent_to_session(&sid, agent_entry)
+                    .await
+                {
+                    self.deregister_session(&sid).await;
+                    let _ = self.registry.mark_session_closed(&sid).await;
+                    if !payload.one_shot {
+                        self.refund_schedule_fire_admission(adb, &payload.schedule_id, Utc::now())
+                            .await?;
+                    }
+                    return Err(error);
+                }
+
+                // Register with the server so the session has a
+                // SessionRuntime (backend + on_write callback) for any
+                // tools that need it (spawn_agent writes to the on_write
+                // path). The agent_override is set to the schedule owner so
+                // future interactive writes route to this agent.
+                if let Err(error) = self
+                    .register_session(
+                        &db,
+                        self.default_backend.clone(),
+                        Some(agent_name.clone()),
+                        None,
+                    )
+                    .await
+                {
+                    self.deregister_session(&sid).await;
+                    let _ = self.registry.mark_session_closed(&sid).await;
+                    if !payload.one_shot {
+                        self.refund_schedule_fire_admission(adb, &payload.schedule_id, Utc::now())
+                            .await?;
+                    }
+                    return Err(error);
+                }
+
+                tracing::info!(
+                    session = %sid,
+                    agent = %agent_name,
+                    schedule = %payload.schedule_id,
+                    "Created Fresh session for agent schedule fire"
+                );
+
+                (db, true, sid)
+            }
+            ScheduleTarget::Pinned { session_db_id }
+            | ScheduleTarget::ScopedPinned { session_db_id, .. } => {
+                let (_conv, db) = match self.registry.open_session(session_db_id).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        if !payload.one_shot {
+                            self.refund_schedule_fire_admission(
+                                adb,
+                                &payload.schedule_id,
+                                Utc::now(),
+                            )
+                            .await?;
+                        }
+                        return Err(error);
+                    }
+                };
+                let sid = session_db_id.clone();
+
+                // Idempotent attach: if the agent was detached after the
+                // schedule was created, the fire-time membership check
+                // catches it and re-attaches. If attach fails (session
+                // gone, auth broken), skip this fire.
+                let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
+                let meta = session.read_meta().await;
+                let already_member = meta
+                    .agents
+                    .iter()
+                    .any(|a| a.db_id == agent_entry.db_id.to_string());
+                if !already_member {
+                    if let Err(e) = self
+                        .registry
+                        .attach_agent_to_session(&sid, agent_entry)
+                        .await
+                    {
+                        tracing::warn!(
+                            session = %sid,
+                            agent = %agent_name,
+                            schedule = %payload.schedule_id,
+                            "Pinned schedule: failed to re-attach agent to session: {e}"
+                        );
+                        if !payload.one_shot {
+                            self.refund_schedule_fire_admission(
+                                adb,
+                                &payload.schedule_id,
+                                Utc::now(),
+                            )
+                            .await?;
+                        }
+                        return Ok(None); // self-skip
+                    }
+                    tracing::info!(
+                        session = %sid,
+                        agent = %agent_name,
+                        schedule = %payload.schedule_id,
+                        "Pinned schedule: re-attached agent to session"
+                    );
+                }
+
+                (db, false, sid)
+            }
+        };
+        Ok(Some(resolved))
     }
 
     // A synchronized edit might not have been reloaded by the engine yet.
