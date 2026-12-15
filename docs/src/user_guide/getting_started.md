@@ -8,6 +8,12 @@ You need `chaz`, a compatible `eidetica` CLI, and an OpenAI-compatible endpoint 
 
 To build Chaz from a checkout, run `nix develop .#`, then `cargo build --release`; the binary is `target/release/chaz`. The dev shell provides the toolchain and system library dependencies.
 
+### Home Manager
+
+**Do not put private settings or credentials in `services.chaz.settings`.** The module writes those settings to a YAML file in the Nix store, where other local users can read them. That includes any literal API keys, credentials embedded in connection URLs, and `eidetica.login.password`.
+
+The module does not accept a separate runtime config file, and Chaz requires a literal Eidetica login password. Leave `services.chaz.enable` off and follow [Provision a local store](#provision-a-local-store) to create a private `config.yaml` outside the Nix store. Pass that file to `chaz --config` directly, or use it when [running as a daemon](#running-as-a-daemon).
+
 ## Provision a local store
 
 In a private working directory, create a fresh state directory and a config file only your account can read:
