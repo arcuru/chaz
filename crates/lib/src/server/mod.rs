@@ -2437,30 +2437,31 @@ impl Server {
         self.extensions
             .stop_session_turn_complete(session_db_id)
             .await;
-        // Build a hook context from whatever runtime state we still have.
-        // If the session is unknown we still let the caller fire-and-forget.
-        let agent_name = {
-            let sessions = self.sessions.lock().await;
-            sessions
-                .get(session_db_id)
-                .and_then(|s| s.agent_override.clone())
-                .unwrap_or_else(|| "agent".to_string())
-        };
-
-        let active_extensions = self.active_extensions_for(session_db_id).await;
-
-        if let Ok((_, db)) = self.registry.open_session(session_db_id).await {
-            let conv_id = ConversationId(session_db_id.to_string());
-            let session = Session::new(conv_id, db).await;
-            let ctx = HookContext {
-                agent_name,
-                model: None,
-                call_depth: 0,
-                session: Arc::new(Mutex::new(session)),
-                active_extensions,
-                routine_engine: self.routine_engine().cloned(),
+        // Reopening a session for hook context can wait on the very service
+        // we're disconnecting from. Only installed hooks need that context.
+        if self.extensions.has_session_shutdown_hooks() {
+            let agent_name = {
+                let sessions = self.sessions.lock().await;
+                sessions
+                    .get(session_db_id)
+                    .and_then(|s| s.agent_override.clone())
+                    .unwrap_or_else(|| "agent".to_string())
             };
-            self.extensions.fire_session_shutdown(&ctx).await;
+
+            let active_extensions = self.active_extensions_for(session_db_id).await;
+            if let Ok((_, db)) = self.registry.open_session(session_db_id).await {
+                let conv_id = ConversationId(session_db_id.to_string());
+                let session = Session::new(conv_id, db).await;
+                let ctx = HookContext {
+                    agent_name,
+                    model: None,
+                    call_depth: 0,
+                    session: Arc::new(Mutex::new(session)),
+                    active_extensions,
+                    routine_engine: self.routine_engine().cloned(),
+                };
+                self.extensions.fire_session_shutdown(&ctx).await;
+            }
         }
 
         // Drop the cached active set so a future re-register starts fresh.
