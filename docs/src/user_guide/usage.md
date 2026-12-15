@@ -49,7 +49,10 @@ arrives. Its identity includes the invocation, optional execution branch and
 model-call sequence. This is not a billing log, replayable context, an execution
 lease, a completion marker or budget-enforcement authority. Scheduled invocations
 do not acquire durable request attempts or restart recovery through telemetry.
-Only counts and provenance are stored here, not private schedule prompts.
+New observations store only accounting counts, usage-presence flags, provenance
+and call identity, not prompts, response text, reasoning summaries or arbitrary
+provider payloads. Transcript recording and replay are unchanged, and existing
+data is not rewritten.
 
 A legacy summary remains one summary observation; it cannot reconstruct an old
 per-model tool loop or prove that its provider supplied every field. Old numeric

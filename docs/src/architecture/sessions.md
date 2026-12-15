@@ -282,8 +282,11 @@ requests after projection and responses before validation, end hooks or final
 publication. The session's `call_telemetry` table has one replaceable presentation
 row per invocation/branch/model sequence, with request token estimate, host
 budget, requested model, available model-price provenance, returned usage and
-visible-output estimate. It stores no request or output text and never feeds
-context replay or completion/admission logic.
+visible-output estimate. New rows project response metadata to accounting fields
+and provenance, including usage-presence flags, without copying reasoning
+summaries or arbitrary provider extras. The rows do not feed context replay.
+Legacy fixed-call recovery can use the invocation and sequence as evidence of
+admission, not completion.
 
 Identified `turn_transcript` calls remain the fallback for older attempts.
 New observations supersede matching transcript calls; `turn_attempt_id` on final
