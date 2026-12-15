@@ -21,14 +21,23 @@ in {
       default = {};
       example = literalExpression ''
         {
-            homeserver_url = "https://matrix.jackson.dev";
-            username = "chaz";
-            password = "hunter2";
-            allow_list = "@me:matrix.org|@myfriend:matrix.org";
+          execution = "executor";
+          eidetica = {
+            connection = "sqlite:///absolute/path/to/state/eidetica.db";
+            login.username = "chaz";
+          };
         }
       '';
       description = ''
-        Configuration file for chaz. See the chaz documentation for more info.
+        Chaz settings rendered as YAML in the Nix store, where other users
+        on the system can read them. Do not put private settings or credentials
+        here, including `eidetica.login.password` and literal API keys.
+
+        The example shows only the non-secret fields required to connect to
+        Eidetica. Chaz also requires a literal, non-empty login password, and
+        this module cannot load a separate private config. Leave the service
+        disabled and use `chaz --config` with a private runtime file as shown in
+        [Getting Started](https://github.com/arcuru/chaz/blob/main/docs/src/user_guide/getting_started.md#provision-a-local-store).
       '';
     };
   };
