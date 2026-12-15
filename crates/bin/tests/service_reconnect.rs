@@ -1,22 +1,31 @@
 //! A real `chaz daemon` against a disposable Eidetica service and model stub:
 //! repeated Eidetica service restarts and an ordinary executor restart each still
 //! produce exactly one actual reply per accepted message, with no replay.
+//! A wedged service during cold or replacement catalog build must fault without
+//! publishing a runtime and still honor a single shutdown signal.
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chaz_core::agent::AgentRegistry;
 use chaz_core::agent_db::{AgentDbConfig, AgentMeta, create_agent_db};
 use chaz_core::config::{EideticaConfig, EideticaLoginConfig, ExecutionRole};
 use chaz_core::hosted_index::DbEntry;
+use chaz_core::instance::SERVICE_READ_DEADLINE;
 use chaz_core::session::{EntryType, Session, SessionEntry, SessionRegistry};
 use chaz_core::types::ConversationId;
 use eidetica::backend::database::InMemory;
 use eidetica::service::ServiceServer;
+use eidetica::service::protocol::{
+    HandshakeAck, ServerFrame, ServiceResponse, read_frame, write_frame,
+};
 use eidetica::{Instance, NewAccount};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -71,7 +80,7 @@ fn spawn_daemon(dir: &Path, config: &Path, run: usize) -> tokio::process::Child 
         .unwrap()
 }
 
-async fn stop_daemon(mut child: tokio::process::Child) -> std::process::ExitStatus {
+fn terminate_daemon(child: &tokio::process::Child) {
     let pid = child.id().unwrap().to_string();
     assert!(
         std::process::Command::new("kill")
@@ -80,7 +89,11 @@ async fn stop_daemon(mut child: tokio::process::Child) -> std::process::ExitStat
             .unwrap()
             .success()
     );
-    tokio::time::timeout(Duration::from_secs(20), child.wait())
+}
+
+async fn stop_daemon(mut child: tokio::process::Child) -> std::process::ExitStatus {
+    terminate_daemon(&child);
+    timeout(Duration::from_secs(20), child.wait())
         .await
         .expect("daemon must stop on SIGTERM")
         .unwrap()
@@ -188,11 +201,7 @@ fn chat_requests(requests: &[wiremock::Request]) -> usize {
         .count()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn service_and_executor_restarts_each_still_reply_exactly_once() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket: PathBuf = dir.path().join("eidetica.sock");
+async fn provision() -> (Instance, DbEntry) {
     let (owner, mut owner_user) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::with_password(USER, PASSWORD),
@@ -227,6 +236,10 @@ async fn service_and_executor_restarts_each_still_reply_exactly_once() {
         pubkey,
     };
 
+    (owner, agent)
+}
+
+async fn configure(dir: &Path, socket: &Path) -> (MockServer, PathBuf) {
     let model = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -235,14 +248,23 @@ async fn service_and_executor_restarts_each_still_reply_exactly_once() {
         .await;
     Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"object":"list", "data":[{"id":"stub", "object":"model", "created":0, "owned_by":"fixture"}]}))).mount(&model).await;
     let config = json!({
-        "state_dir": dir.path().join("state"), "execution": "executor",
+        "state_dir": dir.join("state"), "execution": "executor",
         "eidetica": {"connection": format!("unix://{}", socket.display()), "login": {"username": USER, "password": PASSWORD}},
         "backends": [{"name": "stub", "type": "openaicompatible", "api_base": format!("{}/v1", model.uri()), "api_key": "not-a-real-key", "models": [{"name": "stub"}]}],
         "default_agents": ["chaz"],
     });
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.join("config.yaml");
     std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    (model, config_path)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_and_executor_restarts_each_still_reply_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("eidetica.sock");
+    let (owner, agent) = provision().await;
+    let (model, config_path) = configure(dir.path(), &socket).await;
     let service = start_service(&owner, &socket).await;
     let (registry, _client_instance) = client(&socket).await;
     let (_conv, db) = registry.create_session(Some("reconnect")).await.unwrap();
@@ -321,4 +343,233 @@ async fn service_and_executor_restarts_each_still_reply_exactly_once() {
     assert!(!logs.contains("generation faulted"), "{logs}");
     drop(registry);
     service.stop().await;
+}
+
+const READY: &str = "chaz daemon ready; waiting for shutdown signal";
+const PEER_DEFAULTS: &str = "Startup: peer defaults loaded";
+const HOSTED_INDICES: &str = "Startup: hosted indices loaded";
+const FAULT: &str = "generation faulted";
+
+async fn wait_for_log(stdout: &Path, text: &str, within: Duration) -> bool {
+    timeout(within, async {
+        while !std::fs::read_to_string(stdout).unwrap().contains(text) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Forward login and root discovery to a real service, then blackhole the
+/// first hosted-index `user.databases()` reply and all subsequent replies.
+/// Preserve the socket and keep forwarding requests, including probes.
+async fn stall_catalog(
+    client: UnixStream,
+    server: UnixStream,
+    stdout: PathBuf,
+    completed_builds: usize,
+    stalled: oneshot::Sender<Instant>,
+) -> anyhow::Result<()> {
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let responses = async {
+        let ack = read_frame::<_, HandshakeAck>(&mut server_read)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("upstream closed before handshake acknowledgment"))?;
+        write_frame(&mut client_write, &ack).await?;
+        let mut login_forwarded = false;
+        let mut stalled = Some(stalled);
+        while let Some(frame) = read_frame::<_, ServerFrame>(&mut server_read).await? {
+            if stalled.is_none() {
+                continue;
+            }
+            if let ServerFrame::Response(reply) = &frame {
+                if login_forwarded
+                    && matches!(**reply, ServiceResponse::LocalAccountState(Some(_)))
+                    && std::fs::read_to_string(&stdout)?
+                        .matches(PEER_DEFAULTS)
+                        .count()
+                        > completed_builds
+                {
+                    let _ = stalled.take().unwrap().send(Instant::now());
+                    continue;
+                }
+                login_forwarded |= matches!(**reply, ServiceResponse::TrustedLoginOk);
+            }
+            write_frame(&mut client_write, &frame).await?;
+        }
+        anyhow::bail!("upstream closed the catalog proxy")
+    };
+    tokio::select! {
+        biased;
+        eof = tokio::io::copy(&mut client_read, &mut server_write) => {
+            eof?;
+            Ok(())
+        }
+        result = responses => result,
+    }
+}
+
+async fn assert_catalog_stall_faults(replacement: bool) {
+    let scenario = if replacement { "replacement" } else { "cold" };
+    let startup_bound = Duration::from_secs(30);
+    let exit_bound = Duration::from_secs(20);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("eidetica.sock");
+    let proxy_socket = dir.path().join("proxy.sock");
+    let (owner, _) = provision().await;
+    let service = start_service(&owner, &socket).await;
+    let listener = UnixListener::bind(&proxy_socket).unwrap();
+    let (model, config) = configure(dir.path(), &proxy_socket).await;
+    let mut daemon = spawn_daemon(dir.path(), &config, 1);
+    let stdout = dir.path().join("daemon-1.stdout");
+    let mut relay = JoinSet::new();
+    let accept = || async {
+        let (client, _) = timeout(startup_bound, listener.accept())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{scenario}: no proxy connection\n{}",
+                    diagnostics(dir.path())
+                )
+            })
+            .unwrap();
+        (client, UnixStream::connect(&socket).await.unwrap())
+    };
+
+    if replacement {
+        let (mut client, mut server) = accept().await;
+        let original = relay.spawn(async move {
+            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+            Ok(())
+        });
+        assert!(
+            wait_for_log(&stdout, READY, startup_bound).await,
+            "{}",
+            diagnostics(dir.path())
+        );
+        // Disconnect only the daemon's original socket; the real service stays
+        // healthy for the replacement login and later catalog request.
+        original.abort();
+        assert!(relay.join_next().await.unwrap().unwrap_err().is_cancelled());
+    }
+
+    let completed_builds = usize::from(replacement);
+    let (client, server) = accept().await;
+    let (stall_tx, stall_rx) = oneshot::channel();
+    relay.spawn(stall_catalog(
+        client,
+        server,
+        stdout.clone(),
+        completed_builds,
+        stall_tx,
+    ));
+    let stalled_at = match timeout(startup_bound, stall_rx).await {
+        Ok(Ok(at)) => at,
+        Ok(Err(_)) => panic!(
+            "{scenario}: proxy ended before catalog stall: {:?}\n{}",
+            relay.join_next().await,
+            diagnostics(dir.path())
+        ),
+        Err(_) => panic!(
+            "{scenario}: never withheld a catalog reply\n{}",
+            diagnostics(dir.path())
+        ),
+    };
+    let at_stall = diagnostics(dir.path());
+    assert_eq!(
+        at_stall.matches(READY).count(),
+        completed_builds,
+        "{at_stall}"
+    );
+    assert_eq!(
+        at_stall.matches(HOSTED_INDICES).count(),
+        completed_builds,
+        "{at_stall}"
+    );
+    assert_eq!(
+        at_stall.matches("Eidetica service disconnected").count(),
+        completed_builds,
+        "{at_stall}"
+    );
+    eprintln!(
+        "{scenario}: forwarded TrustedLoginOk; withheld LocalAccountState reply during hosted-index build"
+    );
+
+    let fault_bound = SERVICE_READ_DEADLINE + Duration::from_secs(15);
+    let faulted = wait_for_log(
+        &stdout,
+        FAULT,
+        fault_bound.saturating_sub(stalled_at.elapsed()),
+    )
+    .await;
+    let fault_elapsed = stalled_at.elapsed();
+    let relay_end = if faulted {
+        timeout(exit_bound, relay.join_next()).await.ok().flatten()
+    } else {
+        relay.try_join_next()
+    };
+    let retired = matches!(relay_end, Some(Ok(Ok(()))));
+    eprintln!(
+        "{scenario}: fault_logged={faulted} after {fault_elapsed:.2?} (bound {fault_bound:?}); socket_retired={retired}; relay_end={relay_end:?}"
+    );
+
+    // Collect shutdown evidence even when the fault assertion is red. Do not
+    // release the withheld replies to help either phase complete.
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "{scenario}: exited before SIGTERM\n{}",
+        diagnostics(dir.path())
+    );
+    terminate_daemon(&daemon);
+    let status = timeout(exit_bound, daemon.wait())
+        .await
+        .ok()
+        .map(Result::unwrap);
+    let logs = diagnostics(dir.path());
+    let accepted = logs.matches("Service shutdown signal accepted").count();
+    eprintln!(
+        "{scenario}: sent one SIGTERM; exit within {exit_bound:?}: {status:?}; shutdown_acceptances={accepted}"
+    );
+    if status.is_none() {
+        daemon.start_kill().unwrap();
+        timeout(exit_bound, daemon.wait()).await.unwrap().unwrap();
+    }
+    // A reconnect anywhere during the fault/shutdown would be queued here.
+    let retried = timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_ok();
+    relay.shutdown().await;
+    timeout(exit_bound, service.stop()).await.unwrap();
+    let chats = chat_requests(&model.received_requests().await.unwrap());
+    assert!(
+        !retried,
+        "{scenario}: unexpected connection after the stall\n{logs}"
+    );
+    assert_eq!(chats, 0, "{scenario}: unexpected model chat\n{logs}");
+
+    assert!(
+        faulted
+            && logs.matches(FAULT).count() == 1
+            && logs.contains("unresponsive")
+            && retired
+            && logs.matches(READY).count() == completed_builds
+            && logs.matches(HOSTED_INDICES).count() == completed_builds
+            && !logs.contains("Eidetica service recovery confirmed")
+            && status.and_then(|status| status.code()).is_some()
+            && accepted == 1,
+        "{scenario}: expected bounded catalog fault, socket retirement without retry or readiness, \
+         and normal process exit after one accepted SIGTERM\n{logs}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_daemon_faults_when_service_withholds_catalog_reply() {
+    assert_catalog_stall_faults(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_daemon_faults_when_service_withholds_catalog_reply() {
+    assert_catalog_stall_faults(true).await;
 }

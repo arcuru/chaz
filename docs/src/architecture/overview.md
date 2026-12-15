@@ -15,15 +15,23 @@ runtime, then rebuild hooks and reconcile durable request state.
 read with a deadline (`SERVICE_READ_DEADLINE`); expiry is a typed
 `ConnectError::Unresponsive` generation fault, not a transient disconnect,
 because one ordered service connection cannot make progress past a stuck
-response. A fault fences the runtime synchronously (`ServiceGeneration::fence`
-stops admission and aborts owned tasks without awaiting them), then retires
+response. After login, `ServiceStartup` probes during cold and replacement
+construction, including catalog reads and bridge login publication. It shares
+one shutdown listener with supervision. The deadline bounds each probe, not
+the entire build. On a fault it retains the build until pending operations
+settle and cleans up any late generation without handing it to the gateway.
+
+A fault fences an existing runtime synchronously (the action returned by
+`ServiceGeneration::fence_handle` stops admission and aborts owned tasks
+without awaiting them), then retires
 the connection through Eidetica's `RemoteConnection::retire`, so every clone
 is closed and pending callers, including started writes, settle with native
 errors. Abort precedes retirement so no task resumes on a failed read.
 `ServiceGeneration::abandon` then joins that work and deregisters sessions
 locally, skipping database-backed shutdown hooks. Disconnect recovery rebuilds
-at most once per epoch: `ServiceGeneration::reconciled` (startup gate open and
-first resident adoption scan settled) re-arms it. A fault leaves supervision
+at most once per epoch: a successful probe started after
+`ServiceGeneration::reconciled` (startup gate open and first resident
+adoption scan settled) re-arms it. A fault leaves supervision
 quiescent until an explicit stop rather than restart cycling.
 
 ## System Diagram
