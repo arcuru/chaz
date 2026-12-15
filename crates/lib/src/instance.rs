@@ -1196,6 +1196,134 @@ eidetica:
     }
 
     #[tokio::test]
+    async fn terminal_shutdown_releases_sessions_with_stalled_service_replies() {
+        use std::{sync::Arc, time::Duration};
+
+        use eidetica::service::protocol::{ServerFrame, ServiceResponse, read_frame, write_frame};
+        use tokio::net::{UnixListener, UnixStream};
+        use tokio::sync::Notify;
+        use tokio::time::timeout;
+
+        use crate::backends::BackendManager;
+        use crate::server::{BuildOptions, McpReadiness, build};
+
+        timeout(
+            Duration::from_secs(50),
+            Box::pin(async {
+                let (dir, shutdown, service, _owner, url) = service_fixture("executor").await;
+                let socket = url.strip_prefix("unix://").unwrap().to_owned();
+                let proxy_socket = dir.path().join("proxy.sock");
+                let listener = UnixListener::bind(&proxy_socket).unwrap();
+                let (stall, stalled) = watch::channel(false);
+                let probe_reply_held = Arc::new(Notify::new());
+                let proxy = tokio::spawn({
+                    let probe_reply_held = probe_reply_held.clone();
+                    async move {
+                        let (client, _) = listener.accept().await.unwrap();
+                        let service = UnixStream::connect(socket).await.unwrap();
+                        let (mut input, mut output) = client.into_split();
+                        let (mut replies, mut requests) = service.into_split();
+                        let upstream = tokio::io::copy(&mut input, &mut requests);
+                        let downstream = async {
+                            while let Some(frame) = read_frame::<_, serde_json::Value>(&mut replies)
+                                .await
+                                .unwrap()
+                            {
+                                if !*stalled.borrow() {
+                                    write_frame(&mut output, &frame).await.unwrap();
+                                } else if matches!(
+                                    serde_json::from_value(frame),
+                                    Ok(ServerFrame::Response(response))
+                                        if matches!(*response, ServiceResponse::InstanceMetadata(_))
+                                ) {
+                                    probe_reply_held.notify_one();
+                                }
+                            }
+                        };
+                        tokio::select! { _ = upstream => {}, _ = downstream => {} }
+                    }
+                });
+
+                let mut config = Config {
+                    eidetica: Some(settings(
+                        format!("unix://{}", proxy_socket.display()),
+                        "executor",
+                    )),
+                    execution: Some(ExecutionRole::Executor),
+                    ..Config::default()
+                };
+                let connected = connect(&config).await.unwrap();
+                let mut built = build(
+                    &mut config,
+                    connected.instance,
+                    connected.user,
+                    BuildOptions::local(
+                        dir.path().join("config.yaml"),
+                        connected.capabilities,
+                        vec![],
+                        McpReadiness::Deferred,
+                    ),
+                )
+                .await
+                .unwrap();
+                let backend = BackendManager::new(&None, built.secret_store.clone());
+                let mut ids = Vec::new();
+                for source in ["shutdown-first", "shutdown-second"] {
+                    let (id, db) = built.registry.create_session(Some(source)).await.unwrap();
+                    built
+                        .server
+                        .register_session(&db, backend.clone(), None, None)
+                        .await
+                        .unwrap();
+                    assert!(built.server.runtime_owner_of(&id.0).is_some());
+                    ids.push(id.0);
+                }
+
+                // Keep the socket open and requests flowing. Confirm that the proxy
+                // actually receives and withholds the live service probe's reply.
+                stall.send(true).unwrap();
+                let server = built.server.clone();
+                ids.sort();
+                timeout(
+                    Duration::from_secs(30),
+                    supervise_service(
+                        &mut built,
+                        || async { panic!("unexpected reconnect") },
+                        || async {
+                            probe_reply_held.notified().await;
+                            let mut registered = server.registered_session_ids().await;
+                            registered.sort();
+                            assert_eq!(registered, ids);
+                            Some(ShutdownSignal::Term)
+                        },
+                    ),
+                )
+                .await
+                .expect("terminal shutdown waited for stalled Eidetica replies")
+                .unwrap();
+                assert!(
+                    !proxy.is_finished(),
+                    "proxy must stay open through shutdown"
+                );
+                for id in ids {
+                    assert!(
+                        built.server.runtime_owner_of(&id).is_none(),
+                        "runtime claim leaked for {id}"
+                    );
+                }
+                assert!(built.server.registered_session_ids().await.is_empty());
+
+                proxy.abort();
+                assert!(proxy.await.unwrap_err().is_cancelled());
+                drop(shutdown);
+                service.await.unwrap().unwrap();
+            }),
+        )
+        .await
+        .expect("stalled-service shutdown test exceeded its total deadline");
+    }
+
+    #[tokio::test]
     async fn shutdown_listener_ending_without_a_signal_still_cleans_up() {
         let logs = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()

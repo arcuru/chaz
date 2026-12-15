@@ -1910,6 +1910,10 @@ impl ExtensionHub {
         }
     }
 
+    pub(crate) fn has_session_shutdown_hooks(&self) -> bool {
+        !self.session_shutdown.is_empty()
+    }
+
     pub async fn fire_session_shutdown(&self, ctx: &HookContext) {
         let id = ctx.session.lock().await.database().root_id().to_string();
         self.stop_session_turn_complete(&id).await;
