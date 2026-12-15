@@ -351,8 +351,8 @@ where
 /// [`supervise_service`] with an explicit liveness-read deadline.
 ///
 /// A disconnect rebuilds at most once per recovery epoch: the replacement must
-/// finish startup reconciliation before another disconnect may rebuild again.
-/// An unresponsive read, or a second failure before reconciliation, is a
+/// pass a probe started after startup reconciliation to re-arm recovery.
+/// An unresponsive read, or a second failure before that confirmation, is a
 /// terminal generation fault: the connection is retired, the runtime is
 /// cleaned up locally, and supervision stays quiescent until shutdown instead
 /// of entering a reconnect loop over the same poisoned work.
@@ -370,12 +370,14 @@ where
     ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
 {
     let mut reconnect_attempt = 0u32;
-    // Set once a replacement is built; cleared only by real reconciliation.
-    let mut rebuilt_unreconciled = false;
+    let mut awaiting_confirmation = false;
     let shutdown = shutdown();
     tokio::pin!(shutdown);
     loop {
         let instance = generation.instance();
+        // EOF can settle the last adoption during the read or its cooldown.
+        // Only a probe started after reconciliation can confirm recovery.
+        let reconciled_before_probe = generation.reconciled();
         let probe = || async {
             probe_service_within(&instance, read_deadline).await?;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -398,13 +400,13 @@ where
             result = generation.finished() => (CleanupCause::GenerationFinished, result),
             result = &mut current => match result {
                 Ok(()) => {
-                    if generation.reconciled() {
+                    if reconciled_before_probe {
                         reconnect_attempt = 0;
-                        rebuilt_unreconciled = false;
+                        awaiting_confirmation = false;
                     }
                     continue;
                 }
-                Err(error) if error.is_transient_service() && !rebuilt_unreconciled => {
+                Err(error) if error.is_transient_service() && !awaiting_confirmation => {
                     tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
                     retire_service_connection(&instance);
                     replace_service_generation(generation, || async {
@@ -432,7 +434,7 @@ where
                             }
                         }
                     }).await?;
-                    rebuilt_unreconciled = true;
+                    awaiting_confirmation = true;
                     continue;
                 }
                 Err(error @ ConnectError::Unresponsive { .. }) => {
@@ -440,7 +442,7 @@ where
                 }
                 Err(error) if error.is_transient_service() => {
                     let error = anyhow::Error::from(error)
-                        .context("Eidetica service failed again before the rebuilt runtime finished startup reconciliation; not rebuilding");
+                        .context("Eidetica service failed again before a successful post-reconciliation probe; not rebuilding");
                     return fault_generation(generation, shutdown, error).await;
                 }
                 Err(error) => {
@@ -1365,7 +1367,7 @@ eidetica:
         }
 
         fn reconciled(&self) -> bool {
-            self.reconciled
+            self.reconciled || self.events.lock().unwrap().contains(&"adoption-settled")
         }
 
         async fn abandon(&mut self) -> Result<(), String> {
@@ -1968,11 +1970,9 @@ eidetica:
     }
 
     /// Kill the service, let one replacement build, kill it again. A
-    /// replacement that never reconciled must not be rebuilt over (bounded
-    /// poison-EOF recovery); a reconciled one recovers as before.
-    async fn second_disconnect_rebuilds(
-        replacement_reconciles: bool,
-    ) -> (usize, Vec<&'static str>) {
+    /// replacement whose last adoption settles on EOF must not be rebuilt
+    /// over; a replacement probed after reconciliation recovers as before.
+    async fn second_disconnect_rebuilds(replacement_reconciles: bool) -> Vec<&'static str> {
         let (dir, shutdown, task, _owner, url) = service_fixture("epoch").await;
         let connected = connect_with(&settings(url.clone(), "epoch"), ExecutionRole::Client)
             .await
@@ -1985,8 +1985,7 @@ eidetica:
             reconciled: true,
             events: events.clone(),
         };
-        let rebuilds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rebuild_count = rebuilds.clone();
+        let (built, mut replacements) = tokio::sync::mpsc::unbounded_channel();
         let rebuild_events = events.clone();
         let (stop_tx, stop) = stop_signal();
         let supervisor = tokio::spawn(async move {
@@ -1995,12 +1994,12 @@ eidetica:
                 move || {
                     let events = rebuild_events.clone();
                     let url = url.clone();
-                    let rebuild_count = rebuild_count.clone();
+                    let built = built.clone();
                     async move {
                         let connected =
                             connect_with(&settings(url, "epoch"), ExecutionRole::Client).await?;
-                        rebuild_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         events.lock().unwrap().push("rebuilt");
+                        built.send(connected.instance.clone()).unwrap();
                         Ok(FinishingGeneration {
                             instance: connected.instance,
                             finish: None,
@@ -2019,22 +2018,39 @@ eidetica:
         drop(shutdown);
         task.await.unwrap().unwrap();
         let (shutdown, task) = restart_service(dir.path(), "epoch").await;
-        wait_for_event(&events, "rebuilt").await;
-        // Let the replacement pass at least one probe before the next loss.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let replacement =
+            tokio::time::timeout(std::time::Duration::from_secs(10), replacements.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        // On this current-thread runtime the rebuild polls the supervisor's
+        // first probe before yielding. A second read on the FIFO connection
+        // confirms that answer without waiting out the one-second sleep.
+        probe_service(&replacement).await.unwrap();
+        tokio::task::yield_now().await;
         drop(shutdown);
         task.await.unwrap().unwrap();
+        if !replacement_reconciles {
+            // Model the final pending adoption releasing its ticket on EOF.
+            assert!(
+                probe_service(&replacement)
+                    .await
+                    .unwrap_err()
+                    .is_transient_service()
+            );
+            events.lock().unwrap().push("adoption-settled");
+        }
         let (shutdown, task) = restart_service(dir.path(), "epoch").await;
         if replacement_reconciles {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while rebuilds.load(std::sync::atomic::Ordering::SeqCst) < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), replacements.recv())
+                .await
+                .unwrap()
+                .unwrap();
         } else {
-            wait_for_event(&events, "abandon").await;
+            tokio::select! {
+                _ = wait_for_event(&events, "abandon") => {}
+                _ = replacements.recv() => panic!("stale probe re-armed recovery"),
+            }
             // Several reconnect backoffs elapse; no further rebuild happens.
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             assert!(
@@ -2052,31 +2068,32 @@ eidetica:
         } else {
             let error = result.unwrap_err();
             assert!(
-                format!("{error:#}").contains("before the rebuilt runtime finished"),
+                format!("{error:#}").contains("before a successful post-reconciliation probe"),
                 "{error:#}"
             );
         }
         drop(shutdown);
         task.await.unwrap().unwrap();
-        let rebuilt = rebuilds.load(std::sync::atomic::Ordering::SeqCst);
-        let events = events.lock().unwrap().clone();
-        (rebuilt, events)
+        events.lock().unwrap().clone()
     }
 
     #[tokio::test]
-    async fn unreconciled_replacement_is_not_rebuilt_after_a_second_disconnect() {
-        let (rebuilds, events) = second_disconnect_rebuilds(false).await;
-        assert_eq!(rebuilds, 1);
+    async fn adoption_settled_on_eof_does_not_rearm_recovery() {
+        let events = second_disconnect_rebuilds(false).await;
         assert_eq!(
             events.as_slice(),
-            ["generation_replacement", "rebuilt", "abandon"]
+            [
+                "generation_replacement",
+                "rebuilt",
+                "adoption-settled",
+                "abandon"
+            ]
         );
     }
 
     #[tokio::test]
     async fn reconciled_replacement_recovers_from_a_second_disconnect() {
-        let (rebuilds, events) = second_disconnect_rebuilds(true).await;
-        assert_eq!(rebuilds, 2);
+        let events = second_disconnect_rebuilds(true).await;
         assert_eq!(
             events.as_slice(),
             [
