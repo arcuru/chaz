@@ -73,12 +73,12 @@ completed model/tool effect.
 
 ### When the Eidetica service stops answering
 
-| Condition                                                      | What the daemon does                                     |
-| -------------------------------------------------------------- | -------------------------------------------------------- |
-| Socket closes                                                  | Tear down, reconnect with bounded backoff, reconcile     |
-| A liveness read gets no answer within 120 seconds              | Generation fault: retire the connection, stop, stay down |
-| The socket fails again before the rebuilt runtime reconciled   | Generation fault: no further automatic rebuild           |
-| A rebuilt runtime opens its gate and settles its adoption scan | Recovery re-armed; a later disconnect reconnects again   |
+| Condition                                           | What the daemon does                                     |
+| --------------------------------------------------- | -------------------------------------------------------- |
+| Socket closes                                       | Tear down, reconnect with bounded backoff, reconcile     |
+| A liveness read gets no answer within 120 seconds   | Generation fault: retire the connection, stop, stay down |
+| The socket fails again before recovery is confirmed | Generation fault: no further automatic rebuild           |
+| A probe started after reconciliation succeeds       | Recovery re-armed; a later disconnect reconnects again   |
 
 The daemon checks its service connection about once a second with a cheap
 read-only request. All requests share one ordered connection, so one stuck
@@ -97,8 +97,10 @@ work in a loop.
 
 A rebuilt runtime counts as recovered only after its processing gate opens
 and each eligible session in its initial catalog has had a first adoption
-attempt. New sessions can still be picked up during that scan. A metadata
-answer alone does not count. Until then, one more failure is terminal.
+attempt, followed by a successful liveness check. New sessions can still be
+picked up during that scan. A check that started during the scan does not
+count: a disconnect can itself end the last adoption attempt. Until a fresh
+check succeeds, one more failure is terminal.
 
 Recovering from a fault:
 
@@ -114,7 +116,7 @@ Recovering from a fault:
    this cause instead:
 
    ```text
-   error="Eidetica service failed again before the rebuilt runtime finished startup reconciliation; not rebuilding: ..."
+   error="Eidetica service failed again before a successful post-reconciliation probe; not rebuilding: ..."
    ```
 
 2. Check the Eidetica service logs for the cause. Once resolved, restart the
