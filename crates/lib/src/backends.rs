@@ -18,6 +18,25 @@ use crate::{
     tool::ToolDefinition,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendPolicy {
+    Ordinary,
+    /// This request carries history admitted for only one provider send.
+    SingleAdmission,
+}
+
+impl SendPolicy {
+    pub(crate) fn http_client_builder(self) -> reqwest::ClientBuilder {
+        let builder = reqwest::Client::builder();
+        match self {
+            Self::Ordinary => builder,
+            Self::SingleAdmission => builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()),
+        }
+    }
+}
+
 /// LLM client selected by the model's effective API. [`LLMBackend`] is not
 /// dyn-compatible (native `async fn` in trait), so dispatch is an explicit
 /// enum rather than a boxed trait object; each arm forwards to the concrete
@@ -114,10 +133,11 @@ impl BackendClient {
         model: &str,
         cache: &crate::cache::CacheOptions,
         prompt_cache_key: Option<&str>,
+        send_policy: SendPolicy,
     ) -> Result<LLMResponse, LlmError> {
         with_backend!(self,
-            b => b.chat_with_cache(messages, tools, model, cache).await,
-            responses => b.chat_with_tools(messages, tools, model, prompt_cache_key).await
+            b => b.chat_with_cache_impl(messages, tools, model, cache, None, send_policy).await,
+            responses => b.chat_with_tools_impl(messages, tools, model, prompt_cache_key, None, send_policy).await
         )
     }
 }
@@ -801,8 +821,8 @@ impl BackendManager {
         let cache = crate::extensions::context::default_cache_options();
         let limit = Some(max_output_tokens.min(backend.max_output_tokens()));
         with_backend!(client,
-            b => b.chat_with_cache_impl(messages, &[], &resolved, &cache, limit).await,
-            responses => b.chat_with_tools_bounded(messages, &[], &resolved, None, limit).await
+            b => b.chat_with_cache_impl(messages, &[], &resolved, &cache, limit, SendPolicy::Ordinary).await,
+            responses => b.chat_with_tools_impl(messages, &[], &resolved, None, limit, SendPolicy::Ordinary).await
         )
     }
 
@@ -831,6 +851,26 @@ impl BackendManager {
         resolved_model: &str,
         cache: &crate::cache::CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
+        self.chat_with_send_policy(
+            model,
+            messages,
+            tools,
+            resolved_model,
+            cache,
+            SendPolicy::Ordinary,
+        )
+        .await
+    }
+
+    pub(crate) async fn chat_with_send_policy(
+        &self,
+        model: Option<&str>,
+        messages: &[RuntimeMessage],
+        tools: &[ToolDefinition],
+        resolved_model: &str,
+        cache: &crate::cache::CacheOptions,
+        send_policy: SendPolicy,
+    ) -> Result<LLMResponse, LlmError> {
         if let Some(mock) = &self.mock {
             return mock
                 .chat_with_cache(messages, tools, resolved_model, cache)
@@ -851,7 +891,14 @@ impl BackendManager {
             crate::responses::validate_foreign_history(messages)?;
         }
         client
-            .chat_with_cache(messages, tools, resolved_model, cache, key.as_deref())
+            .chat_with_cache(
+                messages,
+                tools,
+                resolved_model,
+                cache,
+                key.as_deref(),
+                send_policy,
+            )
             .await
     }
 }
@@ -1429,10 +1476,11 @@ mod tests {
             matchers::{method, path},
         };
         let server = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/messages")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "call", "name": "tool", "input": {}}]}))).expect(1).mount(&server).await;
+        Mock::given(method("POST")).and(path("/messages")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"stop_reason": "max_tokens", "content": [{"type": "tool_use", "id": "call", "name": "tool", "input": {}}]}))).expect(2).mount(&server).await;
         let mut config = Backend::new(BackendType::Anthropic);
         config.api_base = Some(server.uri());
         config.api_key = Some("test-key".into());
+        config.max_tokens = Some(512);
         let manager = BackendManager::new(&Some(vec![config]), empty_secrets().await);
         assert!(matches!(
             manager
@@ -1444,11 +1492,95 @@ mod tests {
                 .await,
             Err(LlmError::TruncatedOutput { .. })
         ));
+        assert!(matches!(
+            manager
+                .chat_with_send_policy(
+                    Some("test-model"),
+                    &[RuntimeMessage::User("context".into())],
+                    &[],
+                    "test-model",
+                    &crate::extensions::context::default_cache_options(),
+                    SendPolicy::SingleAdmission,
+                )
+                .await,
+            Err(LlmError::TruncatedOutput { .. })
+        ));
+        let requests = server.received_requests().await.unwrap();
+        let [bounded, admitted] = requests.as_slice() else {
+            panic!("expected one POST each, no model lookup or budget raise");
+        };
         assert_eq!(
-            server.received_requests().await.unwrap().len(),
-            1,
-            "no model-catalog lookup or output-budget raise"
+            bounded.body_json::<serde_json::Value>().unwrap()["max_tokens"],
+            128
         );
+        assert_eq!(
+            admitted.body_json::<serde_json::Value>().unwrap()["max_tokens"],
+            512
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_history_does_not_follow_provider_redirects() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        for (api, endpoint) in [
+            (ModelApi::ChatCompletions, "/chat/completions"),
+            (ModelApi::AnthropicMessages, "/messages"),
+            (ModelApi::Responses, "/responses"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(307).insert_header("Location", "/redirected"))
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/redirected"))
+                .respond_with(ResponseTemplate::new(400))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut config = backend("local", &["test-model"]);
+            if api == ModelApi::AnthropicMessages {
+                config.backend_type = BackendType::Anthropic;
+            }
+            config.models.as_mut().unwrap()[0].api = Some(api);
+            config.api_base = Some(server.uri());
+            config.api_key = Some("test-key".into());
+            config.max_retries = Some(0);
+            let manager = BackendManager::new(&Some(vec![config]), empty_secrets().await);
+            let messages = [RuntimeMessage::User("synthetic context".into())];
+            assert!(
+                manager
+                    .chat_with_send_policy(
+                        Some("test-model"),
+                        &messages,
+                        &[],
+                        "test-model",
+                        &crate::extensions::context::default_cache_options(),
+                        SendPolicy::SingleAdmission,
+                    )
+                    .await
+                    .is_err()
+            );
+            let first = server.received_requests().await.unwrap();
+            assert_eq!(first.len(), 1, "{api:?} replayed POST");
+            assert_eq!(first[0].url.path(), endpoint);
+            assert!(
+                manager
+                    .chat_with_tools_for_model(Some("test-model"), &messages, &[], "test-model")
+                    .await
+                    .is_err()
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3, "{api:?} ordinary redirect not followed");
+            assert_eq!(requests[2].url.path(), "/redirected");
+            assert_eq!(requests[0].body, requests[2].body);
+        }
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@
 //! - Tool execution is wrapped in a timeout
 //! - Content from tool outputs is scanned for injection patterns (warning-only)
 
-use crate::backends::BackendManager;
+use crate::backends::{BackendManager, SendPolicy};
 use crate::bridge::ApprovalDecision;
 use crate::error::LlmError;
 use crate::extension::projection::{self, ContextSource, ProjectedRequest};
@@ -746,6 +746,7 @@ fn backoff_delay(attempt: u32, error: &LlmError) -> Duration {
 /// Retries up to `max_retries` times with exponential backoff for errors
 /// classified as retryable (429, 5xx, timeouts, network errors).
 /// Non-retryable errors (auth, bad request, config) fail immediately.
+#[allow(clippy::too_many_arguments)]
 async fn llm_call_with_retry(
     backend: &BackendManager,
     model: Option<&str>,
@@ -754,11 +755,12 @@ async fn llm_call_with_retry(
     resolved_model: &str,
     max_retries: u32,
     cache: &crate::cache::CacheOptions,
+    send_policy: SendPolicy,
 ) -> Result<LLMResponse, LlmError> {
     let mut last_error = None;
     for attempt in 0..=max_retries {
         match backend
-            .chat_with_cache_for_model(model, messages, tools, resolved_model, cache)
+            .chat_with_send_policy(model, messages, tools, resolved_model, cache, send_policy)
             .await
         {
             Ok(response) => return Ok(response),
@@ -1297,10 +1299,10 @@ impl<'a> RoundProjector<'a> {
     ) -> Result<Result<LLMResponse, LlmError>, TurnError> {
         // A transport retry would send the projected page again without
         // returning through the current-window admission fence.
-        let max_retries = if self.matrix_release.is_some() {
-            0
+        let (max_retries, send_policy) = if self.matrix_release.is_some() {
+            (0, SendPolicy::SingleAdmission)
         } else {
-            max_retries
+            (max_retries, SendPolicy::Ordinary)
         };
         if let Some(release) = &self.matrix_release {
             release
@@ -1462,6 +1464,7 @@ impl<'a> RoundProjector<'a> {
             self.resolved_model,
             max_retries,
             cache,
+            send_policy,
         )
         .await;
         if let Ok(response) = &response {
