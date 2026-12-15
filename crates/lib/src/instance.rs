@@ -372,6 +372,8 @@ where
     let mut reconnect_attempt = 0u32;
     // Set once a replacement is built; cleared only by real reconciliation.
     let mut rebuilt_unreconciled = false;
+    let shutdown = shutdown();
+    tokio::pin!(shutdown);
     loop {
         let instance = generation.instance();
         let probe = || async {
@@ -382,7 +384,9 @@ where
         let current = probe();
         tokio::pin!(current);
         let (cause, result) = tokio::select! {
-            signal = shutdown() => {
+            // Arm the listener even if the first probe is already faulted.
+            biased;
+            signal = &mut shutdown => {
                 let cause = if let Some(signal) = signal {
                     signal.log_accepted("steady_state");
                     CleanupCause::TerminalShutdown
@@ -408,7 +412,7 @@ where
                             let delay = service_reconnect_delay(reconnect_attempt);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
                             tokio::select! {
-                                signal = shutdown() => {
+                                signal = &mut shutdown => {
                                     if let Some(signal) = signal {
                                         signal.log_accepted("reconnect_backoff");
                                     }
@@ -432,12 +436,12 @@ where
                     continue;
                 }
                 Err(error @ ConnectError::Unresponsive { .. }) => {
-                    return fault_generation(generation, &shutdown, error.into()).await;
+                    return fault_generation(generation, shutdown, error.into()).await;
                 }
                 Err(error) if error.is_transient_service() => {
                     let error = anyhow::Error::from(error)
                         .context("Eidetica service failed again before the rebuilt runtime finished startup reconciliation; not rebuilding");
-                    return fault_generation(generation, &shutdown, error).await;
+                    return fault_generation(generation, shutdown, error).await;
                 }
                 Err(error) => {
                     current.set(probe());
@@ -477,14 +481,13 @@ where
 /// Latch a terminal generation fault: report it before any cleanup await,
 /// retire the connection, clean up locally, then stay quiescent until shutdown
 /// so the failure stays visible rather than crash/restart cycling.
-async fn fault_generation<G, Shutdown, ShutdownFuture>(
+async fn fault_generation<G, ShutdownFuture>(
     generation: &mut G,
-    shutdown: &Shutdown,
+    mut shutdown: std::pin::Pin<&mut ShutdownFuture>,
     error: anyhow::Error,
 ) -> anyhow::Result<()>
 where
     G: ServiceGeneration,
-    Shutdown: Fn() -> ShutdownFuture,
     ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
 {
     tracing::error!(
@@ -493,9 +496,21 @@ where
          started writes may or may not have committed and are not replayed. \
          Runtime stays stopped until restart"
     );
-    generation.abandon_complete().await;
+    let cleanup = generation.abandon_complete();
+    tokio::pin!(cleanup);
+    let shutdown_received = tokio::select! {
+        signal = &mut shutdown => {
+            if let Some(signal) = signal {
+                signal.log_accepted("faulted");
+            }
+            // Preserve the cleanup future, including any in-flight joins or retries.
+            cleanup.await;
+            true
+        }
+        () = &mut cleanup => false,
+    };
     tracing::error!("Faulted generation cleaned up; degraded until restart");
-    if let Some(signal) = shutdown().await {
+    if !shutdown_received && let Some(signal) = shutdown.await {
         signal.log_accepted("faulted");
     }
     Err(error)
@@ -1849,6 +1864,82 @@ eidetica:
         assert!(error.to_string().contains("unresponsive"), "{error:#}");
         assert_eq!(events.lock().unwrap().as_slice(), ["abandon"]);
         assert_eq!(rebuilds.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_shot_shutdown_during_fault_cleanup_waits_for_retry() {
+        use tracing::instrument::WithSubscriber;
+
+        struct GatedAbandon {
+            instance: Instance,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+            cleaned: bool,
+        }
+        impl ServiceGeneration for GatedAbandon {
+            fn instance(&self) -> Instance {
+                self.instance.clone()
+            }
+            async fn finished(&mut self) -> anyhow::Result<()> {
+                std::future::pending().await
+            }
+            async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+                panic!("expected fault abandonment, got {cause:?}");
+            }
+            async fn abandon(&mut self) -> Result<(), String> {
+                if let Some((started, release)) = self.gate.take() {
+                    started.send(()).unwrap();
+                    release.await.unwrap();
+                    return Err("injected incomplete abandonment".into());
+                }
+                self.cleaned = true;
+                Ok(())
+            }
+        }
+
+        let (dir, shutdown, task, _owner, _) = service_fixture("stalled").await;
+        let (url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
+        let connected = connect_with(&settings(url, "stalled"), ExecutionRole::Client)
+            .await
+            .unwrap();
+        hold.store(true, std::sync::atomic::Ordering::Release);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut generation = GatedAbandon {
+            instance: connected.instance,
+            gate: Some((started_tx, release_rx)),
+            cleaned: false,
+        };
+        // Only active listeners can receive this pulse; a new listener misses it.
+        let (signal, _) = tokio::sync::broadcast::channel(1);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let supervisor = supervise_service_within(
+                &mut generation,
+                || async { panic!("unexpected reconnect") },
+                || async { signal.subscribe().recv().await.ok() },
+                std::time::Duration::from_millis(100),
+            );
+            tokio::pin!(supervisor);
+            tokio::select! {
+                result = &mut supervisor => panic!("exited before abandonment: {result:?}"),
+                started = started_rx => started.unwrap(),
+            }
+            let _ = signal.send(ShutdownSignal::CtrlC);
+            assert!(futures::poll!(&mut supervisor).is_pending());
+            release_tx.send(()).unwrap();
+            supervisor.await.unwrap_err()
+        })
+        // Don't first register the shared shutdown log callsite without a
+        // subscriber while the parallel listener test is capturing that log.
+        .with_subscriber(tracing_subscriber::registry())
+        .await
+        .expect("must exit after abandonment without a second shutdown signal");
+        assert!(error.to_string().contains("unresponsive"), "{error:#}");
+        assert!(generation.cleaned, "must retry incomplete abandonment");
         drop(shutdown);
         task.await.unwrap().unwrap();
     }
