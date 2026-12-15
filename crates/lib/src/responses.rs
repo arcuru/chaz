@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo},
+    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo, SendPolicy},
     config::{Backend, ModelApi, ReasoningControl, ReasoningEffort, ReasoningSummary},
     error::LlmError,
     openai::OpenAI,
@@ -282,17 +282,25 @@ impl Responses {
         model: &str,
         prompt_cache_key: Option<&str>,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_tools_bounded(messages, tools, model, prompt_cache_key, None)
-            .await
+        self.chat_with_tools_impl(
+            messages,
+            tools,
+            model,
+            prompt_cache_key,
+            None,
+            SendPolicy::Ordinary,
+        )
+        .await
     }
 
-    pub(crate) async fn chat_with_tools_bounded(
+    pub(crate) async fn chat_with_tools_impl(
         &self,
         messages: &[RuntimeMessage],
         tools: &[ToolDefinition],
         model: &str,
         prompt_cache_key: Option<&str>,
         max_output_tokens: Option<u32>,
+        send_policy: SendPolicy,
     ) -> Result<LLMResponse, LlmError> {
         let api_key = self
             .backend
@@ -322,7 +330,8 @@ impl Responses {
             .ok_or_else(|| LlmError::Configuration {
                 message: "API base URL not configured".into(),
             })?;
-        let client = reqwest::Client::builder()
+        let client = send_policy
+            .http_client_builder()
             .timeout(self.backend.request_timeout())
             .build()
             .map_err(network_error)?;

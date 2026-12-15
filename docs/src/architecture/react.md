@@ -88,6 +88,7 @@ Tokio's `kill_on_drop` cleans up the direct child; no shell-job registry or mode
 - Unbound sessions without tool support fall back to a single-shot LLM call. A reply-capable attached session requires tool support so `no_reply({})` remains available on every turn.
 - Otherwise every model request in the turn offers the same tool definitions. The runtime never withholds tools to force a final answer: withholding them lets a model that still wants a tool print its call as plain text.
 - A retryable provider error (rate limit, 5xx, timeout, network) is retried with backoff up to the backend's `max_retries`. When retries are exhausted, or the error is not retryable, the turn fails with that error. It is not retried without tools.
+- A model call admitted to include Matrix history gets at most one provider send, including when resumed from a checkpoint. The runtime and adapter do not retry that send, follow HTTP redirects, or resend with a larger output budget. A failure is surfaced without replaying the admitted page.
 - If the model returns an empty response after tool calls, the last tool result becomes the reply on unbound turns. reply-capable attached turns reject empty text without terminal `no_reply`.
 
 ## Turn finals, terminal silence, and addressed bridge sends

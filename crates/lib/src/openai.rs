@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    backends::{ChatContext, LLMBackend},
+    backends::{ChatContext, LLMBackend, SendPolicy},
     cache::{CacheAnchor, CacheControl, CacheOptions},
     config::{Backend, ChatTokenLimit, ReasoningControl, ReasoningEffort},
     error::LlmError,
@@ -343,7 +343,7 @@ impl OpenAI {
         }
     }
 
-    fn build_client(&self) -> Result<Client<OpenAIConfig>, LlmError> {
+    fn build_client(&self, send_policy: SendPolicy) -> Result<Client<OpenAIConfig>, LlmError> {
         // Host-boundary injection: resolve API key from SecretStore by reference,
         // falling back to the raw api_key field for backward compatibility.
         let api_key = self.api_key().ok_or_else(|| LlmError::Configuration {
@@ -359,7 +359,19 @@ impl OpenAI {
         let config = OpenAIConfig::new()
             .with_api_base(api_base)
             .with_api_key(api_key);
-        Ok(Client::with_config(config))
+        let client = Client::with_config(config);
+        if send_policy == SendPolicy::SingleAdmission {
+            let http = reqwest_openai::Client::builder()
+                .redirect(reqwest_openai::redirect::Policy::none())
+                .retry(reqwest_openai::retry::never())
+                .build()
+                .map_err(|e| LlmError::NetworkError {
+                    message: format!("client build failed: {e}"),
+                })?;
+            Ok(client.with_http_client(http))
+        } else {
+            Ok(client)
+        }
     }
 
     fn raw_model<'m>(&self, model: &'m str) -> &'m str {
@@ -511,6 +523,7 @@ impl OpenAI {
             model,
             &crate::extensions::context::default_cache_options(),
             None,
+            SendPolicy::Ordinary,
         )
         .await
     }
@@ -521,6 +534,7 @@ impl OpenAI {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
+        send_policy: SendPolicy,
     ) -> Result<LLMResponse, LlmError> {
         cache
             .validate(messages)
@@ -528,10 +542,10 @@ impl OpenAI {
                 message: e.to_string(),
             })?;
         let reasoning = self.reasoning_control(model)?;
-        let mut client = self.build_client()?;
-        if max_output_tokens.is_some() {
+        let mut client = self.build_client(send_policy)?;
+        if max_output_tokens.is_some() || send_policy == SendPolicy::SingleAdmission {
             // The SDK otherwise retries 429/5xx independently of the runtime.
-            // Bounded auxiliary calls authorize exactly one provider attempt.
+            // Neither bounded auxiliary calls nor admitted history allow SDK backoff.
             client = client.with_backoff(backoff::ExponentialBackoff {
                 max_elapsed_time: Some(std::time::Duration::ZERO),
                 ..Default::default()
@@ -845,7 +859,7 @@ impl LLMBackend for OpenAI {
         model: &str,
         cache: &CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_cache_impl(messages, tools, model, cache, None)
+        self.chat_with_cache_impl(messages, tools, model, cache, None, SendPolicy::Ordinary)
             .await
     }
     async fn chat_with_tools(
@@ -859,7 +873,7 @@ impl LLMBackend for OpenAI {
 
     /// Execute a simple chat request (no tools)
     async fn execute(&self, context: &ChatContext) -> Result<String, LlmError> {
-        let client = self.build_client()?;
+        let client = self.build_client(SendPolicy::Ordinary)?;
         let model_prefix = self.backend.name.clone().unwrap_or("openai".to_string());
         let (model, mut messages) =
             convert_chat_context(context, &model_prefix, &self.default_model());

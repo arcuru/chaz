@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use std::time::Duration;
 
 use crate::{
-    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo},
+    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo, SendPolicy},
     cache::{CacheAnchor, CacheControl, CacheOptions},
     config::Backend,
     error::LlmError,
@@ -265,8 +265,9 @@ impl Anthropic {
             .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
     }
 
-    fn http_client(&self) -> Result<reqwest::Client, LlmError> {
-        reqwest::Client::builder()
+    fn http_client(&self, send_policy: SendPolicy) -> Result<reqwest::Client, LlmError> {
+        send_policy
+            .http_client_builder()
             .timeout(self.backend.request_timeout())
             .build()
             .map_err(|e| LlmError::NetworkError {
@@ -288,6 +289,7 @@ impl Anthropic {
             model,
             &crate::extensions::context::default_cache_options(),
             None,
+            SendPolicy::Ordinary,
         )
         .await
     }
@@ -298,6 +300,7 @@ impl Anthropic {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
+        send_policy: SendPolicy,
     ) -> Result<LLMResponse, LlmError> {
         cache
             .validate(messages)
@@ -305,7 +308,7 @@ impl Anthropic {
                 message: e.to_string(),
             })?;
         let api_key = self.api_key()?;
-        let client = self.http_client()?;
+        let client = self.http_client(send_policy)?;
 
         let mut req_tools = convert_tool_definitions(tools);
         let (mut system, mut req_messages) = convert_runtime_messages(messages, cache);
@@ -385,7 +388,8 @@ impl Anthropic {
             // max_tokens (the documented recovery), then surface truncation if
             // the raise budget is exhausted.
             if response.is_truncated() {
-                let can_raise = max_output_tokens.is_none()
+                let can_raise = send_policy == SendPolicy::Ordinary
+                    && max_output_tokens.is_none()
                     && response.stop_reason.as_deref() == Some("max_tokens")
                     && response.has_tool_use()
                     && raise_attempts < MAX_MAX_TOKENS_RAISES;
@@ -506,7 +510,7 @@ impl Anthropic {
     /// pricing, so prices stay `None`.
     pub async fn fetch_models_from_api(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let api_key = self.api_key()?;
-        let client = self.http_client()?;
+        let client = self.http_client(SendPolicy::Ordinary)?;
         let url = format!("{}/models", self.api_base().trim_end_matches('/'));
 
         let resp = client
@@ -610,7 +614,7 @@ impl LLMBackend for Anthropic {
         model: &str,
         cache: &CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_cache_impl(messages, tools, model, cache, None)
+        self.chat_with_cache_impl(messages, tools, model, cache, None, SendPolicy::Ordinary)
             .await
     }
     async fn chat_with_tools(

@@ -355,7 +355,7 @@ impl runtime::RuntimeRecorder for ClearAfterAdmission {
 }
 
 async fn exercise_matrix_history_recorder() -> Result<()> {
-    for stop in ["no", "cancel", "timeout", "clear", "empty"] {
+    for stop in ["no", "cancel", "timeout", "clear", "empty", "429", "500"] {
         let dir = tempfile::tempdir()?;
         let (_instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
@@ -402,13 +402,31 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         if stop != "cancel" {
             mock.push_text(if stop == "empty" { "" } else { "final reply" });
         }
-        let backend = BackendManager::with_mock(mock.clone(), empty_secrets().await);
+        let server = if let Ok(status) = stop.parse() {
+            Some(matrix_history_provider_fixture(status).await)
+        } else {
+            None
+        };
+        let model = server.as_ref().map(|_| "fixture-model");
+        let secrets = empty_secrets().await;
+        let backend = if let Some(server) = &server {
+            use crate::config::{Backend, BackendType};
+            let mut config = Backend::new(BackendType::OpenAICompatible);
+            config.api_base = Some(server.uri());
+            config.api_key = Some("fixture-only".into());
+            config.request_timeout = Some(4);
+            // Ordinary SDK recovery still works even with zero outer retries.
+            config.max_retries = Some(if stop == "500" { 0 } else { 2 });
+            BackendManager::new(&Some(vec![config]), secrets)
+        } else {
+            BackendManager::with_mock(mock.clone(), secrets)
+        };
         let recorder = Arc::new(Session::turn_recorder(
             session.clone(),
             &attempt,
             TurnCallIdentity {
                 agent: ctx.agent_name.clone(),
-                requested_model: backend.resolve_model_name(None),
+                requested_model: backend.resolve_model_name(model),
                 execution_id: None,
             },
             TurnRecorderOptions {
@@ -435,7 +453,7 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         )]));
         let cancel = runtime::TurnCancel::new();
         let run = runtime::execute_cancellable_with_recorder(
-            None,
+            model,
             vec![RuntimeMessage::User("fixture input".into())],
             &backend,
             &security,
@@ -480,7 +498,41 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         .await?;
         effect?;
         let calls = mock.recorded_calls();
-        if stop == "cancel" {
+        if let Some(server) = &server {
+            assert!(
+                matches!(result, Err(runtime::TurnError::Failed(ref reason))
+                if reason.contains("synthetic history unavailable")),
+                "{result:?}"
+            );
+            let requests = server.received_requests().await.unwrap();
+            let [initial, recovered, admitted] = requests.as_slice() else {
+                bail!(
+                    "expected two ordinary POSTs and one admitted POST, got {}",
+                    requests.len()
+                );
+            };
+            assert_eq!(initial.body, recovered.body);
+            let body: serde_json::Value = serde_json::from_slice(&admitted.body)?;
+            assert!(body.get("max_tokens").is_none());
+            assert!(body.get("max_completion_tokens").is_none());
+            assert!(!body["tools"].as_array().unwrap().is_empty());
+            assert_eq!(
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| {
+                        message["role"] == "tool"
+                            && message["tool_call_id"] == "history-1"
+                            && message["content"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("fixture-match")
+                    })
+                    .count(),
+                1
+            );
+        } else if stop == "cancel" {
             assert!(matches!(result, Err(runtime::TurnError::Cancelled { .. })));
             assert_eq!(calls.len(), 1);
         } else if stop == "empty" {
@@ -516,7 +568,11 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         }
         let session = session.lock().await;
         let rows = session.turn_transcript(&attempt.attempt_id).await?;
-        let expected: &[u64] = if stop == "clear" { &[0, 1] } else { &[0, 1, 2] };
+        let expected: &[u64] = if stop == "clear" || server.is_some() {
+            &[0, 1]
+        } else {
+            &[0, 1, 2]
+        };
         assert_eq!(
             rows.iter().map(|r| r.sequence).collect::<Vec<_>>(),
             expected
@@ -538,6 +594,45 @@ async fn exercise_matrix_history_recorder() -> Result<()> {
         assert!(provider.observe().await?.settled.is_some());
     }
     Ok(())
+}
+
+async fn matrix_history_provider_fixture(status: u16) -> wiremock::MockServer {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let server = MockServer::start().await;
+    let error = if status == 429 {
+        "rate_limit_exceeded"
+    } else {
+        "server_error"
+    };
+    let failure = ResponseTemplate::new(status).set_body_json(json!({"error": {
+        "message": "synthetic history unavailable", "type": error, "code": error
+    }}));
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(failure.clone())
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "fixture-model", "choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "history-1", "type": "function",
+                    "function": {"name": MATRIX_HISTORY_TOOL, "arguments": "{\"query\":\"needle\"}"}}]
+            }}]
+        }))).with_priority(2).up_to_n_times(1).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(failure)
+        .with_priority(3)
+        .mount(&server)
+        .await;
+    server
 }
 
 async fn publish(db: &Database, record: Record) -> Result<ID> {
