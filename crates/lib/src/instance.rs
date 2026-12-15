@@ -345,21 +345,43 @@ impl ServiceStartup {
         self.shutdown.clone()
     }
 
-    /// Guard post-login construction, not the duration of a healthy catalog
+    /// Open the instance, then supervise account-session construction on its
+    /// service socket. The initial handshake precedes this guard.
+    pub async fn connect(&self, config: &Config) -> anyhow::Result<ConnectedInstance> {
+        let (settings, execution) = required_settings(config)?;
+        let (instance, ownership) = open_instance(settings).await?;
+        self.guard(
+            instance.clone(),
+            || {},
+            async {
+                anyhow::ensure!(self.shutdown.peek().is_none(), "shutdown before login");
+                Ok(complete_connection(instance, ownership, settings, execution).await?)
+            },
+            async |_| {},
+        )
+        .await
+    }
+
+    /// Guard runtime construction, not the duration of a healthy catalog
     /// scan. A direct owner has no service socket to probe.
     pub async fn build<G: ServiceGeneration>(
         &self,
         instance: Instance,
         build: impl Future<Output = anyhow::Result<G>>,
     ) -> anyhow::Result<G> {
-        self.guard(instance, || {}, async {
-            // If shutdown won the very first poll, there is no work to drain.
-            anyhow::ensure!(
-                self.shutdown.peek().is_none(),
-                "shutdown before construction"
-            );
-            build.await
-        })
+        self.guard(
+            instance,
+            || {},
+            async {
+                // If shutdown won the very first poll, there is no work to drain.
+                anyhow::ensure!(
+                    self.shutdown.peek().is_none(),
+                    "shutdown before construction"
+                );
+                build.await
+            },
+            abandon_late_generation,
+        )
         .await
     }
 
@@ -373,31 +395,37 @@ impl ServiceStartup {
         let instance = generation.instance();
         let fence = generation.fence_handle();
         let service = instance.remote_connection().is_some();
-        self.guard(instance, fence, async move {
-            // Hand back the existing owner for abandonment without starting
-            // new transports if shutdown preceded the first setup poll.
-            if self.shutdown.peek().is_some() {
-                return Ok(generation);
-            }
-            if let Err(error) = setup(&mut generation).await {
-                if service {
-                    generation.abandon_complete().await;
-                } else {
-                    generation.shutdown_complete(CleanupCause::Explicit).await;
+        self.guard(
+            instance,
+            fence,
+            async move {
+                // Hand back the existing owner for abandonment without starting
+                // new transports if shutdown preceded the first setup poll.
+                if self.shutdown.peek().is_some() {
+                    return Ok(generation);
                 }
-                return Err(error);
-            }
-            Ok(generation)
-        })
+                if let Err(error) = setup(&mut generation).await {
+                    if service {
+                        generation.abandon_complete().await;
+                    } else {
+                        generation.shutdown_complete(CleanupCause::Explicit).await;
+                    }
+                    return Err(error);
+                }
+                Ok(generation)
+            },
+            abandon_late_generation,
+        )
         .await
     }
 
-    async fn guard<G: ServiceGeneration>(
+    async fn guard<T>(
         &self,
         instance: Instance,
         fence: impl FnOnce(),
-        build: impl Future<Output = anyhow::Result<G>>,
-    ) -> anyhow::Result<G> {
+        build: impl Future<Output = anyhow::Result<T>>,
+        discard_late: impl AsyncFnOnce(T),
+    ) -> anyhow::Result<T> {
         if instance.remote_connection().is_none() {
             return build.await;
         }
@@ -427,8 +455,8 @@ impl ServiceStartup {
             retire_service_connection(&instance);
             // Retain started writes until their native result. Best-effort
             // reads may let construction succeed even on a retired socket.
-            if let Ok(mut late) = build.await {
-                late.abandon_complete().await;
+            if let Ok(late) = build.await {
+                discard_late(late).await;
             }
         };
         if let Some(error) = error {
@@ -443,6 +471,10 @@ impl ServiceStartup {
             anyhow::bail!("shutdown requested during service construction")
         }
     }
+}
+
+async fn abandon_late_generation(mut generation: impl ServiceGeneration) {
+    generation.abandon_complete().await;
 }
 
 /// Only service transport failures warrant another reconnect attempt, not
@@ -733,6 +765,13 @@ pub async fn connect_with(
     config: &EideticaConfig,
     execution: ExecutionRole,
 ) -> Result<ConnectedInstance, ConnectError> {
+    let (instance, ownership) = open_instance(config).await?;
+    complete_connection(instance, ownership, config, execution).await
+}
+
+async fn open_instance(
+    config: &EideticaConfig,
+) -> Result<(Instance, InstanceOwnership), ConnectError> {
     validate(config)?;
     let service_connection = is_service_connection(&config.connection);
     if service_connection && config.sync.is_some() {
@@ -752,7 +791,15 @@ pub async fn connect_with(
     } else {
         InstanceOwnership::Direct
     };
+    Ok((instance, ownership))
+}
 
+async fn complete_connection(
+    instance: Instance,
+    ownership: InstanceOwnership,
+    config: &EideticaConfig,
+    execution: ExecutionRole,
+) -> Result<ConnectedInstance, ConnectError> {
     let user = login(&instance, &config.login).await?;
     if let Some(sync_config) = &config.sync {
         configure_sync(&instance, sync_config).await?;

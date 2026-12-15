@@ -350,6 +350,12 @@ const PEER_DEFAULTS: &str = "Startup: peer defaults loaded";
 const HOSTED_INDICES: &str = "Startup: hosted indices loaded";
 const FAULT: &str = "generation faulted";
 
+#[derive(Clone, Copy, Debug)]
+enum StallPhase {
+    Login,
+    HostedIndex,
+}
+
 async fn wait_for_log(stdout: &Path, text: &str, within: Duration) -> bool {
     timeout(within, async {
         while !std::fs::read_to_string(stdout).unwrap().contains(text) {
@@ -360,14 +366,16 @@ async fn wait_for_log(stdout: &Path, text: &str, within: Duration) -> bool {
     .is_ok()
 }
 
-/// Forward login and root discovery to a real service, then blackhole the
-/// first hosted-index `user.databases()` reply and all subsequent replies.
+/// Blackhole the first account-state reply after TrustedLoginOk (account
+/// session construction), or the first such reply after peer defaults
+/// (hosted-index construction), and all subsequent replies.
 /// Preserve the socket and keep forwarding requests, including probes.
-async fn stall_catalog(
+async fn stall_startup(
     client: UnixStream,
     server: UnixStream,
     stdout: PathBuf,
     completed_builds: usize,
+    phase: StallPhase,
     stalled: oneshot::Sender<Instant>,
 ) -> anyhow::Result<()> {
     let (mut client_read, mut client_write) = client.into_split();
@@ -386,10 +394,11 @@ async fn stall_catalog(
             if let ServerFrame::Response(reply) = &frame {
                 if login_forwarded
                     && matches!(**reply, ServiceResponse::LocalAccountState(Some(_)))
-                    && std::fs::read_to_string(&stdout)?
-                        .matches(PEER_DEFAULTS)
-                        .count()
-                        > completed_builds
+                    && (matches!(phase, StallPhase::Login)
+                        || std::fs::read_to_string(&stdout)?
+                            .matches(PEER_DEFAULTS)
+                            .count()
+                            > completed_builds)
                 {
                     let _ = stalled.take().unwrap().send(Instant::now());
                     continue;
@@ -398,7 +407,7 @@ async fn stall_catalog(
             }
             write_frame(&mut client_write, &frame).await?;
         }
-        anyhow::bail!("upstream closed the catalog proxy")
+        anyhow::bail!("upstream closed the startup proxy")
     };
     tokio::select! {
         biased;
@@ -410,7 +419,7 @@ async fn stall_catalog(
     }
 }
 
-async fn assert_catalog_stall_faults(replacement: bool) {
+async fn assert_startup_stall_faults(replacement: bool, phase: StallPhase) {
     let scenario = if replacement { "replacement" } else { "cold" };
     let startup_bound = Duration::from_secs(30);
     let exit_bound = Duration::from_secs(20);
@@ -450,7 +459,7 @@ async fn assert_catalog_stall_faults(replacement: bool) {
             diagnostics(dir.path())
         );
         // Disconnect only the daemon's original socket; the real service stays
-        // healthy for the replacement login and later catalog request.
+        // healthy for the replacement connection.
         original.abort();
         assert!(relay.join_next().await.unwrap().unwrap_err().is_cancelled());
     }
@@ -458,26 +467,34 @@ async fn assert_catalog_stall_faults(replacement: bool) {
     let completed_builds = usize::from(replacement);
     let (client, server) = accept().await;
     let (stall_tx, stall_rx) = oneshot::channel();
-    relay.spawn(stall_catalog(
+    relay.spawn(stall_startup(
         client,
         server,
         stdout.clone(),
         completed_builds,
+        phase,
         stall_tx,
     ));
     let stalled_at = match timeout(startup_bound, stall_rx).await {
         Ok(Ok(at)) => at,
         Ok(Err(_)) => panic!(
-            "{scenario}: proxy ended before catalog stall: {:?}\n{}",
+            "{scenario}: proxy ended before {phase:?} stall: {:?}\n{}",
             relay.join_next().await,
             diagnostics(dir.path())
         ),
         Err(_) => panic!(
-            "{scenario}: never withheld a catalog reply\n{}",
+            "{scenario}: never withheld a {phase:?} reply\n{}",
             diagnostics(dir.path())
         ),
     };
     let at_stall = diagnostics(dir.path());
+    let expected_peer_defaults =
+        completed_builds + usize::from(matches!(phase, StallPhase::HostedIndex));
+    assert_eq!(
+        at_stall.matches(PEER_DEFAULTS).count(),
+        expected_peer_defaults,
+        "{at_stall}"
+    );
     assert_eq!(
         at_stall.matches(READY).count(),
         completed_builds,
@@ -494,7 +511,7 @@ async fn assert_catalog_stall_faults(replacement: bool) {
         "{at_stall}"
     );
     eprintln!(
-        "{scenario}: forwarded TrustedLoginOk; withheld LocalAccountState reply during hosted-index build"
+        "{scenario}: forwarded TrustedLoginOk; withheld LocalAccountState reply during {phase:?}"
     );
 
     let fault_bound = SERVICE_READ_DEADLINE + Duration::from_secs(15);
@@ -555,21 +572,32 @@ async fn assert_catalog_stall_faults(replacement: bool) {
             && logs.contains("unresponsive")
             && retired
             && logs.matches(READY).count() == completed_builds
+            && logs.matches(PEER_DEFAULTS).count() == expected_peer_defaults
             && logs.matches(HOSTED_INDICES).count() == completed_builds
             && !logs.contains("Eidetica service recovery confirmed")
             && status.and_then(|status| status.code()).is_some()
             && accepted == 1,
-        "{scenario}: expected bounded catalog fault, socket retirement without retry or readiness, \
+        "{scenario}: expected bounded {phase:?} fault, socket retirement without retry or readiness, \
          and normal process exit after one accepted SIGTERM\n{logs}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_daemon_faults_when_service_withholds_catalog_reply() {
-    assert_catalog_stall_faults(false).await;
+    assert_startup_stall_faults(false, StallPhase::HostedIndex).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replacement_daemon_faults_when_service_withholds_catalog_reply() {
-    assert_catalog_stall_faults(true).await;
+    assert_startup_stall_faults(true, StallPhase::HostedIndex).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_daemon_faults_when_service_withholds_login_reply() {
+    assert_startup_stall_faults(false, StallPhase::Login).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_daemon_faults_when_service_withholds_login_reply() {
+    assert_startup_stall_faults(true, StallPhase::Login).await;
 }
