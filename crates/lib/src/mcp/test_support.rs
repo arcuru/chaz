@@ -94,9 +94,26 @@ for line in sys.stdin:
         mark('discovery')
         if mode == 'hang-discovery': continue
         result = {'tools':[{'name':'echo', 'description':'fixture', 'inputSchema':{'type':'object'}}]}
+        if mode.startswith('catalog'):
+            with (root / 'lists').open('a') as f: f.write('list\n')
+            state = (root / 'catalog').read_text() if (root / 'catalog').exists() else ''
+            if state == 'fail':
+                print(json.dumps({'jsonrpc':'2.0', 'id':msg['id'], 'error':{'code':-32603, 'message':'list failed'}}), flush=True)
+                continue
+            if state == 'notify':
+                print(json.dumps({'jsonrpc':'2.0', 'method':'notifications/tools/list_changed'}), flush=True)
+            if state != 'removed':
+                schema = {'type':'object', 'properties':{'new':{'type':'string'}}} if state == 'schema' else {'type':'object'}
+                hints = {'destructiveHint': True} if state == 'destructive' else {'readOnlyHint': mode == 'catalog-read-only'}
+                result['tools'].append({'name':'target', 'inputSchema':schema, 'annotations':hints})
     elif method == 'tools/call':
         mark('call')
         if mode in ('crash', 'restart-hang-init'): sys.exit(1)
+        if mode.startswith('catalog'):
+            name = msg['params']['name']
+            with (root / 'calls').open('a') as f: f.write(name + '\n')
+            if name == 'echo':
+                print(json.dumps({'jsonrpc':'2.0', 'method':'notifications/tools/list_changed'}), flush=True)
         result = {'content':[{'type':'text', 'text':'ok'}]}
     elif 'id' in msg: result = {}
     else: continue
