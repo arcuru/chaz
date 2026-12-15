@@ -1498,6 +1498,28 @@ eidetica:
 
     #[tokio::test]
     async fn shutdown_listener_ending_without_a_signal_still_cleans_up() {
+        // A parallel test can register the shared shutdown log callsite without a
+        // subscriber, caching Interest::never even while this test captures logs.
+        const CHILD: &str = "CHAZ_SHUTDOWN_LISTENER_TRACE_TEST_CHILD";
+        const TEST: &str =
+            "instance::tests::shutdown_listener_ending_without_a_signal_still_cleans_up";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--color=never", "--format=pretty"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated shutdown listener test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let passed = format!("test {TEST} ... ok");
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == passed),
+                "isolated shutdown listener test exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let logs = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
