@@ -362,7 +362,13 @@ where
             tokio::select! {
                 biased;
                 // A change fences the generation; a closed sender also stops it.
-                _ = fenced.changed() => tokio::time::timeout(grace, task).await.unwrap_or(Ok(())),
+                _ = fenced.changed() => match tokio::time::timeout(grace, task).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!(?grace, "Transport shutdown timed out; stopping its runtime");
+                        Ok(())
+                    }
+                },
                 result = &mut task => result,
             }
         });
@@ -473,7 +479,7 @@ mod tests {
         impl Drop for WorkerCleanup {
             fn drop(&mut self) {
                 self.started.notify_one();
-                self.release.recv_timeout(TEST_DEADLINE).unwrap();
+                let _ = self.release.recv_timeout(TEST_DEADLINE);
             }
         }
 

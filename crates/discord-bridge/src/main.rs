@@ -281,7 +281,6 @@ async fn build_generation(
         .finish(generation, async |generation: &mut BridgeGeneration| {
             let server = generation.server();
             let secret_store = generation.secret_store();
-            let shutdown = generation.shutdown_signal();
 
             if capabilities.ownership() == InstanceOwnership::Service {
                 let identity = BridgeIdentity {
@@ -301,21 +300,23 @@ async fn build_generation(
             }
 
             for login in ready {
-                let bridge = DiscordBridge::new(
-                    login.spec.login_id.clone(),
-                    login.spec.agent.clone(),
-                    login.creds.clone(),
-                    config.clone(),
-                    secret_store.clone(),
-                    shutdown.clone(),
-                );
+                let login_id = login.spec.login_id.clone();
+                let agent = login.spec.agent.clone();
+                let creds = login.creds.clone();
+                let config = config.clone();
+                let secrets = secret_store.clone();
                 let server = server.clone();
                 info!(
                     login = %login.spec.login_id,
                     agent = %login.spec.agent,
                     "Discord login spawned"
                 );
-                generation.spawn(async move { bridge.run(server).await });
+                // Serenity owns detached queue, shard and callback tasks. Even
+                // shutdown_all can return with a shard queued or timed out.
+                generation.spawn_isolated(move |shutdown| {
+                    DiscordBridge::new(login_id, agent, creds, config, secrets, shutdown)
+                        .run(server)
+                });
             }
             Ok(())
         })

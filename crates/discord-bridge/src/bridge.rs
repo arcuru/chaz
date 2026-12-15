@@ -42,7 +42,7 @@ use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::prelude::*;
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, watch};
 use tracing::{error, info};
 
 use crate::credentials::DiscordCredentials;
@@ -56,9 +56,7 @@ pub struct DiscordBridge {
     pub creds: DiscordCredentials,
     pub config: Config,
     pub secrets: SecretStore,
-    /// Cooperative shutdown signal: when notified, the gateway connection is
-    /// closed and `run` returns `Ok(())`.
-    pub shutdown: Arc<Notify>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl DiscordBridge {
@@ -68,7 +66,7 @@ impl DiscordBridge {
         creds: DiscordCredentials,
         config: Config,
         secrets: SecretStore,
-        shutdown: Arc<Notify>,
+        shutdown: watch::Receiver<bool>,
     ) -> Self {
         Self {
             login_id,
@@ -82,7 +80,7 @@ impl DiscordBridge {
 }
 
 impl Bridge for DiscordBridge {
-    async fn run(self, server: Arc<Server>) -> anyhow::Result<()> {
+    async fn run(mut self, server: Arc<Server>) -> anyhow::Result<()> {
         let token = self.creds.bot_token.clone();
 
         // MESSAGE_CONTENT is privileged — it must also be toggled on in the
@@ -94,6 +92,7 @@ impl Bridge for DiscordBridge {
             | GatewayIntents::DIRECT_MESSAGE_REACTIONS;
 
         let handler = Handler {
+            shutdown: self.shutdown.clone(),
             server,
             login_id: self.login_id.clone(),
             owning_agent: self.owning_agent.clone(),
@@ -111,9 +110,11 @@ impl Bridge for DiscordBridge {
             bot_id: Arc::new(Mutex::new(None)),
         };
 
-        let mut client = Client::builder(&token, intents)
-            .event_handler(handler)
-            .await?;
+        let mut client = tokio::select! {
+            biased;
+            () = stopped(&mut self.shutdown) => return Ok(()),
+            client = Client::builder(&token, intents).event_handler(handler) => client?,
+        };
 
         info!(
             login_id = %self.login_id,
@@ -123,7 +124,7 @@ impl Bridge for DiscordBridge {
         let shard_manager = client.shard_manager.clone();
         tokio::select! {
             biased;
-            _ = self.shutdown.notified() => {
+            () = stopped(&mut self.shutdown) => {
                 info!("Discord bridge received shutdown signal");
                 shard_manager.shutdown_all().await;
                 Ok(())
@@ -145,6 +146,7 @@ type AttachedChannels = Arc<Mutex<HashMap<(String, String), Arc<DeliveryReconcil
 /// method an owned `Context` (with `ctx.http` for sends) but no per-callback
 /// capture, so everything lives here behind `Arc`/`Clone`.
 struct Handler {
+    shutdown: watch::Receiver<bool>,
     server: Arc<Server>,
     login_id: String,
     owning_agent: String,
@@ -856,30 +858,56 @@ async fn handle_approval_reaction(
 /// scalar values, not bytes). Outbound bodies are split to fit this ceiling.
 const DISCORD_MESSAGE_LIMIT: usize = 2000;
 
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    // Drop the watch read guard before awaiting shard cleanup.
+    let _ = shutdown.wait_for(|stop| *stop).await;
+}
+
+// Serenity dispatches callbacks in separate tasks. Check the sticky fence
+// before the first poll (including local commands that never touch the DB),
+// and stop pending handlers while the shard manager closes the gateway.
+async fn while_open(mut shutdown: watch::Receiver<bool>, event: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = stopped(&mut shutdown) => {}
+        () = event => {}
+    }
+}
+
 #[async_trait]
 impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
-        if let Err(e) = self.handle_message(&ctx, &msg).await {
-            error!(channel = %msg.channel_id, "Discord inbound error: {e}");
-        }
+        while_open(self.shutdown.clone(), async {
+            if let Err(e) = self.handle_message(&ctx, &msg).await {
+                error!(channel = %msg.channel_id, "Discord inbound error: {e}");
+            }
+        })
+        .await;
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
-        info!(bot = %ready.user.name, "Discord bridge connected");
-        // Remember our own id so we ignore the seed reactions we post on
-        // approval prompts.
-        *self.bot_id.lock().await = Some(ready.user.id);
-        // Reattach already-bound channels so the daemon's scheduled output
-        // flows without an inbound message first.
-        self.reattach_existing_channels(ctx.http.clone()).await;
+        while_open(self.shutdown.clone(), async {
+            info!(bot = %ready.user.name, "Discord bridge connected");
+            // Remember our own id so we ignore the seed reactions we post on
+            // approval prompts.
+            *self.bot_id.lock().await = Some(ready.user.id);
+            // Reattach already-bound channels so the daemon's scheduled output
+            // flows without an inbound message first.
+            self.reattach_existing_channels(ctx.http.clone()).await;
+        })
+        .await;
     }
 
     /// ✅/❌/⏭️ on a posted approval prompt is the primary approve path. Look the
     /// reacted-to message up in `pending` and write the decision back into its
     /// session DB.
     async fn reaction_add(&self, ctx: Context, add: Reaction) {
-        let bot_id = *self.bot_id.lock().await;
-        handle_approval_reaction(add, &self.pending, bot_id, &self.allowed_users, &ctx.http).await;
+        while_open(self.shutdown.clone(), async {
+            let bot_id = *self.bot_id.lock().await;
+            handle_approval_reaction(add, &self.pending, bot_id, &self.allowed_users, &ctx.http)
+                .await;
+        })
+        .await;
     }
 }
 
@@ -892,6 +920,29 @@ mod tests {
     use serenity::model::id::MessageId;
     use std::collections::{HashMap, HashSet};
     use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn gateway_fence_rejects_local_commands_even_in_late_callbacks() {
+        let (stop, gate) = tokio::sync::watch::channel(false);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, pending) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            super::while_open(gate.clone(), async { replies.push(super::help_text()) }).await;
+            super::while_open(gate.clone(), async {
+                started.send(()).unwrap();
+                pending.await.unwrap();
+                replies.push(super::help_text());
+            })
+            .await;
+            super::while_open(gate, async { replies.push(super::help_text()) }).await;
+            replies
+        });
+        ready.await.unwrap();
+        stop.send_replace(true);
+        let _ = resume.send(());
+        assert_eq!(worker.await.unwrap(), [super::help_text()]);
+    }
 
     /// Build a `serenity::Error` shaped as the SDK surfaces a failed send:
     /// `Http(UnsuccessfulRequest(ErrorResponse))` carrying the given status.
