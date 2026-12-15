@@ -183,7 +183,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let ownership = connected.capabilities.ownership();
+    let startup = instance::ServiceStartup::default();
     let mut generation = build_generation(
+        &startup,
         &mut config,
         &config_path,
         connected,
@@ -203,14 +205,17 @@ async fn main() -> anyhow::Result<()> {
                 bridge_db_id,
                 ready,
             });
+            let reconnect_startup = startup.clone();
             instance::supervise_service(
                 &mut generation,
                 move || {
                     let context = context.clone();
+                    let startup = reconnect_startup.clone();
                     async move {
                         let connected = instance::connect(&context.config).await?;
                         let mut config = context.config.clone();
                         build_generation(
+                            &startup,
                             &mut config,
                             &context.config_path,
                             connected,
@@ -221,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                         .await
                     }
                 },
-                instance::wait_for_shutdown,
+                || startup.shutdown(),
             )
             .await
         }
@@ -243,6 +248,7 @@ struct RebuildContext {
 /// ready login against it. A service reconnect calls this again on a fresh
 /// connection after the previous generation is fully torn down.
 async fn build_generation(
+    startup: &instance::ServiceStartup,
     config: &mut Config,
     config_path: &Path,
     connected: ConnectedInstance,
@@ -251,57 +257,69 @@ async fn build_generation(
     ready: &[ReadyLogin],
 ) -> anyhow::Result<BridgeGeneration> {
     let capabilities = connected.capabilities;
-    // The explicit execution role decides whether this process runs agents;
-    // the bridge binary neither assumes nor forces client mode.
-    let built = server::build(
-        config,
-        connected.instance,
-        connected.user,
-        server::BuildOptions::local(
-            config_path.to_path_buf(),
-            capabilities,
-            Vec::new(),
-            // Long-lived: MCP tools land whenever their servers finish.
-            server::McpReadiness::Deferred,
-        ),
-    )
-    .await?;
-    let mut generation = BridgeGeneration::new(built, Arc::new(Notify::new()));
-    let server = generation.server();
-    let secret_store = generation.secret_store();
-    let shutdown = generation.shutdown_signal();
-
-    if capabilities.ownership() == InstanceOwnership::Service {
-        let identity = BridgeIdentity {
-            key: bridge_key,
-            key_name: BRIDGE_KEY_NAME,
-        };
-        for login in ready {
-            process::publish_service_login(
-                &server,
-                process::DISCORD,
-                bridge_db_id,
-                &identity,
-                &login.spec,
+    let generation = startup
+        .build(connected.instance.clone(), async {
+            // The explicit execution role decides whether this process runs agents;
+            // the bridge binary neither assumes nor forces client mode.
+            let built = server::build(
+                config,
+                connected.instance,
+                connected.user,
+                server::BuildOptions::local(
+                    config_path.to_path_buf(),
+                    capabilities,
+                    Vec::new(),
+                    // Long-lived: MCP tools land whenever their servers finish.
+                    server::McpReadiness::Deferred,
+                ),
             )
             .await?;
-        }
-    }
+            Ok(BridgeGeneration::new(built, Arc::new(Notify::new())))
+        })
+        .await?;
+    startup
+        .finish(generation, async |generation: &mut BridgeGeneration| {
+            let server = generation.server();
+            let secret_store = generation.secret_store();
+            let shutdown = generation.shutdown_signal();
 
-    for login in ready {
-        let bridge = DiscordBridge::new(
-            login.spec.login_id.clone(),
-            login.spec.agent.clone(),
-            login.creds.clone(),
-            config.clone(),
-            secret_store.clone(),
-            shutdown.clone(),
-        );
-        let server = server.clone();
-        info!(login = %login.spec.login_id, agent = %login.spec.agent, "Discord login spawned");
-        generation.spawn(async move { bridge.run(server).await });
-    }
-    Ok(generation)
+            if capabilities.ownership() == InstanceOwnership::Service {
+                let identity = BridgeIdentity {
+                    key: bridge_key,
+                    key_name: BRIDGE_KEY_NAME,
+                };
+                for login in ready {
+                    process::publish_service_login(
+                        &server,
+                        process::DISCORD,
+                        bridge_db_id,
+                        &identity,
+                        &login.spec,
+                    )
+                    .await?;
+                }
+            }
+
+            for login in ready {
+                let bridge = DiscordBridge::new(
+                    login.spec.login_id.clone(),
+                    login.spec.agent.clone(),
+                    login.creds.clone(),
+                    config.clone(),
+                    secret_store.clone(),
+                    shutdown.clone(),
+                );
+                let server = server.clone();
+                info!(
+                    login = %login.spec.login_id,
+                    agent = %login.spec.agent,
+                    "Discord login spawned"
+                );
+                generation.spawn(async move { bridge.run(server).await });
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// Resolve the bridge config path: explicit `--config`, else
