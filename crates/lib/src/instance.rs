@@ -402,7 +402,10 @@ where
                 Ok(()) => {
                     if reconciled_before_probe {
                         reconnect_attempt = 0;
-                        awaiting_confirmation = false;
+                        if awaiting_confirmation {
+                            awaiting_confirmation = false;
+                            tracing::info!("Eidetica service recovery confirmed; reconnect re-armed");
+                        }
                     }
                     continue;
                 }
