@@ -98,6 +98,7 @@ pub fn connector_example(transport: BridgeTransport, state_dir: &Path) -> String
 /// fail before anything is opened, with [`connector_example`] for this
 /// executable and state directory.
 pub async fn connect(
+    startup: &instance::ServiceStartup,
     config: &Config,
     transport: BridgeTransport,
     state_dir: &Path,
@@ -105,7 +106,7 @@ pub async fn connect(
     if config.eidetica.is_none() || config.execution.is_none() {
         anyhow::bail!("{}", connector_example(transport, state_dir));
     }
-    Ok(instance::connect(config).await?)
+    startup.connect(config).await
 }
 
 /// A configured login before it is brought online.
@@ -734,7 +735,8 @@ mod tests {
     async fn missing_settings_fail_before_opening_anything() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::default();
-        let error = match connect(&config, DISCORD, dir.path()).await {
+        let startup = instance::ServiceStartup::default();
+        let error = match connect(&startup, &config, DISCORD, dir.path()).await {
             Ok(_) => panic!("missing settings must not connect"),
             Err(error) => error,
         };
@@ -748,7 +750,7 @@ eidetica:
   login: { username: chaz, password: test-password }
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
-        let error = match connect(&config, MATRIX, dir.path()).await {
+        let error = match connect(&startup, &config, MATRIX, dir.path()).await {
             Ok(_) => panic!("a missing socket must not connect"),
             Err(error) => error,
         };

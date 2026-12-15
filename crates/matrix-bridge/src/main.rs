@@ -311,7 +311,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
-    let mut connected = process::connect(&config, process::MATRIX, &base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, &config, process::MATRIX, &base).await?;
     let ownership = connected.capabilities.ownership();
     std::fs::create_dir_all(&base)?;
 
@@ -430,7 +431,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let startup = instance::ServiceStartup::default();
     let mut generation = build_generation(
         &startup,
         &mut config,
@@ -494,7 +494,8 @@ async fn run_settings(
             "`settings` requires an Eidetica service connection"
         );
     }
-    let mut connected = process::connect(config, process::MATRIX, base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, config, process::MATRIX, base).await?;
     anyhow::ensure!(
         connected.capabilities.ownership() == InstanceOwnership::Service,
         "`settings` requires an Eidetica service connection"

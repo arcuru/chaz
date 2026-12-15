@@ -118,7 +118,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
-    let mut connected = process::connect(&config, process::DISCORD, &base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, &config, process::DISCORD, &base).await?;
     std::fs::create_dir_all(&base)?;
 
     // Bridge identity + its own settings DB, then seed credentials (idempotent).
@@ -183,7 +184,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let ownership = connected.capabilities.ownership();
-    let startup = instance::ServiceStartup::default();
     let mut generation = build_generation(
         &startup,
         &mut config,
