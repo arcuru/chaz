@@ -40,6 +40,7 @@ pub mod openai;
 pub mod prompt_store;
 pub mod provider_db;
 pub mod responses;
+pub mod role_db;
 pub mod routine;
 pub mod runtime;
 pub mod security;
