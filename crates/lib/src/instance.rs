@@ -169,12 +169,28 @@ pub enum ConnectError {
     },
 }
 
+// Eidetica releases pending RPCs on EOF or retirement with ConnectionAborted.
+// A frame write can instead report the socket error directly. Do not treat
+// backend I/O, protocol errors, or arbitrary std::io errors as disconnects.
+fn service_disconnected(error: &eidetica::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(error, eidetica::Error::Io(io) if matches!(io.kind(),
+        ConnectionAborted | ConnectionReset | BrokenPipe | NotConnected | UnexpectedEof))
+}
+
 impl ConnectError {
-    /// Only transport-level service failures are worth reconnecting.
-    /// Configuration, login, capability, and direct-owner failures require an
-    /// operator decision and must not become an infinite retry loop.
+    /// Service open can also race the daemon's socket disappearing. Once
+    /// open, retry only transport loss, not rejected credentials or settings.
     pub fn is_transient_service(&self) -> bool {
-        matches!(self, Self::Connection(error) if error.is_io_error())
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        match self {
+            Self::Connection(error) => {
+                service_disconnected(error)
+                    || matches!(error, eidetica::Error::Io(io) if matches!(io.kind(), ConnectionRefused | NotFound))
+            }
+            Self::Login { source, .. } => service_disconnected(source),
+            _ => false,
+        }
     }
 }
 
@@ -532,12 +548,15 @@ async fn abandon_late_generation(mut generation: impl ServiceGeneration) {
     generation.abandon_complete().await;
 }
 
-/// Only service transport failures warrant another reconnect attempt, not
-/// configuration, login, or capability failures.
+/// The connector wraps login errors, but catalog construction propagates
+/// native Eidetica errors directly. Keep both forms intact through the drain.
 fn is_transient_rebuild_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ConnectError>()
         .is_some_and(ConnectError::is_transient_service)
+        || error
+            .downcast_ref::<eidetica::Error>()
+            .is_some_and(service_disconnected)
 }
 
 /// Supervise a borrowed generation. Terminal/error exits and reconnection all
@@ -1445,6 +1464,26 @@ eidetica:
     }
 
     #[test]
+    fn rebuild_does_not_retry_permanent_or_unrelated_io_errors() {
+        use std::io::ErrorKind::{ConnectionAborted, InvalidData, PermissionDenied};
+        for kind in [InvalidData, PermissionDenied] {
+            let native = || eidetica::Error::Io(kind.into());
+            assert!(!is_transient_rebuild_error(&native().into()));
+            assert!(!ConnectError::Connection(native()).is_transient_service());
+            assert!(
+                !ConnectError::Login {
+                    username: "user".into(),
+                    source: native(),
+                }
+                .is_transient_service()
+            );
+        }
+        assert!(!is_transient_rebuild_error(
+            &std::io::Error::from(ConnectionAborted).into()
+        ));
+    }
+
+    #[test]
     fn reconnect_backoff_is_bounded() {
         assert_eq!(
             service_reconnect_delay(0),
@@ -1962,34 +2001,53 @@ eidetica:
 
     #[derive(Clone, Copy)]
     enum StartupEof {
-        BuildFirst,
-        ProbeFirst,
+        LoginFirst,
+        CatalogFirst,
+        ProbeBeforeLogin,
+        ProbeBeforeCatalog,
+        ProbeBeforeSuccess,
         ProbeFirstWithBuildError,
         ProbeFirstWithShutdown,
     }
+
+    const DISCONNECT_ORDERS: [StartupEof; 4] = [
+        StartupEof::LoginFirst,
+        StartupEof::CatalogFirst,
+        StartupEof::ProbeBeforeLogin,
+        StartupEof::ProbeBeforeCatalog,
+    ];
 
     async fn startup_eof(order: StartupEof) -> anyhow::Result<FinishingGeneration> {
         use futures::FutureExt;
 
         let (_dir, daemon, task, _owner, url) = service_fixture("startup-eof").await;
-        let instance = connect_with(&settings(url, "startup-eof"), ExecutionRole::Client)
-            .await
-            .unwrap()
-            .instance;
+        let config = settings(url, "startup-eof");
+        let (instance, _) = open_instance(&config).await.unwrap();
+        let catalog = matches!(
+            order,
+            StartupEof::CatalogFirst | StartupEof::ProbeBeforeCatalog
+        );
+        let user = if catalog {
+            Some(login(&instance, &config.login).await.unwrap())
+        } else {
+            None
+        };
+        let read = async {
+            if let Some(user) = &user {
+                crate::hosted_index::build_from_user(user).await?;
+            } else {
+                login(&instance, &config.login).await?;
+            }
+            anyhow::bail!("unexpected success on a disconnected service")
+        };
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let startup = ServiceStartup {
             shutdown: async { stop_rx.await.ok() }.boxed().shared(),
         };
-        if matches!(order, StartupEof::BuildFirst) {
+        if matches!(order, StartupEof::LoginFirst | StartupEof::CatalogFirst) {
             drop(daemon);
             task.await.unwrap().unwrap();
-            // Obtain the native EOF before the first poll so the build can
-            // report it without racing the probe's timer.
-            let error = probe_service(&instance).await.unwrap_err();
-            assert!(error.is_transient_service());
-            return startup
-                .build(instance, std::future::ready(Err(error.into())))
-                .await;
+            return startup.build(instance.clone(), read).await;
         }
 
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2001,12 +2059,14 @@ eidetica:
             async {
                 events.lock().unwrap().push("started");
                 release_rx.await.unwrap();
-                assert!(
-                    probe_service(&instance)
-                        .await
-                        .unwrap_err()
-                        .is_transient_service()
-                );
+                if matches!(
+                    order,
+                    StartupEof::ProbeBeforeLogin | StartupEof::ProbeBeforeCatalog
+                ) {
+                    let result = read.await;
+                    events.lock().unwrap().push("settled");
+                    return result;
+                }
                 events.lock().unwrap().push("settled");
                 if matches!(order, StartupEof::ProbeFirstWithBuildError) {
                     return Err(ConnectError::Capability("injected build error").into());
@@ -2037,7 +2097,12 @@ eidetica:
         }
         release_tx.send(()).unwrap();
         let result = guarded.await;
-        if matches!(order, StartupEof::ProbeFirstWithBuildError) {
+        if matches!(
+            order,
+            StartupEof::ProbeFirstWithBuildError
+                | StartupEof::ProbeBeforeLogin
+                | StartupEof::ProbeBeforeCatalog
+        ) {
             assert_eq!(*events.lock().unwrap(), ["started", "settled"]);
         } else {
             assert_eq!(*events.lock().unwrap(), ["started", "settled", "abandon"]);
@@ -2047,7 +2112,10 @@ eidetica:
 
     #[tokio::test]
     async fn cold_service_startup_eof_returns_transient_after_drain_in_either_order() {
-        for order in [StartupEof::BuildFirst, StartupEof::ProbeFirst] {
+        for order in DISCONNECT_ORDERS
+            .into_iter()
+            .chain([StartupEof::ProbeBeforeSuccess])
+        {
             let error =
                 tokio::time::timeout(std::time::Duration::from_secs(10), startup_eof(order))
                     .await
@@ -2087,7 +2155,7 @@ eidetica:
     async fn service_rebuild_retries_startup_eof_in_either_order() {
         let (_dir, daemon, task, _owner, url) = service_fixture("replacement").await;
         let settings = settings(url, "replacement");
-        for order in [StartupEof::BuildFirst, StartupEof::ProbeFirst] {
+        for order in DISCONNECT_ORDERS {
             let instance = connect_with(&settings, ExecutionRole::Client)
                 .await
                 .unwrap()

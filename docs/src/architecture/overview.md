@@ -28,10 +28,14 @@ entire login or build. A plain transport EOF is transient whether the build or
 the probe sees it first. If the probe wins, the guard fences any existing
 runtime, retires the connection, and drains the build, discarding any late
 login or abandoning any late runtime before returning. Shutdown takes priority,
-and a non-transient build error is preserved. A cold startup returns the
-transient error to its caller; a rebuild uses the existing reconnect backoff.
-Probe timeout still latches a terminal fault. Started writes may have committed
-and are never replayed.
+and a non-transient build error is preserved. The connector wraps login
+failures, while the catalog can return a native Eidetica error. Both paths
+recognize socket loss, including calls released by retirement. Rejected
+credentials, protocol errors and unrelated I/O failures do not qualify.
+Cold startup returns the error to its caller. During a rebuild, a disconnected
+candidate that was never installed can be retried with bounded backoff.
+Probe timeout still latches a terminal fault. Retirement cannot roll back
+started writes; supervision does not resubmit them.
 
 On an ordinary disconnect, supervision retires the socket first, then runs
 replacement shutdown before trying to reconnect. In contrast, requested
@@ -44,15 +48,17 @@ and aborts owned tasks without awaiting them), then calls Eidetica's
 `RemoteConnection::retire` so every clone is closed and pending callers settle
 with native errors. Abort precedes retirement so no task resumes on a failed
 read. `ServiceGeneration::abandon` then joins that work and deregisters
-sessions locally, skipping database-backed shutdown hooks. Disconnect recovery
-rebuilds at most once per epoch: a successful probe started after
+sessions locally, skipping database-backed shutdown hooks. A second disconnect
+of an installed generation is terminal until a successful probe started after
 `ServiceGeneration::reconciled` (startup gate open and first resident
-adoption scan settled) re-arms it. A fault leaves supervision
+adoption scan settled) re-arms recovery. A fault leaves supervision
 quiescent until an explicit stop rather than restart cycling.
 
-Discord's generation fence also covers approval watchers and delivery retries
-running outside the gateway. Shutdown stops polling Discord requests and waits
-for admitted registrations and delivery progress writes to settle. It cannot
+Discord serializes each poll of a reply, prompt, reaction or delivery retry
+with the generation fence. Text and reaction callbacks hand approval decisions
+to the parent runtime before removing a pending prompt. Canceling a callback
+can suppress its reply but cannot cancel an admitted decision. Shutdown waits
+for those decisions, registrations and delivery progress writes to settle. It cannot
 retract requests already submitted to Discord. An unacknowledged chunk stays
 pending for the replacement, which uses the same nonce.
 
