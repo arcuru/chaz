@@ -15,7 +15,7 @@ use eidetica::{Instance, NewAccount, backend::database::InMemory};
 use ratatui::{Terminal, backend::TestBackend};
 use std::collections::{HashMap, HashSet};
 
-pub(super) async fn fixture() -> (Instance, Arc<Server>, BackendManager, App) {
+pub(in crate::bridge::tui) async fn fixture() -> (Instance, Arc<Server>, BackendManager, App) {
     fixture_with_backends(None).await
 }
 

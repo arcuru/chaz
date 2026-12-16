@@ -435,7 +435,8 @@ impl TuiBridge {
                                     &mut app, key, server, &backend, notify_tx, &jobs_tx,
                                 ),
                                 TuiMode::Chat => {
-                                    if let Some(chat_action) = input::handle_chat_key(&mut app, key)
+                                    if let Some(chat_action) =
+                                        composer.route_chat_key(&mut app, server, notify_tx, key)
                                     {
                                         handle_chat_action(
                                             chat_action,
@@ -447,8 +448,6 @@ impl TuiBridge {
                                             notify_tx,
                                             &models_tx,
                                         );
-                                    } else {
-                                        composer.handle_key(&app, server, notify_tx, key);
                                     }
                                 }
                                 TuiMode::SessionPicker => {

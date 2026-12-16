@@ -754,7 +754,6 @@ pub struct ExtensionInstallFailure {
 /// extensions themselves. Held on `Server` as `Arc<ExtensionHub>`.
 pub struct ExtensionHub {
     extensions: Vec<Arc<dyn Extension>>,
-    composer_writes: Mutex<()>,
     setting_fields: HashMap<&'static str, Option<RegisteredSettingFields>>,
     before_agent_start: Vec<RegisteredHook<dyn HookBeforeAgentStart>>,
     tool_call: Vec<RegisteredHook<dyn HookToolCall>>,
@@ -869,7 +868,6 @@ impl ExtensionHub {
     pub fn new() -> Self {
         Self {
             extensions: Vec::new(),
-            composer_writes: Mutex::new(()),
             setting_fields: HashMap::new(),
             before_agent_start: Vec::new(),
             tool_call: Vec::new(),

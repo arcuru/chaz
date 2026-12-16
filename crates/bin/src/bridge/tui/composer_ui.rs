@@ -4,6 +4,8 @@ use chaz_core::extension::composer::ComposerView;
 use crossterm::event::KeyEventKind;
 use std::sync::atomic::AtomicBool;
 
+const NOT_APPLIED: &str = "Composer shortcut not applied; retry";
+
 #[derive(PartialEq, Eq)]
 struct Target {
     root: String,
@@ -87,6 +89,7 @@ impl Controller {
             self.target = target;
             self.stale_read |= matches!(self.work, Some(Work::Read(_)));
             self.retry();
+            clear_notice(app);
             return std::mem::take(&mut app.composer_view) != ComposerView::default();
         }
         false
@@ -133,7 +136,21 @@ impl Controller {
         }))));
     }
 
-    pub(super) fn handle_key(
+    pub(super) fn route_chat_key(
+        &mut self,
+        app: &mut App,
+        server: &Arc<Server>,
+        source: &presentation::Sender,
+        key: KeyEvent,
+    ) -> Option<ChatAction> {
+        let action = input::handle_chat_key(app, key);
+        if action.is_none() {
+            self.handle_key(app, server, source, key);
+        }
+        action
+    }
+
+    fn handle_key(
         &mut self,
         app: &App,
         server: &Arc<Server>,
@@ -196,15 +213,20 @@ impl Controller {
         let work = self.work.take();
         match loaded {
             Loaded::Action(result) => {
-                if let Err(error) = result {
+                if let Err(ref error) = result {
                     tracing::debug!(%error, "Composer shortcut not applied");
-                    if let Some(Work::Action(_, current, owner)) = work
-                        && current.load(Ordering::Acquire)
-                    {
+                }
+                if let Some(Work::Action(_, current, owner)) = work
+                    && current.load(Ordering::Acquire)
+                {
+                    if result.is_err() {
+                        app.operations.notice = Some(NOT_APPLIED.into());
                         app.composer_view.rows.remove(owner);
                         app.composer_view
                             .shortcuts
                             .retain(|_, claim| *claim != owner);
+                    } else {
+                        clear_notice(app);
                     }
                 }
                 self.retry();
@@ -226,6 +248,12 @@ impl Controller {
     }
 }
 
+fn clear_notice(app: &mut App) {
+    if app.operations.notice.as_deref() == Some(NOT_APPLIED) {
+        app.operations.notice = None;
+    }
+}
+
 impl Drop for Controller {
     fn drop(&mut self) {
         self.retire_action();
@@ -235,6 +263,60 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn composer_chat_key_routing_respects_modal_and_host_keys() {
+        let (_instance, server, _, mut app) = view::list_tests::fixture().await;
+        let (source, _) = presentation::channel();
+        let tab = app.active_mut();
+        tab.live.observation = Some(Observation {
+            id: presentation::next_id(),
+            watch: presentation::SessionWatch::open(&tab.session_db, source.clone(), false)
+                .await
+                .unwrap(),
+            _forwarder: None,
+        });
+        let mut controller = Controller::default();
+        controller.reconcile(&mut app, true, false);
+        app.composer_view.shortcuts.insert(4, "counter");
+        let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
+
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        assert!(matches!(
+            input::handle_overlay_key(&mut app, f4),
+            input::OverlayKey::Consumed
+        ));
+        assert!(
+            controller
+                .route_chat_key(&mut app, &server, &source, f4)
+                .is_none()
+        );
+        assert!(controller.work.is_none());
+        app.overlay = None;
+
+        let letter = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(
+            controller
+                .route_chat_key(&mut app, &server, &source, letter)
+                .is_none()
+        );
+        assert_eq!(app.input, "x");
+        assert!(controller.work.is_none());
+        assert!(
+            controller
+                .route_chat_key(&mut app, &server, &source, f4)
+                .is_none()
+        );
+        let Some(Work::Action(task, _, "counter")) = controller.work.take() else {
+            panic!("open composer did not dispatch F4");
+        };
+        assert_eq!(app.input, "x");
+        // This test verifies which event actually schedules work; the core
+        // service fixture exercises the mutation without touching user state.
+        task.0.abort();
+        drop(app);
+        source.drain().await;
+    }
 
     #[tokio::test]
     async fn composer_switch_retires_action_and_discards_old_projection() {

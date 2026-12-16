@@ -5,7 +5,9 @@ use anyhow::{Context, Result, ensure};
 use eidetica::{Database, crdt::doc::Value as NativeValue, store::DocStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, panic::AssertUnwindSafe};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, path::PathBuf};
+
+mod lock;
 
 const MAX_STATE_BYTES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -174,7 +176,25 @@ impl Server {
         key: u8,
         current: impl Fn() -> bool + Send + Sync,
     ) -> Result<()> {
-        let _lane = self.extensions().composer_writes.lock().await;
+        self.apply_composer_key_in(db, agent, owner, key, current, lock::directory)
+            .await
+    }
+
+    async fn apply_composer_key_in(
+        &self,
+        db: &Database,
+        agent: &str,
+        owner: &'static str,
+        key: u8,
+        current: impl Fn() -> bool + Send + Sync,
+        lock_dir: impl FnOnce() -> Result<PathBuf> + Send + 'static,
+    ) -> Result<()> {
+        let peer = self.registry().chaz_peer();
+        let peer_root = peer.root_id().to_string();
+        // No transaction (including its snapshot) may start before we own
+        // the lane shared by every local TUI using this bookkeeping root.
+        let _lane =
+            tokio::task::spawn_blocking(move || lock::acquire(lock_dir()?, &peer_root)).await??;
         let resolve = || async {
             ensure!(current(), "composer target retired");
             let providers = self
@@ -188,7 +208,7 @@ impl Server {
             Ok::<_, anyhow::Error>(providers[owner])
         };
         let ui = resolve().await?;
-        let txn = self.registry().chaz_peer().new_transaction().await?;
+        let txn = peer.new_transaction().await?;
         let store = txn.get_store::<DocStore>(&store_name(owner)).await?;
         let root = db.root_id().to_string();
         let state = load(&store, &root, owner, ui).await?;

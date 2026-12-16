@@ -21,6 +21,8 @@ Native extensions can add plain-text rows above or below the composer. The TUI l
 
 State belongs to the pair of session root and extension name in this peer's `chaz_peer` database. It survives tab closure, TUI restart, and disable/re-enable; it neither travels to another peer nor follows a fork. If a value is unavailable, the TUI hides the affected widget and suppresses its shortcuts until a later read succeeds. The [native API](../architecture/extensions.md#composer-ui-declarations) explains how extensions declare rows and actions.
 
+Local TUIs running as the same OS user can share that peer. Only one composer shortcut can update it at a time, even across sessions. If the lock is busy or unavailable, the TUI shows `Composer shortcut not applied; retry` rather than queuing a write. Try again after the other shortcut finishes. If the warning persists, check that the OS account home is available and its `.chaz-composer-locks` directory is private and writable. This is not a lock across machines or OS accounts.
+
 ### Walk through a counter
 
 The counter is a test fixture, not a built-in. Exercise it without a backend or model from the source tree with `nix run .#test -- -E 'test(composer_counter_works_on_both_install_paths)'`. In a native test build that registers the same fixture in the normal catalog:
@@ -29,6 +31,7 @@ The counter is a test fixture, not a built-in. Exercise it without a backend or 
 2. Open a second session with `counter` enabled. Its widget shows `Count: 0`. Switch back to the original session; it still shows `Count: 1`.
 3. Enable the fixture `other-counter` in the original session with `/extensions add other-counter`. **F4** no longer changes the count. The diagnostic is `F4: conflicting composer shortcuts (counter, other-counter)`.
 4. Run `/extensions remove other-counter`. **F4** now shows `Count: 2`. Run `/extensions remove counter`, then `/extensions add counter`; the rows return with `Count: 2`.
+5. Open the original session in two local TUIs sharing the peer. If one **F4** overlaps another and shows `Composer shortcut not applied; retry`, press it again after the first update completes. After two accepted presses, reopen the session in a fresh TUI: it shows `Count: 4`.
 
 ## Built-in extension catalog
 

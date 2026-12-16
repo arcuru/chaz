@@ -89,73 +89,89 @@ async fn toggle(db: &Database, name: &str, enabled: bool) {
     .unwrap();
 }
 
+async fn counter_server(
+    registry: Arc<SessionRegistry>,
+    agent: &crate::agent_db::BootstrappedAgent,
+    client: bool,
+) -> Arc<Server> {
+    let peer = crate::extension::test_doubles::test_peer_handles(registry.clone());
+    peer.agent_index.register(crate::hosted_index::DbEntry {
+        db_id: agent.db.id(),
+        display_name: "default".into(),
+        pubkey: agent.pubkey.clone(),
+    });
+    let mut hub = ExtensionHub::new();
+    hub.set_peer_handles(peer.clone());
+    let installed = Arc::new(AtomicUsize::new(0));
+    let providers: Vec<Arc<dyn Extension>> = [false, true]
+        .into_iter()
+        .map(|collision| {
+            Arc::new(Counter {
+                installed: installed.clone(),
+                collision,
+            }) as Arc<dyn Extension>
+        })
+        .collect();
+    if client {
+        hub.install_commands(providers).await
+    } else {
+        hub.install_all(providers).await
+    }
+    .unwrap();
+    assert_eq!(
+        installed.load(Ordering::Relaxed),
+        if client { 0 } else { 2 }
+    );
+    Server::new(
+        registry.clone(),
+        registry.agents.clone(),
+        peer.agent_index.clone(),
+        peer.memory_bank_index.clone(),
+        peer.skill_bank_index.clone(),
+        peer.tool_registry.clone(),
+        Arc::new(crate::tool::ToolPolicyRegistry::empty()),
+        crate::test_support::permissive_security(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::tool_host::NativeToolHost::new()),
+        Arc::new(hub),
+        crate::backends::BackendManager::new(&None, crate::test_support::empty_secrets().await),
+        peer.mcp_registry.clone(),
+        None,
+    )
+}
+
+fn count(snapshot: ComposerView) -> String {
+    snapshot.rows["counter"].above.clone().unwrap()
+}
+
 #[tokio::test]
 async fn composer_counter_works_on_both_install_paths() {
     for client in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let lock_dir = || {
+            let path = directory.path().join("locks");
+            move || Ok(path)
+        };
         let (_instance, registry) = crate::test_support::fresh_session_registry().await;
-        let peer = crate::extension::test_doubles::test_peer_handles(registry.clone());
         let agent =
             crate::agent_db::ensure_agent_db(&mut *registry.user_for_tests().await, "default")
                 .await
                 .unwrap();
+        let server = counter_server(registry.clone(), &agent, client).await;
         let agent_db = agent.db.database();
-        peer.agent_index.register(crate::hosted_index::DbEntry {
-            db_id: agent.db.id(),
-            display_name: "default".into(),
-            pubkey: agent.pubkey,
-        });
-        let mut hub = ExtensionHub::new();
-        hub.set_peer_handles(peer.clone());
-        let installed = Arc::new(AtomicUsize::new(0));
-        let providers: Vec<Arc<dyn Extension>> = [false, true]
-            .into_iter()
-            .map(|collision| {
-                Arc::new(Counter {
-                    installed: installed.clone(),
-                    collision,
-                }) as Arc<dyn Extension>
-            })
-            .collect();
-        if client {
-            hub.install_commands(providers).await
-        } else {
-            hub.install_all(providers).await
-        }
-        .unwrap();
-        assert_eq!(
-            installed.load(Ordering::Relaxed),
-            if client { 0 } else { 2 }
-        );
-        let server = Server::new(
-            registry.clone(),
-            registry.agents.clone(),
-            peer.agent_index.clone(),
-            peer.memory_bank_index.clone(),
-            peer.skill_bank_index.clone(),
-            peer.tool_registry.clone(),
-            Arc::new(crate::tool::ToolPolicyRegistry::empty()),
-            crate::test_support::permissive_security(),
-            Default::default(),
-            Default::default(),
-            Arc::new(crate::tool_host::NativeToolHost::new()),
-            Arc::new(hub),
-            crate::backends::BackendManager::new(&None, crate::test_support::empty_secrets().await),
-            peer.mcp_registry.clone(),
-            None,
-        );
         let (id, first) = registry.create_session(None).await.unwrap();
         let (_, second) = registry.create_session(None).await.unwrap();
         for db in [&first, &second] {
             toggle(db, "counter", true).await;
         }
         let view = |db| server.composer_view(db, "default");
-        let key = |db| server.apply_composer_key(db, "default", "counter", 4, || true);
-        let count = |snapshot: ComposerView| snapshot.rows["counter"].above.clone().unwrap();
+        let key =
+            |db| server.apply_composer_key_in(db, "default", "counter", 4, || true, lock_dir());
         assert_eq!(count(view(&first).await.unwrap()), "Count: 0");
         let tips = first.snapshot().await.unwrap();
-        let (a, b) = tokio::join!(key(&first), key(&first));
-        a.unwrap();
-        b.unwrap();
+        key(&first).await.unwrap();
+        key(&first).await.unwrap();
         assert_eq!(
             first.snapshot().await.unwrap(),
             tips,
@@ -167,9 +183,14 @@ async fn composer_counter_works_on_both_install_paths() {
 
         let checks = AtomicUsize::new(0);
         server
-            .apply_composer_key(&first, "default", "counter", 4, || {
-                checks.fetch_add(1, Ordering::Relaxed) < 3
-            })
+            .apply_composer_key_in(
+                &first,
+                "default",
+                "counter",
+                4,
+                || checks.fetch_add(1, Ordering::Relaxed) < 3,
+                lock_dir(),
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -215,7 +236,7 @@ async fn composer_counter_works_on_both_install_paths() {
         assert!(!view_while_corrupt.rows.contains_key("counter"));
         assert!(view_while_corrupt.rows.contains_key("other-counter"));
         server
-            .apply_composer_key(&first, "default", "other-counter", 5, || true)
+            .apply_composer_key_in(&first, "default", "other-counter", 5, || true, lock_dir())
             .await
             .unwrap();
         let txn = peer_db.new_transaction().await.unwrap();
@@ -245,8 +266,140 @@ async fn composer_counter_works_on_both_install_paths() {
         txn.commit().await.unwrap();
         assert!(view(&first).await.is_err());
         server
-            .apply_composer_key(&first, "default", "other-counter", 5, || true)
+            .apply_composer_key_in(&first, "default", "other-counter", 5, || true, lock_dir())
             .await
             .unwrap_err();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_unix_clients_reject_overlapping_write_and_reopen() {
+    use std::{sync::Mutex, time::Duration};
+    use tokio::sync::{oneshot, watch};
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        Box::pin(async {
+            let dir = tempfile::tempdir().unwrap();
+            let lock_dir = dir.path().join("locks");
+            let socket = dir.path().join("composer.sock");
+            let (owner, registry) = crate::test_support::fresh_session_registry().await;
+            let agent =
+                crate::agent_db::ensure_agent_db(&mut *registry.user_for_tests().await, "default")
+                    .await
+                    .unwrap();
+            let (id, local) = registry.create_session(None).await.unwrap();
+            toggle(&local, "counter", true).await;
+            let tips = local.snapshot().await.unwrap();
+            let service = eidetica::service::ServiceServer::bind(owner, &socket)
+                .await
+                .unwrap();
+            let (shutdown, rx) = watch::channel(());
+            let service = tokio::spawn(service.run(rx));
+            let connect = || async {
+                let instance = eidetica::Instance::connect(format!("unix://{}", socket.display()))
+                    .await
+                    .unwrap();
+                let user = instance
+                    .login_account("test", "test-password")
+                    .await
+                    .unwrap();
+                let client = Arc::new(
+                    SessionRegistry::new(instance, user, registry.agents.clone())
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(client.chaz_peer().root_id(), registry.chaz_peer().root_id());
+                let db = client.bind_session_for_observation(&id.0).await.unwrap();
+                (counter_server(client, &agent, true).await, db)
+            };
+            let (a, first) = connect().await;
+            let (b, second) = connect().await;
+            let retry_lock = || {
+                let path = lock_dir.clone();
+                move || Ok(path)
+            };
+            assert_eq!(
+                count(b.composer_view(&second, "default").await.unwrap()),
+                "Count: 0"
+            );
+
+            let bad_path = lock_dir.join("missing-parent").join("locks");
+            let err = b
+                .apply_composer_key_in(
+                    &second,
+                    "default",
+                    "counter",
+                    4,
+                    || true,
+                    move || Ok(bad_path),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "composer write lock unavailable");
+            assert_eq!(
+                count(b.composer_view(&second, "default").await.unwrap()),
+                "Count: 0"
+            );
+
+            let (staged, staged_rx) = oneshot::channel();
+            let staged = Mutex::new(Some(staged));
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let checks = AtomicUsize::new(0);
+            let write_lock = retry_lock();
+            let first_write = tokio::spawn(async move {
+                a.apply_composer_key_in(
+                    &first,
+                    "default",
+                    "counter",
+                    4,
+                    || {
+                        // Pause immediately before commit, after reading and staging
+                        // state, so the overlap detects a missing or short-lived lock.
+                        if checks.fetch_add(1, Ordering::Relaxed) == 3 {
+                            staged.lock().unwrap().take().unwrap().send(()).unwrap();
+                            release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(10))
+                                .unwrap();
+                        }
+                        true
+                    },
+                    write_lock,
+                )
+                .await
+                .unwrap();
+            });
+            staged_rx.await.unwrap();
+            let overlap = b
+                .apply_composer_key_in(&second, "default", "counter", 4, || true, retry_lock())
+                .await;
+            release.send(()).unwrap();
+            first_write.await.unwrap();
+            assert_eq!(
+                overlap.unwrap_err().to_string(),
+                "composer write busy; retry shortcut"
+            );
+
+            // B is still the same client that read 0: its retry must see A's
+            // committed 1 rather than using its cached initial observation.
+            b.apply_composer_key_in(&second, "default", "counter", 4, || true, retry_lock())
+                .await
+                .unwrap();
+            drop((b, second));
+            let (restarted, db) = connect().await;
+            assert_eq!(
+                count(restarted.composer_view(&db, "default").await.unwrap()),
+                "Count: 2"
+            );
+            assert_eq!(db.snapshot().await.unwrap(), tips);
+            drop((restarted, db));
+            drop(shutdown);
+            service.await.unwrap().unwrap();
+        }),
+    )
+    .await
+    .expect("composer Unix fixture timed out");
 }
