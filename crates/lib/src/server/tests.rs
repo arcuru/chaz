@@ -1842,7 +1842,15 @@ async fn agent_schedule_pinned_reuses_existing_session() {
         "checking in",
         &session_db_id,
     );
-    let result = server.fire_agent_schedule(payload).await;
+    // CI runs optimized tests. Bound the inline future state that also
+    // contributes construction temporaries to unoptimized poll frames.
+    let fire = server.fire_agent_schedule(payload);
+    let bytes = std::mem::size_of_val(&fire);
+    assert!(
+        bytes <= 20 * 1024,
+        "scheduled fire future grew to {bytes} bytes"
+    );
+    let result = fire.await;
     match result {
         Ok(()) => {}
         Err(e) => assert!(e.to_string().contains("No backends configured"), "{e}"),
