@@ -218,14 +218,19 @@ impl Handler {
         .await
         {
             error!(user = %msg.author.id, "Discord user is over their message limit of {limit}");
-            msg.channel_id
-                .say(
+            if let Some(result) = until_fenced(
+                self.scope.receiver(),
+                msg.channel_id.say(
                     &ctx.http,
                     format!(
                         "!chaz Error: you have used up your message limit of {limit} messages."
                     ),
-                )
-                .await?;
+                ),
+            )
+            .await
+            {
+                result?;
+            }
             return Ok(());
         }
 
@@ -420,19 +425,26 @@ impl Handler {
     ) -> anyhow::Result<()> {
         let verb = inner.split_whitespace().next().unwrap_or("");
         if verb.is_empty() || verb == "help" {
-            msg.channel_id.say(&ctx.http, help_text()).await?;
+            if let Some(result) = until_fenced(
+                self.scope.receiver(),
+                msg.channel_id.say(&ctx.http, help_text()),
+            )
+            .await
+            {
+                result?;
+            }
             return Ok(());
         }
         if verb == "approve" || verb == "deny" {
-            resolve_pending_approval(
+            return resolve_pending_approval(
+                &self.scope,
                 &ctx.http,
                 msg.channel_id,
                 &self.pending,
-                &msg.author.id.to_string(),
+                msg.author.id.to_string(),
                 verb == "approve",
             )
             .await;
-            return Ok(());
         }
 
         // Shared vocabulary: `!chaz <rest>` → `/<rest>`.
@@ -518,7 +530,9 @@ impl Handler {
             }
             CommandOutcome::Quit => return,
         };
-        if let Err(e) = channel_id.say(&ctx.http, text).await {
+        if let Some(Err(e)) =
+            until_fenced(self.scope.receiver(), channel_id.say(&ctx.http, text)).await
+        {
             error!("Failed to send command response: {e}");
         }
     }
@@ -681,25 +695,30 @@ fn already_resolved_notice(already: &ApprovalDecision) -> Option<String> {
 /// The daemon owns the clock and has already written the `TimedOut` decision;
 /// this only renders it, the same way the watcher renders the request itself.
 async fn announce_timeout(
+    gate: watch::Receiver<bool>,
     pending: &PendingApprovals,
     http: &Http,
     channel_id: ChannelId,
     req: &chaz_core::bridge::ApprovalRequestPayload,
-) {
+) -> Option<()> {
+    // Only the HTTP request belongs inside the per-poll watch borrow.
     pending
         .slots
         .lock()
         .await
         .retain(|_, p| p.request_id != req.request_id);
-    let _ = channel_id
-        .say(
+    until_fenced(
+        gate,
+        channel_id.say(
             http,
             format!(
                 "⌛ Tool approval for `{}` expired with no answer — not approved",
                 req.tool_name
             ),
-        )
-        .await;
+        ),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Install a per-session watcher that posts each new `ApprovalRequest` entry to
@@ -797,12 +816,9 @@ async fn attach_approval_watcher(
                             session = %sid, request_id = %req.request_id, tool = %req.tool_name,
                             "Daemon timed out an approval; telling the channel"
                         );
-                        if until_fenced(
-                            scope.receiver(),
-                            announce_timeout(&pending, &http, channel_id, &req),
-                        )
-                        .await
-                        .is_none()
+                        if announce_timeout(scope.receiver(), &pending, &http, channel_id, &req)
+                            .await
+                            .is_none()
                         {
                             return;
                         }
@@ -820,81 +836,100 @@ async fn attach_approval_watcher(
 /// Approve or deny the oldest pending tool-approval request for a channel — the
 /// `!chaz approve` / `!chaz deny` text path.
 async fn resolve_pending_approval(
+    scope: &OutboundScope,
     http: &Http,
     channel_id: ChannelId,
     pending: &PendingApprovals,
-    approver: &str,
+    approver: String,
     approve: bool,
-) {
-    let resolved = {
-        let mut p = pending.slots.lock().await;
-        let message_id = chaz_core::bridge::oldest_pending(
-            p.iter().map(|(id, pa)| (*id, pa.channel_id, pa.seq)),
-            &channel_id,
-        );
-        message_id.and_then(|id| p.remove(&id))
-    };
-    let Some(req) = resolved else {
-        let _ = channel_id.say(http, "No pending approval requests").await;
-        return;
-    };
-    let decision = if approve {
-        ApprovalDecision::Approve
-    } else {
-        ApprovalDecision::Deny
-    };
-    let already =
-        write_approval_decision(&req.session_db, approver, &req.request_id, decision).await;
-    let label = match already.as_ref() {
-        Some(already) => already_resolved_notice(already)
-            .unwrap_or_else(|| "That approval had already been answered".to_string()),
-        None if approve => "✅ Approved".to_string(),
-        None => "❌ Denied".to_string(),
-    };
-    let _ = channel_id.say(http, label).await;
+) -> anyhow::Result<()> {
+    let pending = pending.clone();
+    // The parent must finish the decision once admitted, even if Serenity
+    // drops the callback. Only the transport reply is canceled by fencing.
+    let label = scope
+        .register(async move {
+            let resolved = {
+                let mut p = pending.slots.lock().await;
+                let message_id = chaz_core::bridge::oldest_pending(
+                    p.iter().map(|(id, pa)| (*id, pa.channel_id, pa.seq)),
+                    &channel_id,
+                );
+                message_id.and_then(|id| p.remove(&id))
+            };
+            let Some(req) = resolved else {
+                return Ok("No pending approval requests".to_string());
+            };
+            let decision = if approve {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Deny
+            };
+            let already =
+                write_approval_decision(&req.session_db, &approver, &req.request_id, decision)
+                    .await;
+            Ok(match already.as_ref() {
+                Some(already) => already_resolved_notice(already)
+                    .unwrap_or_else(|| "That approval had already been answered".to_string()),
+                None if approve => "✅ Approved".to_string(),
+                None => "❌ Denied".to_string(),
+            })
+        })
+        .await?;
+    let _ = until_fenced(scope.receiver(), channel_id.say(http, label)).await;
+    Ok(())
 }
 
 /// Resolve an approval decision arriving as an emoji reaction on a prompt,
 /// ignoring the bot's own seed reactions.
 async fn handle_approval_reaction(
+    scope: &OutboundScope,
     add: Reaction,
     pending: &PendingApprovals,
     bot_id: Option<UserId>,
     allowed_users: &HashSet<u64>,
     http: &Http,
-) {
+) -> anyhow::Result<()> {
     if add.user_id == bot_id {
-        return;
+        return Ok(());
     }
     // Same gate as the message path: when an allow-list is configured, only
     // those users may resolve an approval. Without this, any channel member
     // could ✅ a privileged tool call.
     let reactor = add.user_id.map(|u| u.get());
     if !allowed_users.is_empty() && !reactor.is_some_and(|u| allowed_users.contains(&u)) {
-        return;
+        return Ok(());
     }
     let ReactionType::Unicode(emoji) = &add.emoji else {
-        return;
+        return Ok(());
     };
     let decision = match emoji.as_str() {
         "✅" => ApprovalDecision::Approve,
         "❌" => ApprovalDecision::Deny,
         "⏭" | "⏭️" => ApprovalDecision::ApproveAll,
-        _ => return,
+        _ => return Ok(()),
     };
-    let Some(req) = pending.slots.lock().await.remove(&add.message_id) else {
-        return;
-    };
+    let pending = pending.clone();
+    let channel_id = add.channel_id;
+    let message_id = add.message_id;
     let approver = add
         .user_id
         .map(|u| u.to_string())
         .unwrap_or_else(|| "discord-user".to_string());
-    info!(channel = %add.channel_id, request_id = %req.request_id, ?decision, "Approval decision via reaction");
-    let already =
-        write_approval_decision(&req.session_db, &approver, &req.request_id, decision).await;
-    if let Some(notice) = already.as_ref().and_then(already_resolved_notice) {
-        let _ = add.channel_id.say(http, notice).await;
+    let notice = scope
+        .register(async move {
+            let Some(req) = pending.slots.lock().await.remove(&message_id) else {
+                return Ok(None);
+            };
+            info!(channel = %channel_id, request_id = %req.request_id, ?decision, "Approval decision via reaction");
+            let already =
+                write_approval_decision(&req.session_db, &approver, &req.request_id, decision).await;
+            Ok(already.as_ref().and_then(already_resolved_notice))
+        })
+        .await?;
+    if let Some(notice) = notice {
+        let _ = until_fenced(scope.receiver(), channel_id.say(http, notice)).await;
     }
+    Ok(())
 }
 
 async fn send_chunk(
@@ -994,8 +1029,19 @@ impl EventHandler for Handler {
     async fn reaction_add(&self, ctx: Context, add: Reaction) {
         while_open(self.scope.receiver(), async {
             let bot_id = *self.bot_id.lock().await;
-            handle_approval_reaction(add, &self.pending, bot_id, &self.allowed_users, &ctx.http)
-                .await;
+            let channel_id = add.channel_id;
+            if let Err(e) = handle_approval_reaction(
+                &self.scope,
+                add,
+                &self.pending,
+                bot_id,
+                &self.allowed_users,
+                &ctx.http,
+            )
+            .await
+            {
+                error!(channel = %channel_id, "Discord approval reaction error: {e}");
+            }
         })
         .await;
     }
@@ -1003,13 +1049,14 @@ impl EventHandler for Handler {
 
 #[cfg(test)]
 mod tests {
-    use super::{charge_message_quota, first_delivery, is_transient_discord_send_error};
+    use super::*;
 
+    use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
     use reqwest::{Method, StatusCode};
     use serenity::http::{ErrorResponse, HttpError as SerenityHttpError};
-    use serenity::model::id::MessageId;
-    use std::collections::{HashMap, HashSet};
-    use tokio::sync::Mutex;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn gateway_fence_rejects_local_commands_even_in_late_callbacks() {
@@ -1034,15 +1081,153 @@ mod tests {
         assert_eq!(worker.await.unwrap(), [super::help_text()]);
     }
 
+    const APPROVAL_TEST_DEADLINE: Duration = Duration::from_secs(5);
+    const TEST_CHANNEL: ChannelId = ChannelId::new(7);
+    const TEST_PROMPT: MessageId = MessageId::new(8);
+    const TEST_REQUEST: &str = "test-request";
+
+    async fn pending_prompt() -> (Instance, eidetica::Database, PendingApprovals) {
+        let (instance, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("peer", "test-password"),
+        )
+        .await
+        .unwrap();
+        let key = user.get_default_key().unwrap();
+        let db = user.create_database(Doc::new(), &key).await.unwrap();
+        let pending = Arc::new(ApprovalRelay {
+            slots: Mutex::new(HashMap::from([(
+                TEST_PROMPT,
+                PendingApproval {
+                    session_db: db.clone(),
+                    request_id: TEST_REQUEST.into(),
+                    channel_id: TEST_CHANNEL,
+                    seq: 0,
+                },
+            )])),
+        });
+        (instance, db, pending)
+    }
+
+    async fn approval_callback(
+        scope: &OutboundScope,
+        http: &Http,
+        pending: &PendingApprovals,
+        reaction: bool,
+    ) -> anyhow::Result<()> {
+        if reaction {
+            let add = serenity::json::from_str(
+                r#"{"user_id":"9","channel_id":"7","message_id":"8","emoji":{"name":"❌"},"burst":false,"type":0}"#,
+            )
+            .unwrap();
+            handle_approval_reaction(
+                scope,
+                add,
+                pending,
+                Some(UserId::new(10)),
+                &HashSet::from([9]),
+                http,
+            )
+            .await
+        } else {
+            resolve_pending_approval(scope, http, TEST_CHANNEL, pending, "9".into(), true).await
+        }
+    }
+
+    async fn offline_discord_http() -> (TcpListener, Http) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("offline")
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .ratelimiter_disabled(true)
+            .build();
+        (listener, http)
+    }
+
+    #[tokio::test]
+    async fn canceled_approval_callbacks_leave_admitted_decisions_for_drain() {
+        for (reaction, expected) in [
+            (false, ApprovalDecision::Approve),
+            (true, ApprovalDecision::Deny),
+        ] {
+            let (_instance, db, pending) = pending_prompt().await;
+            let (_listener, http) = offline_discord_http().await;
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate);
+            // Block removal, then poll the real callback once on this single-threaded
+            // runtime. It has registered the work and is waiting for the join.
+            let slots = pending.slots.lock().await;
+            let mut callback = Box::pin(approval_callback(&scope, &http, &pending, reaction));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(callback.as_mut().poll(&mut cx).is_pending());
+            drop(callback);
+            stop.send_replace(true);
+            let mut drained = Box::pin(scope.drain());
+            assert!(drained.as_mut().poll(&mut cx).is_pending());
+            assert!(slots.contains_key(&TEST_PROMPT));
+            drop(slots);
+            timeout(APPROVAL_TEST_DEADLINE, drained).await.unwrap();
+            assert!(pending.slots.lock().await.is_empty());
+            let session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+            assert_eq!(
+                chaz_core::bridge::existing_decision(session.entries(), TEST_REQUEST),
+                Some(expected),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fencing_cancels_inflight_approval_replies_without_the_callback_guard() {
+        use tokio::io::AsyncReadExt;
+
+        for (reaction, has_prompt) in [(false, false), (false, true), (true, true)] {
+            let (_instance, db, pending) = pending_prompt().await;
+            if reaction {
+                // Reactions only reply if the daemon already timed out the request.
+                assert_eq!(
+                    write_approval_decision(
+                        &db,
+                        "daemon",
+                        TEST_REQUEST,
+                        ApprovalDecision::TimedOut
+                    )
+                    .await,
+                    None,
+                );
+            } else if !has_prompt {
+                pending.slots.lock().await.clear();
+            }
+            let (listener, http) = offline_discord_http().await;
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate);
+            let mut callback = Box::pin(approval_callback(&scope, &http, &pending, reaction));
+            // Hold the HTTP response back and fence only once a real POST is in flight.
+            // Poll the inner callback directly so while_open cannot hide an unfenced send.
+            let _socket = timeout(APPROVAL_TEST_DEADLINE, async {
+                let request = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut method = [0; 5];
+                    socket.read_exact(&mut method).await.unwrap();
+                    assert_eq!(&method, b"POST ");
+                    socket
+                };
+                tokio::select! {
+                    socket = request => socket,
+                    result = &mut callback => panic!("approval callback exited before POST: {result:?}"),
+                }
+            }).await.unwrap();
+            stop.send_replace(true);
+            timeout(APPROVAL_TEST_DEADLINE, callback)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn fence_stops_approval_writes_seed_reactions_and_chunk_sends() {
-        use super::*;
         use chaz_core::bridge::{approval_request_entry, delivery::OutboundChunk};
         use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
-        use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
-        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::time::timeout;
 
         let (instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
@@ -1054,13 +1239,8 @@ mod tests {
         // Both abnormal fencing and ordinary stop publish the same sticky bit.
         for seed in [false, true] {
             let db = user.create_database(Doc::new(), &key).await.unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let http = Arc::new(
-                serenity::http::HttpBuilder::new("offline")
-                    .proxy(format!("http://{}", listener.local_addr().unwrap()))
-                    .ratelimiter_disabled(true)
-                    .build(),
-            );
+            let (listener, http) = offline_discord_http().await;
+            let http = Arc::new(http);
             let (stop, gate) = watch::channel(false);
             let scope = OutboundScope::new(gate.clone());
             let pending = Arc::new(ApprovalRelay {
