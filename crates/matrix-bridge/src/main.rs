@@ -63,6 +63,11 @@ struct Args {
     #[arg(long)]
     print_pubkey: bool,
 
+    /// Print the direct owner's sync device key for HTTP peer registration.
+    /// This is not the database access key used by /agent invite.
+    #[arg(long, conflicts_with = "print_pubkey")]
+    print_device_key: bool,
+
     /// Maintenance subcommands that run once and exit instead of starting the
     /// bridge.
     #[command(subcommand)]
@@ -314,6 +319,14 @@ async fn main() -> anyhow::Result<()> {
     let mut connected = process::connect(&config, process::MATRIX, &base).await?;
     let ownership = connected.capabilities.ownership();
     std::fs::create_dir_all(&base)?;
+
+    if args.print_device_key {
+        let sync = connected.instance.sync().ok_or_else(|| {
+            anyhow::anyhow!("--print-device-key requires a direct owner with eidetica.sync")
+        })?;
+        println!("{}", sync.get_device_pubkey()?);
+        return Ok(());
+    }
 
     // `--print-pubkey` resolves the bridge's identity and stops here.
     if args.print_pubkey {

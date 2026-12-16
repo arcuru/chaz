@@ -222,12 +222,16 @@ async fn service_cli_unshare_commits_preferences_and_preserves_owner_gates() {
             assert_eq!(db.snapshot().await.unwrap(), snapshot);
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while combined_settings(&owner, db).await.is_some() {
+            // Absence would allow inherited serving through another database.
+            while !combined_settings(&owner, db)
+                .await
+                .is_some_and(|s| !s.sync_enabled && s.sync_on_commit)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("daemon must remove combined settings after the last sharing preference");
+        .expect("daemon must retain an explicit disabled serving policy after unshare");
     }
 
     drop(shutdown);

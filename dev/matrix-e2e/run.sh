@@ -577,6 +577,13 @@ if [[ $TRANSPORT == "http" ]]; then
 	*"pr=http:"*) ;;
 	*) fail "ticket carries no loopback address hint: $TICKET" ;;
 	esac
+	# HTTP does not learn a return route from the bridge's handshake. Take
+	# the device key from its local store, not the login or the invite key.
+	DEVICE_KEY="$("$CHAZ_MATRIX_BIN" --config "$BRIDGE_CONFIG" --print-device-key 2>>"$WORKSPACE/bringup.log")"
+	AGENT_DB="${TICKET#*db=}"
+	AGENT_DB="${AGENT_DB%%&*}"
+	[[ -n $DEVICE_KEY && -n $AGENT_DB ]] || fail "missing bridge device key or agent database ID"
+	sed -i "/^    http_listen:/a\\    http_peers: [{device_key: '$DEVICE_KEY', database: '$AGENT_DB', address: '127.0.0.1:$BRIDGE_SYNC_PORT'}]" "$DAEMON_CONFIG"
 elif [[ $TRANSPORT == static-iroh ]]; then
 	# Validate the exact ticket passed to the bridge, without stripping hints.
 	EXPECTED_SOCKET="127.0.0.1:$DAEMON_SYNC_PORT"

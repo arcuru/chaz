@@ -226,6 +226,17 @@ pub struct EideticaSyncConfig {
     /// Native Eidetica database tickets to reconcile at startup.
     #[serde(default)]
     pub tickets: Vec<String>,
+    /// Operator-supplied routes, never inferred from synchronized login data.
+    #[serde(default)]
+    pub http_peers: Vec<HttpPeer>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct HttpPeer {
+    pub device_key: String,
+    pub database: String,
+    pub address: String,
 }
 
 /// Who claims the right to *run* the agent for a session.

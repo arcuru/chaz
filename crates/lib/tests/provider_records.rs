@@ -23,7 +23,7 @@ use eidetica::{
     entry::ID,
     service::{ServiceServer, protocol::ReadScope},
     store::{DocStore, SettingsStore},
-    sync::{Address, Sync, transports::http::HttpTransport},
+    sync::{Address, Sync, SyncError, transports::http::HttpTransport},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -443,7 +443,11 @@ async fn open_as(remote: &Instance, db: &Database, key: &PrivateKey) -> eidetica
 
 #[tokio::test]
 async fn native_provider_peer_reconciliation() -> anyhow::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(30), peer_reconciliation()).await??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Box::pin(peer_reconciliation()),
+    )
+    .await??;
     Ok(())
 }
 
@@ -585,9 +589,44 @@ async fn peer_reconciliation() -> anyhow::Result<()> {
     for db in [&local, &service_session] {
         assert!(issued_records(db, &operators).await?.is_empty());
     }
-    receiving
-        .sync_with_peer_as(&address, Some(session.root_id()), Some(&reader))
+    // Session sync now follows delegated proof. Withhold the Provider on
+    // the serving peer without touching any grants. This standalone Sync
+    // needs an explicit refresh after a sharing change.
+    provider.stop_sharing().await?;
+    serving
+        .sync_account(user.login_id(), user.account().id())
         .await?;
+    let error = receiving
+        .sync_with_peer_as(&address, Some(session.root_id()), Some(&reader))
+        .await
+        .unwrap_err();
+    let eidetica::Error::Sync(error) = error else {
+        return Err(error.into());
+    };
+    let SyncError::PartialSync { reports, failures } = *error else {
+        panic!("expected partial session sync: {error:?}");
+    };
+    assert!(
+        reports
+            .iter()
+            .any(|(tree, report)| tree == session.root_id() && report.still_unverified == 1),
+        "expected one pending session entry: {reports:?}"
+    );
+    let refusal = format!("Tree not found: {}", provider.root_id());
+    assert!(
+        failures.iter().any(|(tree, error)| {
+            tree == provider.root_id() && error.to_string().contains(&refusal)
+        }),
+        "expected the Provider serving refusal: {failures:?}"
+    );
+    assert!(
+        replica
+            .backend()
+            .get(&missing_proof)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
     assert_eq!(
         engine.get_verification_status(&invalid_id).await?,
         VerificationStatus::Failed
@@ -626,6 +665,10 @@ async fn peer_reconciliation() -> anyhow::Result<()> {
     }
     // Transfer the missing proof over the peer transport and confirm that
     // acquiring it alone does not promote the session entry.
+    provider.share().await?;
+    serving
+        .sync_account(user.login_id(), user.account().id())
+        .await?;
     receiving
         .sync_with_peer_as(&address, Some(provider.root_id()), Some(&reader))
         .await

@@ -32,6 +32,15 @@ eidetica:
     http_listen: 127.0.0.1:8765
 ```
 
+Direct owners can also set these fields under `eidetica.sync`:
+
+| Field        | Purpose                                                                                                                                                |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tickets`    | Reconcile these trusted database tickets at startup. Requires the issuing peer to be reachable.                                                        |
+| `http_peers` | Register a remote `device_key`, `database` ID and HTTP `address` for ongoing sync, even if the remote peer is offline. Does not grant database access. |
+
+See [HTTP peer registration](bridges.md#http-peer-registration) for first setup and upgrades.
+
 A service client uses the daemon-owned instance. It must not include `sync:`;
 the Eidetica daemon owns transports, peers, tickets, and bootstrap:
 

@@ -585,6 +585,53 @@ unrecoverable. The daemon never holds the unlock password
 and never reads this database; it only ever sees the non-secret `LoginRef`
 pointer.
 
+## HTTP peer registration
+
+An HTTP connection to the executor does not give it a return route. A bridge
+can bootstrap from the executor's ticket and publish its login, yet the executor
+cannot pull a new room's session. This also affects existing direct owners after
+an upgrade: older saved HTTP addresses have no record of who supplied them.
+Neither a handshake nor a published login makes one trusted. If Iroh works, or
+this side already has a current trusted ticket for the other side, try that
+route first. Eidetica prefers Iroh and only falls back to HTTP on connection
+failure, not on a failed identity check.
+
+1. For a fresh HTTP-only bridge, follow the setup above through `/agent share`.
+   For a stalled upgrade, look for `Retrying exposed-session acquisition later`
+   in executor debug logs. Keep the existing stores and grants. Stop both
+   processes before opening either store with an admin command.
+2. On the bridge host, run `chaz-matrix --config bridge.yaml --print-device-key`.
+   Verify the result and the bridge's reachable HTTP listener directly with its
+   operator. This is **not** the `--print-pubkey` key used for `/agent invite`.
+   Take the agent database ID from the executor's `/agent share` ticket (the
+   `db=` value). Do not copy addresses from a login pointer.
+3. In the executor's local config, add the registration under the existing
+   `eidetica.sync` block. Substitute the full key and database ID. The example
+   uses two processes on one host:
+
+   ```yaml
+   sync:
+     http_listen: 127.0.0.1:8765
+     http_peers:
+       - device_key: "ed25519:…"
+         database: "bafyr…"
+         address: "127.0.0.1:8766"
+   ```
+
+4. Start the executor, then the bridge with its usual ticket. Look for
+   `Registered peer for syncing` and send a new DM. Confirm a reply arrives,
+   then restart the executor and repeat. Registration alone only records a
+   route; the reply tests both directions. If it stalls, verify the device key,
+   port and database ID before changing grants.
+
+For other HTTP-only peers, repeat on each side that needs to dial, using the
+remote owner's device key (logged as `Local Eidetica sync identity` on that
+owner) and a shared database ID. Routes are stored per
+peer in Eidetica's local sync database and can serve other shared databases
+for that identity. The database ID establishes a sync relationship, not a
+restriction on the route. Removing the YAML entry does not revoke a stored
+route. Use HTTP only on a trusted network.
+
 ## Troubleshooting
 
 **The bridge logs "Access pending owner approval" and exits / skips a login.**

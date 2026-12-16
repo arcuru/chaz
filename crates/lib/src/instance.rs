@@ -571,6 +571,31 @@ async fn configure_sync(
             .await
             .map_err(ConnectError::Sync)?;
     }
+    tracing::info!(device_key = %instance.id(), "Local Eidetica sync identity");
+    for peer in &config.http_peers {
+        if config.http_listen.is_none() || peer.address.trim().is_empty() {
+            return Err(ConnectError::Config(
+                "`eidetica.sync.http_peers` requires `http_listen` and a non-empty peer address"
+                    .into(),
+            ));
+        }
+        let peer_pubkey = eidetica::PublicKey::from_prefixed_string(&peer.device_key)
+            .map_err(|e| ConnectError::Config(format!("invalid http_peers device_key: {e}")))?;
+        let tree_id = eidetica::entry::ID::parse(&peer.database)
+            .map_err(|e| ConnectError::Config(format!("invalid http_peers database: {e}")))?;
+        // An incoming HTTP handshake establishes neither the reverse route nor
+        // the tree relationship. Register both locally; the SDK checks the
+        // expected device on dial, independently of database authorization.
+        sync.register_sync_peer(eidetica::sync::SyncPeerInfo {
+            peer_pubkey,
+            tree_id,
+            addresses: vec![eidetica::sync::Address::http(&peer.address)],
+            auth: None,
+            display_name: None,
+        })
+        .await
+        .map_err(ConnectError::Sync)?;
+    }
     for raw_ticket in &config.tickets {
         let ticket = raw_ticket
             .parse::<DatabaseTicket>()
@@ -711,6 +736,8 @@ eidetica:
     iroh: true
     http_listen: 127.0.0.1:8765
     tickets: ["eidetica:?db=sha256:00"]
+    http_peers:
+      - { device_key: 'ed25519:abc', database: 'db', address: '127.0.0.1:8766' }
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         let (eidetica, role) = required_settings(&config).unwrap();
@@ -719,6 +746,7 @@ eidetica:
         let sync = eidetica.sync.as_ref().unwrap();
         assert!(sync.iroh);
         assert_eq!(sync.http_listen.as_deref(), Some("127.0.0.1:8765"));
+        assert_eq!(sync.http_peers[0].address, "127.0.0.1:8766");
         let debug = format!("{eidetica:?}");
         assert!(!debug.contains("secret"));
         assert!(!debug.contains("user:db-secret"));
