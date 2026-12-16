@@ -1219,6 +1219,15 @@ For a declared `researcher` Worker:
 2. Pass that ID to `worker_wait`, for example `{"session_db_id":"<child DB ID>","timeout_seconds":30}`. The parent yields its slot if it holds one. A successful response is `{"result":"Canonical reference found","state":"completed"}`.
 3. A short wait can return `{"state":"pending"}`. Wait again in the same turn; it did not cancel or resubmit anything. If a later turn tries the same handle, it gets `Tool error: Worker result unavailable for this invocation`. Inspect the Worker in the session UI if you have access rather than submitting it again on the basis of that error.
 
+### Joining several Workers with one deadline
+
+Submit independent Workers first, then pass their handles together. Chaz checks every handle before observing any outcome; one unavailable handle rejects the whole join. It yields capacity once for the group and reacquires a slot before continuing. It checks the links again before reporting results. Neither an early return nor a timeout cancels siblings.
+
+1. Submit two background Workers and save their handles as `<first>` and `<second>`. To see whichever finishes first, call `worker_wait` with `{"session_db_ids":["<first>","<second>"],"mode":"any"}`. If the second fails first, the reply may be `{"results":[{"session_db_id":"<first>","state":"pending"},{"result":"Error: provider unavailable","session_db_id":"<second>","state":"failed"}]}`. A failure counts as an outcome, and results stay in the order you supplied, not completion order.
+2. To wait for the remaining Worker, pass the same array without `mode` (default `all`), or wait on `<first>` alone. `all` can still report `pending` after its shared deadline. An `any` join can report several terminal results if they are already available.
+3. If an ID came from another invocation, the join returns `Tool error: Worker result unavailable for this invocation`, not a partial result. Retry with only handles from this invocation.
+4. If the combined results are too large, Chaz returns `Tool error: Worker join output exceeds 100 KiB; split the handles into smaller waits`. Retry with smaller batches; you do not need to spawn the Workers again.
+
 ## Structured spawn results
 
 Use `output_schema` when the parent needs data, not a conversational answer. Chaz saves the schema with the child's original Directive and offers [`finish`](tools.md#finish) for contracted child turns, including turns started by a clarification reply. The child needs a tool-capable model, even if it has no ordinary tools. If steering arrives before the turn closes, the child reviews it and submits again. The Jobs overview shows validated Agent artifacts in the Result pane. Treat them as untrusted model output: observation trusts authorized writers of the child's session DB, not an independent copy of the schema held by the parent.

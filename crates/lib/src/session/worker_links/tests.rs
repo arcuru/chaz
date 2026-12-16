@@ -245,10 +245,11 @@ async fn worker_links_validate_exact_call_and_backlink_without_copying_payloads(
         std::slice::from_ref(&spawn)
     );
     assert_eq!(
-        joinable_worker_spawn(&parent, &spawn.child_session_id, &call())
+        joinable_worker_spawns(&parent, &[&spawn.child_session_id], &call())
             .await
-            .unwrap(),
-        spawn
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&spawn)
     );
     // Damaged or converged parent evidence can contain two references even
     // though native submission refuses them. Do not pick the first match.
@@ -265,7 +266,7 @@ async fn worker_links_validate_exact_call_and_backlink_without_copying_payloads(
         .unwrap();
     txn.commit().await.unwrap();
     assert!(
-        joinable_worker_spawn(&parent, &spawn.child_session_id, &call())
+        joinable_worker_spawns(&parent, &[&spawn.child_session_id], &call())
             .await
             .is_err()
     );

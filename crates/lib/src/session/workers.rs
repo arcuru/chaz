@@ -26,16 +26,39 @@ impl SessionRegistry {
         &self,
         id: &str,
     ) -> anyhow::Result<(ConversationId, Database)> {
-        let row = self
+        self.require_indexed_workers(&[id]).await?;
+        self.open_indexed_worker_session(id).await
+    }
+
+    pub(crate) async fn open_worker_sessions(&self, ids: &[&str]) -> anyhow::Result<Vec<Database>> {
+        self.require_indexed_workers(ids).await?;
+        futures::future::try_join_all(
+            ids.iter().map(|&id| async move {
+                self.open_indexed_worker_session(id).await.map(|(_, db)| db)
+            }),
+        )
+        .await
+    }
+
+    async fn require_indexed_workers(&self, ids: &[&str]) -> anyhow::Result<()> {
+        let indexed: std::collections::HashSet<_> = self
             .list_sessions()
             .await?
             .into_iter()
-            .find(|row| row.session_db_id == id)
-            .ok_or_else(|| anyhow::anyhow!("unknown Worker session"))?;
+            .filter(|row| is_worker_source(row.source.as_deref()))
+            .map(|row| row.session_db_id)
+            .collect();
         anyhow::ensure!(
-            is_worker_source(row.source.as_deref()),
+            ids.iter().all(|id| indexed.contains(*id)),
             "not a locally indexed Worker session"
         );
+        Ok(())
+    }
+
+    async fn open_indexed_worker_session(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(ConversationId, Database)> {
         let root = eidetica::entry::ID::parse(id)?;
         let bound = self.local_client_sessions.lock().await.get(id).cloned();
         let db = if let Some(db) = bound {

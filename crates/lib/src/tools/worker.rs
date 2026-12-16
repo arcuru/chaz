@@ -7,7 +7,9 @@ use crate::tool::{
     ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolOutput,
     ToolPolicy,
 };
-use serde_json::Value;
+use futures::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -335,14 +337,15 @@ impl Tool for WorkerWait {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "worker_wait".into(),
-            description: "Observe the exact outcome of a Worker spawned by this invocation. A bounded wait can return pending without cancelling the Worker. Not for spawn_agent jobs.".into(),
-            parameters: serde_json::json!({
+            description: "Observe Workers spawned by this invocation. Pass one session_db_id or join session_db_ids in input order. Pending Workers are not cancelled. Not for spawn_agent jobs.".into(),
+            parameters: json!({
                 "type": "object",
                 "properties": {
-                    "session_db_id": {"type": "string", "description": "Exact child session DB handle from spawn_worker."},
-                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 240, "description": "Observation deadline (default 30 seconds)."}
+                    "session_db_id": {"type": "string", "minLength": 1, "description": "Exact child session DB handle from spawn_worker."},
+                    "session_db_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 32, "uniqueItems": true, "description": "Use instead of session_db_id; exactly one of these fields is required."},
+                    "mode": {"type": "string", "enum": ["all", "any"], "description": "For session_db_ids only. Wait for all outcomes (default) or any one, including failures."},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 240, "description": "Shared observation deadline (default 30 seconds)."}
                 },
-                "required": ["session_db_id"],
                 "additionalProperties": false
             }),
         }
@@ -374,11 +377,52 @@ impl Tool for WorkerWait {
         _compact: Option<&'a dyn crate::session::CompactToolScope>,
     ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let id = arguments
-                .get("session_db_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or("Missing 'session_db_id' Worker handle")?;
+            let args = arguments
+                .as_object()
+                .ok_or("Expected Worker wait arguments")?;
+            let single = args.get("session_db_id");
+            let multi = args.get("session_db_ids");
+            let mode = args.get("mode");
+            if args.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "session_db_id" | "session_db_ids" | "mode" | "timeout_seconds"
+                )
+            }) {
+                return Err("Unknown Worker wait argument".into());
+            }
+            let ids = match (single, multi) {
+                (Some(id), None) if mode.is_none() => vec![
+                    id.as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or("Missing 'session_db_id' Worker handle")?,
+                ],
+                (None, Some(ids)) => {
+                    let ids = ids
+                        .as_array()
+                        .filter(|ids| (1..=32).contains(&ids.len()))
+                        .ok_or("session_db_ids must contain 1..32 Worker handles")?;
+                    let mut unique = HashSet::new();
+                    ids.iter()
+                        .map(|id| {
+                            id.as_str()
+                                .filter(|id| !id.is_empty() && unique.insert(*id))
+                                .ok_or("session_db_ids must contain unique, non-empty strings")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                _ => {
+                    return Err(
+                        "Specify session_db_id alone or session_db_ids with an optional mode"
+                            .into(),
+                    );
+                }
+            };
+            let any = match mode.map(Value::as_str) {
+                None | Some(Some("all")) => false,
+                Some(Some("any")) => true,
+                _ => return Err("mode must be 'all' or 'any'".into()),
+            };
             let seconds = arguments
                 .get("timeout_seconds")
                 .map(Value::as_u64)
@@ -386,51 +430,85 @@ impl Tool for WorkerWait {
                 .filter(|secs| (1..=240).contains(secs))
                 .ok_or("timeout_seconds must be 1..240")?;
             let server = self.server.get().ok_or("Server not initialized")?;
-            let outcome = observe_worker(&server, ctx, id, Duration::from_secs(seconds))
+            let results = observe_workers(&server, ctx, &ids, any, Duration::from_secs(seconds))
                 .await
                 .map_err(|error| {
                     tracing::debug!(%error, "Exact Worker observation unavailable");
                     "Worker result unavailable for this invocation"
                 })?;
-            let Some(result) = outcome else {
-                return Ok(serde_json::json!({"state": "pending"}).to_string().into());
-            };
-            if let Some(structured) = result.structured {
-                return Ok(structured_response(structured));
+            let mut results = results.into_iter();
+            if multi.is_none() {
+                let mut result = results.next().expect("one single-handle result");
+                if let Some(structured) = result.as_mut().and_then(|r| r.structured.take()) {
+                    return Ok(structured_response(structured));
+                }
+                return Ok(worker_response(result).to_string().into());
             }
-            let state = match result.outcome.terminal {
-                WorkerTerminal::Reply => "completed",
-                WorkerTerminal::Failed => "failed",
-                WorkerTerminal::Cancelled => "cancelled",
-                WorkerTerminal::NoReply => "no_reply",
-            };
-            Ok(match result.entry {
-                Some(entry) => serde_json::json!({"state": state, "result": entry.content}),
-                None => serde_json::json!({"state": state}),
+            let results: Vec<_> = results
+                .zip(ids)
+                .map(|(result, id)| {
+                    let mut result = worker_response(result);
+                    result["session_db_id"] = json!(id);
+                    result
+                })
+                .collect();
+            let text = json!({"results": results}).to_string();
+            if text.len() > crate::runtime::TOOL_OUTPUT_LIMIT {
+                return Err(
+                    "Worker join output exceeds 100 KiB; split the handles into smaller waits"
+                        .into(),
+                );
             }
-            .to_string()
-            .into())
+            // Deliver the whole envelope intact (or fail), even when none of
+            // its entries contains an artifact from a contracted Worker.
+            Ok(ToolOutput::artifact(text))
         })
     }
 }
 
 fn structured_response(result: Result<Value, &'static str>) -> ToolOutput {
-    match result {
-        Ok(artifact) => ToolOutput::artifact(
-            serde_json::json!({"state": "completed", "artifact": artifact}).to_string(),
-        ),
-        Err(code) => serde_json::json!({"state": "failed", "contract_error": code})
-            .to_string()
-            .into(),
+    let structured = result.is_ok();
+    let text = structured_response_value(result).to_string();
+    if structured {
+        ToolOutput::artifact(text)
+    } else {
+        text.into()
     }
 }
 
-async fn observe_worker(
+fn worker_response(result: Option<worker_links::WorkerResult>) -> Value {
+    let Some(result) = result else {
+        return json!({"state": "pending"});
+    };
+    if let Some(structured) = result.structured {
+        return structured_response_value(structured);
+    }
+    let state = match result.outcome.terminal {
+        WorkerTerminal::Reply => "completed",
+        WorkerTerminal::Failed => "failed",
+        WorkerTerminal::Cancelled => "cancelled",
+        WorkerTerminal::NoReply => "no_reply",
+    };
+    match result.entry {
+        Some(entry) => json!({"state": state, "result": entry.content}),
+        None => json!({"state": state}),
+    }
+}
+
+fn structured_response_value(result: Result<Value, &'static str>) -> Value {
+    match result {
+        Ok(artifact) => json!({"state": "completed", "artifact": artifact}),
+        Err(code) => json!({"state": "failed", "contract_error": code}),
+    }
+}
+
+async fn observe_workers(
     server: &crate::server::Server,
     ctx: &ToolContext,
-    id: &str,
+    ids: &[&str],
+    any: bool,
     bound: Duration,
-) -> anyhow::Result<Option<worker_links::WorkerResult>> {
+) -> anyhow::Result<Vec<Option<worker_links::WorkerResult>>> {
     let caller = ctx
         .tool_call_site
         .as_ref()
@@ -439,7 +517,7 @@ async fn observe_worker(
         let session = ctx.session.lock().await;
         (session.database().clone(), session.signing_key())
     };
-    let authorized_spawn = || async {
+    let authorize = || async {
         let parent = crate::session::current_session_writer(&parent, signing_key.as_ref()).await?;
         crate::session::jobs::require_observer_write(&parent).await?;
         crate::session::require_session_participant(
@@ -448,53 +526,100 @@ async fn observe_worker(
             ctx.agent_identity.as_ref(),
         )
         .await?;
-        let spawn = worker_links::joinable_worker_spawn(&parent, id, caller).await?;
-        Ok::<_, anyhow::Error>((parent, spawn))
+        let spawns = worker_links::joinable_worker_spawns(&parent, ids, caller).await?;
+        Ok::<_, anyhow::Error>((parent, spawns))
     };
-    let (parent, spawn) = authorized_spawn().await?;
-    let (_, child) = server.registry().open_worker_session(id).await?;
-    worker_links::verify_worker_spawn(&parent, &child, &spawn).await?;
+    // Validate the whole request before yielding or observing any outcome.
+    let (parent, spawns) = authorize().await?;
+    let children = server.registry().open_worker_sessions(ids).await?;
+    futures::future::try_join_all(
+        spawns
+            .iter()
+            .zip(&children)
+            .map(|(spawn, child)| worker_links::verify_worker_child(&parent, child, spawn)),
+    )
+    .await?;
 
     ctx.yield_for_observation();
+    let mut observed = vec![None; ids.len()];
+    let mut waits: FuturesUnordered<_> = spawns
+        .iter()
+        .zip(&children)
+        .enumerate()
+        .map(|(index, (spawn, child))| async move {
+            Ok::<_, anyhow::Error>((
+                index,
+                wait_for_worker_outcome(child, &spawn.directive_id).await?,
+            ))
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + bound;
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, waits.next()).await {
+        let (index, outcome) = result?;
+        observed[index] = Some(outcome);
+        if any {
+            break;
+        }
+    }
+    // Drop only subscriptions, never the Workers themselves.
+    drop(waits);
+    let any_completed = any && observed.iter().any(Option::is_some);
+    if ids.len() == 1 && observed[0].is_none() {
+        return Ok(vec![None]);
+    }
+    // The wait didn't acquire a lease on membership or on the links.
+    let (parent, current_spawns) = authorize().await?;
+    anyhow::ensure!(
+        current_spawns == spawns,
+        "Worker link changed while waiting"
+    );
+    futures::future::try_join_all(spawns.iter().zip(&children).zip(observed).map(
+        |((spawn, child), outcome)| {
+            let parent = &parent;
+            async move {
+                crate::session::jobs::require_observer_write(child).await?;
+                worker_links::verify_worker_child(parent, child, spawn).await?;
+                // An `any` winner can leave other already-finished children unpolled.
+                let current = if outcome.is_some() || any_completed {
+                    worker_links::latest_worker_result(child, &spawn.directive_id).await?
+                } else {
+                    None
+                };
+                if let Some(outcome) = outcome {
+                    anyhow::ensure!(
+                        current
+                            .as_ref()
+                            .is_some_and(|current| current.outcome == outcome),
+                        "Worker outcome changed while waiting"
+                    );
+                }
+                Ok(current)
+            }
+        },
+    ))
+    .await
+}
+
+async fn wait_for_worker_outcome(
+    child: &eidetica::Database,
+    directive_id: &crate::session::TurnRequestId,
+) -> anyhow::Result<worker_links::WorkerOutcome> {
     let notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let wake = notify.clone();
-    let observation = async {
-        let _subscription = child
-            .on_write(move |_, _| {
-                let wake = wake.clone();
-                async move {
-                    wake.notify_one();
-                    Ok(())
-                }
-            })
-            .await?;
-        loop {
-            if let Some(result) =
-                worker_links::latest_worker_result(&child, &spawn.directive_id).await?
-            {
-                return Ok::<_, anyhow::Error>(result.outcome);
+    let _subscription = child
+        .on_write(move |_, _| {
+            let wake = wake.clone();
+            async move {
+                wake.notify_one();
+                Ok(())
             }
-            notify.notified().await;
+        })
+        .await?;
+    loop {
+        if let Some(result) = worker_links::latest_worker_result(child, directive_id).await? {
+            return Ok(result.outcome);
         }
-    };
-    match tokio::time::timeout(bound, observation).await {
-        Err(_) => Ok(None),
-        Ok(result) => {
-            let result = result?;
-            // The wait didn't acquire a lease on membership or on the link.
-            let (parent, current_spawn) = authorized_spawn().await?;
-            anyhow::ensure!(current_spawn == spawn, "Worker link changed while waiting");
-            crate::session::jobs::require_observer_write(&child).await?;
-            worker_links::verify_worker_spawn(&parent, &child, &current_spawn).await?;
-            let current = worker_links::latest_worker_result(&child, &spawn.directive_id).await?;
-            anyhow::ensure!(
-                current
-                    .as_ref()
-                    .is_some_and(|current| current.outcome == result),
-                "Worker outcome changed while waiting"
-            );
-            Ok(current)
-        }
+        notify.notified().await;
     }
 }
 
@@ -518,6 +643,76 @@ mod tests {
     use crate::test_support::{empty_secrets, fresh_session, permissive_security, tool_context};
     use crate::tool::ToolRegistry;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn worker_wait_descriptor_is_portable_on_native_provider_wires() {
+        use crate::config::{Backend, BackendType, ModelApi};
+        use crate::runtime::RuntimeMessage;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(WorkerWait {
+            server: Default::default(),
+        });
+        let (_instance, session) = fresh_session().await;
+        let definitions = tool_context(session, registry).definitions();
+        for (kind, api, endpoint, schema, response) in [
+            (
+                BackendType::Anthropic,
+                None,
+                "/messages",
+                "/tools/0/input_schema",
+                json!({"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}),
+            ),
+            (
+                BackendType::OpenAICompatible,
+                Some(ModelApi::ChatCompletions),
+                "/chat/completions",
+                "/tools/0/function/parameters",
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}),
+            ),
+            (
+                BackendType::OpenAICompatible,
+                Some(ModelApi::Responses),
+                "/responses",
+                "/tools/0/parameters",
+                json!({"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}),
+            ),
+        ] {
+            let wire = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&wire)
+                .await;
+            let mut backend = Backend::new(kind);
+            backend.api = api;
+            backend.api_base = Some(wire.uri());
+            backend.api_key = Some("test-only-token".into());
+            let manager = BackendManager::new(&Some(vec![backend]), empty_secrets().await);
+            manager
+                .chat_with_tools_for_model(
+                    None,
+                    &[RuntimeMessage::User("observe help".into())],
+                    &definitions,
+                    "mock-model",
+                )
+                .await
+                .unwrap();
+            let requests = wire.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: Value = requests[0].body_json().unwrap();
+            let schema = body.pointer(schema).unwrap();
+            assert_eq!(schema, &definitions[0].parameters);
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["properties"]["session_db_ids"]["maxItems"], 32);
+            assert!(schema.get("oneOf").is_none() && schema.get("not").is_none());
+        }
+    }
 
     async fn worker_tool() -> SpawnWorker {
         let secrets = empty_secrets().await;

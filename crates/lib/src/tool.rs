@@ -604,7 +604,7 @@ impl ToolError {
     }
 }
 
-/// Tool output with optional provenance from a validated native artifact.
+/// Tool output that may require intact delivery of native structured JSON.
 pub struct ToolOutput {
     pub(crate) text: String,
     pub(crate) structured: bool,

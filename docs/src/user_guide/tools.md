@@ -18,7 +18,7 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
 | `job_reply`               | `core`     | Medium | UnlessAutoApproved | Answers a paused Agent job's question from its direct parent           |
 | `spawn_worker`            | `core`     | Medium | UnlessAutoApproved | Invokes a Worker template; yields its slot while waiting synchronously |
-| `worker_wait`             | `core`     | Low    | Never              | Observes a Worker spawned in the current turn                          |
+| `worker_wait`             | `core`     | Low    | Never              | Observes one or more Workers spawned by the current invocation         |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
 | `read_file`               | `fs`       | Low    | Never              | Reads a text file from disk, one bounded page of lines at a time       |
 | `write_file`              | `fs`       | Medium | UnlessAutoApproved | Writes content to a file                                               |
@@ -420,7 +420,14 @@ By default, `spawn_worker` waits for the answer. It keeps the Agent's execution 
 
 ### worker_wait
 
-Pass the child session DB ID from `spawn_worker` as `session_db_id`. `timeout_seconds` is an integer from 1 to 240, default 30. A committed outcome returns `completed`, `failed`, `cancelled`, or `no_reply` in `state`, with `result` when the Worker committed a reply or error. `pending` means the wait expired without a committed outcome; it is not proof that the Worker is still running. Missing, unrelated, ambiguous, or inaccessible evidence is unavailable, not a result. `worker_wait` is not `job_wait`, does not resume across restarts, and must itself be allowed by any explicit tool list. See [Joining background Workers](agents.md#joining-background-workers).
+| Argument          | Meaning                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session_db_id`   | One child session DB ID from `spawn_worker`; returns one outcome object. Mutually exclusive with `session_db_ids`.                         |
+| `session_db_ids`  | Array of 1–32 distinct, non-empty child session DB IDs; returns `{"results":[...]}` in input order, with `session_db_id` in each outcome.  |
+| `mode`            | Array only: `all` (default) waits for every outcome; `any` stops waiting as soon as it observes one terminal outcome, including a failure. |
+| `timeout_seconds` | Shared observation deadline, an integer from 1 to 240 (default 30).                                                                        |
+
+An outcome has `state`: `completed`, `failed`, `cancelled`, `no_reply`, or `pending`. A committed reply or error may include `result`; structured observations use `artifact` or `contract_error` as in a single wait. `pending` means no outcome was observed for that handle before the wait returned, not that the Worker is still running. Missing, unrelated, ambiguous, or inaccessible evidence makes the request unavailable. A batch result larger than 100 KiB fails rather than returning partial JSON. `worker_wait` is not `job_wait`, does not resume across restarts, and must itself be allowed by any explicit tool list. See [Joining several Workers with one deadline](agents.md#joining-several-workers-with-one-deadline).
 
 ### skill_list / skill_search / skill_show
 
