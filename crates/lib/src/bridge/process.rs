@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use eidetica::Instance;
 use eidetica::sync::DatabaseTicket;
-use tokio::sync::{Notify, watch};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock, watch};
 use tracing::{info, warn};
 
 use crate::agent_db::LoginRef;
@@ -283,26 +284,102 @@ pub async fn publish_service_login(
     Ok(())
 }
 
+/// Outbound work belonging to one bridge generation. The fence is monotonic:
+/// its sender sets it to true or closes it, never reopening the scope.
+#[derive(Clone)]
+pub struct OutboundScope {
+    fenced: watch::Receiver<bool>,
+    parent: Handle,
+    active: Arc<RwLock<()>>,
+}
+
+impl OutboundScope {
+    /// Capture the parent runtime, before entering an isolated transport.
+    pub fn new(fenced: watch::Receiver<bool>) -> Self {
+        Self {
+            fenced,
+            parent: Handle::current(),
+            active: Arc::new(RwLock::new(())),
+        }
+    }
+
+    /// Wait for the fence, including one already raised or closed.
+    pub async fn stopped(&self) {
+        let _ = self.receiver().wait_for(|stopped| *stopped).await;
+    }
+
+    pub fn receiver(&self) -> watch::Receiver<bool> {
+        self.fenced.clone()
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        *self.fenced.borrow() || self.fenced.has_changed().is_err()
+    }
+
+    pub(super) fn runtime(&self) -> &Handle {
+        &self.parent
+    }
+
+    /// Admit work only before the fence. Work holding the guard may finish.
+    pub async fn enter(&self) -> Option<OwnedRwLockReadGuard<()>> {
+        let permit = tokio::select! {
+            biased;
+            // A nested admission (e.g. attachment's initial pass) must not
+            // wait behind a drain that is waiting on its enclosing permit.
+            _ = self.stopped() => return None,
+            permit = self.active.clone().read_owned() => permit,
+        };
+        (!self.is_stopped()).then_some(permit)
+    }
+
+    /// After the fence, wait for all admitted work to release its permits.
+    pub async fn drain(&self) {
+        self.stopped().await;
+        drop(self.active.write().await);
+    }
+
+    /// Run attachment work on the parent runtime. Dropping the caller's
+    /// join future cannot cancel the work or release its permit early.
+    pub async fn register<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = self
+            .enter()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("bridge outbound scope is fenced"))?;
+        self.parent
+            .spawn(async move {
+                let _permit = permit;
+                work.await
+            })
+            .await?
+    }
+}
+
 /// One bridge generation: the application runtime built on one connection
 /// plus the transport tasks (one per login) running against it. Torn down
-/// as a unit — transports first, then the runtime — before a service
-/// reconnect constructs the next generation.
+/// as a unit — transports first, then outbound work, then the application
+/// runtime — before a service reconnect constructs the next generation.
 pub struct BridgeGeneration {
     built: BuiltServer,
     tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
     shutdown: Arc<Notify>,
     fenced: watch::Sender<bool>,
+    outbound: OutboundScope,
 }
 
 impl BridgeGeneration {
     /// `shutdown` is the cooperative signal every transport task of this
     /// generation selects on.
     pub fn new(built: BuiltServer, shutdown: Arc<Notify>) -> Self {
+        let (fenced, receiver) = watch::channel(false);
         Self {
             built,
             tasks: Vec::new(),
             shutdown,
-            fenced: watch::channel(false).0,
+            fenced,
+            outbound: OutboundScope::new(receiver),
         }
     }
 
@@ -316,6 +393,10 @@ impl BridgeGeneration {
 
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+
+    pub fn outbound_scope(&self) -> OutboundScope {
+        self.outbound.clone()
     }
 
     /// Run one transport task as part of this generation.
@@ -442,6 +523,7 @@ impl BridgeGeneration {
             }
             self.tasks.pop();
         }
+        self.outbound.drain().await;
     }
 }
 
@@ -467,6 +549,45 @@ mod tests {
     use tokio::time::timeout;
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn outbound_registration_drains_even_after_its_caller_is_cancelled() {
+        let (fence, receiver) = watch::channel(false);
+        let scope = OutboundScope::new(receiver);
+        let (started, running) = oneshot::channel();
+        let (release, finish) = oneshot::channel();
+        let (done, mut completed) = oneshot::channel();
+        let caller = tokio::spawn({
+            let scope = scope.clone();
+            async move {
+                scope
+                    .register(async move {
+                        started.send(()).unwrap();
+                        finish.await?;
+                        done.send(()).unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        timeout(TEST_DEADLINE, running).await.unwrap().unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        drop(fence);
+        let drain = scope.drain();
+        tokio::pin!(drain);
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        assert!(
+            timeout(TEST_DEADLINE, scope.enter())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        release.send(()).unwrap();
+        timeout(TEST_DEADLINE, drain).await.unwrap();
+        completed.try_recv().unwrap();
+    }
 
     #[tokio::test]
     async fn isolated_transport_joins_worker_cleanup_after_abort_and_grace_timeout() {

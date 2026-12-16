@@ -24,22 +24,37 @@ transport error still follows the normal reconnect backoff on a rebuild.
 After open, `ServiceStartup` probes during login and runtime construction,
 including catalog reads and bridge login publication. These phases share one
 shutdown listener with supervision. The deadline bounds each probe, not the
-entire login or build. Unlike pre-login open, these phases can write: on a
-fault the guard waits for pending operations to settle and discards any late
-connection or cleans up any late generation without handing it to the gateway.
+entire login or build. A plain transport EOF is transient whether the build or
+the probe sees it first. If the probe wins, the guard fences any existing
+runtime, retires the connection, and drains the build, discarding any late
+login or abandoning any late runtime before returning. Shutdown takes priority,
+and a non-transient build error is preserved. A cold startup returns the
+transient error to its caller; a rebuild uses the existing reconnect backoff.
+Probe timeout still latches a terminal fault. Started writes may have committed
+and are never replayed.
 
-A fault fences an existing runtime synchronously (the action returned by
-`ServiceGeneration::fence_handle` stops admission and aborts owned tasks
-without awaiting them), then retires
-the connection through Eidetica's `RemoteConnection::retire`, so every clone
-is closed and pending callers, including started writes, settle with native
-errors. Abort precedes retirement so no task resumes on a failed read.
-`ServiceGeneration::abandon` then joins that work and deregisters sessions
-locally, skipping database-backed shutdown hooks. Disconnect recovery rebuilds
-at most once per epoch: a successful probe started after
+On an ordinary disconnect, supervision retires the socket first, then runs
+replacement shutdown before trying to reconnect. In contrast, requested
+shutdown of an installed runtime keeps the connection available for
+database-backed shutdown hooks and continues to probe while cleanup runs. If
+the service fails during that cleanup, supervision fences and retires the
+connection, then drains the same cleanup without restarting it. For an
+installed-generation fault, supervision instead fences first (stops admission
+and aborts owned tasks without awaiting them), then calls Eidetica's
+`RemoteConnection::retire` so every clone is closed and pending callers settle
+with native errors. Abort precedes retirement so no task resumes on a failed
+read. `ServiceGeneration::abandon` then joins that work and deregisters
+sessions locally, skipping database-backed shutdown hooks. Disconnect recovery
+rebuilds at most once per epoch: a successful probe started after
 `ServiceGeneration::reconciled` (startup gate open and first resident
 adoption scan settled) re-arms it. A fault leaves supervision
 quiescent until an explicit stop rather than restart cycling.
+
+Discord's generation fence also covers approval watchers and delivery retries
+running outside the gateway. Shutdown stops polling Discord requests and waits
+for admitted registrations and delivery progress writes to settle. It cannot
+retract requests already submitted to Discord. An unacknowledged chunk stays
+pending for the replacement, which uses the same nonce.
 
 ## System Diagram
 
