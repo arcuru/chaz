@@ -241,6 +241,7 @@ pub(crate) async fn build_excluding_sessions(
             crate::db_kind::KIND_SKILL_BANK => skill_banks.register(entry),
             crate::db_kind::KIND_SESSION => {} // Sessions aren't cached here.
             crate::db_kind::KIND_BRIDGE => {}  // Bridge settings — holds credentials; not hosted.
+            crate::db_kind::KIND_ROLE => {}    // Operator-only; not registered here.
             other => {
                 warn!(db_id = %td.database_id, kind = %other, "Unknown entity kind, skipping");
             }

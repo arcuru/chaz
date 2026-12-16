@@ -148,29 +148,91 @@ async fn malformed_records_are_not_disclosed_or_repaired() -> Result<()> {
     let count = account.databases().await?.len();
     assert!(RoleDb::create(&mut account, NAME, " ").await.is_err());
     assert_eq!(account.databases().await?.len(), count);
-    for (field, value) in [
-        ("schema_version", serde_json::json!(2)),
-        ("private-field", serde_json::json!(true)),
-        ("current", serde_json::json!("missing")),
-        ("instructions", serde_json::json!(SECOND)),
+    let rev = blake3::hash(FIRST.as_bytes()).to_hex().to_string();
+    let valid = role_record(1, &rev, FIRST, false);
+    let fields = valid.strip_suffix('}').unwrap();
+    for (raw, expected) in [
+        (
+            serde_json::json!([1, NAME, rev, FIRST, false]).to_string(),
+            "invalid Role record",
+        ),
+        (
+            format!(r#"{fields},"retired":false}}"#),
+            "invalid Role record",
+        ),
+        (
+            format!(r#"{fields},"private-field":true}}"#),
+            "invalid Role record",
+        ),
+        (
+            role_record(2, &rev, FIRST, false),
+            "unsupported Role version",
+        ),
+        (
+            role_record(1, "missing", FIRST, false),
+            "invalid Role revision",
+        ),
+        (role_record(1, &rev, SECOND, false), "invalid Role revision"),
     ] {
         let (role, key) = RoleDb::create(&mut account, NAME, FIRST).await?;
         let first = role.read(None).await?.revision;
         let db = account.open_database_with_key(role.id(), &key).await?;
-        let tx = db.new_transaction().await?;
-        let store = tx.get_store::<DocStore>("role").await?;
-        let mut record: serde_json::Value =
-            serde_json::from_str(&store.get_string("value").await?)?;
-        record[field] = value;
-        store.set_string("value", record.to_string()).await?;
-        tx.commit().await?;
+        commit_role_record(&db, raw).await?;
         let before = db.snapshot().await?;
         let err = role.read(None).await.err().expect("invalid record");
-        assert!(!format!("{err:#}").contains("private-field"));
+        assert_eq!(format!("{err:#}"), expected);
         assert!(role.publish(&first, THIRD).await.is_err());
         assert!(role.retire(&first).await.is_err());
         assert_eq!(db.snapshot().await?, before);
     }
+    Ok(())
+}
+
+fn role_record(version: u32, current: &str, instructions: &str, retired: bool) -> String {
+    serde_json::json!({
+        "schema_version": version,
+        "display_name": NAME,
+        "current": current,
+        "instructions": instructions,
+        "retired": retired,
+    })
+    .to_string()
+}
+
+async fn commit_role_record(db: &Database, raw: String) -> Result<()> {
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("role")
+        .await?
+        .set_string("value", raw)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn valid_tip_cannot_hide_reactivation_in_native_history() -> Result<()> {
+    let (_instance, mut account) = account().await?;
+    let (role, key) = RoleDb::create(&mut account, NAME, FIRST).await?;
+    let id = role.id();
+    let first = role.read(None).await?.revision;
+    role.retire(&first).await?;
+
+    let db = account.open_database_with_key(id, &key).await?;
+    commit_role_record(&db, role_record(1, &first, FIRST, false)).await?;
+    let second = blake3::hash(SECOND.as_bytes()).to_hex().to_string();
+    commit_role_record(&db, role_record(1, &second, SECOND, false)).await?;
+    let before = db.snapshot().await?;
+    assert_eq!(before.tips().len(), 1);
+
+    let err = RoleDb::open(&account, id, &key)
+        .await
+        .err()
+        .expect("invalid history");
+    assert_eq!(err.to_string(), "invalid Role transition");
+    assert!(role.read(Some(&first)).await.is_err());
+    assert!(role.publish(&second, THIRD).await.is_err());
+    assert!(role.retire(&second).await.is_err());
+    assert_eq!(db.snapshot().await?, before);
     Ok(())
 }
 
@@ -224,6 +286,7 @@ async fn operations_use_the_selected_signers_current_native_permission() -> Resu
     txn.get_settings()?.revoke_auth_key(&writer_key).await?;
     txn.commit().await?;
     let before = admin.snapshot().await?;
+    assert!(RoleDb::open(&account, id, &writer_key).await.is_err());
     assert!(writer.read(None).await.is_err());
     assert!(writer.read(Some(&first)).await.is_err());
     assert!(writer.publish(&second, THIRD).await.is_err());
@@ -234,7 +297,10 @@ async fn operations_use_the_selected_signers_current_native_permission() -> Resu
     let active_key = grant_signer(&mut account, &admin, Permission::Write(10)).await?;
     let active_writer = RoleDb::open(&account, id, &active_key).await?;
     active_writer.retire(&second).await?;
-    assert!(reader.read(None).await?.retired);
+    let historical = reader.read(Some(&first)).await?;
+    assert!(historical.retired);
+    assert_eq!(historical.current, second);
+    assert_eq!(historical.instructions, FIRST);
     Ok(())
 }
 
@@ -251,7 +317,9 @@ async fn role_roots_are_distinct_and_open_never_creates_or_registers_agents() ->
         &AgentMeta::default(),
     )
     .await?;
-    let (agents, _, _) = build_from_user(&account).await?;
+    let (agents, banks, skills) = build_from_user(&account).await?;
+    assert!(banks.is_empty());
+    assert!(skills.is_empty());
     assert!(agents.find_by_id(&agent.id()).is_some());
     assert!(agents.find_by_id(role.id()).is_none());
     assert!(agents.find_by_id(other.id()).is_none());
