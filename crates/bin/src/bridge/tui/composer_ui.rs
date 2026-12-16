@@ -5,6 +5,7 @@ use crossterm::event::KeyEventKind;
 use std::sync::atomic::AtomicBool;
 
 const NOT_APPLIED: &str = "Composer shortcut not applied; retry";
+const BUSY: &str = "Composer shortcut busy; retry after it finishes";
 
 #[derive(PartialEq, Eq)]
 struct Target {
@@ -18,6 +19,8 @@ impl Target {
         let tab = app.current()?;
         (app.mode == TuiMode::Chat
             && app.backend_available
+            && !app.should_quit
+            && unobstructed(app)
             && !tab.live.unbound
             && !tab.live.rebind_needed
             && tab.job.is_none()
@@ -75,24 +78,29 @@ pub(super) struct Controller {
 }
 
 impl Controller {
-    pub(super) fn reconcile(&mut self, app: &mut App, available: bool, changed: bool) -> bool {
+    pub(super) fn reconcile(
+        &mut self,
+        app: &mut App,
+        available: bool,
+        refresh_requested: bool,
+    ) -> bool {
         let target = if available {
             Target::current(app)
         } else {
             None
         };
-        let replaced = self.target != target;
-        if replaced || changed || !unobstructed(app) || app.should_quit {
-            self.retire_action();
+        if self.target == target {
+            // Many watches can fire during one read. Publish its result for
+            // this focus and schedule at most one follow-up, not a restart.
+            self.dirty |= refresh_requested;
+            return false;
         }
-        if replaced || changed {
-            self.target = target;
-            self.stale_read |= matches!(self.work, Some(Work::Read(_)));
-            self.retry();
-            clear_notice(app);
-            return std::mem::take(&mut app.composer_view) != ComposerView::default();
-        }
-        false
+        self.retire_action();
+        self.target = target;
+        self.stale_read |= matches!(self.work, Some(Work::Read(_)));
+        self.retry();
+        let cleared_notice = clear_notice(app);
+        (std::mem::take(&mut app.composer_view) != ComposerView::default()) || cleared_notice
     }
 
     pub(super) fn retry(&mut self) {
@@ -152,7 +160,7 @@ impl Controller {
 
     fn handle_key(
         &mut self,
-        app: &App,
+        app: &mut App,
         server: &Arc<Server>,
         source: &presentation::Sender,
         key: KeyEvent,
@@ -160,16 +168,19 @@ impl Controller {
         let Some(key) = chord(key) else {
             return;
         };
-        if self.work.is_some()
-            || !unobstructed(app)
-            || self.target.is_none()
-            || self.target != Target::current(app)
-        {
+        if self.target.is_none() || self.target != Target::current(app) {
             return;
         }
         let Some(&owner) = app.composer_view.shortcuts.get(&key) else {
             return;
         };
+        if matches!(self.work, Some(Work::Action(..))) {
+            app.operations.notice = Some(BUSY.into());
+            return;
+        }
+        clear_notice(app);
+        // Supersede a routine projection. Its admitted native read may still
+        // drain, but it cannot publish over the action or its follow-up read.
         let tab = app.active();
         let db = tab.session_db.clone();
         let agent = tab.current_agent.clone();
@@ -218,20 +229,24 @@ impl Controller {
                 }
                 if let Some(Work::Action(_, current, owner)) = work
                     && current.load(Ordering::Acquire)
+                    && result.is_err()
                 {
-                    if result.is_err() {
-                        app.operations.notice = Some(NOT_APPLIED.into());
-                        app.composer_view.rows.remove(owner);
-                        app.composer_view
-                            .shortcuts
-                            .retain(|_, claim| *claim != owner);
-                    } else {
-                        clear_notice(app);
-                    }
+                    app.operations.notice = Some(NOT_APPLIED.into());
+                    app.composer_view.rows.remove(owner);
+                    app.composer_view
+                        .shortcuts
+                        .retain(|_, claim| *claim != owner);
                 }
                 self.retry();
             }
-            Loaded::View(_) if self.stale_read || self.target != Target::current(app) => (),
+            Loaded::View(_)
+                if !matches!(work, Some(Work::Read(_)))
+                    || self.stale_read
+                    || self.target.is_none()
+                    || self.target != Target::current(app) =>
+            {
+                ()
+            }
             Loaded::View(result) => {
                 let view = result.unwrap_or_else(|error| {
                     tracing::debug!(%error, "Composer projection unavailable");
@@ -248,10 +263,12 @@ impl Controller {
     }
 }
 
-fn clear_notice(app: &mut App) {
-    if app.operations.notice.as_deref() == Some(NOT_APPLIED) {
+fn clear_notice(app: &mut App) -> bool {
+    if matches!(app.operations.notice.as_deref(), Some(NOT_APPLIED | BUSY)) {
         app.operations.notice = None;
+        return true;
     }
+    false
 }
 
 impl Drop for Controller {
@@ -263,11 +280,59 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn counter_view(count: u8) -> ComposerView {
+        ComposerView {
+            rows: BTreeMap::from([(
+                "counter",
+                chaz_core::extension::composer::ComposerText {
+                    above: Some(format!("Count: {count}")),
+                    below: Some("F4: increment".into()),
+                },
+            )]),
+            shortcuts: BTreeMap::from([(4, "counter")]),
+            ..Default::default()
+        }
+    }
+
+    fn pending_read() -> Work {
+        Work::Read(supervised::Task(tokio::spawn(std::future::pending())))
+    }
 
     #[tokio::test]
-    async fn composer_chat_key_routing_respects_modal_and_host_keys() {
+    async fn composer_refresh_keeps_view_and_publishes_under_continuous_updates() {
         let (_instance, server, _, mut app) = view::list_tests::fixture().await;
         let (source, _) = presentation::channel();
+        observe(&mut app, &source).await;
+        let mut controller = Controller::default();
+        controller.reconcile(&mut app, true, false);
+        app.composer_view = counter_view(1);
+        controller.refresh(&app, &server, &source);
+
+        for _ in 0..3 {
+            assert!(!controller.reconcile(&mut app, true, true));
+            controller.refresh(&app, &server, &source);
+            assert_eq!(app.composer_view, counter_view(1));
+        }
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(2))));
+        assert_eq!(app.composer_view, counter_view(2));
+        assert!(controller.dirty, "overlap requests a follow-up read");
+        controller.refresh(&app, &server, &source);
+        assert!(matches!(controller.work, Some(Work::Read(_))));
+        assert!(!controller.dirty, "refresh signals coalesce");
+        controller.apply(&mut app, Loaded::View(Err("read failed".into())));
+        assert_eq!(app.composer_view, ComposerView::default());
+
+        controller.retry();
+        controller.refresh(&app, &server, &source);
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(2))));
+        assert_eq!(app.composer_view, counter_view(2));
+        drop(app);
+        source.drain().await;
+    }
+
+    async fn observe(app: &mut App, source: &presentation::Sender) {
         let tab = app.active_mut();
         tab.live.observation = Some(Observation {
             id: presentation::next_id(),
@@ -276,9 +341,16 @@ mod tests {
                 .unwrap(),
             _forwarder: None,
         });
+    }
+
+    #[tokio::test]
+    async fn composer_chat_key_routing_respects_modal_and_host_keys() {
+        let (_instance, server, _, mut app) = view::list_tests::fixture().await;
+        let (source, _) = presentation::channel();
+        observe(&mut app, &source).await;
         let mut controller = Controller::default();
         controller.reconcile(&mut app, true, false);
-        app.composer_view.shortcuts.insert(4, "counter");
+        app.composer_view = counter_view(1);
         let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
 
         app.overlay = Some(Overlay::Help { scroll: 0 });
@@ -302,44 +374,56 @@ mod tests {
         );
         assert_eq!(app.input, "x");
         assert!(controller.work.is_none());
+        controller.work = Some(pending_read());
         assert!(
             controller
                 .route_chat_key(&mut app, &server, &source, f4)
                 .is_none()
         );
-        let Some(Work::Action(task, _, "counter")) = controller.work.take() else {
-            panic!("open composer did not dispatch F4");
+        let Some(Work::Action(task, current, "counter")) = &controller.work else {
+            panic!("displayed F4 did not supersede a routine read");
         };
-        assert_eq!(app.input, "x");
-        // This test verifies which event actually schedules work; the core
-        // service fixture exercises the mutation without touching user state.
+        // No await after dispatch: the spawned action must not reach the real
+        // account lock. The core fixture separately executes the mutation.
         task.0.abort();
+        let current = current.clone();
+        controller.route_chat_key(&mut app, &server, &source, f4);
+        assert_eq!(app.operations.notice.as_deref(), Some(BUSY));
+        controller.reconcile(&mut app, true, true);
+        assert!(current.load(Ordering::Acquire));
+        assert_eq!(app.composer_view, counter_view(1));
+        controller.apply(&mut app, Loaded::Action(Ok(())));
+        assert_eq!(app.operations.notice.as_deref(), Some(BUSY));
+        assert!(controller.dirty);
+        controller.refresh(&app, &server, &source);
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(2))));
+        assert_eq!(app.composer_view, counter_view(2));
+        assert_eq!(app.input, "x");
+
+        controller.route_chat_key(&mut app, &server, &source, f4);
+        let Some(Work::Action(task, _, "counter")) = &controller.work else {
+            panic!("retry did not dispatch F4");
+        };
+        task.0.abort();
+        assert!(app.operations.notice.is_none());
+        controller.reconcile(&mut app, true, true);
+        controller.apply(&mut app, Loaded::Action(Err("lock busy".into())));
+        controller.reconcile(&mut app, true, true);
+        assert_eq!(app.operations.notice.as_deref(), Some(NOT_APPLIED));
+        assert!(app.composer_view.rows.is_empty());
+        assert!(app.composer_view.shortcuts.is_empty());
         drop(app);
         source.drain().await;
     }
 
     #[tokio::test]
     async fn composer_switch_retires_action_and_discards_old_projection() {
-        let (_instance, mut user, _) = activity_backend::counting_eidetica().await;
-        let key = user.get_default_key().unwrap();
+        let (_instance, server, _, mut app) = view::list_tests::fixture().await;
         let (tx, _) = presentation::channel();
-        let mut app = App::hub(HashSet::new());
-        for name in ["first", "second"] {
-            let db = user
-                .create_database(eidetica::crdt::Doc::new(), &key)
-                .await
-                .unwrap();
-            let mut tab = refresh::tests::tab(name, db);
-            tab.live.observation = Some(Observation {
-                id: presentation::next_id(),
-                watch: presentation::SessionWatch::open(&tab.session_db, tx.clone(), false)
-                    .await
-                    .unwrap(),
-                _forwarder: None,
-            });
-            app.push_tab(tab);
-        }
-        app.mode = TuiMode::Chat;
+        observe(&mut app, &tx).await;
+        let (_, db) = server.registry().create_session(None).await.unwrap();
+        app.push_tab(refresh::tests::tab("second", db));
+        observe(&mut app, &tx).await;
         let mut controller = Controller::default();
         controller.reconcile(&mut app, true, false);
 
@@ -353,15 +437,43 @@ mod tests {
         controller.reconcile(&mut app, true, false);
         assert!(!current.load(Ordering::Acquire));
 
-        controller.work = Some(Work::Read(supervised::Task(tokio::spawn(
-            std::future::pending(),
-        ))));
+        controller.apply(&mut app, Loaded::Action(Err("old action retired".into())));
+        assert!(app.operations.notice.is_none());
+
+        controller.work = Some(pending_read());
         app.set_active_tab(1);
         controller.reconcile(&mut app, true, false);
-        let mut stale = ComposerView::default();
-        stale.shortcuts.insert(4, "old-owner");
-        controller.apply(&mut app, Loaded::View(Ok(stale)));
-        assert!(app.composer_view.shortcuts.is_empty());
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(1))));
+        assert_eq!(app.composer_view, ComposerView::default());
+
+        let current = Arc::new(AtomicBool::new(true));
+        controller.work = Some(Work::Action(
+            supervised::Task(tokio::spawn(std::future::pending())),
+            current.clone(),
+            "counter",
+        ));
+        app.composer_view = counter_view(2);
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        controller.reconcile(&mut app, true, false);
+        assert!(!current.load(Ordering::Acquire));
+        assert_eq!(app.composer_view, ComposerView::default());
+        controller.apply(&mut app, Loaded::Action(Err("obstructed".into())));
+        assert!(app.operations.notice.is_none());
+
+        app.overlay = None;
+        controller.reconcile(&mut app, true, false);
+        controller.work = Some(pending_read());
+        app.active_mut().live.snapshot_overdue = true;
+        controller.reconcile(&mut app, true, false);
+        app.active_mut().live.snapshot_overdue = false;
+        controller.reconcile(&mut app, true, false);
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(1))));
+        assert_eq!(app.composer_view, ComposerView::default());
+        assert!(controller.dirty);
+        // A fresh read after recovery can publish normally.
+        controller.refresh(&app, &server, &tx);
+        controller.apply(&mut app, Loaded::View(Ok(counter_view(2))));
+        assert_eq!(app.composer_view, counter_view(2));
         drop(app);
         tx.drain().await;
     }

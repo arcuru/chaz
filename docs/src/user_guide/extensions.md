@@ -21,17 +21,22 @@ Native extensions can add plain-text rows above or below the composer. The TUI l
 
 State belongs to the pair of session root and extension name in this peer's `chaz_peer` database. It survives tab closure, TUI restart, and disable/re-enable; it neither travels to another peer nor follows a fork. If a value is unavailable, the TUI hides the affected widget and suppresses its shortcuts until a later read succeeds. The [native API](../architecture/extensions.md#composer-ui-declarations) explains how extensions declare rows and actions.
 
-Local TUIs running as the same OS user can share that peer. Only one composer shortcut can update it at a time, even across sessions. If the lock is busy or unavailable, the TUI shows `Composer shortcut not applied; retry` rather than queuing a write. Try again after the other shortcut finishes. If the warning persists, check that the OS account home is available and its `.chaz-composer-locks` directory is private and writable. This is not a lock across machines or OS accounts.
+Local TUIs running as the same OS user can share that peer. Only one composer shortcut can update it at a time, even across sessions. If an action is already pending in this TUI, it shows `Composer shortcut busy; retry after it finishes`. If the shared lock is busy or unavailable, it shows `Composer shortcut not applied; retry`. There is no write queue.
+
+The lock uses the effective OS user's account home, not `$HOME` or XDG settings. That home must be an existing absolute directory, owned by the effective user and not writable by group or others. The effective user must be able to create or write the private `.chaz-composer-locks` directory (mode `0700`) and its lock files (mode `0600`). If these requirements are not met, shortcuts do not write; widgets can still display. The lock does not span machines or OS accounts.
 
 ### Walk through a counter
 
-The counter is a test fixture, not a built-in. Exercise it without a backend or model from the source tree with `nix run .#test -- -E 'test(composer_counter_works_on_both_install_paths)'`. In a native test build that registers the same fixture in the normal catalog:
+The counter is a native test extension, not a built-in you can enable in a stock TUI. Run the fixtures from the source tree without a model or a live terminal:
 
-1. Open a writable chat with `counter` enabled. It shows `Count: 0` above the composer and `F4: increment` below it. Press **F4** once. It shows `Count: 1`; there is no new transcript entry.
-2. Open a second session with `counter` enabled. Its widget shows `Count: 0`. Switch back to the original session; it still shows `Count: 1`.
-3. Enable the fixture `other-counter` in the original session with `/extensions add other-counter`. **F4** no longer changes the count. The diagnostic is `F4: conflicting composer shortcuts (counter, other-counter)`.
-4. Run `/extensions remove other-counter`. **F4** now shows `Count: 2`. Run `/extensions remove counter`, then `/extensions add counter`; the rows return with `Count: 2`.
-5. Open the original session in two local TUIs sharing the peer. If one **F4** overlaps another and shows `Composer shortcut not applied; retry`, press it again after the first update completes. After two accepted presses, reopen the session in a fresh TUI: it shows `Count: 4`.
+```sh
+nix run .#test -- -E 'test(composer_counter_works_on_both_install_paths) | test(composer_unix_clients_reject_overlapping_write_and_reopen)'
+```
+
+1. On both catalog install paths, the first session projects `Count: 0` above the composer and `F4: increment` below it. The fixture applies F4 twice and reopens the session: it reads `Count: 2` with no session log changes. The second session remains at `Count: 0`.
+2. Disabling `counter` at the session or agent hides it and rejects its key. Re-enabling restores `Count: 2`. Adding `other-counter` then rejects F4 with `F4: conflicting composer shortcuts (counter, other-counter)`.
+3. With an unsupported saved state version, the fixture reads no counter row but can still use `other-counter` on F5. Restoring the saved value brings back `Count: 2`.
+4. A separate fixture starts at `Count: 0` with two clients connected to a disposable Unix socket. While the first update is staged, the second receives `composer write busy; retry shortcut`. After the first commits, the second retries; a newly connected client reads `Count: 2`. This fixture uses a temporary lock directory.
 
 ## Built-in extension catalog
 

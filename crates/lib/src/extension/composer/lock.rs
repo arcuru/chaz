@@ -17,6 +17,10 @@ pub(super) fn directory() -> Result<PathBuf> {
     // Use the OS account home, not HOME/XDG or a configurable Chaz directory:
     // even TUI processes launched with different environments must agree.
     let uid = unsafe { libc::geteuid() };
+    protected_home_directory(&account_home(uid)?, uid)
+}
+
+fn account_home(uid: libc::uid_t) -> Result<PathBuf> {
     let mut buffer = vec![0; 16 * 1024];
     loop {
         let mut account = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -43,15 +47,18 @@ pub(super) fn directory() -> Result<PathBuf> {
         // SAFETY: a successful lookup supplies an initialized passwd with a
         // NUL-terminated pw_dir in the live buffer.
         let home = unsafe { CStr::from_ptr(account.assume_init().pw_dir) };
-        let home = Path::new(OsStr::from_bytes(home.to_bytes()));
-        ensure!(home.is_absolute(), "composer lock home is not absolute");
-        let meta = fs::metadata(home).context("composer lock home is unavailable")?;
-        ensure!(
-            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
-            "composer lock home is not protected"
-        );
-        return Ok(home.join(".chaz-composer-locks"));
+        return Ok(PathBuf::from(OsStr::from_bytes(home.to_bytes())));
     }
+}
+
+fn protected_home_directory(home: &Path, uid: libc::uid_t) -> Result<PathBuf> {
+    ensure!(home.is_absolute(), "composer lock home is not absolute");
+    let meta = fs::metadata(home).context("composer lock home is unavailable")?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+        "composer lock home is not protected"
+    );
+    Ok(home.join(".chaz-composer-locks"))
 }
 
 pub(super) fn acquire(dir: PathBuf, peer_root: &str) -> Result<File> {
@@ -89,4 +96,62 @@ fn open(dir: PathBuf, peer_root: &str) -> Result<File> {
         "composer lock file is not private"
     );
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn composer_lock_directory_uses_effective_account_home_read_only() {
+        let uid = unsafe { libc::geteuid() };
+        // Builders may have no passwd entry or a nonexistent/unprotected home.
+        // Exercise the production lookup without acquiring or creating a lock.
+        let selected = directory();
+        match account_home(uid) {
+            Err(error) => assert_eq!(selected.unwrap_err().to_string(), error.to_string()),
+            Ok(home) if !home.is_absolute() => assert_eq!(
+                selected.unwrap_err().to_string(),
+                "composer lock home is not absolute"
+            ),
+            Ok(home) => match fs::metadata(&home) {
+                Err(_) => assert_eq!(
+                    selected.unwrap_err().to_string(),
+                    "composer lock home is unavailable"
+                ),
+                Ok(meta) if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0 => {
+                    assert_eq!(selected.unwrap(), home.join(".chaz-composer-locks"));
+                }
+                Ok(_) => assert_eq!(
+                    selected.unwrap_err().to_string(),
+                    "composer lock home is not protected"
+                ),
+            },
+        }
+    }
+
+    #[test]
+    fn composer_lock_requires_protected_home() {
+        let uid = unsafe { libc::geteuid() };
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        for mode in [0o700, 0o755] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            let directory = protected_home_directory(path, uid).unwrap();
+            assert_eq!(directory, path.join(".chaz-composer-locks"));
+            assert!(!directory.exists(), "selection must not create the lock");
+        }
+        for mode in [0o770, 0o702] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(protected_home_directory(path, uid).is_err());
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(protected_home_directory(path, uid ^ 1).is_err());
+        assert!(protected_home_directory(Path::new("relative"), uid).is_err());
+        assert!(protected_home_directory(&path.join("missing"), uid).is_err());
+        let file = path.join("file");
+        File::create(&file).unwrap();
+        assert!(protected_home_directory(&file, uid).is_err());
+    }
 }

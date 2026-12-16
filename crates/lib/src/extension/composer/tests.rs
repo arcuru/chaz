@@ -168,7 +168,12 @@ async fn composer_counter_works_on_both_install_paths() {
         let view = |db| server.composer_view(db, "default");
         let key =
             |db| server.apply_composer_key_in(db, "default", "counter", 4, || true, lock_dir());
-        assert_eq!(count(view(&first).await.unwrap()), "Count: 0");
+        let initial = view(&first).await.unwrap();
+        assert_eq!(
+            initial.rows["counter"].below.as_deref(),
+            Some("F4: increment")
+        );
+        assert_eq!(count(initial), "Count: 0");
         let tips = first.snapshot().await.unwrap();
         key(&first).await.unwrap();
         key(&first).await.unwrap();
@@ -213,7 +218,12 @@ async fn composer_counter_works_on_both_install_paths() {
         assert_eq!(collision.shortcuts, BTreeMap::from([(5, "other-counter")]));
         assert_eq!(collision.rows["other-counter"], ComposerText::default());
         assert!(collision.diagnostics.iter().any(|line| line.contains("F2")));
-        assert!(collision.diagnostics.iter().any(|line| line.contains("F4")));
+        assert!(
+            collision
+                .diagnostics
+                .iter()
+                .any(|line| line == "F4: conflicting composer shortcuts (counter, other-counter)")
+        );
         key(&first).await.unwrap_err();
 
         // A corrupt value fails closed per owner; neither reset it nor pin a
