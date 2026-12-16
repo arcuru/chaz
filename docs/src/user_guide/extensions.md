@@ -23,6 +23,8 @@ State belongs to the pair of session root and extension name in this peer's `cha
 
 Local TUIs running as the same OS user can share that peer. Only one composer shortcut can update it at a time, even across sessions. If an action is already pending in this TUI, it shows `Composer shortcut busy; retry after it finishes`. If the shared lock is busy or unavailable, it shows `Composer shortcut not applied; retry`. There is no write queue.
 
+The TUI waits up to 10 seconds for a shortcut result. If it reports `Composer shortcut outcome unknown; check state before using it again`, the write may still finish. The TUI refreshes the widget but does not repeat the shortcut. An unchanged widget just after the timeout does not mean the write failed. Switching tabs stops waiting for the old tab's result and lets the new tab read its widget without waiting for that write.
+
 The lock uses the effective OS user's account home, not `$HOME` or XDG settings. That home must be an existing absolute directory, owned by the effective user and not writable by group or others. The effective user must be able to create or write the private `.chaz-composer-locks` directory (mode `0700`) and its lock files (mode `0600`). If these requirements are not met, shortcuts do not write; widgets can still display. The lock does not span machines or OS accounts.
 
 ### Walk through a counter
