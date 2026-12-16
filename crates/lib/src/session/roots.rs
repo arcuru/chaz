@@ -139,13 +139,19 @@ fn record_command(found: &[(RootKind, Vec<ID>)]) -> String {
     command
 }
 
+fn reference_repair_advice(source: &eidetica::Error) -> &'static str {
+    if crate::instance::service_disconnected(source) {
+        ""
+    } else {
+        ". It was not replaced; repair the referenced database or its access"
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RootsError {
-    /// The reference exists but its value or target cannot be read, opened
+    /// The reference could not be read, or its target could not be opened
     /// or authorized. Never treated as absence.
-    #[error(
-        "Chaz {kind} reference is present but unusable: {source}. It was not replaced; repair the referenced database or its access"
-    )]
+    #[error("Chaz {kind} reference unavailable: {source}{advice}", advice = reference_repair_advice(.source))]
     Unavailable {
         kind: RootKind,
         #[source]

@@ -28,10 +28,12 @@ entire login or build. A plain transport EOF is transient whether the build or
 the probe sees it first. If the probe wins, the guard fences any existing
 runtime, retires the connection, and drains the build, discarding any late
 login or abandoning any late runtime before returning. Shutdown takes priority,
-and a non-transient build error is preserved. The connector wraps login
-failures, while the catalog can return a native Eidetica error. Both paths
-recognize socket loss, including calls released by retirement. Rejected
-credentials, protocol errors and unrelated I/O failures do not qualify.
+and a non-transient build error is preserved. Startup recognizes socket loss
+from login, native Eidetica errors from catalog reads, and the registry's
+read-only root reference lookup, including calls released by retirement.
+Rejected credentials, unusable root references without socket loss, protocol
+errors, and unrelated I/O failures do not qualify. Root initialization errors
+are not retried: creation or reference writes may already have committed.
 Cold startup returns the error to its caller. During a rebuild, a disconnected
 candidate that was never installed can be retried with bounded backoff.
 Probe timeout still latches a terminal fault. Retirement cannot roll back

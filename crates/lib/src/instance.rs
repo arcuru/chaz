@@ -11,6 +11,7 @@ use eidetica::sync::transports::iroh::IrohTransport;
 use eidetica::{AccountSession, Instance};
 
 use crate::config::{Config, EideticaConfig, EideticaLoginConfig, ExecutionRole};
+use crate::session::roots::RootsError;
 
 const SERVICE_RECONNECT_BASE: std::time::Duration = std::time::Duration::from_millis(250);
 const SERVICE_RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -172,7 +173,7 @@ pub enum ConnectError {
 // Eidetica releases pending RPCs on EOF or retirement with ConnectionAborted.
 // A frame write can instead report the socket error directly. Do not treat
 // backend I/O, protocol errors, or arbitrary std::io errors as disconnects.
-fn service_disconnected(error: &eidetica::Error) -> bool {
+pub(crate) fn service_disconnected(error: &eidetica::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(error, eidetica::Error::Io(io) if matches!(io.kind(),
         ConnectionAborted | ConnectionReset | BrokenPipe | NotConnected | UnexpectedEof))
@@ -548,8 +549,8 @@ async fn abandon_late_generation(mut generation: impl ServiceGeneration) {
     generation.abandon_complete().await;
 }
 
-/// The connector wraps login errors, but catalog construction propagates
-/// native Eidetica errors directly. Keep both forms intact through the drain.
+/// Recognize the known disconnect forms without walking arbitrary error
+/// sources: root initialization errors can wrap EOF from an ambiguous write.
 fn is_transient_rebuild_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ConnectError>()
@@ -557,6 +558,10 @@ fn is_transient_rebuild_error(error: &anyhow::Error) -> bool {
         || error
             .downcast_ref::<eidetica::Error>()
             .is_some_and(service_disconnected)
+        || matches!(
+            error.downcast_ref::<RootsError>(),
+            Some(RootsError::Unavailable { source, .. }) if service_disconnected(source)
+        )
 }
 
 /// Supervise a borrowed generation. Terminal/error exits and reconnection all
@@ -2003,8 +2008,10 @@ eidetica:
     enum StartupEof {
         LoginFirst,
         CatalogFirst,
+        RootsFirst,
         ProbeBeforeLogin,
         ProbeBeforeCatalog,
+        ProbeBeforeRoots,
         ProbeBeforeSuccess,
         ProbeFirstWithBuildError,
         ProbeFirstWithShutdown,
@@ -2018,38 +2025,76 @@ eidetica:
     ];
 
     async fn startup_eof(order: StartupEof) -> anyhow::Result<FinishingGeneration> {
+        use crate::session::SessionRegistry;
+        use crate::session::roots::{RootKind, RootSetup};
         use futures::FutureExt;
 
         let (_dir, daemon, task, _owner, url) = service_fixture("startup-eof").await;
         let config = settings(url, "startup-eof");
         let (instance, _) = open_instance(&config).await.unwrap();
+        let roots = matches!(order, StartupEof::RootsFirst | StartupEof::ProbeBeforeRoots);
         let catalog = matches!(
             order,
             StartupEof::CatalogFirst | StartupEof::ProbeBeforeCatalog
         );
-        let user = if catalog {
+        let user = if roots || catalog {
             Some(login(&instance, &config.login).await.unwrap())
         } else {
             None
         };
-        let read = async {
-            if let Some(user) = &user {
-                crate::hosted_index::build_from_user(user).await?;
-            } else {
-                login(&instance, &config.login).await?;
+        let read_instance = instance.clone();
+        let read = async move {
+            match user {
+                Some(user) if roots => {
+                    let error = SessionRegistry::open(
+                        read_instance,
+                        user,
+                        Default::default(),
+                        RootSetup::RequireExisting,
+                    )
+                    .boxed()
+                    .await
+                    .err()
+                    .expect("first reference lookup must fail on EOF");
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<RootsError>(),
+                            Some(RootsError::Unavailable { kind: RootKind::Group, source })
+                                if service_disconnected(source)
+                        ),
+                        "{error:#}"
+                    );
+                    return Err(error);
+                }
+                Some(user) => {
+                    crate::hosted_index::build_from_user(&user).await?;
+                }
+                None => {
+                    login(&read_instance, &config.login).await?;
+                }
             }
             anyhow::bail!("unexpected success on a disconnected service")
-        };
+        }
+        .boxed();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let startup = ServiceStartup {
             shutdown: async { stop_rx.await.ok() }.boxed().shared(),
         };
-        if matches!(order, StartupEof::LoginFirst | StartupEof::CatalogFirst) {
+        if matches!(
+            order,
+            StartupEof::LoginFirst | StartupEof::CatalogFirst | StartupEof::RootsFirst
+        ) {
             drop(daemon);
             task.await.unwrap().unwrap();
             return startup.build(instance.clone(), read).await;
         }
 
+        let probe_before_read = matches!(
+            order,
+            StartupEof::ProbeBeforeLogin
+                | StartupEof::ProbeBeforeCatalog
+                | StartupEof::ProbeBeforeRoots
+        );
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (fenced_tx, fenced_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -2059,10 +2104,7 @@ eidetica:
             async {
                 events.lock().unwrap().push("started");
                 release_rx.await.unwrap();
-                if matches!(
-                    order,
-                    StartupEof::ProbeBeforeLogin | StartupEof::ProbeBeforeCatalog
-                ) {
+                if probe_before_read {
                     let result = read.await;
                     events.lock().unwrap().push("settled");
                     return result;
@@ -2097,17 +2139,22 @@ eidetica:
         }
         release_tx.send(()).unwrap();
         let result = guarded.await;
-        if matches!(
-            order,
-            StartupEof::ProbeFirstWithBuildError
-                | StartupEof::ProbeBeforeLogin
-                | StartupEof::ProbeBeforeCatalog
-        ) {
+        if probe_before_read || matches!(order, StartupEof::ProbeFirstWithBuildError) {
             assert_eq!(*events.lock().unwrap(), ["started", "settled"]);
         } else {
             assert_eq!(*events.lock().unwrap(), ["started", "settled", "abandon"]);
         }
         result
+    }
+
+    async fn assert_cold_startup_eof_is_transient(order: StartupEof) -> anyhow::Error {
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), startup_eof(order))
+            .await
+            .expect("EOF must not latch a terminal startup fault")
+            .err()
+            .expect("must not hand off a disconnected generation");
+        assert!(is_transient_rebuild_error(&error), "{error:#}");
+        error
     }
 
     #[tokio::test]
@@ -2116,13 +2163,7 @@ eidetica:
             .into_iter()
             .chain([StartupEof::ProbeBeforeSuccess])
         {
-            let error =
-                tokio::time::timeout(std::time::Duration::from_secs(10), startup_eof(order))
-                    .await
-                    .expect("EOF must not latch a terminal startup fault")
-                    .err()
-                    .expect("must not hand off a disconnected generation");
-            assert!(is_transient_rebuild_error(&error), "{error:#}");
+            assert_cold_startup_eof_is_transient(order).await;
         }
     }
 
@@ -2153,9 +2194,68 @@ eidetica:
 
     #[tokio::test]
     async fn service_rebuild_retries_startup_eof_in_either_order() {
+        assert_rebuild_retries_startup_eof(DISCONNECT_ORDERS).await;
+    }
+
+    #[test]
+    fn startup_roots_rebuild_rejects_permanent_errors_and_ambiguous_writes() {
+        use crate::session::roots::RootKind;
+        use std::io::ErrorKind;
+
+        let kind = RootKind::Group;
+        let eof = || std::io::Error::from(ErrorKind::UnexpectedEof).into();
+        let inaccessible = RootsError::Unavailable {
+            kind,
+            source: std::io::Error::from(ErrorKind::PermissionDenied).into(),
+        };
+        assert!(
+            inaccessible
+                .to_string()
+                .contains("repair the referenced database or its access")
+        );
+        for error in [
+            inaccessible,
+            RootsError::Initialize {
+                kind,
+                source: eof(),
+            },
+            RootsError::PartialInitialization {
+                kind,
+                id: eidetica::entry::ID::from_bytes("test root"),
+                source: eof(),
+            },
+        ] {
+            let error = anyhow::Error::from(error);
+            assert!(!is_transient_rebuild_error(&error), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_startup_roots_eof_build_first() {
+        let error = assert_cold_startup_eof_is_transient(StartupEof::RootsFirst).await;
+        assert!(!error.to_string().contains("repair"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn cold_startup_roots_eof_probe_first() {
+        let error = assert_cold_startup_eof_is_transient(StartupEof::ProbeBeforeRoots).await;
+        assert!(!error.to_string().contains("repair"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn rebuild_startup_roots_eof_build_first() {
+        assert_rebuild_retries_startup_eof([StartupEof::RootsFirst]).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_startup_roots_eof_probe_first() {
+        assert_rebuild_retries_startup_eof([StartupEof::ProbeBeforeRoots]).await;
+    }
+
+    async fn assert_rebuild_retries_startup_eof(orders: impl IntoIterator<Item = StartupEof>) {
         let (_dir, daemon, task, _owner, url) = service_fixture("replacement").await;
         let settings = settings(url, "replacement");
-        for order in DISCONNECT_ORDERS {
+        for order in orders {
             let instance = connect_with(&settings, ExecutionRole::Client)
                 .await
                 .unwrap()
