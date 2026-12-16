@@ -82,27 +82,35 @@ pub async fn worker_spawns(db: &Database) -> anyhow::Result<Vec<WorkerSpawn>> {
 
 /// Gate a model observation before opening the supplied child ID. Even a
 /// locally readable child is not available to a different invocation.
-pub(crate) async fn joinable_worker_spawn(
+pub(crate) async fn joinable_worker_spawns(
     parent: &Database,
-    child_id: &str,
+    child_ids: &[&str],
     caller: &WorkerCallSite,
-) -> anyhow::Result<WorkerSpawn> {
-    let spawns = worker_spawns(parent).await?;
-    let mut by_child = spawns
+) -> anyhow::Result<Vec<WorkerSpawn>> {
+    let txn = parent.new_transaction().await?;
+    let spawns = spawns_in_txn(&txn).await?;
+    let records = spawning_transcript(&txn, caller).await?;
+    child_ids
         .iter()
-        .filter(|spawn| spawn.child_session_id == child_id);
-    let spawn = by_child
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Worker is not linked to this parent"))?;
-    anyhow::ensure!(
-        spawn.call.same_invocation(caller)
-            && by_child.next().is_none()
-            && !spawns
+        .map(|&child_id| {
+            let mut by_child = spawns
                 .iter()
-                .any(|other| other.spawn_id != spawn.spawn_id && other.call == spawn.call),
-        "Worker invocation does not match or the link is ambiguous"
-    );
-    Ok(spawn.clone())
+                .filter(|spawn| spawn.child_session_id == child_id);
+            let spawn = by_child
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Worker is not linked to this parent"))?;
+            anyhow::ensure!(
+                spawn.call.same_invocation(caller)
+                    && by_child.next().is_none()
+                    && !spawns
+                        .iter()
+                        .any(|other| other.spawn_id != spawn.spawn_id && other.call == spawn.call),
+                "Worker invocation does not match or the link is ambiguous"
+            );
+            check_spawning_call(&records, &spawn.call)?;
+            Ok(spawn.clone())
+        })
+        .collect()
 }
 
 /// Read display references from the same snapshot as the parent transcript.
@@ -410,6 +418,18 @@ async fn check_worker_spawn(
     child: &Database,
     spawn: &WorkerSpawn,
 ) -> anyhow::Result<SessionEntry> {
+    let directive = verify_worker_child(parent, child, spawn).await?;
+    let records = spawning_transcript(parent_txn, &spawn.call).await?;
+    check_spawning_call(&records, &spawn.call)?;
+    Ok(directive)
+}
+
+/// Check the child half of a link already checked by `joinable_worker_spawns`.
+pub(crate) async fn verify_worker_child(
+    parent: &Database,
+    child: &Database,
+    spawn: &WorkerSpawn,
+) -> anyhow::Result<SessionEntry> {
     require_version(spawn.version)?;
     anyhow::ensure!(
         spawn.child_session_id == child.root_id().to_string(),
@@ -437,22 +457,38 @@ async fn check_worker_spawn(
         directive.entry_type == EntryType::Directive,
         "Worker target is not a Directive"
     );
-    let records = parent_txn
+    Ok(directive)
+}
+
+async fn spawning_transcript(
+    parent_txn: &Transaction,
+    call: &WorkerCallSite,
+) -> anyhow::Result<Vec<TurnTranscriptRecord>> {
+    Ok(parent_txn
         .get_store::<Table<TurnTranscriptRecord>>(super::TURN_TRANSCRIPT_STORE)
         .await?
-        .search(|r| r.request_id == spawn.call.request_id && r.attempt_id == spawn.call.attempt_id)
-        .await?;
-    let matches = records.into_iter().filter(|(_, r)| {
-        r.identity.as_ref().is_some_and(|identity| identity.agent == spawn.call.agent && identity.execution_id == spawn.call.execution_id)
+        .search(|r| r.request_id == call.request_id && r.attempt_id == call.attempt_id)
+        .await?
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect())
+}
+
+fn check_spawning_call(
+    records: &[TurnTranscriptRecord],
+    site: &WorkerCallSite,
+) -> anyhow::Result<()> {
+    let matches = records.iter().filter(|r| {
+        r.identity.as_ref().is_some_and(|identity| identity.agent == site.agent && identity.execution_id == site.execution_id)
             && matches!(&r.message, TurnTranscriptMessage::ModelResponse { model_sequence, tool_calls, .. }
-                if *model_sequence == spawn.call.model_sequence
-                && tool_calls.get(spawn.call.call_index).is_some_and(|call| call.id == spawn.call.call_id && call.name == "spawn_worker"))
+                if *model_sequence == site.model_sequence
+                && tool_calls.get(site.call_index).is_some_and(|call| call.id == site.call_id && call.name == "spawn_worker"))
     }).count();
     anyhow::ensure!(
         matches == 1,
         "Worker requires one exact native spawning call"
     );
-    Ok(directive)
+    Ok(())
 }
 
 fn outcome_key(attempt: &str, execution: Option<&str>) -> String {

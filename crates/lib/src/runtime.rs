@@ -3540,15 +3540,16 @@ async fn record_tool_result(
     .await
 }
 
+pub(crate) const TOOL_OUTPUT_LIMIT: usize = 100 * 1024;
+
 /// Cap synced native/custom results as strictly as MCP output, including
 /// the truncation marker. Old unbounded records receive the same cap on replay.
 pub(crate) fn bound_tool_output(output: &str) -> String {
-    const LIMIT: usize = 100 * 1024;
     const MARKER: &str = "\n[tool output truncated at 100 KB]";
-    if output.len() <= LIMIT {
+    if output.len() <= TOOL_OUTPUT_LIMIT {
         return output.to_owned();
     }
-    let mut end = LIMIT - MARKER.len();
+    let mut end = TOOL_OUTPUT_LIMIT - MARKER.len();
     while !output.is_char_boundary(end) {
         end -= 1;
     }
