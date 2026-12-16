@@ -313,9 +313,9 @@ async fn build_generation(
                 );
                 // Serenity owns detached queue, shard and callback tasks. Even
                 // shutdown_all can return with a shard queued or timed out.
-                generation.spawn_isolated(move |shutdown| {
-                    DiscordBridge::new(login_id, agent, creds, config, secrets, shutdown)
-                        .run(server)
+                let scope = generation.outbound_scope();
+                generation.spawn_isolated(move |_| {
+                    DiscordBridge::new(login_id, agent, creds, config, secrets, scope).run(server)
                 });
             }
             Ok(())
