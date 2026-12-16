@@ -455,6 +455,37 @@ mod tests {
     use crate::tool_host::GrepQuery;
 
     #[test]
+    fn fs_search_stops_on_cancellation_or_expired_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("input.txt"), "needle\n").unwrap();
+        let path = root.to_str().unwrap().to_owned();
+        let allow = Allowlist::Only(vec![path.clone()]);
+        let cancel = crate::runtime::TurnCancel::new();
+        let mut query = FileSearch {
+            path,
+            glob: None,
+            offset: 1,
+            limit: 100,
+            grep: None,
+            deadline: None,
+            cancel: Some(cancel.clone()),
+        };
+        assert_eq!(
+            search(query.clone(), Some(&allow)).unwrap(),
+            "\"input.txt\""
+        );
+
+        let stopped = "[search stopped at a scan limit or cancellation; narrow the search]";
+        assert!(cancel.cancel());
+        assert_eq!(search(query.clone(), Some(&allow)).unwrap(), stopped);
+
+        query.cancel = None;
+        query.deadline = Some(tokio::time::Instant::now());
+        assert_eq!(search(query, Some(&allow)).unwrap(), stopped);
+    }
+
+    #[test]
     fn fs_search_enforces_byte_and_line_caps_without_losing_matches() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();

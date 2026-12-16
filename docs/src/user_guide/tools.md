@@ -521,7 +521,7 @@ Schedule a one-shot wakeup for the calling Agent in this session after a delay. 
 
 Use `*.rs` for files at the base or `**/*.rs` to also search subdirectories. Results use JSON-quoted paths relative to the base (just the basename for a single file), in sorted directory-entry order, depth first. `.gitignore` files inside the granted tree apply, including applicable ancestor rules within the grant; `.git`, symlinks and special files are skipped. User-global Git ignore settings and `.git/info/exclude` are not read. `grep` skips non-UTF-8 files and files containing a NUL byte; files over 2 MiB are reported as skipped. Context is per match and can overlap.
 
-Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue; offsets are not snapshots, so edits between calls can shift results. Long grep lines are clipped; use `read_file` at the reported line number for the source text. If the scan itself hits its work limit, narrow the base or glob rather than paging.
+Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue; offsets are not snapshots, so edits between calls can shift results. Long grep lines are clipped; use `read_file` at the reported line number for the source text. If the scan hits the directory-entry limit, search a smaller directory or a single file rather than paging. A more selective `grep` glob can reduce file reads, but it does not prune directory traversal.
 
 ### Walkthrough: search a read-only checkout
 
