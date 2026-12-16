@@ -1144,7 +1144,8 @@ impl super::exposed_sessions::Acquire for RegistryAcquirer {
         exposer: &super::exposed_sessions::Exposer,
         snapshot: &eidetica::Snapshot,
     ) -> anyhow::Result<std::collections::BTreeSet<String>> {
-        adopt_published_bridge_addresses(&self.registry, &exposer.adb).await;
+        // A synchronized login pointer is not local consent to dial (or
+        // discard) a route. Use only Eidetica's registered tree peers.
         let rows = exposer.adb.list_session_refs_at(snapshot).await?;
         let mut exposed: std::collections::BTreeSet<_> = rows
             .iter()
@@ -1990,92 +1991,4 @@ async fn build_web_search_backends(
         .unwrap_or_default();
     tools::warn_unauthorized_private_backends(&built, &policy_grants);
     built
-}
-
-/// Adopt the sync addresses each bridge publishes with its login pointer.
-///
-/// A peer's addresses are recorded when it is first registered and never
-/// revised. A bridge keeps its identity across restarts but takes a fresh
-/// transport address each time, so from the first restart onwards this daemon
-/// holds an address nobody is listening on — and the failure is silent, because
-/// the peer is registered and an address is known. Requests just go unanswered
-/// until they time out, which reads as "the peer is down" while the peer is in
-/// fact running and reachable at an address it has been publishing all along.
-///
-/// So take the bridge at its word: it is the only party that knows where its
-/// own identity is reachable. Adding an address is enough — eidetica keeps the
-/// set — and nothing here removes one, since an address that is merely idle is
-/// indistinguishable from one that is dead.
-async fn adopt_published_bridge_addresses(
-    registry: &Arc<session::SessionRegistry>,
-    adb: &crate::agent_db::AgentDb,
-) {
-    let Some(sync) = registry.instance().sync() else {
-        return;
-    };
-    let logins = adb.list_logins().await.unwrap_or_default();
-    for login in logins {
-        let Some(pubkey_str) = login.peer_pubkey.as_deref() else {
-            continue;
-        };
-        if login.sync_addresses.is_empty() {
-            continue;
-        }
-        let Ok(pubkey) = eidetica::auth::crypto::PublicKey::from_prefixed_string(pubkey_str) else {
-            tracing::debug!(
-                login = %login.identifier,
-                pubkey = %pubkey_str,
-                "published bridge pubkey did not parse; ignoring"
-            );
-            continue;
-        };
-        let published: Vec<eidetica::sync::peer_types::Address> = login
-            .sync_addresses
-            .iter()
-            .map(|(transport, address)| {
-                eidetica::sync::peer_types::Address::new(transport, address)
-            })
-            .collect();
-
-        for addr in &published {
-            if let Err(e) = sync.add_peer_address(&pubkey, addr.clone()).await {
-                tracing::debug!(
-                    login = %login.identifier,
-                    peer = %pubkey,
-                    "could not adopt published bridge address: {e}"
-                );
-            }
-        }
-
-        // Adding is not enough on its own. Addresses accumulate in the order
-        // they were learned and sync dials only the first, so a stale entry at
-        // the head keeps winning no matter how current the one behind it is.
-        // The bridge has just told us the complete set it answers on, so
-        // anything else recorded for this identity is from a run that has since
-        // gone away — drop it rather than leave it shadowing the live address.
-        let stale: Vec<_> = match sync.get_peer_info(&pubkey).await {
-            Ok(Some(info)) => info
-                .addresses
-                .into_iter()
-                .filter(|a| !published.contains(a))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for addr in stale {
-            if let Ok(true) = sync.remove_peer_address(&pubkey, &addr).await {
-                tracing::info!(
-                    login = %login.identifier,
-                    peer = %pubkey,
-                    address = ?addr,
-                    "Dropped a bridge address it no longer publishes"
-                );
-            }
-        }
-        tracing::debug!(
-            login = %login.identifier,
-            peer = %pubkey,
-            published = published.len(),
-            "Adopted a bridge's published sync addresses"
-        );
-    }
 }
