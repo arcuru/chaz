@@ -22,6 +22,32 @@ runs on main pushes and manual runs, not on pull requests or merge-queue entries
 It pulls Synapse into the closure, uses no secrets, and can be disabled without
 blocking ordinary CI or publishing.
 
+## Two services without a bridge
+
+Run `nix develop .# -c just e2e-service` from the repository root. This
+separate acceptance test uses two temporary SQLite owners running Eidetica's
+`ServiceServer` from the same Cargo revision as the SDK. Each has its own
+account, device, Unix socket and loopback HTTP sync listener. Only the existing
+session and Agent DB are shared: the joining account gets Write on each and
+the devices get Read. No Synapse, external model or existing store is needed.
+
+1. Check the initial session description. After setup clients disconnect,
+   write a new description from the client service. Wait for the new entry
+   in the executor's local storage **before** connecting a reader, then verify
+   the description through the service. Restart the receiving owner on the
+   same storage and repeat with a different description.
+2. Run a same-login control, then repeat with the client on its own service.
+   Both create an ordinary session, attach the default agent and queue a
+   prompt. Separate loopback endpoints count executor and client requests.
+   Expect one stub reply, no client execution and no duplicate after the
+   executor reconnects.
+3. Read the observations separately. `executor Agent DB listed: true` with
+   `acquired: false` means the reference crossed peers but the session did
+   not. The resident watcher uses the local catalog; the cross-peer watcher
+   selects bridge-exposed sessions. The test deliberately does not expose,
+   manually import or grant access to the new session. An incomplete handoff
+   exits nonzero, even when the control and background transfers succeed.
+
 ## What it covers
 
 A message enters over Matrix, crosses into a session database, syncs to the
