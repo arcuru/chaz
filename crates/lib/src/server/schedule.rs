@@ -7,6 +7,13 @@
 
 use super::*;
 
+// Construct as well as pin the future outside the caller's poll frame.
+// Box::pin(make()) at the call site still reserves a large debug temporary.
+#[inline(never)]
+fn boxed_phase<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 struct ScheduleRecorder {
     session: Arc<Mutex<Session>>,
     invocation: String,
@@ -302,11 +309,11 @@ impl Server {
             }
         };
 
-        // Finish polling setup before the runtime so debug worker stacks
-        // don't carry both frames at once.
-        let Some((session_db, is_fresh, session_db_id)) = self
-            .resolve_schedule_session(payload, &target, &adb, &agent_entry)
-            .await?
+        // Inlining session setup here overflowed debug worker stacks during
+        // scheduled turns. Keep setup and turn state off the scheduler frame.
+        let Some((session_db, is_fresh, session_db_id)) =
+            boxed_phase(|| self.resolve_schedule_session(payload, &target, &adb, &agent_entry))
+                .await?
         else {
             return Ok(());
         };
@@ -370,8 +377,8 @@ impl Server {
         }
 
         // 4. Load the agent + build context + run the turn.
-        let outcome = self
-            .run_schedule_turn(
+        let outcome = boxed_phase(|| {
+            self.run_schedule_turn(
                 &agent_entry,
                 &session_db,
                 &session_db_id,
@@ -379,7 +386,8 @@ impl Server {
                 &payload.schedule_id,
                 job_scope,
             )
-            .await;
+        })
+        .await;
 
         // Release the processing lock.
         {
