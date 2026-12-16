@@ -51,6 +51,9 @@ impl State {
             .await?
             .get_string(VALUE)
             .await?;
+        // Serde's struct reader also accepts positional arrays. Require an
+        // object, but parse it directly so duplicate fields are still rejected.
+        ensure!(raw.trim_start().starts_with('{'), "invalid Role record");
         // Parser diagnostics can quote input, including untrusted field names.
         let state: Self =
             serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid Role record"))?;
