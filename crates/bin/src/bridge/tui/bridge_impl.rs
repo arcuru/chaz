@@ -137,15 +137,24 @@ impl TuiBridge {
         activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first_ready_frame = true;
         let mut needs_draw = true;
+        let mut composer = composer_ui::Controller::default();
+        let mut composer_available = server.has_composer_ui();
         'run: loop {
-            needs_draw |= components.apply_latest(&mut app, server, &backend);
-            needs_draw |= presentation::apply_latest(&mut app, |app, idx| {
+            let agent_changed = components.apply_latest(&mut app, server, &backend);
+            let session_changed = presentation::apply_latest(&mut app, |app, idx| {
                 refresh::derive_tab(app, server, &backend, idx);
                 app.update_picker_pin(server);
             });
+            needs_draw |= agent_changed || session_changed;
             operations::cancel_closed_reads(&mut app);
             workers::update(&mut app, server, &workers_tx);
             app.ensure_view();
+            needs_draw |= composer.reconcile(
+                &mut app,
+                composer_available,
+                agent_changed || session_changed,
+            );
+            composer.refresh(&app, server, notify_tx);
             peer_pages::update(&mut app, server, &peer_pages_tx);
             session_pages::update(&mut app, server, &backend, &session_pages_tx);
             if !app.backend_available
@@ -224,7 +233,9 @@ impl TuiBridge {
                     result = session_preview::receive(&mut app.overlay) => Action::SessionPreview(result),
                     Some(loaded) = workers_rx.recv() => Action::WorkersLoaded(loaded),
                     Some(loaded) = jobs_rx.recv() => Action::JobsLoaded(loaded),
+                    loaded = composer.receive() => Action::Composer(loaded),
                     _ = activity_tick.tick() => {
+                        composer.retry();
                         needs_draw |= workers::age(&mut app);
                         // Don't feed periodic read retries into an overdue
                         // probe or a socket that has just missed a deadline.
@@ -245,7 +256,7 @@ impl TuiBridge {
                             *probe_task = Some(reconnect::spawn_probe(server, connection_tx));
                         }
                         needs_draw |= app.operations.warn_if_late();
-                        continue;
+                        break;
                     },
                     _ = tokio::time::sleep_until(overdue.unwrap_or_else(tokio::time::Instant::now)), if overdue.is_some() => {
                         presentation::mark_overdue(&mut app, tokio::time::Instant::now());
@@ -269,6 +280,7 @@ impl TuiBridge {
                     app.peer_agents_cursor,
                 );
                 match action {
+                    Action::Composer(loaded) => composer.apply(&mut app, loaded),
                     Action::Key(key) => {
                         app.selection.clear();
                         if key.code == KeyCode::Char('c')
@@ -435,6 +447,8 @@ impl TuiBridge {
                                             notify_tx,
                                             &models_tx,
                                         );
+                                    } else {
+                                        composer.handle_key(&app, server, notify_tx, key);
                                     }
                                 }
                                 TuiMode::SessionPicker => {
@@ -602,6 +616,7 @@ impl TuiBridge {
                                         self.secrets.clone(),
                                     );
                                     reconnect::connected(&mut app);
+                                    composer_available = server.has_composer_ui();
                                     reconnect::request_tabs(
                                         &mut app,
                                         server,
@@ -702,6 +717,7 @@ impl TuiBridge {
                 }
 
                 components.retire_picker_if_hidden(&app);
+                needs_draw |= composer.reconcile(&mut app, composer_available, false);
 
                 if app.should_quit {
                     break 'run;

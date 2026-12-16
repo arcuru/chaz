@@ -25,6 +25,16 @@ The six drained lifecycle hooks below run inline, in Global registration order, 
 
 Declare supported hook kinds consistently on the factory and in its manifest. The declaration lets the host validate and inspect the catalog and select paths such as command-only install or `TurnComplete`. It is not a sandbox permit: the executor's Global drain registers the slots actually returned by the instance.
 
+### Composer UI declarations
+
+Override `Extension::composer_ui` to return a static `extension::composer::ComposerUi`. The host attributes the contribution to the registered extension name; no instance, hook, or capability declaration is needed. A compatible connected TUI discovers this metadata from its own native catalog without instantiating runtime-only extensions. The executor does not project widgets or receive their keystrokes.
+
+Declare a positive `state_version`, an `initial_state` function, and a `validate_state` predicate. State is JSON; the host checks its version, shape (via the predicate), and 4 KiB serialized envelope limit on every read and write. A new session or owner starts with the declared initial state. The initial value is not stored until an accepted shortcut changes it. A version mismatch or corrupt value hides the contribution; it is never interpreted as initial state. This API has no automatic migration. A fork has a distinct state slot.
+
+`project` maps only that state to `ComposerText` (optional plain-text `above` and `below` rows, up to 4 KiB each). `ComposerShortcut` declares a bare function key and maps the same state to a replacement value. Keep callbacks fast, deterministic, and free of I/O or other side effects. The host validates the replacement and projection before committing. Only the reducer's changed state is written; nothing is submitted as chat or sent to the model. Native extensions are trusted Rust, not sandboxed plugins.
+
+The host owns clipping, sanitation, layout, input precedence and conflict resolution. It names owners in collision diagnostics, rejects all claimants to a duplicate chord, and rechecks focus, Write authority, current activation and the binding before committing. A write already in flight is not rolled back on navigation. Updates are serialized in one frontend process; separate TUI processes sharing the same `chaz_peer` are not coordinated, so use one writer for a given session. See [Composer widgets and shortcuts](../user_guide/extensions.md#composer-widgets-and-shortcuts) for eligibility and the counter walkthrough.
+
 ### Context and capability endpoints
 
 For composed instances, a session instance wins over an agent instance of the same name, which wins over Global when Global is eligible. Manifest `required_capabilities` and `requested_capabilities` are descriptive, not automatically satisfied imports or runtime grants. The host rejects a host-only capability in `provides_capabilities`.

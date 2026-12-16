@@ -9,6 +9,27 @@ Individual agents can also opt out of an extension just for themselves
 
 The `/extensions` command controls activation and settings.
 
+## Composer widgets and shortcuts
+
+Native extensions can add plain-text rows above or below the composer. The TUI looks up the active providers in its own build, even when connected to a separate executor. It checks both the session and the responding agent's activation, and requires existing native Write access. A widget is optional: an unavailable provider is hidden, and rows disappear before the composer, an approval prompt, or a service notice loses space.
+
+| Control                                            | What it does                                                                                                                                               |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/extensions add NAME` / `/extensions remove NAME` | Show or hide that extension's contribution for the current session without a model turn. Agent opt-outs still apply.                                       |
+| Bare **F3–F12** (if declared)                      | Run a local state-only action in unobstructed writable chat. Modified keys, reported repeats/releases, observers, approvals, and overlays do not dispatch. |
+| **F1**, **F2**, and other host or editor keys      | Remain owned by the TUI. Duplicate eligible claims disable that key for every claimant and produce a warning in the TUI log.                               |
+
+State belongs to the pair of session root and extension name in this peer's `chaz_peer` database. It survives tab closure, TUI restart, and disable/re-enable; it neither travels to another peer nor follows a fork. If a value is unavailable, the TUI hides the affected widget and suppresses its shortcuts until a later read succeeds. The [native API](../architecture/extensions.md#composer-ui-declarations) explains how extensions declare rows and actions.
+
+### Walk through a counter
+
+The counter is a test fixture, not a built-in. Exercise it without a backend or model from the source tree with `nix run .#test -- -E 'test(composer_counter_works_on_both_install_paths)'`. In a native test build that registers the same fixture in the normal catalog:
+
+1. Open a writable chat with `counter` enabled. It shows `Count: 0` above the composer and `F4: increment` below it. Press **F4** once. It shows `Count: 1`; there is no new transcript entry.
+2. Open a second session with `counter` enabled. Its widget shows `Count: 0`. Switch back to the original session; it still shows `Count: 1`.
+3. Enable the fixture `other-counter` in the original session with `/extensions add other-counter`. **F4** no longer changes the count. The diagnostic is `F4: conflicting composer shortcuts (counter, other-counter)`.
+4. Run `/extensions remove other-counter`. **F4** now shows `Count: 2`. Run `/extensions remove counter`, then `/extensions add counter`; the rows return with `Count: 2`.
+
 ## Built-in extension catalog
 
 These ship in the chaz binary today. The "Provides" column lists the
