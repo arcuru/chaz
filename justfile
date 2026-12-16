@@ -53,6 +53,10 @@ tui-pty:
     uv run --no-project dev/tui-pty/test_workers.py
     uv run --no-project dev/tui-pty/test_telemetry.py
 
+# Cross-service session handoff against two disposable local owners
+e2e-service:
+    cargo run --locked -p chaz --example service_peers
+
 # Matrix bridge end-to-end test against a throwaway homeserver
 e2e *args='':
     cargo build --quiet --features chaz-core/e2e-iroh --bin chaz --bin chaz-matrix --example e2ee_probe --example matrix_history_fixture --example iroh_ticket_probe
