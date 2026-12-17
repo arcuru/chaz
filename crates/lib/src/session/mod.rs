@@ -3219,8 +3219,10 @@ mod tests {
     async fn malformed_matrix_join_window_does_not_fall_back_or_advance() {
         let (_instance, _user, db) = test_session_db().await;
         for malformed in [
+            r#"["$join",null]"#,
             r#"{"current":"$join"}"#,
             r#"{"previous":null}"#,
+            r#"{"current":"$join","previous":null,"previous":"$old"}"#,
             r#"{"current":"","previous":null}"#,
             r#"{"current":"$join","previous":""}"#,
             r#"{"current":"$join","previous":"$join"}"#,

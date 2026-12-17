@@ -37,6 +37,11 @@ impl Checkpoint {
 
     async fn read_from(meta: &DocStore, room: &str) -> anyhow::Result<Self> {
         if let Some(value) = setting(meta, &format!("matrix_join_window:{room}")).await? {
+            // Serde also accepts positional arrays for structs, but the legacy window is keyed.
+            anyhow::ensure!(
+                value.trim_start().starts_with('{'),
+                "Matrix join window must be a JSON object"
+            );
             let join: Join = serde_json::from_str(&value)?;
             anyhow::ensure!(
                 !join.current.trim().is_empty()
