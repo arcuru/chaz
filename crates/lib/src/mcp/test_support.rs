@@ -106,6 +106,15 @@ for line in sys.stdin:
                 schema = {'type':'object', 'properties':{'new':{'type':'string'}}} if state == 'schema' else {'type':'object'}
                 hints = {'destructiveHint': True} if state == 'destructive' else {'readOnlyHint': mode == 'catalog-read-only'}
                 result['tools'].append({'name':'target', 'inputSchema':schema, 'annotations':hints})
+            if state == 'empty': result['tools'] = []
+            if state in ('pages', 'reordered'):
+                index = int('cursor' in msg['params'])
+                if state == 'reordered': index = 1 - index
+                result['tools'] = [result['tools'][index]]
+                if 'cursor' not in msg['params']: result['nextCursor'] = 'more'
+                else: assert msg['params']['cursor'] == 'more'
+            if state == 'invalid-cursor': result['nextCursor'] = 42
+            if state == 'cycle': result = {'tools': [], 'nextCursor': 'cycle'}
     elif method == 'tools/call':
         mark('call')
         if mode in ('crash', 'restart-hang-init'): sys.exit(1)

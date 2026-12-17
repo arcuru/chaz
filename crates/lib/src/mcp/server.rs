@@ -9,7 +9,7 @@ use crate::tool::{
 };
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,15 +17,16 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use super::transport::{CloseBudget, Transport};
+use super::transport::{CloseBudget, HttpRequestError, Transport};
 
 /// Maximum tool output size (100 KB).
 const MAX_OUTPUT_BYTES: usize = 100 * 1024;
+const MAX_TOOL_LIST_PAGES: usize = 128;
 
 /// MCP protocol version we advertise on the `InitializeRequest`. Servers
 /// negotiate down via the spec's lifecycle — they respond with whatever
 /// version they actually support, and chaz uses that on the wire from
-/// then on (see `HttpTransport::set_protocol_version`).
+/// then on.
 ///
 /// `2025-11-25` is the current published spec — see
 /// `modelcontextprotocol/specification/spec/2025-11-25/schema.ts`. We
@@ -43,9 +44,10 @@ pub struct McpServer {
     closed: AtomicBool,
     next_id: AtomicU64,
     default_policy: Option<crate::tool::ToolPolicyOverride>,
-    /// Set when the server sends `notifications/tools/list_changed`.
+    /// Set when we observe `notifications/tools/list_changed`.
     tools_changed: AtomicBool,
-    /// Serializes notification observation, catalog updates and checked dispatch.
+    /// Serializes handshake, catalog refresh and admission. Stdio also holds
+    /// this through I/O and recovery; HTTP carries immutable headers instead.
     dispatch: Mutex<()>,
     /// Shared metadata for each tool, keyed by raw tool name.
     pub(super) tool_metadata: RwLock<HashMap<String, McpToolMetadata>>,
@@ -66,8 +68,8 @@ pub struct McpServerCapabilities {
     pub prompts: bool,
 }
 
-/// A cancelled re-initialization cannot leave a published but uninitialized
-/// connection available to later calls. Its transport still owns cleanup.
+/// A cancelled stdio re-initialization closes admission. The transport
+/// still owns cleanup of the child generation.
 struct RecoveryGuard<'a> {
     server: &'a McpServer,
     complete: bool,
@@ -181,6 +183,10 @@ impl McpServer {
     }
 
     async fn initialize_locked(&self) -> Result<(), String> {
+        self.ensure_open()?;
+        if let Transport::Http(http) = &self.transport {
+            http.begin_initialize();
+        }
         self.tools_changed.store(true, Ordering::Relaxed);
         let result = self
             .send_request(
@@ -215,21 +221,25 @@ impl McpServer {
             resources: caps_obj.is_some_and(|c| c.get("resources").is_some()),
             prompts: caps_obj.is_some_and(|c| c.get("prompts").is_some()),
         };
-        *self.capabilities.write().unwrap() = caps;
-
         // Negotiated version: spec says the client SHOULD use what came
         // back, not what it sent. Fall back to what we advertised when
         // the server didn't echo a version (older or sloppy servers).
         let negotiated = result
             .get("protocolVersion")
             .and_then(|v| v.as_str())
-            .unwrap_or(PROTOCOL_VERSION)
-            .to_string();
-        self.transport.set_protocol_version(&negotiated).await;
+            .unwrap_or(PROTOCOL_VERSION);
+        if let Transport::Http(http) = &self.transport {
+            http.set_protocol_version(negotiated);
+        }
 
         self.send_notification("notifications/initialized", json!({}))
             .await?;
 
+        self.ensure_open()?;
+        *self.capabilities.write().unwrap() = caps;
+        if let Transport::Http(http) = &self.transport {
+            http.finish_initialize();
+        }
         Ok(())
     }
 
@@ -238,8 +248,10 @@ impl McpServer {
     /// description?, mimeType? }`. Caller formats for display or hands a
     /// URI to [`Self::read_resource`].
     pub async fn list_resources(&self) -> Result<Vec<McpResource>, String> {
-        let _dispatch = self.dispatch.lock().await;
-        let result = self.send_request("resources/list", json!({})).await?;
+        let result = self
+            .dispatch_request("resources/list", json!({}), None)
+            .await
+            .map_err(|e| e.to_string())?;
         let arr = result
             .get("resources")
             .and_then(|r| r.as_array())
@@ -278,10 +290,10 @@ impl McpServer {
     /// `[binary <mime>: N bytes]` rather than dumped raw. Subject to the
     /// same `MAX_OUTPUT_BYTES` truncation as tool calls.
     pub async fn read_resource(&self, uri: &str) -> Result<String, String> {
-        let _dispatch = self.dispatch.lock().await;
         let result = self
-            .send_request("resources/read", json!({ "uri": uri }))
-            .await?;
+            .dispatch_request("resources/read", json!({ "uri": uri }), None)
+            .await
+            .map_err(|e| e.to_string())?;
         let contents = result
             .get("contents")
             .and_then(|c| c.as_array())
@@ -321,8 +333,10 @@ impl McpServer {
 
     /// Discover prompts from the MCP server (spec: `prompts/list`).
     pub async fn list_prompts(&self) -> Result<Vec<McpPrompt>, String> {
-        let _dispatch = self.dispatch.lock().await;
-        let result = self.send_request("prompts/list", json!({})).await?;
+        let result = self
+            .dispatch_request("prompts/list", json!({}), None)
+            .await
+            .map_err(|e| e.to_string())?;
         let arr = result
             .get("prompts")
             .and_then(|p| p.as_array())
@@ -375,13 +389,14 @@ impl McpServer {
         name: &str,
         arguments: serde_json::Map<String, Value>,
     ) -> Result<String, String> {
-        let _dispatch = self.dispatch.lock().await;
         let result = self
-            .send_request(
+            .dispatch_request(
                 "prompts/get",
                 json!({ "name": name, "arguments": arguments }),
+                None,
             )
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         let messages = result
             .get("messages")
             .and_then(|m| m.as_array())
@@ -418,21 +433,58 @@ impl McpServer {
     }
 
     /// Discover tools from the MCP server.
-    pub(super) async fn list_tools(&self) -> Result<Vec<McpToolInfo>, String> {
-        let result = self.send_request("tools/list", json!({})).await?;
+    async fn list_tools(&self) -> Result<Vec<McpToolInfo>, String> {
+        let mut params = json!({});
+        let mut cursors = HashSet::new();
+        let mut tools = Vec::new();
+        let mut names = HashSet::new();
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let result = self.send_request("tools/list", params).await?;
+            self.ensure_catalog_quiet()?;
+            Self::append_tools(&result, &mut tools, &mut names, &self.name)?;
+            let Some(cursor) = result.get("nextCursor") else {
+                return Ok(tools);
+            };
+            let cursor = cursor
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("MCP server '{}': invalid tools/list cursor", self.name))?;
+            if !cursors.insert(cursor.to_owned()) {
+                return Err(format!(
+                    "MCP server '{}': repeated tools/list cursor",
+                    self.name
+                ));
+            }
+            params = json!({"cursor": cursor});
+        }
+        Err(format!(
+            "MCP server '{}': tools/list exceeded {MAX_TOOL_LIST_PAGES} pages",
+            self.name
+        ))
+    }
 
+    fn append_tools(
+        result: &Value,
+        tools: &mut Vec<McpToolInfo>,
+        names: &mut HashSet<String>,
+        server: &str,
+    ) -> Result<(), String> {
         let tools_array = result
             .get("tools")
             .and_then(|t| t.as_array())
-            .ok_or_else(|| format!("MCP server '{}': invalid tools/list response", self.name))?;
+            .ok_or_else(|| format!("MCP server '{server}': invalid tools/list response"))?;
 
-        let mut tools = Vec::new();
         for tool_val in tools_array {
             let name = tool_val
                 .get("name")
                 .and_then(|n| n.as_str())
-                .ok_or_else(|| format!("MCP server '{}': tool missing name field", self.name))?
+                .ok_or_else(|| format!("MCP server '{server}': tool missing name field"))?
                 .to_string();
+            if !names.insert(name.clone()) {
+                return Err(format!(
+                    "MCP server '{server}': duplicate tool '{name}' in tools/list"
+                ));
+            }
             let description = tool_val
                 .get("description")
                 .and_then(|d| d.as_str())
@@ -454,7 +506,7 @@ impl McpServer {
             });
         }
 
-        Ok(tools)
+        Ok(())
     }
 
     /// Re-discover tools from the server and update shared metadata.
@@ -464,17 +516,18 @@ impl McpServer {
     /// McpTool::descriptor() (the McpTool wrapper still exists in the registry
     /// but the LLM won't see useful metadata).
     async fn refresh_tools(&self, discovery: bool) -> Result<Vec<McpToolInfo>, String> {
+        self.ensure_ready().await?;
         self.tools_changed.store(false, Ordering::Relaxed);
         let mut refresh = RefreshGuard(&self.tools_changed, false);
         let tools = self.list_tools().await?;
 
         let mut metadata = self.tool_metadata.write().unwrap();
+        self.ensure_catalog_quiet()?;
         let mut added = 0;
         let mut updated = 0;
 
         // Track which tools the server still reports
-        let current_names: std::collections::HashSet<&str> =
-            tools.iter().map(|t| t.name.as_str()).collect();
+        let current_names: HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
 
         // Remove tools that the server no longer reports
         let before = metadata.len();
@@ -516,7 +569,7 @@ impl McpServer {
             warn!(
                 server = %self.name,
                 added,
-                "New MCP tools discovered but cannot be added to registry at runtime — restart to pick them up"
+                "MCP tools added to catalog — names not already registered require a restart"
             );
         }
         if !discovery && removed > 0 {
@@ -531,8 +584,8 @@ impl McpServer {
         Ok(tools)
     }
 
-    /// Raw protocol call, without a catalog binding. Registered tools use
-    /// `call_tool_at_revision` instead.
+    /// Raw protocol call: does not refresh the tool catalog or bind to a
+    /// definition or approval. Do not use for policy-checked agent calls.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
         self.call_tool_at_revision(name, arguments, None)
             .await
@@ -546,7 +599,7 @@ impl McpServer {
         self.tools_changed.store(true, Ordering::Relaxed);
         if let Err(error) = async {
             self.transport.restart(&self.name).await?;
-            self.reinitialize().await
+            self.reinitialize_stdio().await
         }
         .await
         {
@@ -554,7 +607,7 @@ impl McpServer {
         }
     }
 
-    async fn reinitialize(&self) -> Result<(), String> {
+    async fn reinitialize_stdio(&self) -> Result<(), String> {
         let mut recovery = RecoveryGuard {
             server: self,
             complete: false,
@@ -564,27 +617,45 @@ impl McpServer {
         Ok(())
     }
 
-    async fn validate_revision(&self, name: &str, revision: Option<u64>) -> Result<(), ToolError> {
-        let Some(revision) = revision else {
-            return Ok(());
-        };
+    fn ensure_open(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(format!("MCP server '{}' is closed", self.name));
+        }
+        Ok(())
+    }
+
+    /// Called only under dispatch. A failed or cancelled HTTP handshake
+    /// leaves needs_init set; the next admission starts with clean headers.
+    async fn ensure_ready(&self) -> Result<(), String> {
+        self.ensure_open()?;
+        if let Transport::Http(http) = &self.transport
+            && http.needs_init()
+        {
+            self.initialize_locked().await?;
+        }
+        Ok(())
+    }
+
+    fn ensure_catalog_quiet(&self) -> Result<(), String> {
+        if self.tools_changed.load(Ordering::Relaxed) {
+            return Err(format!(
+                "MCP tool definitions changed during refresh for '{}'; start a new invocation",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_revision(&self, name: &str, revision: u64) -> Result<(), ToolError> {
         if self.tools_changed.load(Ordering::Relaxed)
             && let Err(error) = self.refresh_tools(false).await
         {
             if self.transport.is_process_dead_error(&error) {
                 self.recover_stdio().await;
-            } else if self.transport.is_session_expired_error(&error) {
-                self.reinitialize().await?;
             }
             warn!(server = %self.name, %error, "Failed to refresh MCP tools");
             return Err(ToolError::Execution(format!(
-                "Could not refresh MCP tool definitions for '{}'; start a new invocation",
-                self.name
-            )));
-        }
-        if self.tools_changed.load(Ordering::Relaxed) {
-            return Err(ToolError::Execution(format!(
-                "MCP tool definitions changed during refresh for '{}'; start a new invocation",
+                "Could not refresh MCP tool definitions for '{}': {error}; start a new invocation",
                 self.name
             )));
         }
@@ -603,46 +674,77 @@ impl McpServer {
         Ok(())
     }
 
+    async fn dispatch_request(
+        &self,
+        method: &str,
+        params: Value,
+        binding: Option<(&str, u64)>,
+    ) -> Result<Value, ToolError> {
+        let mut may_retry_expiry = method == "tools/call";
+        loop {
+            let dispatch = self.dispatch.lock().await;
+            self.ensure_ready().await?;
+            if let Some((name, revision)) = binding {
+                self.validate_revision(name, revision).await?;
+            }
+            let admit = || {
+                self.ensure_open()?;
+                if binding.is_some() {
+                    // Final dirty check is the checked admission point. A
+                    // notification observed after this belongs to later calls.
+                    self.ensure_catalog_quiet()?;
+                }
+                Ok(())
+            };
+            if let Transport::Http(http) = &self.transport {
+                let (_, request) = self.request_frame(method, params.clone());
+                let request = http.prepare(&self.name, &request, false, admit)?;
+                drop(dispatch);
+                self.ensure_open()?;
+                match http
+                    .send_request(&self.name, request, &self.tools_changed)
+                    .await
+                {
+                    Ok(result) => return Ok(result),
+                    Err(HttpRequestError::Expired(_)) if may_retry_expiry => {
+                        // The server rejected this session before execution.
+                        // Re-admit from scratch against the current generation.
+                        may_retry_expiry = false;
+                    }
+                    Err(error) => return Err(classify_mcp_error(error.to_string())),
+                }
+            } else {
+                admit()?;
+                let result = self.send_request(method, params).await;
+                if method == "tools/call"
+                    && let Err(error) = &result
+                    && self.transport.is_process_dead_error(error)
+                {
+                    // Prepare later calls, but never replay an uncertain one.
+                    self.recover_stdio().await;
+                }
+                if method == "tools/call" && result.is_ok() {
+                    self.transport.reset_restart_counter();
+                }
+                return result.map_err(classify_mcp_error);
+            }
+        }
+    }
+
     async fn call_tool_at_revision(
         &self,
         name: &str,
         arguments: Value,
         revision: Option<u64>,
     ) -> Result<String, ToolError> {
-        let _dispatch = self.dispatch.lock().await;
-        self.validate_revision(name, revision).await?;
         let params = json!({
             "name": name,
             "arguments": arguments
         });
 
-        let result = match self.send_request("tools/call", params.clone()).await {
-            Ok(r) => r,
-            Err(e) if self.transport.is_process_dead_error(&e) => {
-                // Recovery prepares later, distinct calls; it is not permission
-                // to replay this one. Preserve its original uncertain error even
-                // if restarting fails.
-                self.recover_stdio().await;
-                return Err(classify_mcp_error(e));
-            }
-            Err(e) if self.transport.is_session_expired_error(&e) => {
-                // HTTP server told us our session is gone (spec
-                // §Session Management — client MUST start a new
-                // session on 404). Re-initialize and retry once.
-                self.reinitialize().await?;
-                info!(
-                    "MCP server '{}' session re-initialized after expiry",
-                    self.name
-                );
-                self.validate_revision(name, revision).await?;
-                self.send_request("tools/call", params)
-                    .await
-                    .map_err(classify_mcp_error)?
-            }
-            Err(e) => return Err(classify_mcp_error(e)),
-        };
-
-        self.transport.reset_restart_counter();
+        let result = self
+            .dispatch_request("tools/call", params, revision.map(|r| (name, r)))
+            .await?;
 
         // Check if the result indicates an error
         if result.get("isError").and_then(|e| e.as_bool()) == Some(true) {
@@ -666,18 +768,23 @@ impl McpServer {
         }
     }
 
-    /// Send a JSON-RPC request and wait for the response.
-    async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(format!("MCP server '{}' is closed", self.name));
-        }
+    fn request_frame(&self, method: &str, params: Value) -> (u64, Value) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        });
+        (
+            id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }),
+        )
+    }
+
+    /// Send a handshake, catalog or stdio request under the dispatch lock.
+    async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.ensure_open()?;
+        let (id, request) = self.request_frame(method, params);
         self.transport
             .send_request(&self.name, &request, id, &self.tools_changed)
             .await
@@ -685,9 +792,7 @@ impl McpServer {
 
     /// Send a JSON-RPC notification (no response expected).
     async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(format!("MCP server '{}' is closed", self.name));
-        }
+        self.ensure_open()?;
         let notification = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -880,15 +985,13 @@ impl Tool for McpTool {
     }
 
     fn invocation_snapshot(&self) -> Result<Option<ToolInvocationSnapshot>, ToolError> {
-        let metadata = self.metadata_snapshot()?;
-        let revision = metadata.revision;
-        let tool = Arc::new(Self {
-            server: self.server.clone(),
-            raw_name: self.raw_name.clone(),
-            namespaced_name: self.namespaced_name.clone(),
-            pinned: Some(metadata),
-        });
-        Ok(Some(ToolInvocationSnapshot { tool, revision }))
+        Ok(Some(self.pin(self.metadata_snapshot()?)))
+    }
+
+    fn prepare_invocation(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<Option<ToolInvocationSnapshot>, ToolError>> {
+        Box::pin(async { Ok(Some(self.pin(self.prepare_metadata().await?))) })
     }
 
     fn execute<'a>(
@@ -897,7 +1000,7 @@ impl Tool for McpTool {
         _ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let revision = self.metadata_snapshot()?.revision;
+            let revision = self.prepare_metadata().await?.revision;
             self.server
                 .call_tool_at_revision(&self.raw_name, arguments, Some(revision))
                 .await
@@ -920,6 +1023,37 @@ impl Tool for McpTool {
 }
 
 impl McpTool {
+    fn pin(&self, metadata: McpToolMetadata) -> ToolInvocationSnapshot {
+        let revision = metadata.revision;
+        let tool = Arc::new(Self {
+            server: self.server.clone(),
+            raw_name: self.raw_name.clone(),
+            namespaced_name: self.namespaced_name.clone(),
+            pinned: Some(metadata),
+        });
+        ToolInvocationSnapshot { tool, revision }
+    }
+
+    async fn prepare_metadata(&self) -> Result<McpToolMetadata, ToolError> {
+        if let Ok(metadata) = self.metadata_snapshot() {
+            return Ok(metadata);
+        }
+        // A valid empty catalog removes metadata, not registered wrappers.
+        // No remaining tool may be available to observe a notification.
+        let _dispatch = self.server.dispatch.lock().await;
+        if let Ok(metadata) = self.metadata_snapshot() {
+            return Ok(metadata);
+        }
+        if let Err(error) = self.server.refresh_tools(false).await {
+            if self.server.transport.is_process_dead_error(&error) {
+                self.server.recover_stdio().await;
+            }
+            return Err(error.into());
+        }
+        self.server.ensure_catalog_quiet()?;
+        self.metadata_snapshot()
+    }
+
     fn metadata_snapshot(&self) -> Result<McpToolMetadata, ToolError> {
         self.pinned
             .clone()

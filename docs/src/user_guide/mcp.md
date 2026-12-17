@@ -140,30 +140,37 @@ If a **stdio** MCP server process crashes (detected via IO errors when calling a
 
 Recovery prepares the connection for a later call; it does **not** repeat the failed `tools/call`. The original error reaches the model even if recovery fails. HTTP send/body failures also surface without resubmission. A 404 rejecting an issued HTTP session is different: chaz reinitializes and retries once if the tool definition still matches, because the server rejected the request before running it. A 404 without an issued session is an ordinary error.
 
+If HTTP reinitialization fails or is cancelled, that invocation stops. The next request can attempt a clean handshake; a partially initialized session is not used. Explicit shutdown is terminal.
+
 Neither approval nor `readOnlyHint`/`idempotentHint` authorizes replay after a lost tool reply. See [Errors do not undo effects](tools.md#errors-do-not-undo-effects) before repeating an operation.
 
 ## When a tool definition changes
 
 Chaz resolves policy against one snapshot of a registered MCP tool. Before sending the call, it lazily refreshes `tools/list` if it has observed `notifications/tools/list_changed` or reinitialized the connection. A change to the description, input schema, or parsed behavioral hints invalidates the old snapshot. If the definition no longer matches, the tool was removed, or refresh did not complete cleanly, Chaz does not send the call. Unchanged definitions remain valid.
 
-| Situation                            | What happens                                                                                                 |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| Definition changes before dispatch   | A distinct invocation is needed; Chaz evaluates it under the current policy, including configured overrides. |
-| **Approve All** was already selected | It does not cover definitions discovered or changed after the approval prompt began.                         |
-| A new tool is added                  | Restart Chaz to register its name. Already-registered definitions can refresh without a restart.             |
+Chaz observes notifications while reading MCP responses; it does not run an independent listener for these updates. A notification emitted by the server is not necessarily observed before the next call. Discovery must finish all pages without an observed change during the listing. If the server keeps signaling changes during discovery, calls stay blocked until a quiet listing succeeds (retry startup or reconnect if the server could not be registered).
+
+The model receives tool schemas at the start of a turn. A fresh invocation in the same turn uses current policy but the model may still have the old schema. Start a fresh turn after Chaz has refreshed a changed schema.
+
+| Situation                                          | What happens                                                                                                                     |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Refresh finds a changed definition before dispatch | A distinct invocation is needed; Chaz evaluates it under the current policy, including configured overrides.                     |
+| **Approve All** was already selected               | It does not cover definitions discovered or changed after the approval prompt began.                                             |
+| A new tool is added                                | Restart Chaz to register its name. Already-registered definitions can refresh without a restart.                                 |
+| A registered name disappears and returns           | An invocation of the missing name triggers rediscovery. If found, it gets a new definition revision and fresh policy evaluation. |
 
 These checks bind approval to what the server reported. They cannot detect a behavior change the server does not report.
 
 ### Example: a read-only tool gains write access
 
 1. Use `inventory__lookup` while the server advertises it as read-only. With default policy, Chaz calls it without asking for approval.
-2. The server marks `lookup` destructive and signals `tools/list_changed`. If the next call was evaluated against the old definition, the model sees:
+2. The server marks `lookup` destructive. After Chaz observes `tools/list_changed` in a response, it refreshes before dispatching the next call. If the call was evaluated against the old definition, the model sees:
 
    ```text
    Tool error: MCP tool definition changed or was removed: inventory__lookup; start a new invocation
    ```
 
-3. Have the agent check the current definition and issue a new call if it still fits the task. With default policy the new call requires approval, even if you selected **Approve All** earlier in the turn. If you deny it, the call is not sent.
+3. Have the agent check the current definition and issue a new call if it still fits the task. If the refresh changed the input schema, start a fresh turn first so the model sees it. With default policy the new call requires approval, even if you selected **Approve All** earlier in the same turn. If you deny it, the call is not sent.
 
 ## Policy
 

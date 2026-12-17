@@ -652,6 +652,14 @@ pub trait Tool: Send + Sync {
         Ok(None)
     }
 
+    /// Prepare a snapshot before policy resolution. Dynamic tools may
+    /// rediscover missing metadata here; this must not execute the tool.
+    fn prepare_invocation(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<Option<ToolInvocationSnapshot>, ToolError>> {
+        Box::pin(async { self.invocation_snapshot() })
+    }
+
     /// Execute the tool with the given arguments and runtime context.
     fn execute<'a>(
         &'a self,

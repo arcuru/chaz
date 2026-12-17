@@ -20,8 +20,8 @@ use crate::security::SecurityContext;
 use crate::session::fixed_call::MatrixRelease;
 use crate::session::fixed_call::{MATRIX_HISTORY_TOOL, PairedMatrixWait};
 use crate::tool::{
-    NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolOutput,
-    ToolPolicyRegistry,
+    NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolError,
+    ToolOutput, ToolPolicyRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2639,10 +2639,30 @@ async fn run_prepared_turn(
                     }
                     let result = match tools.get(&call.name) {
                         Some(tool) => {
-                            // Capture the blanket-approval ceiling before pinning this call,
-                            // never after a user has spent time answering the prompt.
-                            let approval_cutoff = crate::tool::tool_revision_high_water();
-                            let snapshot = match tool.invocation_snapshot() {
+                            const SNAPSHOT_TIMEOUT_SECS: u64 = 60;
+                            let prepare = tokio::time::timeout(
+                                Duration::from_secs(SNAPSHOT_TIMEOUT_SECS),
+                                tool.prepare_invocation(),
+                            );
+                            let Some(snapshot) = until_cancelled(cancel, prepare).await else {
+                                record_cancelled_calls(
+                                    &recorder,
+                                    model_sequence,
+                                    call_index,
+                                    &tool_calls,
+                                )
+                                .await?;
+                                return Err(cancelled_outcome(
+                                    &recorder,
+                                    hub,
+                                    hook_ctx.as_ref(),
+                                    acc,
+                                )
+                                .await);
+                            };
+                            let snapshot = match snapshot.unwrap_or(Err(ToolError::Timeout {
+                                secs: SNAPSHOT_TIMEOUT_SECS,
+                            })) {
                                 Ok(snapshot) => snapshot,
                                 Err(error) => {
                                     let result = format!("Tool error: {error}");
@@ -2662,6 +2682,9 @@ async fn run_prepared_turn(
                                     continue;
                                 }
                             };
+                            // Capture the ceiling before prompting, never after
+                            // the user has spent time answering the prompt.
+                            let approval_cutoff = crate::tool::tool_revision_high_water();
                             let tool = snapshot
                                 .as_ref()
                                 .map_or(tool.as_ref(), |snapshot| snapshot.tool.as_ref());

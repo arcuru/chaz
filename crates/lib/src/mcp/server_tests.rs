@@ -701,6 +701,120 @@ async fn mcp_catalog_changes_gate_checked_stdio_dispatch() {
     server.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn mcp_catalog_pages_publish_together_and_reorder_keeps_revisions() {
+    use crate::mcp::test_support::Fixture;
+    use crate::test_support::{fresh_session, tool_context};
+    use crate::tool::ToolRegistry;
+
+    let fixture = Fixture::new("catalog");
+    let root = fixture.dir.path();
+    let state = root.join("catalog");
+    std::fs::write(&state, "pages").unwrap();
+    let server = Arc::new(start_initialized(&fixture.config).await.unwrap());
+    let tools = server.discover_and_wrap_tools("fixture").await.unwrap();
+    assert_eq!(server.tool_names(), ["echo", "target"]);
+    let echo = tools[0].invocation_snapshot().unwrap().unwrap();
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+
+    // Contaminated or invalid listings do not publish even their first page.
+    assert_eq!(echo.tool.execute(json!({}), &ctx).await.unwrap(), "ok");
+    for (value, error) in [
+        ("invalid-cursor", "invalid tools/list cursor"),
+        ("cycle", "repeated tools/list cursor"),
+    ] {
+        std::fs::write(&state, value).unwrap();
+        assert!(
+            echo.tool
+                .execute(json!({}), &ctx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(error)
+        );
+        assert_eq!(server.tool_names(), ["echo", "target"]);
+    }
+    std::fs::write(&state, "reordered").unwrap();
+    assert_eq!(echo.tool.execute(json!({}), &ctx).await.unwrap(), "ok");
+    assert_eq!(
+        tools[0].invocation_snapshot().unwrap().unwrap().revision,
+        echo.revision
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        "echo\necho\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("lists"))
+            .unwrap()
+            .lines()
+            .count(),
+        7
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_catalog_repeated_churn_fails_closed_until_quiet() {
+    use crate::mcp::test_support::Fixture;
+    use crate::test_support::{fresh_session, tool_context};
+    use crate::tool::ToolRegistry;
+
+    let fixture = Fixture::new("catalog");
+    let root = fixture.dir.path();
+    let state = root.join("catalog");
+    std::fs::write(&state, "notify").unwrap();
+    let server = Arc::new(start_initialized(&fixture.config).await.unwrap());
+    for _ in 0..2 {
+        assert!(
+            matches!(server.discover_and_wrap_tools("fixture").await, Err(error) if error.contains("changed during refresh"))
+        );
+        assert_eq!(server.tool_count(), 0);
+    }
+    std::fs::write(&state, "").unwrap();
+    let tools = server.discover_and_wrap_tools("fixture").await.unwrap();
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    tools[0].execute(json!({}), &ctx).await.unwrap(); // Observes a dirty signal.
+    std::fs::write(&state, "notify").unwrap();
+    for _ in 0..2 {
+        assert!(
+            tools[1]
+                .execute(json!({}), &ctx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed during refresh")
+        );
+    }
+    std::fs::write(&state, "empty").unwrap();
+    assert!(
+        tools[1]
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("was removed")
+    );
+    assert_eq!(server.tool_count(), 0);
+    std::fs::write(&state, "").unwrap();
+    // Direct unpinned execution also rediscovers a missing registered name.
+    assert_eq!(tools[1].execute(json!({}), &ctx).await.unwrap(), "ok");
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        "echo\ntarget\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("lists"))
+            .unwrap()
+            .lines()
+            .count(),
+        7
+    );
+    server.shutdown().await.unwrap();
+}
+
 /// Test that call_tool handles tool errors (isError: true).
 /// Uses the lifecycle server which supports all methods.
 #[tokio::test]
@@ -922,17 +1036,23 @@ async fn checked_http_404(changed: bool) {
     use crate::tool::ToolRegistry;
     use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
     use wiremock::matchers::{body_partial_json, method};
-    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     let mock = MockServer::start().await;
 
     // Two initialize calls expected: one at start, one after the
     // 404-triggered re-init.
+    let initializes = AtomicUsize::new(0);
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method": "initialize"})))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(fake_initialize_result("2025-11-25")),
-        )
+        .respond_with(move |req: &Request| {
+            let generation = initializes.fetch_add(1, AOrd::SeqCst);
+            let mut response = fake_initialize_result("2025-11-25");
+            response["id"] = req.body_json::<Value>().unwrap()["id"].clone();
+            ResponseTemplate::new(200)
+                .insert_header("Mcp-Session-Id", format!("session-{generation}"))
+                .set_body_json(response)
+        })
         .expect(2)
         .mount(&mock)
         .await;
@@ -950,10 +1070,10 @@ async fn checked_http_404(changed: bool) {
     let lists = AtomicUsize::new(0);
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method": "tools/list"})))
-        .respond_with(move |_: &Request| {
+        .respond_with(move |req: &Request| {
             let after_restart = lists.fetch_add(1, AOrd::SeqCst) > 0;
             ResponseTemplate::new(200).set_body_json(json!({
-                "jsonrpc": "2.0", "id": 1,
+                "jsonrpc": "2.0", "id": req.body_json::<Value>().unwrap()["id"],
                 "result": {"tools": [{"name": "echo", "description": if changed && after_restart { "new" } else { "old" }}]}
             }))
         })
@@ -963,12 +1083,11 @@ async fn checked_http_404(changed: bool) {
 
     // First tools/call → 404 (carries a session ID). A second call
     // is permitted only if discovery on the new session agrees.
-    struct ToolCallResponder {
-        calls: AtomicUsize,
-    }
-    impl Respond for ToolCallResponder {
-        fn respond(&self, _req: &Request) -> ResponseTemplate {
-            let n = self.calls.fetch_add(1, AOrd::SeqCst);
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/call"})))
+        .respond_with(move |req: &Request| {
+            let n = calls.fetch_add(1, AOrd::SeqCst);
             if n == 0 {
                 // Spec: server returns 404 on a request whose
                 // session has been terminated. No body required.
@@ -976,22 +1095,14 @@ async fn checked_http_404(changed: bool) {
             } else {
                 ResponseTemplate::new(200).set_body_json(json!({
                     "jsonrpc": "2.0",
-                    "id": 2,
+                    "id": req.body_json::<Value>().unwrap()["id"],
                     "result": {
                         "content": [{"type": "text", "text": "ok"}],
                         "isError": false
                     }
                 }))
             }
-        }
-    }
-
-    let responder = ToolCallResponder {
-        calls: AtomicUsize::new(0),
-    };
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({"method": "tools/call"})))
-        .respond_with(responder)
+        })
         .expect(if changed { 1 } else { 2 })
         .mount(&mock)
         .await;
@@ -1002,13 +1113,6 @@ async fn checked_http_404(changed: bool) {
         .await
         .unwrap()
         .remove(0);
-
-    // Seed a session ID so the 404 path triggers (drop-session
-    // logic only fires when a session was previously cached;
-    // without one a 404 is just an HTTP error).
-    if let Transport::Http(h) = &server.transport {
-        *h.session_id.lock().await = Some("seeded-session".to_string());
-    }
 
     let (_instance, session) = fresh_session().await;
     let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
@@ -1065,6 +1169,240 @@ async fn http_404_without_session_propagates_as_plain_error() {
         err.to_string().contains("404"),
         "expected raw 404 error, got: {err}"
     );
+}
+
+// Hold a response open across other admissions without depending on delays.
+struct HttpPost {
+    stream: tokio::net::TcpStream,
+    body: Value,
+}
+
+async fn expect_post(
+    listener: &tokio::net::TcpListener,
+    method: &str,
+    headers: Option<(&str, &str)>,
+) -> HttpPost {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let start = head.len();
+            assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+            if &head[start..] == "\r\n" {
+                break;
+            }
+        }
+        assert!(head.starts_with("POST / HTTP/1.1\r\n"));
+        let fields: HashMap<_, _> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+            .collect();
+        assert_eq!(fields.get("mcp-session-id").copied(), headers.map(|h| h.0));
+        assert_eq!(
+            fields.get("mcp-protocol-version").copied(),
+            headers.map(|h| h.1)
+        );
+        let mut body = vec![0; fields["content-length"].parse().unwrap()];
+        reader.read_exact(&mut body).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["method"], method);
+        HttpPost {
+            stream: reader.into_inner(),
+            body,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing wire POST {method}"))
+}
+
+impl HttpPost {
+    async fn reply(mut self, status: &str, sid: Option<&str>, body: Option<Value>) {
+        use tokio::io::AsyncWriteExt;
+
+        let body = body.map_or_else(String::new, |body| body.to_string());
+        let sid = sid.map_or_else(String::new, |sid| format!("Mcp-Session-Id: {sid}\r\n"));
+        self.stream.write_all(format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{sid}\r\n{body}",
+            body.len(),
+        ).as_bytes()).await.unwrap();
+    }
+
+    async fn result(self, sid: Option<&str>, result: Value) {
+        let body = json!({"jsonrpc":"2.0", "id":self.body["id"], "result":result});
+        self.reply("200 OK", sid, Some(body)).await;
+    }
+}
+
+async fn handshake(listener: &tokio::net::TcpListener, headers: (&str, &str)) -> HttpPost {
+    expect_post(listener, "initialize", None).await.result(Some(headers.0), json!({
+        "protocolVersion": headers.1,
+        "capabilities": if headers.0 == "partial" { json!({"prompts": {}}) } else { json!({"tools": {}}) },
+    })).await;
+    expect_post(listener, "notifications/initialized", Some(headers)).await
+}
+
+async fn http_wire_server() -> (tokio::net::TcpListener, Arc<McpServer>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = Arc::new(
+        McpServer::start(&http_config(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )))
+        .unwrap(),
+    );
+    let (init, ()) = tokio::join!(server.initialize(), async {
+        handshake(&listener, ("original", "2025-03-26"))
+            .await
+            .reply("202 Accepted", None, None)
+            .await;
+    });
+    init.unwrap();
+    (listener, server)
+}
+
+async fn expect_no_post(listener: &tokio::net::TcpListener) {
+    // All client futures have finished or been cancelled by this point.
+    assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+}
+
+#[tokio::test]
+async fn mcp_http_renewal_failure_and_cancellation_allow_distinct_recovery() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for (cancel, shutdown) in [(false, false), (true, false), (true, true)] {
+            let (listener, server) = http_wire_server().await;
+            let peer = server.clone();
+            let failed = tokio::spawn(async move { peer.call_tool("first", json!({})).await });
+            let first =
+                expect_post(&listener, "tools/call", Some(("original", "2025-03-26"))).await;
+            assert_eq!(first.body["params"]["name"], "first");
+            first.reply("404 Not Found", None, None).await;
+            let ack = handshake(&listener, ("partial", "2025-11-25")).await;
+            if cancel {
+                if shutdown {
+                    server.shutdown().await.unwrap();
+                }
+                failed.abort();
+                assert!(failed.await.unwrap_err().is_cancelled());
+                drop(ack);
+            } else {
+                ack.reply("503 Service Unavailable", None, None).await;
+                assert!(
+                    failed
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .contains("notification HTTP 503")
+                );
+            }
+            assert!(server.capabilities().tools);
+            assert!(!server.capabilities().prompts);
+
+            if shutdown {
+                assert!(
+                    server
+                        .call_tool("closed", json!({}))
+                        .await
+                        .unwrap_err()
+                        .contains("closed")
+                );
+                expect_no_post(&listener).await;
+                continue;
+            }
+
+            let renewed = ("renewed", "2025-06-18");
+            let (out, ()) = tokio::join!(server.call_tool("later", json!({})), async {
+                handshake(&listener, renewed)
+                    .await
+                    .reply("202 Accepted", None, None)
+                    .await;
+                let later = expect_post(&listener, "tools/call", Some(renewed)).await;
+                assert_eq!(later.body["params"]["name"], "later");
+                later
+                    .result(None, json!({"content":[{"type":"text","text":"ok"}]}))
+                    .await;
+            });
+            assert_eq!(out.unwrap(), "ok");
+            server.shutdown().await.unwrap();
+            assert!(
+                server
+                    .call_tool("closed", json!({}))
+                    .await
+                    .unwrap_err()
+                    .contains("closed")
+            );
+            expect_no_post(&listener).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_http_overlap_and_late_expiry_preserve_new_generation() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    let (listener, server) = http_wire_server().await;
+    let peer = server.clone();
+    let slow = tokio::spawn(async move { peer.call_tool("slow", json!({})).await });
+    let original = ("original", "2025-03-26");
+    let blocked = expect_post(&listener, "tools/call", Some(original)).await;
+    assert_eq!(blocked.body["params"]["name"], "slow");
+
+    let (out, ()) = tokio::join!(server.list_resources(), async {
+        expect_post(&listener, "resources/list", Some(original))
+            .await
+            .result(Some("ignore-me"), json!({"resources":[]}))
+            .await;
+    });
+    assert!(out.unwrap().is_empty());
+    let (out, ()) = tokio::join!(server.list_prompts(), async {
+        expect_post(&listener, "prompts/list", Some(original))
+            .await
+            .result(None, json!({"prompts":[]}))
+            .await;
+    });
+    assert!(out.unwrap().is_empty());
+
+    let renewed = ("renewed", "2025-11-25");
+    let (out, ()) = tokio::join!(server.call_tool("fast", json!({})), async {
+        let fast = expect_post(&listener, "tools/call", Some(original)).await;
+        assert_eq!(fast.body["params"]["name"], "fast");
+        fast.reply("404 Not Found", None, None).await;
+        handshake(&listener, renewed)
+            .await
+            .reply("202 Accepted", None, None)
+            .await;
+        let retry = expect_post(&listener, "tools/call", Some(renewed)).await;
+        assert_eq!(retry.body["params"]["name"], "fast");
+        retry
+            .result(None, json!({"content":[{"type":"text","text":"fast ok"}]}))
+            .await;
+    });
+    assert_eq!(out.unwrap(), "fast ok");
+
+    blocked.reply("404 Not Found", None, None).await;
+    let retry = expect_post(&listener, "tools/call", Some(renewed)).await;
+    assert_eq!(retry.body["params"]["name"], "slow");
+    // A second expiry is recorded but must not replay this invocation again.
+    retry.reply("404 Not Found", None, None).await;
+    assert!(slow.await.unwrap().unwrap_err().contains("session expired"));
+    let latest = ("latest", "2025-11-25");
+    let (out, ()) = tokio::join!(server.call_tool("no replay", json!({})), async {
+        handshake(&listener, latest)
+            .await
+            .reply("202 Accepted", None, None)
+            .await;
+        let call = expect_post(&listener, "tools/call", Some(latest)).await;
+        let error = json!({"jsonrpc":"2.0", "id":call.body["id"], "error":{"code":-32603,"message":"session expired (HTTP 404)"}});
+        call.reply("200 OK", None, Some(error)).await;
+    });
+    assert!(out.unwrap_err().contains("session expired"));
+    expect_no_post(&listener).await;
+    }).await.unwrap();
 }
 
 // ================================================================

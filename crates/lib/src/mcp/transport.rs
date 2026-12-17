@@ -84,8 +84,35 @@ impl Drop for RestartGuard<'_> {
 pub(super) struct HttpTransport {
     url: String,
     client: reqwest::Client,
-    pub(super) session_id: Mutex<Option<String>>,
-    protocol_version: Mutex<Option<String>>,
+    session: std::sync::Mutex<HttpSession>,
+}
+
+struct HttpSession {
+    id: Option<reqwest::header::HeaderValue>,
+    version: Option<String>,
+    epoch: u64,
+    needs_init: bool,
+}
+
+pub(super) struct HttpRequest {
+    post: reqwest::RequestBuilder,
+    epoch: u64,
+    had_session: bool,
+    initialize: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HttpRequestError {
+    #[error("MCP '{0}' session expired (HTTP 404)")]
+    Expired(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for HttpRequestError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
 }
 
 impl Transport {
@@ -97,15 +124,13 @@ impl Transport {
         Transport::Http(HttpTransport {
             url: url.to_string(),
             client: reqwest::Client::new(),
-            session_id: Mutex::new(None),
-            protocol_version: Mutex::new(None),
+            session: std::sync::Mutex::new(HttpSession {
+                id: None,
+                version: None,
+                epoch: 0,
+                needs_init: true,
+            }),
         })
-    }
-
-    pub(super) async fn set_protocol_version(&self, version: &str) {
-        if let Transport::Http(h) = self {
-            *h.protocol_version.lock().await = Some(version.to_string());
-        }
     }
 
     pub(super) async fn send_request(
@@ -120,7 +145,13 @@ impl Transport {
                 s.send_request(server_name, request, id, tools_changed)
                     .await
             }
-            Transport::Http(h) => h.send_request(server_name, request, tools_changed).await,
+            Transport::Http(h) => {
+                let initialize = request["method"] == "initialize";
+                let prepared = h.prepare(server_name, request, initialize, || Ok(()))?;
+                h.send_request(server_name, prepared, tools_changed)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
         }
     }
 
@@ -141,10 +172,6 @@ impl Transport {
                 || error.contains("write error")
                 || error.contains("read error")
                 || error.contains("Broken pipe"))
-    }
-
-    pub(super) fn is_session_expired_error(&self, error: &str) -> bool {
-        matches!(self, Transport::Http(_)) && error.contains("session expired (HTTP 404)")
     }
 
     pub(super) async fn restart(&self, name: &str) -> Result<(), String> {
@@ -502,6 +529,26 @@ impl StdioTransport {
     }
 }
 impl HttpTransport {
+    pub(super) fn needs_init(&self) -> bool {
+        self.session.lock().unwrap().needs_init
+    }
+
+    pub(super) fn begin_initialize(&self) {
+        let mut session = self.session.lock().unwrap();
+        session.epoch += 1;
+        session.id = None;
+        session.version = None;
+        session.needs_init = true;
+    }
+
+    pub(super) fn set_protocol_version(&self, version: &str) {
+        self.session.lock().unwrap().version = Some(version.to_string());
+    }
+
+    pub(super) fn finish_initialize(&self) {
+        self.session.lock().unwrap().needs_init = false;
+    }
+
     /// Build a POST request carrying a JSON-RPC payload + the optional
     /// session header + the negotiated `MCP-Protocol-Version` (post-init).
     ///
@@ -510,7 +557,7 @@ impl HttpTransport {
     /// Header. Before initialize completes the field is None and the
     /// header is omitted; older servers fall back to assuming
     /// `2025-03-26` per spec, which is harmless.
-    async fn build_post(&self, payload_str: String) -> reqwest::RequestBuilder {
+    fn build_post(&self, session: &HttpSession, payload_str: String) -> reqwest::RequestBuilder {
         let mut req = self
             .client
             .post(&self.url)
@@ -518,27 +565,50 @@ impl HttpTransport {
             .header("Accept", "application/json, text/event-stream")
             .body(payload_str);
 
-        if let Some(sid) = self.session_id.lock().await.as_ref() {
+        if let Some(sid) = &session.id {
             req = req.header("Mcp-Session-Id", sid);
         }
-        if let Some(ver) = self.protocol_version.lock().await.as_ref() {
+        if let Some(ver) = &session.version {
             req = req.header("MCP-Protocol-Version", ver);
         }
         req
     }
 
-    async fn send_request(
+    /// Capture ready state, headers and the caller's final admission check
+    /// together, excluding concurrent expiry. Only the handshake may use
+    /// unpublished headers.
+    pub(super) fn prepare(
         &self,
         server_name: &str,
         request: &Value,
-        tools_changed: &AtomicBool,
-    ) -> Result<Value, String> {
+        initialize: bool,
+        admit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<HttpRequest, String> {
         let request_str = serde_json::to_string(request).map_err(|e| e.to_string())?;
         debug!("MCP '{server_name}' → {request_str}");
+        let session = self.session.lock().unwrap();
+        if !initialize && session.needs_init {
+            return Err(format!(
+                "MCP '{server_name}' HTTP session needs initialization"
+            ));
+        }
+        admit()?;
+        Ok(HttpRequest {
+            post: self.build_post(&session, request_str),
+            epoch: session.epoch,
+            had_session: session.id.is_some(),
+            initialize,
+        })
+    }
 
-        let resp = self
-            .build_post(request_str)
-            .await
+    pub(super) async fn send_request(
+        &self,
+        server_name: &str,
+        request: HttpRequest,
+        tools_changed: &AtomicBool,
+    ) -> Result<Value, HttpRequestError> {
+        let resp = request
+            .post
             .send()
             .await
             .map_err(|e| format!("MCP '{server_name}' HTTP error: {e}"))?;
@@ -547,26 +617,24 @@ impl HttpTransport {
             let status = resp.status();
             // 404 on a request that carried a session ID means the
             // server has terminated the session (spec §Session
-            // Management). Drop the stale session/version so the
-            // McpServer-level retry can re-initialize cleanly.
-            if status == reqwest::StatusCode::NOT_FOUND {
-                let had_session = self.session_id.lock().await.is_some();
-                if had_session {
-                    *self.session_id.lock().await = None;
-                    *self.protocol_version.lock().await = None;
-                    return Err(format!("MCP '{server_name}' session expired (HTTP 404)"));
+            // Management). A delayed rejection must not invalidate a newer
+            // generation, but it still proves this particular call was rejected.
+            if status == reqwest::StatusCode::NOT_FOUND && request.had_session {
+                let mut session = self.session.lock().unwrap();
+                if session.epoch == request.epoch {
+                    session.needs_init = true;
                 }
+                return Err(HttpRequestError::Expired(server_name.into()));
             }
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("MCP '{server_name}' HTTP {status}: {body}"));
+            return Err(format!("MCP '{server_name}' HTTP {status}: {body}").into());
         }
 
-        // Track session ID from response headers
-        if let Some(sid) = resp.headers().get("mcp-session-id")
-            && let Ok(sid_str) = sid.to_str()
-        {
-            *self.session_id.lock().await = Some(sid_str.to_string());
-        }
+        let sid = if request.initialize {
+            resp.headers().get("mcp-session-id").cloned()
+        } else {
+            None
+        };
 
         let content_type = resp
             .headers()
@@ -580,12 +648,16 @@ impl HttpTransport {
             .await
             .map_err(|e| format!("MCP '{server_name}' HTTP body error: {e}"))?;
 
-        if content_type.contains("text/event-stream") {
+        let result = if content_type.contains("text/event-stream") {
             parse_sse_body(server_name, &body, tools_changed)
         } else {
             debug!("MCP '{server_name}' ← {body}");
             parse_jsonrpc_response(server_name, &body)
+        }?;
+        if let Some(sid) = sid {
+            self.session.lock().unwrap().id = Some(sid);
         }
+        Ok(result)
     }
 
     async fn send_notification(
@@ -596,19 +668,18 @@ impl HttpTransport {
         let notif_str = serde_json::to_string(notification).map_err(|e| e.to_string())?;
         debug!("MCP '{server_name}' → {notif_str}");
 
-        let resp = self
-            .build_post(notif_str)
-            .await
+        let post = self.build_post(&self.session.lock().unwrap(), notif_str);
+        let resp = post
             .send()
             .await
             .map_err(|e| format!("MCP '{server_name}' HTTP error: {e}"))?;
 
         if !resp.status().is_success() {
-            warn!(
+            return Err(format!(
                 "MCP '{server_name}' notification HTTP {}: {}",
                 resp.status(),
                 resp.text().await.unwrap_or_default()
-            );
+            ));
         }
         Ok(())
     }

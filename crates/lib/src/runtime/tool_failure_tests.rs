@@ -316,10 +316,32 @@ fn line_count(path: &std::path::Path) -> usize {
 
 #[tokio::test]
 async fn mcp_catalog_changes_outgrow_turn_approve_all() {
+    catalog_approval_cases(CatalogChange::Lazy).await;
+}
+
+#[tokio::test]
+async fn mcp_catalog_refresh_while_approval_pending_outgrows_cutoff() {
+    catalog_approval_cases(CatalogChange::WhilePending).await;
+}
+
+#[tokio::test]
+async fn mcp_catalog_restored_after_empty_requires_fresh_approval() {
+    catalog_approval_cases(CatalogChange::AfterEmpty).await;
+}
+
+enum CatalogChange {
+    Lazy,
+    WhilePending,
+    AfterEmpty,
+}
+
+async fn catalog_approval_cases(timing: CatalogChange) {
     use crate::bridge::ApprovalExchange;
     use crate::mcp::test_support::Fixture;
     use crate::tool::RiskLevel;
 
+    let refresh_pending = !matches!(timing, CatalogChange::Lazy);
+    let empty = matches!(timing, CatalogChange::AfterEmpty);
     for (mode, change, new_risk) in [
         ("catalog", "schema", RiskLevel::Medium),
         ("catalog-read-only", "destructive", RiskLevel::High),
@@ -334,8 +356,16 @@ async fn mcp_catalog_changes_outgrow_turn_approve_all() {
         let ctx = tool_context(session, registry);
         let mock = Arc::new(MockBackend::new());
         let call = |id: &str, name: &str| (id.into(), format!("fixture__{name}"), "{}".into());
-        mock.push_tool_calls([call("first", "echo"), call("stale", "target")]);
-        mock.push_tool_calls([call("fresh", "target"), call("unchanged", "echo")]);
+        if refresh_pending {
+            mock.push_tool_calls([call("first", "echo")]);
+        } else {
+            mock.push_tool_calls([call("first", "echo"), call("stale", "target")]);
+        }
+        if empty {
+            mock.push_tool_calls([call("fresh", "target")]);
+        } else {
+            mock.push_tool_calls([call("fresh", "target"), call("unchanged", "echo")]);
+        }
         mock.push_text("done");
         let backend = BackendManager::with_mock(mock, empty_secrets().await);
         let policies = ToolPolicyRegistry::empty();
@@ -347,7 +377,20 @@ async fn mcp_catalog_changes_outgrow_turn_approve_all() {
         let approvals = async {
             let first = rx.recv().await.unwrap();
             assert_eq!(first.info.name, "fixture__echo");
-            std::fs::write(root.join("catalog"), change).unwrap();
+            std::fs::write(root.join("catalog"), if empty { "empty" } else { change }).unwrap();
+            if refresh_pending {
+                let defs = server.discover_and_wrap_tools("fixture").await.unwrap();
+                assert_eq!(defs.len(), if empty { 0 } else { 2 });
+            }
+            if empty {
+                // Restore on the wire without notifying or publishing locally.
+                let restored = if new_risk == RiskLevel::Medium {
+                    ""
+                } else {
+                    change
+                };
+                std::fs::write(root.join("catalog"), restored).unwrap();
+            }
             first
                 .decision_tx
                 .send(ApprovalDecision::ApproveAll)
@@ -356,8 +399,8 @@ async fn mcp_catalog_changes_outgrow_turn_approve_all() {
             assert_eq!(fresh.info.name, "fixture__target");
             assert_eq!(fresh.info.risk_level, new_risk);
             assert_eq!(
-                std::fs::read_to_string(root.join("calls")).unwrap(),
-                "echo\n"
+                std::fs::read_to_string(root.join("calls")).unwrap_or_default(),
+                if empty { "" } else { "echo\n" }
             );
             fresh.decision_tx.send(ApprovalDecision::Approve).unwrap();
         };
@@ -384,13 +427,24 @@ async fn mcp_catalog_changes_outgrow_turn_approve_all() {
         assert!(rx.try_recv().is_err());
         assert_eq!(
             std::fs::read_to_string(root.join("calls")).unwrap(),
-            "echo\ntarget\necho\n"
+            if empty {
+                "target\n"
+            } else {
+                "echo\ntarget\necho\n"
+            }
         );
-        assert!(recorder.records.lock().unwrap().iter().any(|record| matches!(
-            record,
-            RuntimeRecord::ToolResult { call_id, outcome: ToolResultOutcome::Error, output, .. }
-                if call_id == "stale" && output.contains("definition changed or was removed")
-        )));
+        assert_eq!(
+            line_count(&root.join("lists")),
+            if refresh_pending { 3 } else { 2 }
+        );
+        if empty || !refresh_pending {
+            let stale_id = if empty { "first" } else { "stale" };
+            assert!(recorder.records.lock().unwrap().iter().any(|record| matches!(
+                record,
+                RuntimeRecord::ToolResult { call_id, outcome: ToolResultOutcome::Error, output, .. }
+                    if call_id == stale_id && output.contains("definition changed or was removed")
+            )));
+        }
         server.shutdown().await.unwrap();
     }
 }
