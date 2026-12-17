@@ -483,6 +483,9 @@ if [[ $THREADS -eq 0 && $REAL_MODEL -eq 0 ]]; then
 	mkdir -m 700 "$WORKSPACE/image-handoff"
 	printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQWd0HAAI8AVbKoST0AAAAAElFTkSuQmCC' |
 		base64 -d >"$WORKSPACE/sample.png"
+	# Another valid still PNG, so substitution reaches the digest check.
+	printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' |
+		base64 -d >"$WORKSPACE/replacement.png"
 	cat >"$WORKSPACE/generate-png" <<'EOF'
 #!/bin/sh
 set -eu
@@ -1513,7 +1516,14 @@ for mode in missing mismatch stale; do
 	[[ ${#staged[@]} -eq 1 && -f ${staged[0]} ]] || fail "expected one private staged image"
 	case "$mode" in
 	missing) rm -- "${staged[0]}"; reason='local PNG unavailable or mismatched: No such file' ;;
-	mismatch) printf 'X' >>"${staged[0]}"; reason='trailing data after PNG end' ;;
+	mismatch)
+		IFS= read -r header <"${staged[0]}"
+		{
+			printf '%s\n' "$header"
+			cat "$WORKSPACE/replacement.png"
+		} >"${staged[0]}"
+		reason='image handoff content changed'
+		;;
 	stale) reason='Matrix image origin is not part of the current live thread binding' ;;
 	esac
 	if [[ -n $PAUSED_BRIDGE ]]; then
