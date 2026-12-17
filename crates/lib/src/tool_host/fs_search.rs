@@ -106,37 +106,69 @@ pub(super) fn search(
     };
     // Open every component by handle, never by a re-resolved joined path. In
     // particular, neither a directory swap nor a symlinked .gitignore can
-    // redirect reading past the authorized subtree. Ancestors of the grant
-    // are only opened for resolution, never listed or read for ignore rules.
+    // redirect reading past the authorized subtree. Keep the in-grant handles
+    // so we can find the nearest repository before applying any ignore rules.
     let mut fd = open("/", OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())
         .map_err(io::Error::from)
         .map_err(search_error)?;
     let mut current = PathBuf::from("/");
+    let mut directories = Vec::new();
     let mut components = base.iter().skip(1).peekable();
-    while let Some(name) = components.next() {
-        if scan.stopped() || (current.starts_with(&grant_root) && !scan.add_rules(&fd, &current)) {
+    let leaf = loop {
+        if scan.stopped() {
             return Ok(scan.finish());
         }
-        current.push(name);
+        let Some(name) = components.next() else {
+            break None;
+        };
         if name == ".git" {
             return Ok(scan.finish());
         }
         if components.peek().is_none()
             && kind(&fd, Path::new(name)).map_err(search_error)? == FileType::RegularFile
         {
-            if !scan.ignored(&current, false) {
-                scan.file(&fd, Path::new(name), Path::new(name));
+            let name = Path::new(name);
+            // A grant for the file itself does not authorize consulting its parent.
+            if !current.starts_with(&grant_root) {
+                scan.file(&fd, name, name);
+                return Ok(scan.finish());
             }
-            return Ok(scan.finish());
+            break Some(name);
         }
-        if scan.ignored(&current, true) {
-            return Ok(scan.finish());
-        }
-        fd = openat(&fd, name, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())
+        let child = openat(&fd, name, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())
             .map_err(io::Error::from)
             .map_err(search_error)?;
+        if current.starts_with(&grant_root) {
+            directories.push((current.clone(), fd));
+        }
+        current.push(name);
+        fd = child;
+    };
+    directories.push((current, fd));
+    let mut start = 0;
+    for (idx, (_, fd)) in directories.iter().enumerate().rev() {
+        if scan.stopped() {
+            return Ok(scan.finish());
+        }
+        if is_repo_root(fd).map_err(search_error)? {
+            start = idx;
+            break;
+        }
     }
-    scan.directory(&fd, &base, Path::new(""), 0);
+    for (path, fd) in &directories[start..] {
+        if scan.stopped() || scan.ignored(path, true) || !scan.add_rules(fd, path) {
+            return Ok(scan.finish());
+        }
+    }
+    let (path, fd) = directories.pop().expect("search base handle");
+    drop(directories);
+    if let Some(name) = leaf {
+        if !scan.ignored(&base, false) {
+            scan.file(&fd, name, name);
+        }
+    } else if !scan.stopped() {
+        scan.children(&fd, &path, Path::new(""), 0);
+    }
     Ok(scan.finish())
 }
 
@@ -150,6 +182,16 @@ fn kind(dir: impl AsFd, name: &Path) -> io::Result<FileType> {
     Ok(FileType::from_raw_mode(
         statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
     ))
+}
+
+// A worktree marker is identified by its type only; never open it or follow
+// its target. A symlink does not establish a repository boundary.
+fn is_repo_root(dir: &OwnedFd) -> io::Result<bool> {
+    match kind(dir, Path::new(".git")) {
+        Ok(kind) => Ok(matches!(kind, FileType::Directory | FileType::RegularFile)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 // Bound reads even if a regular file grows between stat and reading.
@@ -250,11 +292,22 @@ impl Scan<'_> {
             self.skipped += 1;
             return;
         }
+        let outer = match is_repo_root(fd) {
+            Ok(true) => Some(std::mem::take(&mut self.rules)),
+            Ok(false) => None,
+            Err(_) => {
+                self.skipped += 1;
+                return;
+            }
+        };
         let inherited = self.rules.len();
         if self.add_rules(fd, absolute) {
             self.children(fd, absolute, relative, depth);
         }
         self.rules.truncate(inherited);
+        if let Some(outer) = outer {
+            self.rules = outer;
+        }
     }
 
     fn children(&mut self, fd: &OwnedFd, absolute: &Path, relative: &Path, depth: usize) {
@@ -453,6 +506,76 @@ impl Scan<'_> {
 mod tests {
     use super::*;
     use crate::tool_host::GrepQuery;
+
+    #[test]
+    fn fs_search_scopes_ignores_to_repository_boundaries() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let checkout = root.join("ignored/checkout");
+        fs::create_dir_all(checkout.join("a-nested/.git")).unwrap();
+        fs::create_dir_all(checkout.join("b-symlink")).unwrap();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        // A regular .git marker is enough; its target must not be resolved.
+        fs::write(checkout.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        symlink("../a-nested/.git", checkout.join("b-symlink/.git")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored/\nplain/*.txt\n").unwrap();
+        fs::write(checkout.join(".gitignore"), "outer.txt\n").unwrap();
+        fs::write(checkout.join("a-nested/.gitignore"), "inner.txt\n").unwrap();
+        for path in [
+            "ignored/checkout/a-nested/outer.txt",
+            "ignored/checkout/a-nested/inner.txt",
+            "ignored/checkout/b-symlink/outer.txt",
+            "ignored/checkout/outer.txt",
+            "ignored/checkout/visible.txt",
+            "plain/hidden.txt",
+        ] {
+            fs::write(root.join(path), "needle\n").unwrap();
+        }
+
+        let allow = Allowlist::Only(vec![root.to_str().unwrap().into()]);
+        let query = |base: &Path, grep| FileSearch {
+            path: base.to_str().unwrap().into(),
+            glob: Some("**/*.txt".into()),
+            offset: 1,
+            limit: 100,
+            grep,
+            deadline: None,
+            cancel: None,
+        };
+        for (base, expected) in [
+            (&checkout, "\"a-nested/outer.txt\"\n\"visible.txt\""),
+            (&root, "[no results]"),
+            (&root.join("plain"), "[no results]"),
+        ] {
+            assert_eq!(
+                search(query(base, None), Some(&allow)).unwrap(),
+                expected,
+                "{}",
+                base.display()
+            );
+        }
+        for (file, expected) in [
+            ("a-nested/outer.txt", "\"outer.txt\":1\n1:needle"),
+            ("a-nested/inner.txt", "[no results]"),
+            ("b-symlink/outer.txt", "[no results]"),
+            ("outer.txt", "[no results]"),
+            ("visible.txt", "\"visible.txt\":1\n1:needle"),
+        ] {
+            let grep = GrepQuery {
+                pattern: "needle".into(),
+                literal: true,
+                ignore_case: false,
+                context: 0,
+            };
+            assert_eq!(
+                search(query(&checkout.join(file), Some(grep)), Some(&allow)).unwrap(),
+                expected,
+                "{file}"
+            );
+        }
+    }
 
     #[test]
     fn fs_search_stops_on_cancellation_or_expired_deadline() {
