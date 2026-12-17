@@ -1293,6 +1293,7 @@ mod tests {
             let chunk = || OutboundChunk {
                 body: "reply".into(),
                 idempotency_key: "nonce".into(),
+                matrix_reply: None,
             };
             let sending = tokio::spawn(send_chunk(gate.clone(), http.clone(), channel, chunk()));
             let (_socket, head) = timeout(deadline, accept()).await.unwrap();
