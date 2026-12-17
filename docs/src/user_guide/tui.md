@@ -210,14 +210,17 @@ The TUI has four main pieces:
 3. **Status bar** — context meter, agent and model above sync notices, usage, cost and session name. A single-agent
    session shows `agent: <name> · model: <model>`; a multi-agent session lists
    the whole roster with the host marked `*` and each agent's model
-   (`agents: alpha*→opus, beta→haiku`), collapsing to a count if it would
-   overflow. `ctx <used>/<max> (<percent>%) tok` shows the host's last reported input
-   count, effective input budget, and occupancy percentage (see [Context usage](#context-usage)).
+   (`agents: alpha*→opus, beta→haiku`), collapsing to a count and the marked
+   host (with its model if it fits). `ctx <used>/<max> (<percent>%) tok` shows the
+   resolved agent's latest input count, effective input budget, and occupancy
+   percentage. In a multi-agent session `ctx(<agent>)` names the owner, which
+   need not be the host (see [Context usage](#context-usage)).
    The meter disappears when usage is unknown or space is tight. The second row shows
    running totals (`<prompt>/<completion> tok • <cached>% cached • $<cost>`)
    across **all** agents. `DEBUG` / `EXP` indicate enabled modes. Notices such as
    `⚠ refresh failed (cached)` take priority over totals when space runs out
-   (see [Responsiveness](#responsiveness-and-background-refresh)).
+   (see [Responsiveness](#responsiveness-and-background-refresh)). When only one
+   status row fits, it keeps the session name and mode flags instead of context and totals.
 4. **Input box** — type messages and commands. Slash commands open an inline completion popup with grouped categories; arrow keys move the highlight. The input wraps at the terminal edge and grows with the draft, capped so it never takes the whole frame (a long draft squeezes the transcript instead); past that cap the box scrolls to keep the cursor visible. Use `Alt+Enter` for a new line, `Enter` to send, and `Left`/`Right` to move by a visible character (including combined Unicode characters).
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
@@ -452,8 +455,8 @@ messages and Matrix delivery do not change.
 ## Context usage
 
 The status bar's `ctx 57k/1M (5.7%) tok` pair is separate from running
-prompt/completion totals. It uses the host agent's latest call, not the sum of
-all tool-loop inputs. While a request is held, Chaz estimates its actual
+prompt/completion totals. It uses the latest call matching the TUI's resolved
+agent and model, not the sum of all tool-loop inputs. While a request is held, Chaz estimates its actual
 projected messages and tool definitions locally. A reported input count replaces
 that estimate, including a reported zero. `~` on the context numerator identifies local token counting rather than a
 provider report. Neither count includes messages arriving after that call.

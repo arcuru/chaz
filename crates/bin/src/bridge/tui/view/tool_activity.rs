@@ -75,51 +75,92 @@ pub(super) fn render_approval_panel_with_diff(
         &raw_preview,
         inner.width.saturating_sub(ARGS_LABEL.len() as u16),
     );
-    let mut lines = vec![Line::from(vec![
-        Span::styled(ARGS_LABEL, theme::dim()),
-        Span::raw(args_preview),
-    ])];
-    lines.extend(diff);
+    let mut lines = Vec::new();
+    if inner.height >= 2 {
+        lines.push(Line::from(vec![
+            Span::styled(ARGS_LABEL, theme::dim()),
+            Span::raw(args_preview),
+        ]));
+        lines.extend(diff.into_iter().take(usize::from(inner.height - 2)));
+    }
 
-    let mut buttons = Vec::new();
-    let row_y = inner.y.saturating_add(lines.len() as u16);
-    let mut x = inner.x;
-    for (label, color, target) in [
+    let controls = [
         (
-            " [y] approve ",
+            "[y] approve",
+            "approve",
             theme::palette().accent,
             ClickTarget::ApprovalApprove,
         ),
         (
-            " [n] deny ",
+            "[n] deny",
+            "deny",
             theme::palette().error,
             ClickTarget::ApprovalDeny,
         ),
         (
-            " [a] approve all ",
+            "[a] approve all",
+            "approve all",
             theme::palette().warn,
             ClickTarget::ApprovalApproveAll,
         ),
-    ] {
-        let width = label.len() as u16;
-        if row_y < inner.bottom() && x.saturating_add(width) <= inner.right() {
+    ];
+    let width = usize::from(inner.width);
+    let full = controls
+        .iter()
+        .map(|(label, ..)| label.len())
+        .sum::<usize>()
+        + 4
+        <= width;
+    let compact = controls
+        .iter()
+        .map(|(_, label, ..)| label.len())
+        .sum::<usize>()
+        + 2
+        <= width;
+    let mut buttons = Vec::new();
+    let row_y = inner.y.saturating_add(lines.len() as u16);
+    let mut x = inner.x;
+    if row_y < inner.bottom() {
+        for (long, short, color, target) in controls {
+            // If even the compact row won't fit, prioritize the safe refusal.
+            if !compact && !matches!(target, ClickTarget::ApprovalDeny) {
+                continue;
+            }
+            let label = if full || (!compact && long.len() <= width) {
+                long
+            } else {
+                short
+            };
+            let gap = if full { "  " } else { " " };
+            let gap_width = if buttons.is_empty() {
+                0
+            } else {
+                gap.len() as u16
+            };
+            let start = x.saturating_add(gap_width);
+            let end = start.saturating_add(label.len() as u16);
+            if end > inner.right() {
+                continue;
+            }
             click_regions.push(ClickRegion {
-                x,
+                x: start,
                 y: row_y,
-                w: width,
+                w: label.len() as u16,
                 h: 1,
                 target,
             });
+            if gap_width != 0 {
+                buttons.push(Span::raw(gap));
+            }
+            buttons.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(theme::palette().selected_fg)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            x = end;
         }
-        buttons.push(Span::styled(
-            label,
-            Style::default()
-                .fg(theme::palette().selected_fg)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
-        ));
-        buttons.push(Span::raw("  "));
-        x = x.saturating_add(width + 2);
     }
     lines.push(Line::from(buttons));
     f.render_widget(Paragraph::new(lines).style(theme::text()), inner);

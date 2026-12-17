@@ -92,7 +92,12 @@ fn context_segment(
     } else {
         human_tokens(tab.context_budget as u64)
     };
-    (format!(" ctx {used}/{max}{percentage} tok"), ratio)
+    let label = if tab.roster.len() > 1 {
+        format!("ctx({})", content::safe_line(&tab.current_agent))
+    } else {
+        "ctx".into()
+    };
+    (format!(" {label} {used}/{max}{percentage} tok"), ratio)
 }
 
 /// One-line preview of a ToolCall entry's content. Server writes ToolCall
@@ -1049,7 +1054,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             )
         }
     };
-    // Only the host's latest call belongs with its effective input budget;
+    // Match the resolved agent's latest call to its effective input budget;
     // aggregate prompt usage sums ReAct calls and is not context occupancy.
     let (ctx_segment, ratio) = context_segment(tab, telemetry);
     // Window the cached transcript: only the logical lines that intersect
@@ -1237,7 +1242,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let available = width.saturating_sub(primary.width() + 2) as u16;
     let agent_segment = if multi_agent && agent_segment.width() > available as usize {
         if let Some(host) = roster.iter().find(|r| r.is_host) {
-            format!("{} agents · host {}", roster.len(), host.name)
+            let label = format!("{} agents · host {}", roster.len(), host.name);
+            let with_model = format!("{label}→{}", model_slug(&host.model));
+            if !host.model.is_empty() && with_model.width() <= usize::from(available) {
+                with_model
+            } else {
+                label
+            }
         } else {
             format!("{} agents", roster.len())
         }
@@ -1288,8 +1299,25 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         ),
         theme::dim(),
     ));
-    let status_lines = if observer || (chunks[4].height == 1 && !state.is_empty()) {
+    let status_lines = if observer {
         vec![secondary]
+    } else if chunks[4].height == 1 {
+        let flags = format!("{debug_indicator}{expand_indicator}");
+        let name = content::clipped(
+            &session_label,
+            width.saturating_sub(flags.width() + 1) as u16,
+        );
+        let mut compact = Line::from(vec![
+            Span::styled(format!(" {name}"), theme::dim()),
+            Span::styled(flags, theme::accent_bold()),
+        ]);
+        if !state.is_empty() {
+            compact.push_span(Span::styled(
+                format!(" · {}", content::safe_line(state)),
+                theme::warn(),
+            ));
+        }
+        vec![compact]
     } else {
         vec![primary, secondary]
     };
@@ -1343,7 +1371,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    render_completion_popup(f, app, chunks[1], chunks[6]);
+    // Keep the draft and completion state, but don't cover an approval with
+    // the popup or publish completion hit regions while it is hidden.
+    if !has_approval {
+        render_completion_popup(f, app, chunks[1], chunks[6]);
+    }
 }
 
 fn render_composer(
@@ -2841,7 +2873,7 @@ mod chat_frame_tests {
     }
 
     #[tokio::test]
-    async fn toolbar_context_uses_last_host_call_and_current_model_budget() {
+    async fn toolbar_context_uses_resolved_agent_call_and_current_model_budget() {
         use chaz_core::runtime::{ResponseMetadata, TokenUsage};
         use chaz_core::session::{EntryType, SessionEntry};
         let mut app = test_app("", 0).await;
@@ -3496,34 +3528,75 @@ mod transcript_tests {
     }
 
     #[tokio::test]
-    async fn collapsed_roster_footer_uses_only_marked_host() {
+    async fn one_row_footer_keeps_session_identity_and_modes() {
+        let (_instance, mut app) = app_with(Vec::new()).await;
+        app.input = "one\ntwo\nthree\nfour\nfive".into();
+        app.cursor = app.input.len();
+        app.active_mut().session_name = Some("short-terminal-session".into());
+        app.active_mut().expand_all = true;
+        app.debug_mode = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(
+            screen.contains("short-terminal-session | DEBUG | EXP"),
+            "{screen}"
+        );
+        assert!(screen.contains("five"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn collapsed_roster_footer_distinguishes_context_owner_from_host() {
         use crate::bridge::tui::RosterAgent;
+        use chaz_core::session::usage::{LastCall, SessionTelemetry};
 
         let (_instance, mut app) = app_with(Vec::new()).await;
         app.active_mut().current_agent = "local".into();
+        app.active_mut().effective_model = "fixture".into();
+        app.active_mut().context_budget = 10_000;
+        app.active_mut().live.telemetry = Some(SessionTelemetry {
+            last_calls: [("local", 1500), ("remote", 9000)]
+                .map(|(agent, tokens)| {
+                    (
+                        agent.into(),
+                        LastCall {
+                            requested_model: "fixture".into(),
+                            wire_model: None,
+                            context_tokens: Some(tokens),
+                            timestamp: Utc::now(),
+                            context_estimated: false,
+                        },
+                    )
+                })
+                .into(),
+            ..Default::default()
+        });
         app.active_mut().roster = vec![
             RosterAgent {
                 name: "local".into(),
-                model: "long-local-model-name".into(),
+                model: "a-local-model-name-that-will-not-fit-in-the-full-roster".into(),
                 is_host: false,
             },
             RosterAgent {
                 name: "remote".into(),
-                model: "long-remote-model-name".into(),
+                model: "provider/remote-model".into(),
                 is_host: true,
             },
         ];
-        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
         let labels = [true, false].map(|is_host| {
             app.active_mut().roster[1].is_host = is_host;
             terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
             screen_text(&terminal)
                 .lines()
-                .find_map(|line| line.strip_prefix(" ctx unknown/unknown tok  "))
+                .find_map(|line| {
+                    line.split_once("ctx(local) 1.5k/10k (15.0%) tok  ")
+                        .map(|(_, roster)| roster)
+                })
                 .expect("primary footer row")
                 .to_owned()
         });
-        assert_eq!(labels, ["2 agents · host remote", "2 agents"]);
+        assert_eq!(labels, ["2 agents · host remote→remote-model", "2 agents"]);
     }
 
     #[tokio::test]
