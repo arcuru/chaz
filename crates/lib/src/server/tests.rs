@@ -8260,7 +8260,7 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
 async fn list_agents_previews_only_eligible_peers_without_writes() {
     use crate::tool::{ScopedTools, Tool};
 
-    let (_instance, server, registry) = server_fixture().await;
+    let (_instance, server, registry) = Box::pin(server_fixture()).await;
     let slot = crate::instance::ServerSlot::default();
     slot.set(server.clone());
     let tool = crate::tools::ListAgents {
@@ -8274,11 +8274,21 @@ async fn list_agents_previews_only_eligible_peers_without_writes() {
     let (backup, backup_db) = seed_agent(&server, &registry, "editor").await;
     let (_too_deep, too_deep_db) = seed_agent(&server, &registry, "too-deep").await;
     let (_no_runtime, _) = seed_agent(&server, &registry, "no-runtime").await;
+    let (_remote_home, remote_db) = seed_agent(&server, &registry, "remote-home").await;
+    crate::db_kind::write_agent_home_pubkey(remote_db.database(), &target.pubkey)
+        .await
+        .unwrap();
+    let (_ambiguous, ambiguous_db) = seed_agent(&server, &registry, "ambiguous").await;
+    let (mut duplicate, duplicate_db) = seed_agent(&server, &registry, "duplicate").await;
+    duplicate.display_name = "ambiguous".into();
+    server.agent_index().register(duplicate);
     for (name, db, max_depth) in [
         ("parent", &caller_db, 10),
         ("researcher", &target_db, 10),
         ("editor", &backup_db, 10),
         ("too-deep", &too_deep_db, 0),
+        ("remote-home", &remote_db, 10),
+        ("ambiguous", &ambiguous_db, 10),
     ] {
         let mut config = db.read_config().await.unwrap();
         config.max_spawn_depth = Some(max_depth);
@@ -8302,10 +8312,46 @@ async fn list_agents_previews_only_eligible_peers_without_writes() {
         .attach_agent_to_session(&parent_id.0, &caller)
         .await
         .unwrap();
-    let session = Arc::new(Mutex::new(Session::new(parent_id, session_db).await));
+    let mut session = Session::new(parent_id.clone(), session_db.clone()).await;
+    let turn_id = session
+        .add_entry(SessionEntry {
+            sender: "operator".into(),
+            content: "Find eligible peers".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Message,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    let session = Arc::new(Mutex::new(session));
     let mut ctx = crate::test_support::tool_context(session, server.tools.clone());
     ctx.agent_identity = Some(caller.clone());
+    // Scheduled turns have no persisted parent turn. A stale ID is no better.
+    for unavailable_turn in [None, Some(TurnRequestId::parse("not-persisted"))] {
+        ctx.turn_request_id = unavailable_turn;
+        assert_eq!(
+            tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+            "[]"
+        );
+    }
+    ctx.turn_request_id = Some(turn_id);
 
+    let mut snapshots = Vec::new();
+    for db in [
+        &session_db,
+        registry.chaz_group(),
+        registry.chaz_peer(),
+        caller_db.database(),
+        target_db.database(),
+        backup_db.database(),
+        too_deep_db.database(),
+        remote_db.database(),
+        ambiguous_db.database(),
+        duplicate_db.database(),
+    ] {
+        snapshots.push((db, db.snapshot().await.unwrap()));
+    }
     let sessions_before = registry.list_sessions().await.unwrap().len();
     let databases_before = registry
         .user_for_tests()
@@ -8322,6 +8368,28 @@ async fn list_agents_previews_only_eligible_peers_without_writes() {
             {"display_name": "researcher", "db_id": target.db_id.to_string(), "description": "Checks citations"},
         ])
     );
+    for (db, before) in snapshots {
+        assert_eq!(
+            db.snapshot().await.unwrap(),
+            before,
+            "discovery wrote to {}",
+            db.root_id()
+        );
+    }
+    let client = Box::pin(client_server_fixture_from_registry(registry.clone())).await;
+    client.agent_index().register(caller.clone());
+    client.agent_index().register(backup.clone());
+    client.tools.register(crate::tools::SpawnAgent {
+        server: Default::default(),
+    });
+    assert!(!client.is_executor_authorized());
+    assert!(
+        client
+            .list_peer_agents(&parent_id.0, &caller)
+            .await
+            .is_empty()
+    );
+    client.shutdown().await;
 
     ctx.agent_identity = Some(target);
     assert_eq!(
@@ -8358,6 +8426,20 @@ async fn list_agents_previews_only_eligible_peers_without_writes() {
         .update_meta(|meta| {
             meta.capabilities.shell = Some(crate::grants::ShellGrant::default());
         })
+        .await
+        .unwrap();
+    assert_eq!(
+        tool.execute(serde_json::json!({}), &ctx).await.unwrap(),
+        "[]"
+    );
+    ctx.session
+        .lock()
+        .await
+        .update_meta(|meta| meta.capabilities = Default::default())
+        .await
+        .unwrap();
+    registry
+        .attach_agent_to_session(&parent_id.0, &backup)
         .await
         .unwrap();
     assert_eq!(

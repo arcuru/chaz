@@ -339,7 +339,7 @@ Walkthrough: a request queued behind a compacting turn.
 
 ### list_agents
 
-Call with `{}`. Returns a JSON array sorted by display name and DB ID. Each row contains `display_name`, `db_id`, and a public `description` (`null` if none). It's a read-only preview for callers permitted to use `spawn_agent`, not a submission or an approval. See [Discovering peer Agents](agents.md#discovering-peer-agents) for eligibility and an example.
+Call with `{}`. The result is a JSON array sorted by display name and DB ID, subject to the runtime's tool-output truncation limit. Each row contains `display_name`, `db_id`, and a public `description` (`null` if none). It's a read-only preview for callers permitted to use `spawn_agent` on a persisted turn, not a submission or an approval. See [Discovering peer Agents](agents.md#discovering-peer-agents) for eligibility and an example.
 
 ### spawn_agent
 

@@ -264,7 +264,9 @@ impl Server {
         else {
             return Vec::new();
         };
-        if !parent.tool_ceilings.contains_key("spawn_agent") {
+        if !parent.tool_ceilings.contains_key("spawn_agent")
+            || Box::pin(self.validate_job_parent(parent_id)).await.is_err()
+        {
             return Vec::new();
         }
 
@@ -291,7 +293,22 @@ impl Server {
             {
                 continue;
             }
-            if let Ok(meta) = self.registry.read_peer_agent_meta(&target).await {
+            let Ok(Some(db)) = self
+                .registry
+                .open_agent_db(&target.db_id, Some(&target.pubkey))
+                .await
+            else {
+                continue;
+            };
+            // A fresh attachment uses the Agent DB's home, falling back to
+            // the attaching peer's key only when no home is recorded.
+            if crate::db_kind::read_agent_home_pubkey(db.database())
+                .await
+                .is_some_and(|home| home != target.pubkey)
+            {
+                continue;
+            }
+            if let Ok(meta) = db.read_meta().await {
                 summaries.push(PeerAgentSummary {
                     display_name: target.display_name,
                     db_id,
@@ -685,11 +702,13 @@ impl Server {
             let (mut expected, _, target) = self
                 .derive_job_definition(&request.parent_id, &request.target, &request.task)
                 .await?;
-            // Upgrading the core registry must neither strand older jobs nor
-            // add job_reply to their pinned tool scope.
-            if !accepted.definition.tool_ceilings.contains_key("job_reply") {
-                expected.tool_ceilings.remove("job_reply");
-                expected.allowed_tools.retain(|name| name != "job_reply");
+            // New core tools must neither strand older jobs nor enter their
+            // pinned scope retroactively. All other authority must match exactly.
+            for name in ["job_reply", "list_agents"] {
+                if !accepted.definition.tool_ceilings.contains_key(name) {
+                    expected.tool_ceilings.remove(name);
+                    expected.allowed_tools.retain(|tool| tool != name);
+                }
             }
             anyhow::ensure!(
                 accepted.definition == expected,

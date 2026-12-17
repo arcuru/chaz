@@ -1126,11 +1126,11 @@ Spawn depth is bounded by the call-depth cap (a hard recursion limit), set by `m
 
 ## Discovering peer Agents
 
-`AgentMeta.description` is public role text. Keep it short and don't put secrets or instructions in it. In a shared session, the room note shows it as quoted data next to eligible attached peers; unreadable or undescribed peers keep their bare `@name`. Single-agent prompts don't get a room note.
+`AgentMeta.description` is optional public metadata, not a role binding or an instruction. Chaz displays existing descriptions; there is no command, TUI editor, or managed-folder setting for them. In shared sessions, the room note quotes descriptions only for locally hosted peers whose identity, membership, and home match the session roster. Other peers keep their bare `@name`. Single-agent prompts don't get a room note.
 
-Use [`list_agents`](tools.md#list_agents) to discover other Agents eligible for a local job, whether or not they share your room. The caller must be the sole authenticated home Agent of a broad job-capable session, have access to both `list_agents` and `spawn_agent`, and have spawn depth remaining. Targets must be available on the same executor and allow that child depth. Discovery never returns prompts, skills, private memory, or credentials. Admission rechecks authority when a job is actually submitted.
+Use [`list_agents`](tools.md#list_agents) to discover other Agents eligible for a local job. The caller must be the sole authenticated home Agent of a broad job-capable session, be answering a persisted turn, have access to both `list_agents` and `spawn_agent`, and have spawn depth remaining. Scheduled turns without a persisted parent turn return `[]`. Targets must be hosted on this executor, have no conflicting execution home, and allow that child depth. Discovery never returns prompts, skills, private memory, or credentials. Admission rechecks authority when a job is actually submitted.
 
-**Upgrade note:** Stop new job submissions and let active jobs finish **before** upgrading an executor whenever a parent Agent's effective tool set changes — including unrestricted Agents whose `core` extension gains a tool such as `list_agents`. Accepted jobs record the parent's derived tool authority and fail closed on any mismatch, so pre-upgrade accepted jobs can fail exact authority revalidation after the upgrade.
+**Upgrade note:** Completed and unfinished jobs accepted before `list_agents` was added remain recoverable if their other authority still matches. The new tool is not added to their pinned scope. Other changes to accepted tool or grant ceilings still fail exact revalidation; draining active work does not remove completed job records.
 
 1. From a permitted single-Agent session, call `list_agents` with `{}`. Example (shortened DB ID):
    ```json
@@ -1138,7 +1138,7 @@ Use [`list_agents`](tools.md#list_agents) to discover other Agents eligible for 
      {
        "display_name": "researcher",
        "db_id": "<agent DB ID>",
-       "description": "Checks citations"
+       "description": null
      }
    ]
    ```
