@@ -84,27 +84,45 @@
           LD_LIBRARY_PATH = lib.makeLibraryPath [pkgs.openssl];
         };
 
-        # Test-only extras: subprocess tests spawn python3, and tests that
-        # touch $HOME need it to point at a writable path inside the sandbox.
-        testArgs =
-          buildArgs
-          // {
-            nativeBuildInputs = buildArgs.nativeBuildInputs or [] ++ [pkgs.python3];
-            # matrix-sdk builds a TLS client even for loopback HTTP mock tests.
-            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-            preCheck = ''
-              export HOME=$TMPDIR
-            '';
+        # Use mold only on Linux; Darwin keeps the platform linker.
+        linkedArgs =
+          commonArgs
+          // lib.optionalAttrs pkgs.stdenv.isLinux {
+            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [pkgs.mold];
+            RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
           };
 
-        # Build only cargo dependencies for caching
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        releaseArgs = linkedArgs // {CARGO_PROFILE = "release";};
+        debugArgs =
+          linkedArgs
+          // {
+            CARGO_PROFILE = "dev";
+            # These checks need unoptimized code, not multi-GiB debug symbols.
+            CARGO_PROFILE_DEV_DEBUG = "0";
+          };
+        releaseArtifacts = craneLib.buildDepsOnly releaseArgs;
+        releaseBuildArgs = releaseArgs // {cargoArtifacts = releaseArtifacts;};
+        # Clippy and rustdoc use dependency metadata, not linked debug binaries.
+        debugArtifacts = craneLib.buildDepsOnly (debugArgs
+          // {
+            cargoCheckExtraArgs = "--all-targets";
+            cargoBuildCommand = "true";
+            doCheck = false;
+          });
+        debugBuildArgs = debugArgs // {cargoArtifacts = debugArtifacts;};
 
-        # Args with cached artifacts
-        buildArgs = commonArgs // {inherit cargoArtifacts;};
+        # Test-only extras: subprocess tests spawn python3, and tests that
+        # touch $HOME need it to point at a writable path inside the sandbox.
+        testEnv = {
+          # matrix-sdk builds a TLS client even for loopback HTTP mock tests.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          preCheck = ''
+            export HOME=$TMPDIR
+          '';
+        };
 
         # Build the binary. Tests run separately via the `test` check.
-        chaz-unwrapped = craneLib.buildPackage (buildArgs // {doCheck = false;});
+        chaz-unwrapped = craneLib.buildPackage (releaseBuildArgs // {doCheck = false;});
 
         # Wrap chaz to include aichat in PATH
         chaz =
@@ -153,16 +171,17 @@
           '';
 
         # Lint packages
-        chaz-clippy = craneLib.cargoClippy (buildArgs
+        chaz-clippy = craneLib.cargoClippy (debugBuildArgs
           // {
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+            doInstallCargoArtifacts = false;
           });
 
-        chaz-doc = craneLib.cargoDoc buildArgs;
+        chaz-doc = craneLib.cargoDoc (debugBuildArgs // {doInstallCargoArtifacts = false;});
 
-        # Share test compilation without requiring a portable nextest bundle in CI.
-        # Keep Crane's existing Cargo profile and default workspace features.
-        chaz-test-artifacts = craneLib.mkCargoDerivation (buildArgs
+        # Keep the release profile: unoptimized test runs hit stack overflows.
+        # Share compilation with the optional portable nextest archive.
+        chaz-test-artifacts = craneLib.mkCargoDerivation (releaseBuildArgs
           // {
             pnameSuffix = "-test-artifacts";
             buildPhaseCargoCommand = "cargoWithProfile test --locked --workspace --no-run";
@@ -170,12 +189,12 @@
 
         # Only filtered local runs need the portable archive. Reuse the compiled
         # tests, and do not install another Cargo target cache alongside the bundle.
-        chaz-test-archive = craneLib.mkCargoDerivation (buildArgs
+        chaz-test-archive = craneLib.mkCargoDerivation (releaseBuildArgs
           // {
             pnameSuffix = "-test-archive";
             cargoArtifacts = chaz-test-artifacts;
             doInstallCargoArtifacts = false;
-            nativeBuildInputs = buildArgs.nativeBuildInputs or [] ++ [pkgs.cargo-nextest];
+            nativeBuildInputs = releaseBuildArgs.nativeBuildInputs ++ [pkgs.cargo-nextest];
             buildPhaseCargoCommand = ''
               cargo nextest archive --locked --workspace \
                 ''${CARGO_PROFILE:+--cargo-profile "$CARGO_PROFILE"} \
@@ -187,10 +206,12 @@
             '';
           });
 
-        # Still cargo test, including doctests; only the compiled artifacts change.
-        chaz-test = craneLib.cargoTest (testArgs
+        # Keep Cargo's full-suite execution (including doctests).
+        chaz-test = craneLib.cargoTest (releaseBuildArgs
+          // testEnv
           // {
             cargoArtifacts = chaz-test-artifacts;
+            nativeBuildInputs = releaseBuildArgs.nativeBuildInputs ++ [pkgs.python3];
             # The compile step owns reusable artifacts; this check has no consumers.
             doInstallCargoArtifacts = false;
           });
@@ -208,7 +229,7 @@
             trap 'rm -rf "$test_home"' EXIT
             export HOME="$test_home"
             export LD_LIBRARY_PATH="${commonArgs.LD_LIBRARY_PATH}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            export SSL_CERT_FILE="${testArgs.SSL_CERT_FILE}"
+            export SSL_CERT_FILE="${testEnv.SSL_CERT_FILE}"
             cargo-nextest nextest run \
               --archive-file ${chaz-test-archive}/archive.tar.zst \
               --workspace-remap "$PWD" \
@@ -217,7 +238,7 @@
           '';
         };
 
-        # Pre-built instrumented deps for coverage (separate cache: different RUSTFLAGS than buildArgs).
+        # Pre-built instrumented deps for coverage (separate cache from ordinary builds).
         coverageArtifacts = craneLib.mkCargoDerivation (commonArgs
           // {
             pname = "chaz-coverage-deps";
@@ -230,7 +251,8 @@
         # Coverage build using cargo-tarpaulin with the llvm engine.
         # Outputs lcov.info into $out (`nix build .#coverage.default -o coverage-result`).
         # HTML output is intentionally omitted here (it's ~100MB per build); use `just coverage` for local HTML.
-        chaz-coverage = craneLib.cargoTarpaulin (testArgs
+        chaz-coverage = craneLib.cargoTarpaulin (commonArgs
+          // testEnv
           // {
             pname = "chaz-coverage";
             cargoArtifacts = coverageArtifacts;
@@ -238,16 +260,18 @@
             # Allow the instrumented core suite (~8 minutes on 8 threads) to finish.
             # Match the coverage runner's parallelism even on larger local machines.
             cargoTarpaulinExtraArgs = "--workspace --skip-clean --output-dir $out --out lcov --engine llvm --timeout 900 --exclude-files target/* --exclude-files target-test/* -- --test-threads=8";
-            nativeBuildInputs = testArgs.nativeBuildInputs or [] ++ [pkgs.cargo-tarpaulin];
+            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [pkgs.python3 pkgs.cargo-tarpaulin];
             # Skip installing the post-coverage cargo cache (~1.8GB tarball that nothing reuses).
             doInstallCargoArtifacts = false;
           });
 
-        chaz-deny = craneLib.mkCargoDerivation (buildArgs
+        chaz-deny = craneLib.mkCargoDerivation (commonArgs
           // {
+            cargoArtifacts = null;
+            doInstallCargoArtifacts = false;
             pnameSuffix = "-deny";
             buildPhaseCargoCommand = "cargo deny --config .config/deny.toml check";
-            nativeBuildInputs = (buildArgs.nativeBuildInputs or []) ++ [pkgs.cargo-deny];
+            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [pkgs.cargo-deny];
             # cargo-deny needs the full source for config
             src = ./.;
           });
@@ -293,7 +317,7 @@
           # Test group
           test = {
             default = chaz-test;
-            deps = cargoArtifacts;
+            deps = releaseArtifacts;
             artifacts = chaz-test-artifacts;
             archive = chaz-test-archive;
           };
@@ -335,6 +359,8 @@
         # CI checks — run during `nix flake check`
         checks = {
           build = chaz-unwrapped;
+          # Include the default wrapper in the same local build graph.
+          wrapped = chaz;
           test = chaz-test;
           lint = mkAggregate "lint" lintDefaults;
           doc = chaz-doc;
