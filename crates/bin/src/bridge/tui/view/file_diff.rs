@@ -125,7 +125,11 @@ fn hunk(lines: &mut Vec<Line<'static>>, indent: &str, old: &str, new: &str) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("{indent}{old_no:>3} {new_no:>3} "), theme::dim()),
-            Span::styled(format!("{mark}{}", content::safe_line(body)), style),
+            // Show tabs distinctly only in the non-copyable preview.
+            Span::styled(
+                format!("{mark}{}", content::safe_line(&body.replace('\t', "⇥   "))),
+                style,
+            ),
         ]));
         if body == text {
             lines.push(Line::styled(

@@ -84,7 +84,7 @@ const ANSI: Palette = Palette {
 };
 
 impl Palette {
-    fn for_theme(theme: TuiTheme) -> Self {
+    pub(super) const fn for_theme(theme: TuiTheme) -> Self {
         match theme {
             TuiTheme::Dark => DARK,
             TuiTheme::Light => LIGHT,
@@ -92,7 +92,7 @@ impl Palette {
         }
     }
 
-    fn canvas_style(&self) -> Style {
+    pub(super) fn canvas_style(&self) -> Style {
         Style::default().fg(self.text).bg(self.canvas)
     }
 

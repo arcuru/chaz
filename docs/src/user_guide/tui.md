@@ -242,8 +242,9 @@ colors are display-only: dragging over the code copies just the text.
 
 File previews show the **request**, not proof of a successful write. `edit_file`
 line numbers start at each replacement snippet. `write_file` shows proposed
-content only: Chaz does not read the old file to draw a preview. Check the tool
-result for the outcome.
+content only: Chaz does not read the old file to draw a preview. `⇥` marks a
+tab in the preview; copying the arguments preserves the actual tab. Check the
+tool result for the outcome.
 
 1. Set `tui_theme: light`, restart, and open a chat with a fenced `rust` block.
    Drag over `fn main() {}`. The clipboard should contain `fn main() {}` without the tag.
@@ -261,7 +262,7 @@ result for the outcome.
 | ------------------------------ | ------------------------------------------------------------------------------------------------- |
 | Message Markdown               | Headings, emphasis, lists, readable links and indented code                                       |
 | GFM pipe tables                | Library-rendered headers, rows, inline styles and column alignment; narrow panes may wrap the box |
-| Inline and fenced code         | Accent text on a dark background; code indentation and literal escapes are retained               |
+| Inline and fenced code         | Themed code surface; code indentation and literal escapes are retained                            |
 | Collapsed tool run             | Two clipped rows: agent, run label, call count, lifecycle and outcome counts                      |
 | Click either run-summary row   | Show or hide that run's tools; agent prose stays visible                                          |
 | Click a nested tool header     | Show or hide complete recorded arguments, result and provenance                                   |

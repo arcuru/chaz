@@ -11,7 +11,7 @@ use syntect::{
     highlighting::{self, StyleModifier, Theme, ThemeItem},
     parsing::SyntaxSet,
 };
-use tui_markdown::{Options, StyleSheet};
+use tui_markdown::{AlertKind, Options, StyleSheet};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -126,36 +126,56 @@ fn write_value(value: &Value, depth: usize, output: &mut String) {
 // Avoid tui-markdown's own highlighter, which round-trips untrusted code via ANSI.
 const FENCE_MARKER: &str = "\n";
 
-#[derive(Clone)]
-struct ChazStyles;
+#[derive(Clone, Copy)]
+struct ChazStyles(&'static theme::Palette);
 
 impl StyleSheet for ChazStyles {
     fn heading(&self, _level: u8) -> Style {
-        theme::accent_bold()
+        Style::new().fg(self.0.accent).add_modifier(Modifier::BOLD)
     }
     fn heading_marker(&self, _level: u8) -> &str {
         ""
     }
     fn code(&self) -> Style {
-        theme::accent().bg(theme::palette().surface)
+        Style::new().fg(self.0.accent).bg(self.0.surface)
     }
     fn code_block_fence(&self) -> &str {
         FENCE_MARKER
     }
     fn link(&self) -> Style {
-        theme::accent().add_modifier(Modifier::UNDERLINED)
+        Style::new()
+            .fg(self.0.accent)
+            .add_modifier(Modifier::UNDERLINED)
     }
     fn blockquote(&self) -> Style {
         Style::default()
     }
     fn list_marker(&self) -> Style {
-        theme::dim()
+        Style::new().fg(self.0.subtle)
     }
     fn table_header(&self) -> Style {
-        theme::accent_bold()
+        self.heading(1)
     }
     fn table_border(&self) -> Style {
-        theme::dim()
+        self.list_marker()
+    }
+    fn metadata_block(&self) -> Style {
+        Style::new().fg(self.0.subtle)
+    }
+    fn math_inline(&self) -> Style {
+        self.math_display().add_modifier(Modifier::ITALIC)
+    }
+    fn math_display(&self) -> Style {
+        Style::new().fg(self.0.assistant_gutter)
+    }
+    fn alert(&self, kind: AlertKind) -> Style {
+        Style::new().fg(match kind {
+            AlertKind::Note => self.0.accent,
+            AlertKind::Tip => self.0.diff_add,
+            AlertKind::Important => self.0.assistant_gutter,
+            AlertKind::Warning => self.0.warn,
+            AlertKind::Caution => self.0.error,
+        })
     }
     fn html(&self) -> Style {
         Style::default()
@@ -195,8 +215,8 @@ static CODE_THEME: LazyLock<Theme> = LazyLock::new(|| {
 const HIGHLIGHT_BYTES: usize = 16 * 1024;
 const HIGHLIGHT_LINE_BYTES: usize = 1024;
 
-fn fence_info<'a>(line: &'a Line<'_>) -> Option<&'a str> {
-    if line.style != ChazStyles.code() {
+fn fence_info<'a>(line: &'a Line<'_>, styles: ChazStyles) -> Option<&'a str> {
+    if line.style != styles.code() {
         return None;
     }
     line.spans.last()?.content.strip_prefix(FENCE_MARKER)
@@ -219,6 +239,7 @@ fn project_line(line: Line<'_>) -> (Line<'static>, String) {
 fn highlight_code(
     highlighter: &mut HighlightLines<'_>,
     span: &Span<'_>,
+    p: &theme::Palette,
 ) -> Result<Option<Vec<Span<'static>>>, syntect::Error> {
     let input = format!("{}\n", span.content);
     let parts = highlighter.highlight_line(&input, &SYNTAXES)?;
@@ -240,7 +261,6 @@ fn highlight_code(
             .into_iter()
             .filter_map(|(style, part)| {
                 let part = part.strip_suffix('\n').unwrap_or(part);
-                let p = theme::palette();
                 let fg = match style.foreground.r {
                     1 => p.accent,
                     2 => p.tool,
@@ -259,14 +279,22 @@ fn highlight_code(
 /// link targets and code, then retain safe original spelling for clipboard use.
 /// The caller's width-keyed transcript cache owns resize invalidation.
 pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)> {
-    let options = Options::new(ChazStyles).table_width(width.saturating_sub(2));
+    markdown_with_styles(content, width, ChazStyles(theme::palette()))
+}
+
+fn markdown_with_styles(
+    content: &str,
+    width: u16,
+    styles: ChazStyles,
+) -> Vec<(Line<'static>, String)> {
+    let options = Options::new(styles).table_width(width.saturating_sub(2));
     let mut lines = tui_markdown::from_str_with_options(content, &options)
         .lines
         .into_iter();
     let mut projected = Vec::with_capacity(lines.len());
     let mut budget = HIGHLIGHT_BYTES;
     while let Some(line) = lines.next() {
-        let Some(info) = fence_info(&line) else {
+        let Some(info) = fence_info(&line, styles) else {
             projected.push(project_line(line));
             continue;
         };
@@ -277,7 +305,7 @@ pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)
             let cost = lines
                 .as_slice()
                 .iter()
-                .take_while(|line| fence_info(line).is_none())
+                .take_while(|line| fence_info(line, styles).is_none())
                 .try_fold(0usize, |total, line| {
                     let bytes = line.spans.last()?.content.len();
                     if bytes >= HIGHLIGHT_LINE_BYTES {
@@ -296,14 +324,14 @@ pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)
         }
         for (index, line) in lines
             .by_ref()
-            .take_while(|line| fence_info(line).is_none())
+            .take_while(|line| fence_info(line, styles).is_none())
             .enumerate()
         {
             let (mut display, copy) = project_line(line);
             if let Some(active) = &mut highlighter
                 && let Some(code) = display.spans.last()
             {
-                match highlight_code(active, code) {
+                match highlight_code(active, code, styles.0) {
                     Ok(Some(spans)) => {
                         display.spans.pop();
                         display.spans.extend(spans);
@@ -319,7 +347,10 @@ pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)
                 let badge = format!("[{label}]");
                 if display.width() + 2 + badge.width() <= width as usize {
                     display.spans.push(Span::raw("  "));
-                    display.spans.push(Span::styled(badge, theme::dim_on_bar()));
+                    display.spans.push(Span::styled(
+                        badge,
+                        styles.list_marker().bg(styles.0.surface),
+                    ));
                 }
             }
             projected.push((display, copy));
@@ -341,10 +372,18 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     fn draw(input: &str, width: u16) -> (Terminal<TestBackend>, CopyText) {
+        draw_with_palette(input, width, theme::palette())
+    }
+
+    fn draw_with_palette(
+        input: &str,
+        width: u16,
+        palette: &'static theme::Palette,
+    ) -> (Terminal<TestBackend>, CopyText) {
         let mut sources = CopyText::default();
         let mut row = 0;
         let text = Text::from(
-            markdown(input, width)
+            markdown_with_styles(input, width, ChazStyles(palette))
                 .into_iter()
                 .enumerate()
                 .map(|(index, (line, copy))| {
@@ -360,12 +399,36 @@ mod tests {
         terminal
             .draw(|frame| {
                 frame.render_widget(
-                    Paragraph::new(text).wrap(Wrap { trim: false }),
+                    Paragraph::new(text)
+                        .style(palette.canvas_style())
+                        .wrap(Wrap { trim: false }),
                     frame.area(),
                 );
             })
             .unwrap();
         (terminal, sources)
+    }
+
+    #[test]
+    fn light_markdown_uses_palette_colors_in_rendered_cells() {
+        static LIGHT: theme::Palette =
+            theme::Palette::for_theme(chaz_core::config::TuiTheme::Light);
+        let input = "---\ntitle: Demo\n---\n\n> [!WARNING]\n> Warning body\n\nMath $x$ and `code`.";
+        let (terminal, _) = draw_with_palette(input, 80, &LIGHT);
+        let buffer = terminal.backend().buffer();
+        for (symbol, fg, bg) in [
+            ("t", LIGHT.subtle, LIGHT.canvas),
+            ("W", LIGHT.warn, LIGHT.canvas),
+            ("$", LIGHT.assistant_gutter, LIGHT.canvas),
+            ("c", LIGHT.accent, LIGHT.surface),
+        ] {
+            let cell = buffer
+                .content
+                .iter()
+                .find(|cell| cell.symbol() == symbol)
+                .unwrap();
+            assert_eq!((cell.fg, cell.bg), (fg, bg), "{symbol}");
+        }
     }
 
     #[test]
