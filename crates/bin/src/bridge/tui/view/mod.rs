@@ -2890,8 +2890,7 @@ mod chat_frame_tests {
         use chaz_core::session::{BridgeEventRole, EntryRouting, SessionEntry, TransportRef};
 
         let mut app = test_app("", 0).await;
-        let tab = app.active_mut();
-        tab.entries.push(SessionEntry::new_bridge_event(
+        let image = SessionEntry::new_bridge_event(
             "chaz",
             BridgeEventRole::MatrixImage,
             "Generated PNG",
@@ -2906,7 +2905,7 @@ mod chat_frame_tests {
                 }],
                 ..Default::default()
             }),
-        ));
+        );
         let receipt = |id: &str| {
             SessionEntry::new_bridge_event(
                 "chaz",
@@ -2918,13 +2917,15 @@ mod chat_frame_tests {
                 }),
             )
         };
-        tab.entries.push(receipt("different-id"));
+        let mut entries = vec![image, receipt("different-id")];
+        app.active_mut().set_entries(entries.clone());
         let screen = draw(&mut app, 80, 24).0.join("\n");
         assert!(
             screen.contains("matrix unconfirmed in thread:example"),
             "{screen}"
         );
-        app.active_mut().entries.push(receipt("image-id"));
+        entries.push(receipt("image-id"));
+        app.active_mut().set_entries(entries);
         let screen = draw(&mut app, 80, 24).0.join("\n");
         assert!(screen.contains("matrix sent in thread:example"), "{screen}");
     }
