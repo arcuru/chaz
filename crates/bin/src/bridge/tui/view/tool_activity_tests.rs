@@ -347,6 +347,115 @@ async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
 }
 
 #[tokio::test]
+async fn narrow_approval_clicks_match_painted_labels_with_a_draft() {
+    use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
+    use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    app.input = "unsent draft".into();
+    app.cursor = app.input.len();
+    for (width, labels, index, decision) in [
+        (
+            26,
+            ["approve", "deny", "approve all"],
+            1,
+            ApprovalDecision::Deny,
+        ),
+        (
+            45,
+            ["[y] approve", "[n] deny", "[a] approve all"],
+            2,
+            ApprovalDecision::ApproveAll,
+        ),
+    ] {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.active_mut().pending_approval = Some(ApprovalExchange {
+            info: ToolApprovalInfo {
+                name: "fixture".into(),
+                risk_level: RiskLevel::Medium,
+                arguments_display: "{}".into(),
+            },
+            decision_tx: tx,
+        });
+        let terminal = draw(&mut app, width, 24);
+        let mut click_at = None;
+        let mut count = 0;
+        for region in &app.click_regions {
+            let i = match region.target {
+                ClickTarget::ApprovalApprove => 0,
+                ClickTarget::ApprovalDeny => 1,
+                ClickTarget::ApprovalApproveAll => 2,
+                _ => continue,
+            };
+            count += 1;
+            assert_eq!(region.w as usize, labels[i].len());
+            assert_eq!(
+                find_fragment(&terminal, labels[i]),
+                Some((region.x, region.y))
+            );
+            if i == index {
+                let (x, y) = find_fragment(&terminal, labels[i]).unwrap();
+                click_at = Some((x + region.w - 1, y));
+            }
+        }
+        assert_eq!(count, labels.len());
+        let (x, y) = click_at.unwrap();
+        input::handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+        );
+        assert_eq!(rx.try_recv().unwrap(), decision);
+        assert_eq!(app.input, "unsent draft");
+    }
+}
+
+#[tokio::test]
+async fn arriving_approval_suspends_completion_without_changing_draft() {
+    use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
+    use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    app.input = "/".into();
+    app.cursor = app.input.len();
+    input::recompute_completion(&mut app);
+    let before = draw(&mut app, 80, 16);
+    assert!(find_fragment(&before, "Tab insert").is_some());
+    let stale = *app
+        .click_regions
+        .iter()
+        .find(|r| matches!(r.target, ClickTarget::CompletionSelect(_)))
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    app.active_mut().pending_approval = Some(ApprovalExchange {
+        info: ToolApprovalInfo {
+            name: "fixture".into(),
+            risk_level: RiskLevel::Medium,
+            arguments_display: "{}".into(),
+        },
+        decision_tx: tx,
+    });
+    click(&mut app, stale, false);
+    let during = draw(&mut app, 80, 16);
+    assert!(find_fragment(&during, "Tab insert").is_none());
+    assert!(
+        !app.click_regions
+            .iter()
+            .any(|r| matches!(r.target, ClickTarget::CompletionSelect(_)))
+    );
+    for key in [KeyCode::Tab, KeyCode::Enter] {
+        assert!(input::handle_chat_key(&mut app, KeyEvent::new(key, KeyModifiers::NONE)).is_none());
+        assert_eq!((&*app.input, app.cursor), ("/", 1));
+    }
+    let (x, y) = find_fragment(&during, "[n] deny").unwrap();
+    input::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+    );
+    assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny);
+    assert_eq!((&*app.input, app.cursor), ("/", 1));
+    let after = draw(&mut app, 80, 16);
+    assert!(find_fragment(&after, "Tab insert").is_some());
+}
+
+#[tokio::test]
 async fn stored_thinking_summaries_have_independent_header_and_keyboard_toggles() {
     let (_instance, mut app) = app_with(Vec::new()).await;
     let mut session = Session::new(
