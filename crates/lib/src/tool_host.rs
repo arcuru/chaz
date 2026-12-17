@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tool_host/fs_search.rs"]
 mod fs_search;
 
@@ -295,18 +295,13 @@ impl ToolHost for NativeToolHost {
                 }
                 Capability::FileRead { path } => exec_file_read(path, grants).await,
                 Capability::FileSearch(query) => {
-                    #[cfg(unix)]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     {
-                        let query = query.clone();
-                        let allow = grants.fs.as_ref().map(|f| f.allow_read.clone());
-                        tokio::task::spawn_blocking(move || {
-                            fs_search::search(query, allow.as_ref())
-                        })
-                        .await
-                        .map_err(|e| ToolError::Execution(format!("File search task failed: {e}")))?
-                        .map(CapabilityResult::FileSearch)
+                        fs_search::request(query.clone(), grants.fs.as_ref().map(|f| &f.allow_read))
+                            .await
+                            .map(CapabilityResult::FileSearch)
                     }
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     {
                         let _ = query;
                         Err(ToolError::Execution(

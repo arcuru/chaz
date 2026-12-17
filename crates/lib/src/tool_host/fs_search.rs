@@ -1,5 +1,6 @@
 use super::{FileSearch, normalize_lexical};
 use crate::grants::Allowlist;
+use crate::runtime::TurnCancel;
 use crate::tool::ToolError;
 use crate::tools::file::{READ_MAX_BYTES, READ_MAX_LINES};
 use globset::{GlobBuilder, GlobMatcher};
@@ -7,12 +8,13 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use tokio::sync::Semaphore;
 
 const OPEN_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -26,10 +28,50 @@ const MAX_IGNORE: usize = 64 * 1024;
 const READ_BUDGET: usize = 128 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_LINE: usize = 1024;
+const SEARCH_BUSY: &str = "Filesystem search is busy; try again after another search finishes";
+static SEARCH_SLOTS: Semaphore = Semaphore::const_new(4);
 
-pub(super) fn search(
+pub(super) async fn request(
     query: FileSearch,
     allow: Option<&Allowlist<String>>,
+) -> Result<String, ToolError> {
+    let allow = allow.cloned();
+    run_blocking(&SEARCH_SLOTS, move |abandoned| {
+        search(query, allow.as_ref(), abandoned, MAX_ENTRIES)
+    })
+    .await
+}
+
+async fn run_blocking(
+    slots: &'static Semaphore,
+    work: impl FnOnce(&TurnCancel) -> Result<String, ToolError> + Send + 'static,
+) -> Result<String, ToolError> {
+    // Do not queue unbounded work. The closure owns the permit even after
+    // its waiter is dropped. Cancellation cannot interrupt a blocked syscall.
+    let permit = slots
+        .try_acquire()
+        .map_err(|_| ToolError::Execution(SEARCH_BUSY.into()))?;
+    struct CancelOnDrop(TurnCancel);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let abandoned = TurnCancel::new();
+    let _waiter = CancelOnDrop(abandoned.clone());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work(&abandoned)
+    })
+    .await
+    .map_err(|e| ToolError::Execution(format!("File search task failed: {e}")))?
+}
+
+fn search(
+    query: FileSearch,
+    allow: Option<&Allowlist<String>>,
+    abandoned: &TurnCancel,
+    entry_limit: usize,
 ) -> Result<String, ToolError> {
     let invalid = |message: &str| ToolError::InvalidArgument(message.into());
     if query.offset == 0 || !(1..=1000).contains(&query.limit) {
@@ -90,12 +132,15 @@ pub(super) fn search(
         .transpose()?;
     let mut scan = Scan {
         query: &query,
+        abandoned,
         glob,
         regex,
         rules: Vec::new(),
         entries: 0,
+        entry_limit,
         bytes_read: 0,
-        incomplete: false,
+        omitted: BTreeSet::new(),
+        stop_reason: None,
         skipped: 0,
         clipped: false,
         matched: 0,
@@ -213,12 +258,15 @@ fn read(dir: impl AsFd, name: &Path, max: usize, bytes_read: &mut usize) -> io::
 
 struct Scan<'a> {
     query: &'a FileSearch,
+    abandoned: &'a TurnCancel,
     glob: Option<GlobMatcher>,
     regex: Option<Regex>,
     rules: Vec<Gitignore>,
     entries: usize,
+    entry_limit: usize,
     bytes_read: usize,
-    incomplete: bool,
+    omitted: BTreeSet<&'static str>,
+    stop_reason: Option<&'static str>,
     skipped: usize,
     clipped: bool,
     matched: usize,
@@ -230,16 +278,25 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn stopped(&mut self) -> bool {
-        self.incomplete |= self
-            .query
-            .deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        if self.next.is_some() || self.stop_reason.is_some() {
+            return true;
+        }
+        if self.abandoned.is_cancelled()
             || self
                 .query
                 .cancel
                 .as_ref()
-                .is_some_and(crate::runtime::TurnCancel::is_cancelled);
-        self.next.is_some() || self.incomplete
+                .is_some_and(TurnCancel::is_cancelled)
+        {
+            self.stop_reason = Some("cancellation");
+        } else if self
+            .query
+            .deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            self.stop_reason = Some("deadline");
+        }
+        self.stop_reason.is_some()
     }
 
     fn add_rules(&mut self, fd: &OwnedFd, dir: &Path) -> bool {
@@ -249,18 +306,27 @@ impl Scan<'_> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
             Ok(FileType::RegularFile) => {}
             _ => {
-                self.skipped += 1;
+                self.omitted.insert("unusable .gitignore");
                 return false;
             }
         }
-        let Some(bytes) = self.read_bounded(fd, path, MAX_IGNORE) else {
-            return false;
+        let bytes = match self.read_bounded(fd, path, MAX_IGNORE) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(_)) => {
+                self.omitted.insert("unreadable or oversized .gitignore");
+                return false;
+            }
+            None => return false,
         };
         let mut builder = GitignoreBuilder::new(dir);
         if let Ok(text) = std::str::from_utf8(&bytes) {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             for line in text.lines() {
+                if self.stopped() {
+                    return false;
+                }
                 if builder.add_line(None, line).is_err() {
-                    self.skipped += 1;
+                    self.omitted.insert("invalid .gitignore");
                     return false;
                 }
             }
@@ -269,7 +335,7 @@ impl Scan<'_> {
                 return true;
             }
         }
-        self.skipped += 1;
+        self.omitted.insert("invalid .gitignore");
         false
     }
 
@@ -289,14 +355,14 @@ impl Scan<'_> {
             return;
         }
         if depth >= MAX_DEPTH {
-            self.skipped += 1;
+            self.omitted.insert("directory depth limit");
             return;
         }
         let outer = match is_repo_root(fd) {
             Ok(true) => Some(std::mem::take(&mut self.rules)),
             Ok(false) => None,
             Err(_) => {
-                self.skipped += 1;
+                self.omitted.insert("could not check repository boundary");
                 return;
             }
         };
@@ -312,7 +378,7 @@ impl Scan<'_> {
 
     fn children(&mut self, fd: &OwnedFd, absolute: &Path, relative: &Path, depth: usize) {
         let Ok(dir) = Dir::read_from(fd) else {
-            self.skipped += 1;
+            self.omitted.insert("directory enumeration failed");
             return;
         };
         let mut children = Vec::new();
@@ -321,7 +387,7 @@ impl Scan<'_> {
                 return;
             }
             let Ok(entry) = entry else {
-                self.skipped += 1;
+                self.omitted.insert("directory enumeration failed");
                 return;
             };
             let name = entry.file_name().to_bytes();
@@ -329,14 +395,14 @@ impl Scan<'_> {
                 continue;
             }
             self.entries += 1;
-            if self.entries > MAX_ENTRIES {
-                self.incomplete = true;
+            if self.entries > self.entry_limit {
+                self.stop_reason = Some("directory-entry limit");
                 return;
             }
             if let Ok(name) = std::str::from_utf8(name) {
                 children.push((name.to_owned(), entry.file_type()));
             } else {
-                self.skipped += 1;
+                self.omitted.insert("non-UTF-8 directory entry name");
             }
         }
         children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -347,14 +413,14 @@ impl Scan<'_> {
             let name = Path::new(&name);
             let path = relative.join(name);
             if path.as_os_str().as_bytes().len() > MAX_PATH {
-                self.skipped += 1;
+                self.omitted.insert("path length limit");
                 continue;
             }
             let file_type = if file_type == FileType::Unknown {
                 match kind(fd, name) {
                     Ok(kind) => kind,
                     Err(_) => {
-                        self.skipped += 1;
+                        self.omitted.insert("could not inspect directory entry");
                         continue;
                     }
                 }
@@ -366,7 +432,9 @@ impl Scan<'_> {
                 FileType::Directory if !self.ignored(&absolute, true) => {
                     match openat(fd, name, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty()) {
                         Ok(child) => self.directory(&child, &absolute, &path, depth + 1),
-                        Err(_) => self.skipped += 1,
+                        Err(_) => {
+                            self.omitted.insert("could not open directory");
+                        }
                     }
                 }
                 FileType::RegularFile if !self.ignored(&absolute, false) => {
@@ -377,20 +445,19 @@ impl Scan<'_> {
         }
     }
 
-    fn read_bounded(&mut self, fd: &OwnedFd, name: &Path, max: usize) -> Option<Vec<u8>> {
+    fn read_bounded(
+        &mut self,
+        fd: &OwnedFd,
+        name: &Path,
+        max: usize,
+    ) -> Option<io::Result<Vec<u8>>> {
         // Reserve the maximum read before opening; once at the scan limit,
         // the caller can narrow the base or glob rather than rescan blindly.
         if self.bytes_read + max + 1 > READ_BUDGET {
-            self.incomplete = true;
+            self.stop_reason = Some("file read budget");
             return None;
         }
-        match read(fd, name, max, &mut self.bytes_read) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => {
-                self.skipped += 1;
-                None
-            }
-        }
+        Some(read(fd, name, max, &mut self.bytes_read))
     }
 
     fn file(&mut self, fd: &OwnedFd, name: &Path, relative: &Path) {
@@ -407,8 +474,13 @@ impl Scan<'_> {
             }
             return;
         };
-        let Some(bytes) = self.read_bounded(fd, name, MAX_TEXT) else {
-            return;
+        let bytes = match self.read_bounded(fd, name, MAX_TEXT) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(_)) => {
+                self.skipped += 1;
+                return;
+            }
+            None => return,
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return;
@@ -456,17 +528,13 @@ impl Scan<'_> {
 
     fn want_match(&mut self) -> bool {
         self.matched += 1;
-        if self.shown == self.query.limit {
-            self.next = Some(self.matched);
-            return false;
-        }
         self.matched >= self.query.offset
     }
 
     fn push(&mut self, record: String, lines: usize, clipped: bool) {
         // Leave room for all fixed-size notices (including numeric counters).
-        if self.lines + lines > READ_MAX_LINES - 3
-            || self.output.len() + record.len() > READ_MAX_BYTES - 256
+        if self.lines + lines > READ_MAX_LINES - 4
+            || self.output.len() + record.len() > READ_MAX_BYTES - 512
         {
             self.next = Some(self.matched);
             return;
@@ -475,15 +543,26 @@ impl Scan<'_> {
         self.lines += lines;
         self.shown += 1;
         self.clipped |= clipped;
+        if self.shown == self.query.limit {
+            self.next = Some(self.matched + 1);
+        }
     }
 
     fn finish(mut self) -> String {
+        self.stopped();
         if let Some(next) = self.next {
-            let _ = writeln!(self.output, "[truncated; continue with offset={next}]");
-        } else if self.incomplete {
-            self.output
-                .push_str("[search stopped at a scan limit or cancellation; narrow the search]\n");
-        } else if self.shown == 0 {
+            let _ = writeln!(
+                self.output,
+                "[page limit reached; continue with offset={next}]"
+            );
+        }
+        if let Some(reason) = self.stop_reason {
+            let _ = writeln!(self.output, "[partial search: stopped at {reason}]");
+        }
+        if !self.omitted.is_empty() {
+            let reasons = self.omitted.into_iter().collect::<Vec<_>>().join(", ");
+            let _ = writeln!(self.output, "[partial search: entries omitted: {reasons}]");
+        } else if self.shown == 0 && self.stop_reason.is_none() && self.skipped == 0 {
             self.output.push_str("[no results]\n");
         }
         if self.skipped > 0 {
@@ -494,8 +573,9 @@ impl Scan<'_> {
             );
         }
         if self.clipped {
-            self.output
-                .push_str("[long lines clipped; use read_file for source text]\n");
+            self.output.push_str(
+                "[long lines clipped; read_file can only return lines that fit its page]\n",
+            );
         }
         self.output.pop(); // every branch leaves a terminal newline
         self.output
@@ -506,6 +586,134 @@ impl Scan<'_> {
 mod tests {
     use super::*;
     use crate::tool_host::GrepQuery;
+    use std::{fs, time::Duration};
+
+    fn glob_query(base: &Path) -> FileSearch {
+        FileSearch {
+            path: base.to_str().unwrap().into(),
+            glob: Some("**/*.txt".into()),
+            offset: 1,
+            limit: 100,
+            grep: None,
+            deadline: None,
+            cancel: None,
+        }
+    }
+
+    fn search(query: FileSearch, allow: Option<&Allowlist<String>>) -> Result<String, ToolError> {
+        super::search(query, allow, &TurnCancel::new(), MAX_ENTRIES)
+    }
+
+    #[tokio::test]
+    async fn fs_search_dropped_waiter_keeps_slot_until_blocking_work_exits() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("input.txt"), "needle").unwrap();
+        let make_work = || {
+            let query = glob_query(&root);
+            let allow = Allowlist::Only(vec![query.path.clone()]);
+            move |abandoned: &TurnCancel| super::search(query, Some(&allow), abandoned, MAX_ENTRIES)
+        };
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+        let work = make_work();
+        let waiter = tokio::spawn(run_blocking(&SLOT, move |abandoned| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let page = work(abandoned)?;
+            stopped_tx.send(page.clone()).unwrap();
+            Ok(page)
+        }));
+        let bound = Duration::from_secs(5);
+        tokio::time::timeout(bound, entered).await.unwrap().unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(matches!(run_blocking(&SLOT, make_work()).await,
+            Err(ToolError::Execution(message)) if message == SEARCH_BUSY));
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(bound, stopped).await.unwrap().unwrap(),
+            "[partial search: stopped at cancellation]"
+        );
+        // The completion signal above is still inside blocking work.
+        drop(
+            tokio::time::timeout(bound, SLOT.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            run_blocking(&SLOT, make_work()).await.unwrap(),
+            "\"input.txt\""
+        );
+    }
+
+    #[test]
+    fn fs_search_reports_partial_subtrees_and_honors_ignore_bom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let allow = Allowlist::Only(vec![root.to_str().unwrap().into()]);
+        let oversized = root.join("oversized");
+        let invalid = root.join("invalid");
+        let deep = (0..MAX_DEPTH).fold(root.clone(), |p, _| p.join("deep"));
+        for dir in [&oversized, &invalid, &deep] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("unsearched.txt"), "").unwrap();
+        }
+        fs::write(root.join(".gitignore"), "\u{feff}hidden.txt\n").unwrap();
+        fs::write(oversized.join(".gitignore"), vec![b'x'; MAX_IGNORE + 1]).unwrap();
+        fs::write(invalid.join(".gitignore"), [0xff]).unwrap();
+        fs::write(root.join("hidden.txt"), "").unwrap();
+        let page = search(glob_query(&root), Some(&allow)).unwrap();
+        assert_eq!(
+            page,
+            "[partial search: entries omitted: directory depth limit, invalid .gitignore, unreadable or oversized .gitignore]"
+        );
+        fs::write(root.join("visible.txt"), "").unwrap();
+        assert_eq!(
+            search(glob_query(&root), Some(&allow)).unwrap(),
+            format!("\"visible.txt\"\n{page}")
+        );
+        assert_eq!(
+            search(glob_query(&oversized), Some(&allow)).unwrap(),
+            "[partial search: entries omitted: unreadable or oversized .gitignore]"
+        );
+    }
+
+    #[test]
+    fn fs_search_stops_at_full_page_and_reports_traversal_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let allow = Allowlist::Only(vec![root.to_str().unwrap().into()]);
+        let dir = root.join("b");
+        fs::create_dir(&dir).unwrap();
+        for path in ["a.txt", "b/one.log", "b/two.log", "z.txt"] {
+            fs::write(root.join(path), "").unwrap();
+        }
+        let mut query = glob_query(&root);
+        let run = |query, cap| super::search(query, Some(&allow), &TurnCancel::new(), cap).unwrap();
+        query.limit = 1;
+        assert_eq!(
+            run(query.clone(), 3),
+            "\"a.txt\"\n[page limit reached; continue with offset=2]"
+        );
+        query.offset = 2;
+        assert_eq!(
+            run(query.clone(), 3),
+            "[partial search: stopped at directory-entry limit]"
+        );
+        assert_eq!(
+            run(query, 5),
+            "\"z.txt\"\n[page limit reached; continue with offset=3]"
+        );
+        assert_eq!(
+            run(glob_query(&root), 2),
+            "[partial search: stopped at directory-entry limit]"
+        );
+        assert_eq!(run(glob_query(&root.join("z.txt")), 2), "\"z.txt\"");
+    }
 
     #[test]
     fn fs_search_scopes_ignores_to_repository_boundaries() {
@@ -599,13 +807,18 @@ mod tests {
             "\"input.txt\""
         );
 
-        let stopped = "[search stopped at a scan limit or cancellation; narrow the search]";
         assert!(cancel.cancel());
-        assert_eq!(search(query.clone(), Some(&allow)).unwrap(), stopped);
+        assert_eq!(
+            search(query.clone(), Some(&allow)).unwrap(),
+            "[partial search: stopped at cancellation]"
+        );
 
         query.cancel = None;
         query.deadline = Some(tokio::time::Instant::now());
-        assert_eq!(search(query, Some(&allow)).unwrap(), stopped);
+        assert_eq!(
+            search(query, Some(&allow)).unwrap(),
+            "[partial search: stopped at deadline]"
+        );
     }
 
     #[test]
@@ -634,7 +847,7 @@ mod tests {
         assert!(result.contains("[line clipped]"));
         let next = result
             .lines()
-            .find_map(|line| line.strip_prefix("[truncated; continue with offset="))
+            .find_map(|line| line.strip_prefix("[page limit reached; continue with offset="))
             .unwrap()
             .strip_suffix(']')
             .unwrap()
@@ -651,6 +864,6 @@ mod tests {
         let page = search(query, Some(&allow)).unwrap();
         assert!(page.lines().count() <= READ_MAX_LINES);
         assert!(page.lines().count() > READ_MAX_LINES - 15);
-        assert!(page.ends_with("[truncated; continue with offset=168]"));
+        assert!(page.ends_with("[page limit reached; continue with offset=168]"));
     }
 }

@@ -3,7 +3,9 @@
 use crate::extension::instance::{ExtensionInstance, InstantiateFuture, ScopeCtx};
 use crate::extension::manifest::ExtensionManifest;
 use crate::extension::{Extension, ExtensionRef, HookKind};
-use crate::tools::{EditFile, Glob, Grep, ReadFile, WriteFile};
+use crate::tools::{EditFile, ReadFile, WriteFile};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::tools::{Glob, Grep};
 use std::sync::Arc;
 
 pub struct FsExtension;
@@ -48,21 +50,70 @@ impl ExtensionInstance for FsInstance {
             Arc::new(ReadFile),
             Arc::new(WriteFile),
             Arc::new(EditFile),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Arc::new(Glob),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Arc::new(Grep),
         ]
     }
 }
 
-#[cfg(test)]
-#[cfg(unix)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use crate::grants::{Allowlist, FsGrant, ShellGrant};
+    use crate::config::SecurityConfig;
+    use crate::grants::{Allowlist, FsGrant, ShellGrant, merge_legacy_security};
     use crate::test_support::{fresh_session, tool_context};
-    use crate::tool::{Tool, ToolRegistry};
+    use crate::tool::{Tool, ToolPolicyRegistry, ToolRegistry};
     use serde_json::json;
     use std::{fs, os::unix::fs::symlink};
+
+    #[tokio::test]
+    async fn fs_search_resolves_named_policies_under_the_shared_ceiling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("file.txt"), "needle\n").unwrap();
+        fs::write(root.join("other.txt"), "needle\n").unwrap();
+        let sec: SecurityConfig = serde_yaml::from_str(&format!(
+            "tool_policies:\n  read_file:\n    grants:\n      fs:\n        allow_read: []\n  glob:\n    grants:\n      fs:\n        allow_read: [{}]\n  grep:\n    grants:\n      fs:\n        allow_read: []\n",
+            json!(root)
+        ))
+        .unwrap();
+        let policies = ToolPolicyRegistry::new(merge_legacy_security(
+            sec.tool_policies.clone().unwrap(),
+            &sec,
+        ));
+        let (_, session) = fresh_session().await;
+        let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+        // A Worker shares its owning Agent's capability ceiling; its template
+        // chooses tool names, not a separate filesystem grant.
+        ctx.agent_capabilities = serde_yaml::from_str(&format!(
+            "fs:\n  allow_read: [{}]\n  allow_write: []\n",
+            json!(work)
+        ))
+        .unwrap();
+        for (tool, path, pattern, allowed) in [
+            (&Glob as &dyn Tool, work.join("file.txt"), "*.txt", true),
+            (&Glob, root.join("other.txt"), "*.txt", false),
+            (&Grep, work.join("file.txt"), "needle", false),
+        ] {
+            ctx.grants =
+                ctx.resolve_call_grants(&policies.resolve(tool).grants, &tool.descriptor().name);
+            let result = tool
+                .execute(json!({"path": path, "pattern": pattern}), &ctx)
+                .await;
+            if allowed {
+                assert_eq!(result.unwrap(), "\"file.txt\"");
+            } else {
+                assert!(
+                    matches!(result, Err(crate::tool::ToolError::Execution(message))
+                    if message == "Filesystem search is outside the allowed read paths")
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn fs_search_respects_grants_ignores_and_binary_files() {
@@ -138,7 +189,7 @@ mod tests {
         let args = json!({"path": work, "pattern": "**/*.{txt,tmp}", "max_results": 2});
         assert_eq!(
             glob.execute(args.clone(), &ctx).await.unwrap(),
-            "\"a.txt\"\n\"binary.txt\"\n[truncated; continue with offset=3]"
+            "\"a.txt\"\n\"binary.txt\"\n[page limit reached; continue with offset=3]"
         );
         let mut page = args;
         page["offset"] = json!(3);

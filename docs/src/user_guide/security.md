@@ -284,6 +284,8 @@ security:
 
 Paths are normalized lexically before the check — `.`/`..` are resolved and the match is on path boundaries, so `/work` permits `/work/sub/x` but **not** `/workother/x` or `/work/../etc/passwd`.
 
+The `read_file` policy does not carry over to `glob` or `grep`. See [Find files and matching lines without shell](tools.md#find-files-and-matching-lines-without-shell) for how to preserve read restrictions when enabling search.
+
 > This is **advisory** confinement: symlinks are not followed, so a symlink under an allowed root can still point outside it. True confinement (a process that physically cannot see other paths) is the job of a sandboxed host — bubblewrap mounts or WASI preopens — which is planned. Until then, treat fs grants as a guardrail against accidental writes, not a boundary against a hostile tool.
 
 ### Agent and session ceilings

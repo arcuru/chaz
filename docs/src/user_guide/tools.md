@@ -510,7 +510,11 @@ Schedule a one-shot wakeup for the calling Agent in this session after a delay. 
 
 ## Find files and matching lines without shell
 
-`glob` discovers files by name; `grep` searches text one line at a time. Both are read-only tools in the `fs` extension. Give a read-only Worker `glob` and/or `grep` in its tool allowlist and a filesystem read grant covering the project; neither tool needs shell or write access. A restricted Worker must choose a base inside its read grant: searching a parent does not list granted subtrees. On Unix, the host opens paths without following symlinks, including symlinks used as a starting path. Use the actual directory path instead of an alias.
+`glob` discovers files by name; `grep` searches text one line at a time. Both are read-only tools in the `fs` extension on native Linux and macOS. Neither needs shell or write access. The host opens paths without following symlinks, including symlinks used as a starting path. Use the actual directory path instead of an alias. The host needs read and search permission on ancestor directories even if opening a known file there with `read_file` only needs search permission on those ancestors.
+
+**Before upgrading:** An agent that enables `fs` without a tool allowlist can pick up both new tool names. A `read_file` policy does not apply to either: copy any intended read restrictions to `security.tool_policies.glob.grants.fs.allow_read` and `security.tool_policies.grep.grants.fs.allow_read`, or set `capabilities.fs.allow_read` on the Agent to limit all its filesystem tools. Omitted filesystem read restrictions are permissive; `allow_read: []` denies reads. Existing agent and session ceilings still narrow each call. To keep the tools unavailable, exclude them from the tool allowlist.
+
+For a read-only Worker, include `glob` and/or `grep` in the Worker's tool allowlist, and restrict reads in the named tool policies or the owning Agent's capability ceiling. A Worker template doesn't have a separate grants field. A restricted Worker must choose a base inside its read grant: searching a parent does not list granted subtrees.
 
 | Arguments                                   | What they do                                                                                                                              |
 | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -521,7 +525,13 @@ Schedule a one-shot wakeup for the calling Agent in this session after a delay. 
 
 Use `*.rs` for files at the base or `**/*.rs` to also search subdirectories. Results use JSON-quoted paths relative to the base (just the basename for a single file), in sorted directory-entry order, depth first. For an explicit directory or file, `.gitignore` rules start at the nearest repository root within the read grant, or at the grant root if there is no repository. This lets you target a checkout directly even beneath a directory ignored by a broader search. Recursive scans still prune ignored children; when a scan enters a nested repository, it starts fresh with that repository's rules and uses the outer rules again for siblings. A `.git` directory or regular worktree marker identifies a repository without opening the marker or following its target. `.git`, symlinks and special files are skipped. User-global Git ignore settings and `.git/info/exclude` are not read. `grep` skips non-UTF-8 files and files containing a NUL byte; files over 2 MiB are reported as skipped. Context is per match and can overlap.
 
-Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue; offsets are not snapshots, so edits between calls can shift results. Long grep lines are clipped; use `read_file` at the reported line number for the source text. If the scan hits the directory-entry limit, search a smaller directory or a single file rather than paging. A more selective `grep` glob can reduce file reads, but it does not prune directory traversal.
+Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue. A full page does not check for another match, so the next page can be empty. Each page scans from the beginning; edits between calls can shift the results.
+
+Search counts directory entries before filtering. A more selective `grep` glob can reduce file reads, but it does not prune traversal. Directories are collected before sorting, so a directory that exceeds the remaining entry budget contributes no entries. When you see a partial search notice, check its reason: for the 50,000-entry limit or 64-level traversal limit, choose a smaller directory or a single file instead of paging. An unreadable, invalid, or oversized `.gitignore` (over 64 KiB) omits the affected subtree rather than searching it without the rules.
+
+Long grep lines show only their first 1,024 bytes (rounded down to a UTF-8 character boundary). To try `read_file`, join the reported path to the search directory (or reuse the original path for a single-file search) and pass the reported line number as the offset. This requires its own read permission and only works if the line fits in a `read_file` page.
+
+Each process admits at most four concurrent searches. If all slots are occupied, new calls report that search is busy. Cancellation and deadlines stop traversal at checkpoints; they cannot interrupt an in-progress filesystem call. A blocked search keeps its slot until its work exits.
 
 ### Walkthrough: search a read-only checkout
 
@@ -529,7 +539,7 @@ Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notic
 
    ```text
    "a.rs"
-   [truncated; continue with offset=2]
+   [page limit reached; continue with offset=2]
    ```
 
    Repeat with `offset: 2` to get `"b.rs"`.
