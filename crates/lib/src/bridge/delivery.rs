@@ -1130,6 +1130,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_matrix_image_releases_next_reply_without_image_receipt() {
+        exercise_matrix_image_failure(true).await;
+    }
+
+    #[tokio::test]
+    async fn transient_matrix_image_failure_retries_before_next_reply() {
+        exercise_matrix_image_failure(false).await;
+    }
+
+    async fn exercise_matrix_image_failure(refuse: bool) {
+        use std::sync::atomic::AtomicBool;
+
+        let fx = fixture().await;
+        let mut session = Session::new(
+            ConversationId(fx.session_db.root_id().to_string()),
+            fx.session_db.clone(),
+        )
+        .await;
+        let (login, channel) = ("@default:s", "!room:s");
+        crate::session::bind_transport(&fx.session_db, "matrix", login, channel)
+            .await
+            .unwrap();
+        let binding = DeliveryBinding::new(
+            "matrix",
+            login,
+            channel,
+            fx.session_db.root_id().to_string(),
+        );
+        let address = |id: &str| crate::session::TransportRef {
+            transport: "matrix".into(),
+            login_id: login.into(),
+            channel: channel.into(),
+            sender: None,
+            sender_display: None,
+            message_id: Some(id.into()),
+        };
+        let ingress = SessionEntry {
+            sender: "user".into(),
+            content: "draw an image".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Message,
+            metadata: None,
+            routing: Some(EntryRouting {
+                source: Some(address("$origin")),
+                matrix_image_route: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            }),
+        };
+        let request = session.add_entry(ingress).await.unwrap();
+        let artifact = uuid::Uuid::new_v4().to_string();
+        for (role, body, id) in [
+            (
+                BridgeEventRole::MatrixImage,
+                "generated PNG",
+                artifact.as_str(),
+            ),
+            (BridgeEventRole::Outbound, "next reply", "reply-id"),
+        ] {
+            session
+                .add_entry(SessionEntry::new_bridge_event(
+                    "default",
+                    role,
+                    body,
+                    Some(EntryRouting {
+                        reply_to: Some(request.to_string()),
+                        destinations: vec![address(id)],
+                        ..Default::default()
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let attempts = Arc::new(Mutex::new(Vec::<OutboundChunk>::new()));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let reconciler = DeliveryReconciler::attach_with_backoff(
+            fx.session_db.clone(),
+            fx.store,
+            binding,
+            fx.agents,
+            "default".into(),
+            one_chunk,
+            {
+                let (attempts, recovered) = (attempts.clone(), recovered.clone());
+                move |chunk| {
+                    let (attempts, recovered) = (attempts.clone(), recovered.clone());
+                    Box::pin(async move {
+                        let is_image = chunk.image.is_some();
+                        attempts.lock().await.push(chunk);
+                        if is_image && refuse {
+                            return Err(ImageRefused("upload rejected".into()).into());
+                        }
+                        if is_image && !recovered.load(Ordering::SeqCst) {
+                            anyhow::bail!("temporary upload failure");
+                        }
+                        Ok(())
+                    })
+                }
+            },
+            |_| Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        if !refuse {
+            {
+                let attempts = attempts.lock().await;
+                assert!(!attempts.is_empty());
+                assert!(attempts.iter().all(|chunk| chunk.image.is_some()));
+                recovered.store(true, Ordering::SeqCst);
+            }
+            // No session write or manual pass until the timer has sent the tail.
+            wait_until(
+                "timer retry delivers the reply after the image",
+                async || {
+                    attempts
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|chunk| chunk.body == "next reply")
+                },
+            )
+            .await;
+        }
+        // Join the active pass before inspecting receipts and check the image
+        // does not reappear on another pass after refusal or success.
+        reconciler.run_pass().await;
+        reconciler.stop();
+        let attempts = attempts.lock().await;
+        let (reply, images) = attempts.split_last().unwrap();
+        assert_eq!(reply.body, "next reply");
+        assert!(reply.image.is_none());
+        if refuse {
+            assert_eq!(images.len(), 1);
+        } else {
+            assert!(images.len() >= 2);
+        }
+        for image in images {
+            assert_eq!(image.image.as_ref().unwrap().artifact.to_string(), artifact);
+            assert_eq!(image.idempotency_key, images[0].idempotency_key);
+        }
+        let session = Session::new(
+            ConversationId(fx.session_db.root_id().to_string()),
+            fx.session_db.clone(),
+        )
+        .await;
+        let receipts: HashSet<_> = session
+            .entries()
+            .iter()
+            .filter(|row| row.bridge_role() == Some(BridgeEventRole::Receipt))
+            .map(|row| row.routing.as_ref().unwrap().reply_to.as_deref().unwrap())
+            .collect();
+        let expected = if refuse {
+            HashSet::from(["reply-id"])
+        } else {
+            HashSet::from([artifact.as_str(), "reply-id"])
+        };
+        assert_eq!(receipts, expected);
+    }
+
+    #[tokio::test]
     async fn generic_test_transport_is_addressed_receipted_and_future_safe() {
         let fx = fixture().await;
         crate::session::bind_conversational_transport(&fx.session_db, "test", "login", "room")

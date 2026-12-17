@@ -408,9 +408,7 @@ async fn send_generated_image(
             refuse("Matrix image origin is not part of the current live thread binding")
         })?;
     let _guard = route.guard().await?;
-    let png = handoff
-        .resolve(reference)
-        .map_err(|err| ImageRefused(format!("local PNG unavailable or mismatched: {err:#}")))?;
+    let png = handoff.resolve(reference)?;
     let room = target.room();
     if !room.latest_encryption_state().await?.is_encrypted() || !png.is_fresh() {
         return Err(
@@ -422,7 +420,8 @@ async fn send_generated_image(
     let file = room
         .client()
         .upload_encrypted_file(&mut png.bytes.as_slice())
-        .await?;
+        .await
+        .map_err(classify_image_upload_error)?;
     let mut info = ImageInfo::new();
     info.mimetype = Some("image/png".into());
     info.width = Some(png.width.into());
@@ -443,6 +442,35 @@ async fn send_generated_image(
         .send_with_transaction_id(content, &OwnedTransactionId::from(transaction))
         .await?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn classify_image_upload_error(error: matrix_sdk::Error) -> anyhow::Error {
+    use matrix_sdk::{Error, HttpError};
+
+    let retryable_status = |status: u16| matches!(status, 408 | 429 | 500..=599);
+    let retry = match &error {
+        Error::Http(http) => match http.as_ref() {
+            HttpError::Reqwest(error) => error.status().map_or_else(
+                || !error.is_builder() && !error.is_redirect(),
+                |status| retryable_status(status.as_u16()),
+            ),
+            // Ruma preserves the status even for non-JSON proxy replies.
+            HttpError::Api(_) => http
+                .as_client_api_error()
+                .is_some_and(|error| retryable_status(error.status_code.as_u16())),
+            _ => false,
+        },
+        _ => false,
+    };
+    if retry {
+        error.into()
+    } else {
+        chaz_core::bridge::matrix_image::ImageRefused(format!(
+            "encrypted image upload rejected: {error}"
+        ))
+        .into()
+    }
 }
 
 // Give the server ample time beyond the renewal interval; the SDK typing_notice
@@ -3214,6 +3242,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn encrypted_image_upload_refuses_proxy_413_and_retries_rate_limits() {
+        use chaz_core::bridge::matrix_image::ImageRefused;
+
+        let html = b"<html>Payload too large</html>";
+        let proxy_error = RumaApiError::new(
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorBody::NotJson {
+                bytes: html.as_slice().to_vec().into(),
+                deserialization_error: serde_json::from_slice::<serde_json::Value>(html)
+                    .unwrap_err()
+                    .into(),
+            },
+        );
+        let proxy_error = MatrixSdkError::Http(Box::new(HttpError::Api(Box::new(
+            FromHttpResponseError::Server(UiaaResponse::MatrixError(proxy_error)),
+        ))));
+        assert!(super::classify_image_upload_error(proxy_error).is::<ImageRefused>());
+        for status in [
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(
+                super::classify_image_upload_error(matrix_api_error(status)).is::<MatrixSdkError>()
+            );
+        }
+    }
+
     #[test]
     fn homeserver_overload_statuses_are_transient() {
         for status in [429, 503, 504] {
@@ -3257,6 +3314,8 @@ mod tests {
         let error = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
         let error = MatrixSdkError::Http(Box::new(HttpError::Reqwest(error)));
         assert!(is_transient_matrix_send_error(&error));
+        #[cfg(unix)]
+        assert!(super::classify_image_upload_error(error).is::<MatrixSdkError>());
     }
 
     #[tokio::test]

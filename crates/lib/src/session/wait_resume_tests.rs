@@ -104,6 +104,63 @@ fn effect_then_partial_batch() -> Vec<TurnTranscriptRecord> {
 }
 
 #[tokio::test]
+async fn resumed_matrix_image_suppression_requires_the_requests_outbox_row() {
+    use crate::session::{
+        BridgeEventRole, EntryRouting, SessionEntry, TurnCallIdentity,
+        turn_recorder::TurnRecorderOptions,
+    };
+
+    let image = crate::bridge::matrix_image::TOOL;
+    let checkpoint = checkpoint(0, 1, "w").await;
+    let records = [
+        model(0, 0, &[("i", image), ("w", "job_wait")]),
+        result(1, 0, 0, ("i", image), ToolResultOutcome::Success),
+    ];
+    let (resume, next_sequence) = plan_job_wait_resume(&checkpoint, &records).unwrap();
+    let (_instance, session) = fresh_session().await;
+    let mut writer = session.lock().await;
+    let attempt = writer
+        .start_turn_attempt_as(request(), ATTEMPT.into())
+        .await
+        .unwrap();
+    let recorder = Session::turn_recorder(
+        session.clone(),
+        &attempt,
+        TurnCallIdentity {
+            agent: "alpha".into(),
+            requested_model: "m0".into(),
+            execution_id: None,
+        },
+        TurnRecorderOptions {
+            next_sequence,
+            explicit_bridge_send: resume.matrix_send_queued,
+            ..Default::default()
+        },
+    );
+    let image_row = |id: &str| {
+        SessionEntry::new_bridge_event(
+            "alpha",
+            BridgeEventRole::MatrixImage,
+            "Generated PNG",
+            Some(EntryRouting {
+                reply_to: Some(id.into()),
+                ..Default::default()
+            }),
+        )
+    };
+    writer.add_entry(image_row("other")).await.unwrap();
+    assert!(!recorder.has_explicit_bridge_send(&writer));
+    writer
+        .add_entry(image_row(request().as_str()))
+        .await
+        .unwrap();
+    let db = writer.database().clone();
+    drop(writer);
+    let reopened = Session::new(crate::types::ConversationId(db.root_id().to_string()), db).await;
+    assert!(recorder.has_explicit_bridge_send(&reopened));
+}
+
+#[tokio::test]
 async fn pending_final_wait_reuses_every_earlier_record_verbatim() {
     let checkpoint = checkpoint(1, 1, "w").await;
     let (resume, next) = plan_job_wait_resume(&checkpoint, &effect_then_partial_batch()).unwrap();

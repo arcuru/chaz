@@ -4377,7 +4377,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     (None, None)
                 }
                 Ok(outcome) => {
-                    let outbound = if recorder.has_explicit_bridge_send() {
+                    let outbound = if recorder.has_explicit_bridge_send(&s) {
                         None
                     } else {
                         match bridge_reply_for_turn(

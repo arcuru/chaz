@@ -203,8 +203,9 @@ impl TurnRecorder {
         Ok(())
     }
 
-    pub(crate) fn has_explicit_bridge_send(&self) -> bool {
+    pub(crate) fn has_explicit_bridge_send(&self, session: &Session) -> bool {
         self.explicit_bridge_send.load(Ordering::Acquire)
+            || session.queued_matrix_image(&self.attempt.request_id)
     }
 
     /// Recover a question candidate from the model fact even when the runtime
@@ -531,7 +532,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                     name,
                     outcome,
                     ..
-                } if crate::bridge::matrix_image::queues_matrix_reply(name) && outcome.is_success()
+                } if name == "matrix__send" && outcome.is_success()
             );
             let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) as u64;
             let record = transcript_record(

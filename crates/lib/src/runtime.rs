@@ -2602,7 +2602,11 @@ async fn run_prepared_turn(
                                 .into(),
                         );
                     }
-                    if matrix_send_queued {
+                    let image_queued = match &tool_ctx.turn_request_id {
+                        Some(request) => tool_ctx.session.lock().await.queued_matrix_image(request),
+                        None => false,
+                    };
+                    if matrix_send_queued || image_queued {
                         return Err("no_reply cannot retract a queued Matrix send".into());
                     }
                 }
@@ -3419,8 +3423,7 @@ async fn settle_tool_result(
     } else {
         ToolResultOutcome::Success
     };
-    let queued_this_call = crate::bridge::matrix_image::queues_matrix_reply(&call.name)
-        && outcome.is_success();
+    let queued_this_call = call.name == "matrix__send" && outcome.is_success();
     let wrapped = wrap_tool_result(&call.name, &bounded, &outcome);
     record_tool_result(
         recorder,

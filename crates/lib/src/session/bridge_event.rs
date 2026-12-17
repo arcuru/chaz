@@ -72,6 +72,17 @@ impl BridgeEvent {
     }
 }
 
+impl super::Session {
+    /// The optional image tool's name and output can also come from MCP.
+    /// Only the persisted outbox row survives as evidence across a wait.
+    pub(crate) fn queued_matrix_image(&self, request: &super::TurnRequestId) -> bool {
+        self.entries().iter().rev().any(|entry| {
+            entry.routing.as_ref().and_then(|r| r.reply_to.as_deref()) == Some(request.as_str())
+                && entry.bridge_role() == Some(BridgeEventRole::MatrixImage)
+        })
+    }
+}
+
 impl SessionEntry {
     pub fn new_bridge_event(
         sender: impl Into<String>,

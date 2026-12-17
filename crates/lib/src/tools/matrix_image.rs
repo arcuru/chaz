@@ -94,11 +94,7 @@ impl Tool for MatrixGenerateImage {
                 .as_ref()
                 .and_then(|s| s.message_id.clone())
                 .ok_or_else(deny)?;
-            if session.entries().iter().any(|entry| {
-                entry.bridge_role() == Some(BridgeEventRole::MatrixImage)
-                    && entry.routing.as_ref().and_then(|r| r.reply_to.as_deref())
-                        == Some(request.as_str())
-            }) {
+            if session.queued_matrix_image(request) {
                 return Err(ToolError::Execution(
                     "this Matrix turn already queued an image".into(),
                 ));

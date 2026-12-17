@@ -25,14 +25,10 @@ impl ImageRoute {
     }
 }
 
-/// A terminal local refusal, not a transport acknowledgement.
+/// A terminal delivery refusal, not a transport acknowledgement.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ImageRefused(pub String);
-
-pub(crate) fn queues_matrix_reply(name: &str) -> bool {
-    matches!(name, "matrix__send" | TOOL)
-}
 
 /// Collected from the addressed row and its exact ingress by the reconciler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +52,12 @@ pub struct MatrixImageConfig {
 
 #[cfg(unix)]
 mod local {
-    use super::ImageReference;
+    use super::{ImageReference, ImageRefused};
     use anyhow::{Context, ensure};
     use chrono::{DateTime, TimeDelta, Utc};
     use serde::{Deserialize, Serialize};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
@@ -152,6 +148,40 @@ mod local {
         Ok(read_png(private_file(&file.path())?, Utc::now())?.bytes)
     }
 
+    fn classify_resolve_error(error: anyhow::Error) -> anyhow::Error {
+        // Retry temporary I/O failures, not missing files, unsafe file types,
+        // permission failures, or records that fail validation.
+        if error.downcast_ref::<io::Error>().is_some_and(|err| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) || matches!(
+                err.raw_os_error(),
+                Some(libc::EIO | libc::ESTALE | libc::EMFILE | libc::ENFILE)
+            )
+        }) {
+            error
+        } else {
+            ImageRefused(format!("local PNG unavailable or mismatched: {error:#}")).into()
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn temporary_handoff_io_stays_retryable_through_context() {
+        let error = anyhow::Error::new(io::Error::from_raw_os_error(libc::EMFILE))
+            .context("image handoff directory unavailable");
+        let classified = classify_resolve_error(error);
+        assert_eq!(
+            classified
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EMFILE)
+        );
+        assert!(!classified.is::<ImageRefused>());
+    }
+
     /// Dedicated pre-created directory; ancestors are under operator control.
     /// Only flat UUID filenames are opened, always without following symlinks.
     #[derive(Debug, Clone)]
@@ -239,7 +269,13 @@ mod local {
             Ok(())
         }
 
+        /// An unavailable or invalid record is an [`ImageRefused`]; temporary
+        /// I/O errors retain their original type for delivery retry.
         pub fn resolve(&self, expected: &ImageReference) -> anyhow::Result<Png> {
+            self.read_record(expected).map_err(classify_resolve_error)
+        }
+
+        fn read_record(&self, expected: &ImageReference) -> anyhow::Result<Png> {
             self.check_dir()?;
             let name = std::ffi::CString::new(expected.artifact.to_string())?;
             // SAFETY: the directory descriptor lives in self, the UUID is a
@@ -252,7 +288,7 @@ mod local {
                 )
             };
             if fd < 0 {
-                return Err(std::io::Error::last_os_error().into());
+                return Err(io::Error::last_os_error().into());
             }
             // SAFETY: successful openat returns an owned descriptor.
             let mut reader = BufReader::new(check_file(unsafe { File::from_raw_fd(fd) })?);
@@ -310,7 +346,14 @@ mod tests {
             origin_event: "$event".into(),
             route: route.stamp("$event"),
         };
-        assert!(store.resolve(&request).is_err(), "no registration");
+        let assert_refused = |reference: &ImageReference| {
+            let error = store.resolve(reference).err().expect("must not resolve");
+            assert!(
+                error.is::<ImageRefused>(),
+                "expected refusal, got {error:#}"
+            );
+        };
+        assert_refused(&request); // no registration
         store.stage(&request, PNG).unwrap();
         assert_eq!(store.resolve(&request).unwrap().bytes, PNG);
         for wrong in [
@@ -331,24 +374,25 @@ mod tests {
                 ..request.clone()
             },
         ] {
-            assert!(
-                store.resolve(&wrong).is_err(),
-                "a reference is not a bearer file grant"
-            );
+            assert_refused(&wrong);
         }
         let staged = dir.path().join(request.artifact.to_string());
         let alias = dir.path().join("other");
         fs::rename(&staged, &alias).unwrap();
         symlink(&alias, &staged).unwrap();
-        assert!(
-            store.resolve(&request).is_err(),
-            "symlinks are never opened"
-        );
+        assert_refused(&request); // symlink
         fs::remove_file(&staged).unwrap();
         fs::hard_link(&alias, &staged).unwrap();
-        assert!(
-            store.resolve(&request).is_err(),
-            "hard links are not artifacts"
-        );
+        assert_refused(&request); // hard link
+        fs::remove_file(&alias).unwrap();
+
+        let record = fs::read(&staged).unwrap();
+        let header_end = record.iter().position(|&byte| byte == b'\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_slice(&record[..header_end]).unwrap();
+        header["expires"] = serde_json::json!("2000-01-01T00:00:00Z");
+        let mut expired = serde_json::to_vec(&header).unwrap();
+        expired.extend_from_slice(&record[header_end..]);
+        fs::write(&staged, expired).unwrap();
+        assert_refused(&request);
     }
 }
