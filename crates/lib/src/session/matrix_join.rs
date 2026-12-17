@@ -3,7 +3,7 @@
 use eidetica::{Database, store::DocStore};
 use serde::{Deserialize, Serialize};
 
-use super::META_STORE;
+use super::{META_STORE, Session};
 
 #[derive(Debug, Default)]
 pub struct Checkpoint(Option<Join>);
@@ -11,6 +11,8 @@ pub struct Checkpoint(Option<Join>);
 #[derive(Debug, Deserialize, Serialize)]
 struct Join {
     current: String,
+    // A missing boundary is corruption; an explicitly null boundary is not.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     previous: Option<String>,
 }
 
@@ -35,23 +37,33 @@ impl Checkpoint {
 
     async fn read_from(meta: &DocStore, room: &str) -> anyhow::Result<Self> {
         if let Some(value) = setting(meta, &format!("matrix_join_window:{room}")).await? {
-            return Ok(Self(Some(serde_json::from_str(&value)?)));
+            let join: Join = serde_json::from_str(&value)?;
+            anyhow::ensure!(
+                !join.current.trim().is_empty()
+                    && join.previous.as_ref().is_none_or(|previous| {
+                        !previous.trim().is_empty() && previous != &join.current
+                    }),
+                "invalid Matrix join window event IDs"
+            );
+            return Ok(Self(Some(join)));
         }
         // Keep the old import marker readable and leave it untouched. An
         // older bridge must not mistake an observed join for an import.
-        Ok(Self(
-            setting(meta, &format!("matrix_join:{room}"))
-                .await?
-                .map(|current| Join {
-                    current,
-                    previous: None,
-                }),
-        ))
+        let marker = setting(meta, &format!("matrix_join:{room}")).await?;
+        anyhow::ensure!(
+            marker.as_ref().is_none_or(|id| !id.trim().is_empty()),
+            "empty Matrix join marker event ID"
+        );
+        Ok(Self(marker.map(|current| Join {
+            current,
+            previous: None,
+        })))
     }
 }
 
 pub async fn record(db: &Database, room: &str, join: &str) -> anyhow::Result<()> {
-    let txn = db.new_transaction().await?;
+    let txn = Session::legacy_history_transaction(db).await?;
+    anyhow::ensure!(!join.trim().is_empty(), "empty Matrix join event ID");
     let meta = txn.get_store::<DocStore>(META_STORE).await?;
     let saved = Checkpoint::read_from(&meta, room).await?.0;
     if saved.as_ref().is_some_and(|saved| saved.current == join) {

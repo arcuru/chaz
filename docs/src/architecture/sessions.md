@@ -542,6 +542,20 @@ Rows committed concurrently after that baseline are not included and remain
 queued. Rows imported by older Matrix bridges keep their existing consumed
 baseline; current bridges don't import pre-join history.
 
+The Matrix join window remembers the current and previous observed join IDs,
+not which transcript rows were consumed. The previous ID must be explicit
+(null on a first join with no saved boundary). A malformed window fails closed;
+only an absent window permits reading the old import marker. A restart in the
+same membership does not advance the window, and recording a rejoin does not
+consume concurrently queued live messages or rewrite the import marker.
+
+Checkpoint writes use the same frontier-bound legacy-history guard as ingress.
+They refuse both valid ConversationStore v1 and partial v1 traces. There is no
+v1 Matrix consumed-membership record or routed ingress writer. Roll out readers
+before enabling any future v1 writer, including on rollback binaries: rolling
+back code does not remove persisted v1 data. Do not delete descriptors or
+rewrite history to regain legacy write access.
+
 #### Execution boundary and limits
 
 `Server::register_session()` and retry require executor authority. A
