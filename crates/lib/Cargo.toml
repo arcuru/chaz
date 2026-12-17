@@ -64,3 +64,4 @@ wiremock = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+png = "0.18"

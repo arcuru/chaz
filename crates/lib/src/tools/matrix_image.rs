@@ -162,7 +162,11 @@ impl Tool for MatrixGenerateImage {
                 origin_event,
                 route,
             };
-            self.handoff.stage(&reference, &bytes).map_err(fail)?;
+            let (handoff, staged) = (self.handoff.clone(), reference.clone());
+            tokio::task::spawn_blocking(move || handoff.stage(&staged, &bytes))
+                .await
+                .map_err(|err| fail(err.into()))?
+                .map_err(fail)?;
             session
                 .add_entry(SessionEntry::new_bridge_event(
                     &ctx.agent_name,

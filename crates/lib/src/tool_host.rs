@@ -430,9 +430,13 @@ async fn generate_png(
             "Matrix image generator failed, timed out or was cancelled".into(),
         ));
     }
-    crate::bridge::matrix_image::generator_output(output.path())
-        .map(CapabilityResult::Png)
-        .map_err(fail)
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::matrix_image::generator_output(output.path())
+    })
+    .await
+    .map_err(|err| fail(err.into()))?
+    .map(CapabilityResult::Png)
+    .map_err(fail)
 }
 
 /// How long to keep draining pipes after the process group was killed. A

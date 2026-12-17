@@ -103,9 +103,10 @@ handoff shared by the two peers. A stub executable writes one fixed PNG in
 the generator's private output directory, with deliberately unusable stdout.
 The verified recipient checks `m.image`, the exact thread root (different
 from the requesting event ID), no fallback and the downloaded, decrypted
-bytes. Missing, tampered and stale-route records each hit the refusal path;
-whole-room ciphertext counts after a barrier rule out a stray post on the
-timeline or another thread. No image provider is called.
+bytes. After each missing, tampered or stale-route refusal and completed
+turn, an ordinary reply on the same thread crosses the delivery queue.
+Whole-room ciphertext counts then rule out a stray post on the timeline or
+another thread. No image provider is called.
 
 Two constraints worth holding onto, because both have caused confusing
 failures:

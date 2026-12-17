@@ -23,8 +23,10 @@ directory for each invocation and ignores stdout. It uses the shell approval
 policy by default and requires the agent to have shell access. No shell is
 used to parse the prompt.
 
-The executor stages the PNG (up to 8 MiB) in the handoff directory; the synced
-outbox contains only an opaque reference and routing, not the path or bytes.
+The executor stages one complete still PNG (up to 8 MiB and 4096 × 4096) in the
+handoff directory. The executor and bridge both validate it. The synced outbox
+contains only an opaque reference and routing, not the path or bytes. Generated
+images are not included in the model's conversation context.
 The live bridge verifies the originating encrypted turn and its current
 session, login and thread binding. It uploads encrypted media and sends an
 encrypted native `m.image` through its existing Matrix device. This flow does
@@ -51,9 +53,16 @@ operator state, not a sandbox against native code running as its owner.
 3. If the bridge restarts, the thread is rebound, or the PNG is missing,
    mismatched or more than ten minutes old, the bridge refuses it without a
    delivery receipt. It does not send it on the timeline or try another
-   destination. Check the bridge log for `Refused Matrix image`; after fixing
-   the cause, ask again in a new message in the same thread. Expired handoff
-   files are reaped on later staging, not retained as user outputs.
+   destination. The TUI shows `unconfirmed` without a matching receipt; this
+   does not mean the bridge is still trying or prove that nothing was sent.
+   Check the thread and the bridge log for `Refused Matrix image`; after
+   fixing a refusal, ask again in a new message in the same thread. Expired
+   handoff files are reaped on later staging, not by a background timer.
+
+A retry uses the same Matrix event transaction ID for that image and binding.
+The encrypted upload is separate: a retry can upload the media again and leave
+an unused encrypted blob on the server. The bridge does not save media keys
+for reuse across attempts.
 
 ## Live typing during a turn
 

@@ -439,6 +439,10 @@ class Handler(BaseHTTPRequestHandler):
             }) + "\n")
             self._fixture_reply(content=self.server.reply + " " + marker)
             return
+        image_barrier = re.search(r"image barrier (missing|mismatch|stale)", latest_user)
+        if image_barrier:
+            self._fixture_reply(content=f"{self.server.reply}-image-barrier-{image_barrier.group(1)}")
+            return
         image = re.search(r"matrix png fixture (good|missing|mismatch|stale)", latest_user)
         if image:
             mode = image.group(1)

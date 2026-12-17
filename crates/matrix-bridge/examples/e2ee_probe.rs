@@ -89,8 +89,8 @@ enum Command {
         contains: String,
         #[arg(long)]
         withheld: bool,
-        /// Require native encrypted media on this exact root with no fallback.
-        #[arg(long, requires = "image", conflicts_with = "withheld")]
+        /// Require the matching event on this exact root.
+        #[arg(long, conflicts_with = "withheld")]
         thread_root: Option<OwnedEventId>,
         /// Compare downloaded and decrypted media with this fixture PNG.
         #[arg(long, requires = "thread_root")]
@@ -340,6 +340,14 @@ async fn main() -> anyhow::Result<()> {
                             }
                             let body = raw["content"]["body"].as_str().unwrap_or_default();
                             if body.contains(&contains) {
+                                if let Some(root) = &thread_root {
+                                    let relation = &raw["content"]["m.relates_to"];
+                                    ensure!(
+                                        relation["rel_type"] == "m.thread"
+                                            && relation["event_id"].as_str() == Some(root.as_str()),
+                                        "reply {id} has the wrong thread relation: {relation}"
+                                    );
+                                }
                                 println!("{id}");
                                 return Ok(());
                             }

@@ -408,7 +408,8 @@ async fn send_generated_image(
             refuse("Matrix image origin is not part of the current live thread binding")
         })?;
     let _guard = route.guard().await?;
-    let png = handoff.resolve(reference)?;
+    let (handoff, reference) = (handoff.clone(), reference.clone());
+    let png = tokio::task::spawn_blocking(move || handoff.resolve(&reference)).await??;
     let room = target.room();
     if !room.latest_encryption_state().await?.is_encrypted() || !png.is_fresh() {
         return Err(

@@ -57,7 +57,7 @@ mod local {
     use chrono::{DateTime, TimeDelta, Utc};
     use serde::{Deserialize, Serialize};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
@@ -66,9 +66,13 @@ mod local {
     use uuid::Uuid;
 
     const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_DIMENSION: u32 = 4096;
     const MAX_HEADER: usize = 8192;
     const MAX_FILES: usize = 64;
-    const LIFETIME: TimeDelta = TimeDelta::minutes(10);
+    const MAX_SCAN: usize = MAX_FILES * 2;
+    const TEMP_PREFIX: &str = ".chaz-png-stage-";
+    const TTL: Duration = Duration::from_secs(600);
+    const LIFETIME: TimeDelta = TimeDelta::seconds(TTL.as_secs() as i64);
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -116,17 +120,31 @@ mod local {
     fn read_png(reader: impl Read, expires: DateTime<Utc>) -> anyhow::Result<Png> {
         let mut bytes = Vec::new();
         reader.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_BYTES, "oversized PNG");
+        let mut input = Cursor::new(bytes.as_slice());
+        let mut options = png::DecodeOptions::default();
+        options.set_ignore_checksums(false);
+        options.set_skip_ancillary_crc_failures(false);
+        options.set_ignore_text_chunk(true);
+        options.set_ignore_iccp_chunk(true);
+        let mut decoder = png::Decoder::new_with_options(&mut input, options);
+        decoder.set_limits(png::Limits { bytes: MAX_BYTES });
+        let (width, height) = decoder.read_header_info()?.size();
         ensure!(
-            bytes.len() >= 33
-                && bytes.len() <= MAX_BYTES
-                && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
-            "invalid or oversized PNG"
-        );
-        let width = u32::from_be_bytes(bytes[16..20].try_into()?);
-        let height = u32::from_be_bytes(bytes[20..24].try_into()?);
-        ensure!(
-            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height),
             "invalid PNG dimensions"
+        );
+        let mut reader = decoder.read_info()?;
+        ensure!(
+            reader.info().animation_control.is_none(),
+            "expected a still PNG"
+        );
+        // Decode all rows, including Adam7 passes, without keeping a pixel buffer.
+        while reader.next_row()?.is_some() {}
+        reader.finish()?;
+        ensure!(
+            input.position() == bytes.len() as u64,
+            "trailing data after PNG end"
         );
         Ok(Png {
             bytes,
@@ -164,6 +182,15 @@ mod local {
         } else {
             ImageRefused(format!("local PNG unavailable or mismatched: {error:#}")).into()
         }
+    }
+
+    fn read_header(reader: &mut impl BufRead) -> anyhow::Result<Header> {
+        let mut line = Vec::new();
+        reader
+            .take(MAX_HEADER as u64)
+            .read_until(b'\n', &mut line)?;
+        ensure!(line.ends_with(b"\n"), "invalid image handoff header");
+        Ok(serde_json::from_slice(&line)?)
     }
 
     #[cfg(test)]
@@ -226,32 +253,63 @@ mod local {
         }
 
         pub(crate) fn stage(&self, reference: &ImageReference, bytes: &[u8]) -> anyhow::Result<()> {
+            // Independent open file descriptions are necessary: locking self.dir
+            // (or dup'ing it) would not serialize writers sharing a handle.
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&self.path)?;
+            dir.lock()?;
             self.check_dir()?;
-            // Retain through the retry window. Reap only our UUID records; if
-            // the dedicated directory is full, refuse instead of growing it.
+            let locked = dir.metadata()?;
+            let opened = self.dir.metadata()?;
+            ensure!(
+                locked.dev() == opened.dev() && locked.ino() == opened.ino(),
+                "image handoff directory changed"
+            );
+            // Count everything, but reap only our private UUID records and
+            // crash temps. Bound the scan even in an overfilled directory.
             let mut active = 0;
-            for (index, file) in fs::read_dir(&self.path)?.take(MAX_FILES + 1).enumerate() {
-                ensure!(index < MAX_FILES, "image handoff directory is full");
+            for (index, file) in fs::read_dir(&self.path)?.enumerate() {
+                ensure!(index < MAX_SCAN, "image handoff directory is full");
                 let file = file?;
-                if file
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .is_some()
-                    && file.file_type()?.is_file()
-                    && file.metadata()?.modified()?.elapsed().unwrap_or_default()
-                        >= Duration::from_secs(600)
-                {
-                    match fs::remove_file(file.path()) {
-                        Ok(()) => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e.into()),
+                active += 1;
+                let name = file.file_name();
+                if let Some(name) = name.to_str() {
+                    let temp = name.strip_prefix(TEMP_PREFIX);
+                    let id = temp.unwrap_or(name);
+                    let Ok(artifact) = Uuid::parse_str(id) else {
+                        continue;
+                    };
+                    let meta = file.metadata()?;
+                    // On platforms where noclobber uses link+unlink, a crash
+                    // between the two can leave the temp as a second link.
+                    if artifact.to_string() == id
+                        && meta.is_file()
+                        && private(&meta, 0o600)
+                        && meta.modified()?.elapsed().unwrap_or_default() >= TTL
+                        && if temp.is_some() {
+                            artifact.get_version_num() == 4
+                        } else {
+                            // A bare UUID name alone is not proof of ownership.
+                            private_file(&file.path())
+                                .and_then(|file| read_header(&mut BufReader::new(file)))
+                                .is_ok_and(|header| {
+                                    header.reference.artifact == artifact
+                                        && header.expires <= Utc::now()
+                                })
+                        }
+                    {
+                        fs::remove_file(file.path())?;
+                        active -= 1;
                     }
                 }
-                active += 1;
             }
             ensure!(active < MAX_FILES, "image handoff directory is full");
-            let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
+            let mut file = tempfile::Builder::new()
+                .prefix(&format!("{TEMP_PREFIX}{}", Uuid::new_v4()))
+                .rand_bytes(0)
+                .tempfile_in(&self.path)?;
             let header = Header {
                 reference: reference.clone(),
                 expires: Utc::now() + LIFETIME,
@@ -292,13 +350,7 @@ mod local {
             }
             // SAFETY: successful openat returns an owned descriptor.
             let mut reader = BufReader::new(check_file(unsafe { File::from_raw_fd(fd) })?);
-            let mut line = Vec::new();
-            reader
-                .by_ref()
-                .take(MAX_HEADER as u64)
-                .read_until(b'\n', &mut line)?;
-            ensure!(line.ends_with(b"\n"), "invalid image handoff header");
-            let header: Header = serde_json::from_slice(&line)?;
+            let header = read_header(&mut reader)?;
             ensure!(
                 &header.reference == expected,
                 "image handoff does not match this turn and binding"
@@ -326,26 +378,143 @@ pub use local::{ImageHandoff, Png};
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    // A small fixture reaching the file boundary; end-to-end checks compare
-    // actual decodable PNG bytes received over the encrypted transport.
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\0\0\0\0";
+    fn png() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQWd0HAAI8AVbKoST0AAAAAElFTkSuQmCC")
+            .unwrap()
+    }
 
-    #[test]
-    fn handoff_resolves_only_the_staged_turn_binding_and_regular_file() {
+    fn handoff() -> (tempfile::TempDir, ImageHandoff) {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store = ImageHandoff::open(dir.path().to_owned()).unwrap();
-        let route = ImageRoute::new().unwrap();
-        let request = ImageReference {
+        (dir, store)
+    }
+
+    fn reference() -> ImageReference {
+        ImageReference {
             artifact: Uuid::new_v4(),
             binding: "matrix-login-thread-session".into(),
             request: "turn-1".into(),
             origin_event: "$event".into(),
-            route: route.stamp("$event"),
-        };
+            route: ImageRoute::new().unwrap().stamp("$event"),
+        }
+    }
+
+    #[test]
+    fn matrix_image_requires_complete_bounded_png_at_both_boundaries() {
+        let (_dir, store) = handoff();
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("fixture.png");
+        fs::File::create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let png = png();
+        fs::write(&path, &png).unwrap();
+        assert_eq!(generator_output(output.path()).unwrap(), png);
+        let mut corrupt = png.clone();
+        corrupt[43] ^= 1; // IDAT data, with its original CRC
+        let mut trailing = png.clone();
+        trailing.push(0);
+        let mut wide = Vec::new();
+        png::Encoder::new(&mut wide, 4097, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0; 4097])
+            .unwrap();
+        for (invalid, error) in [
+            (&png[..33], None),             // IHDR only
+            (&png[..png.len() - 12], None), // all pixels, no IEND
+            (&corrupt, None),
+            (&trailing, Some("trailing data after PNG end")),
+            (&wide, Some("invalid PNG dimensions")),
+            (&vec![0; 8 * 1024 * 1024 + 1], Some("oversized PNG")),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let failure = generator_output(output.path()).unwrap_err();
+            if let Some(error) = error {
+                assert!(failure.to_string().contains(error), "{failure:#}");
+            }
+            // Even with a correct routing header and digest, resolve must
+            // refuse these bytes rather than trust the producer.
+            let request = reference();
+            store.stage(&request, invalid).unwrap();
+            assert!(store.resolve(&request).err().unwrap().is::<ImageRefused>());
+        }
+    }
+
+    #[test]
+    fn matrix_image_stage_serializes_cap_and_recovers_owned_crash_temp() {
+        use std::sync::Barrier;
+        use std::time::{Duration, SystemTime};
+
+        let (dir, store) = handoff();
+        let png = png();
+        // One slot remains. Include stale files that merely resemble our
+        // names, plus a symlink with an exact name. None may be swept.
+        for n in 0..60 {
+            fs::write(dir.path().join(format!("unrelated-{n}")), b"").unwrap();
+        }
+        let unrelated = dir
+            .path()
+            .join(format!(".chaz-png-stage-{}-backup", Uuid::new_v4()));
+        let link = dir
+            .path()
+            .join(format!(".chaz-png-stage-{}", Uuid::new_v4()));
+        let stale = dir
+            .path()
+            .join(format!(".chaz-png-stage-{}", Uuid::new_v4()));
+        let bare_uuid = dir.path().join(Uuid::new_v4().to_string());
+        for path in [&unrelated, &stale, &bare_uuid] {
+            let file = fs::File::create(path).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(601))
+                .unwrap();
+        }
+        symlink(&unrelated, &link).unwrap();
+        let barrier = Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            (0..8)
+                .map(|_| {
+                    let second = ImageHandoff::open(dir.path().to_owned()).unwrap();
+                    let (barrier, png) = (&barrier, &png);
+                    scope.spawn(move || {
+                        let request = reference();
+                        barrier.wait();
+                        second.stage(&request, png).map(|()| request)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut successes = 0;
+        for result in results {
+            match result {
+                Ok(request) => {
+                    successes += 1;
+                    assert_eq!(store.resolve(&request).unwrap().bytes, png);
+                }
+                Err(error) => assert_eq!(error.to_string(), "image handoff directory is full"),
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 64);
+        assert!(!stale.exists());
+        assert!(unrelated.is_file());
+        assert!(bare_uuid.is_file());
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn handoff_resolves_only_the_staged_turn_binding_and_regular_file() {
+        let (dir, store) = handoff();
+        let request = reference();
         let assert_refused = |reference: &ImageReference| {
             let error = store.resolve(reference).err().expect("must not resolve");
             assert!(
@@ -354,8 +523,9 @@ mod tests {
             );
         };
         assert_refused(&request); // no registration
-        store.stage(&request, PNG).unwrap();
-        assert_eq!(store.resolve(&request).unwrap().bytes, PNG);
+        let png = png();
+        store.stage(&request, &png).unwrap();
+        assert_eq!(store.resolve(&request).unwrap().bytes, png);
         for wrong in [
             ImageReference {
                 request: "turn-2".into(),
@@ -370,7 +540,7 @@ mod tests {
                 ..request.clone()
             },
             ImageReference {
-                route: route.stamp("$other-event"),
+                origin_event: "$other-event".into(),
                 ..request.clone()
             },
         ] {

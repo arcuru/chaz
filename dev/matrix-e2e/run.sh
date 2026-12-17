@@ -844,12 +844,13 @@ completed_attempts() {
 }
 # Scope completion to the exact request, not earlier replies or tool results.
 completed_request() {
+    local session_id="${2-$DM_SESSION_ID}"
     sqlite3 -readonly "$WORKSPACE/state-daemon/eidetica.db.cache" \
     "select count(distinct a.record_key)
      from store_state_namespaces en join store_state_records e on en.namespace_id=e.namespace_id
      join store_state_namespaces an on an.database_id=en.database_id
      join store_state_records a on an.namespace_id=a.namespace_id
-     where en.database_id='$DM_SESSION_ID' and en.store_name='entries'
+     where ('$session_id'='' or en.database_id='$session_id') and en.store_name='entries'
      and an.store_name='turn_attempts'
      and json_extract(cast(e.record_value as text),'\$.content')='$1'
      and json_extract(cast(a.record_value as text),'\$.request_id')=cast(e.record_key as text)
@@ -1483,10 +1484,12 @@ probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
 	tee "$WORKSPACE/native-image.txt"
 [[ $(probe --dir "$SIGNED_DIR" wire --room "$IMAGE_ROOM" --sender "$AGENT_MXID") -eq 3 ]] ||
 	fail "expected mode notice, root reply, and exactly one encrypted native image"
+wait_for "good image turn completed" "$REPLY_TIMEOUT" completed_request 'matrix png fixture good' ''
 
 # Pause only this fixture bridge after it has recorded the inbound turn but
 # before the generator completes. The staged UUID file is complete when the
 # *model* sees the queued tool result. No production hook or arbitrary delay.
+image_wire_count=3
 for mode in missing mismatch stale; do
 	log "native image refusal: $mode"
 	find "$WORKSPACE/image-handoff" -maxdepth 1 -type f -delete
@@ -1510,7 +1513,7 @@ for mode in missing mismatch stale; do
 	[[ ${#staged[@]} -eq 1 && -f ${staged[0]} ]] || fail "expected one private staged image"
 	case "$mode" in
 	missing) rm -- "${staged[0]}"; reason='local PNG unavailable or mismatched: No such file' ;;
-	mismatch) printf 'X' >>"${staged[0]}"; reason='image handoff content changed' ;;
+	mismatch) printf 'X' >>"${staged[0]}"; reason='trailing data after PNG end' ;;
 	stale) reason='Matrix image origin is not part of the current live thread binding' ;;
 	esac
 	if [[ -n $PAUSED_BRIDGE ]]; then
@@ -1518,12 +1521,17 @@ for mode in missing mismatch stale; do
 		PAUSED_BRIDGE=""
 	fi
 	wait_for "$mode refusal" "$REPLY_TIMEOUT" grep -qF "$reason" "$BRIDGE_LOG"
+	wait_for "$mode image turn completed" "$REPLY_TIMEOUT" completed_request "matrix png fixture $mode" ''
+	# A command can bypass the outbox; a later ordinary same-binding reply
+	# crosses the delivery queue after both the refusal and the local final.
+	probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --thread-root "$IMAGE_ROOT" \
+		--body "image barrier $mode" >/dev/null
+	probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
+		--thread-root "$IMAGE_ROOT" --contains "$MARKER-image-barrier-$mode" --timeout "$REPLY_TIMEOUT" >/dev/null
+	image_wire_count=$((image_wire_count + 1))
+	[[ $(probe --dir "$SIGNED_DIR" wire --room "$IMAGE_ROOM" --sender "$AGENT_MXID") -eq $image_wire_count ]] ||
+		fail "a refused image or local final was sent during $mode (including timeline or another thread)"
 done
-probe --dir "$SIGNED_DIR" send --room "$IMAGE_ROOM" --thread-root "$IMAGE_ROOT" --body '!chaz backends' >/dev/null
-probe --dir "$SIGNED_DIR" expect --room "$IMAGE_ROOM" --sender "$AGENT_MXID" \
-	--contains "$BACKENDS_MARKER" --timeout "$REPLY_TIMEOUT" >/dev/null
-[[ $(probe --dir "$SIGNED_DIR" wire --room "$IMAGE_ROOM" --sender "$AGENT_MXID") -eq 4 ]] ||
-	fail "a refused image or local final was sent (including timeline or another thread)"
 printf '\033[1;32mPASS\033[0m — native m.image decrypted at the exact originating root; missing, mismatched and stale image sends refused without fallback\n' >&2
 
 fi
