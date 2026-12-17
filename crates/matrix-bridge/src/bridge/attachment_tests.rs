@@ -1259,6 +1259,75 @@ async fn approval_reaction_cannot_resolve_another_rooms_request() {
 }
 
 #[tokio::test]
+async fn forced_matrix_abort_releases_pending_delivery_retry() {
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            "/_matrix/client/v3/rooms/.*/send/m.room.message/.*",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN", "error": "offline"
+        })))
+        .with_priority(1)
+        .mount(&http)
+        .await;
+    outbound(&db, ROOM, "pending").await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(Channels {
+        bindings: Mutex::new(Some(HashMap::new())),
+        stopped,
+        observer_tasks: Default::default(),
+        feedback: Default::default(),
+    });
+    let lifetime = ChannelLifetime {
+        stop,
+        tasks: attached.observer_tasks.clone(),
+    };
+    attach_once(
+        &attached,
+        &db,
+        RoomTarget::timeline(room),
+        &server,
+        LOGIN,
+        "default",
+        Arc::new(ApprovalRelay {
+            slots: Mutex::new(HashMap::new()),
+        }),
+    )
+    .await
+    .unwrap();
+    let channels = attached.bindings.lock().await.take().unwrap();
+    let delivery = &channels.values().next().unwrap().delivery;
+    assert_eq!(sent(&http).await.len(), 1);
+    assert!(Arc::strong_count(delivery) > 1, "retry must own delivery");
+    let weak = Arc::downgrade(delivery);
+
+    // An aborted bridge drops its lifetime without running AttachedChannel::finish.
+    // Keep the old Instance alive, as on a latched generation fault.
+    let bridge = tokio::spawn(async move {
+        let _lifetime = lifetime;
+        std::future::pending::<()>().await;
+    });
+    bridge.abort();
+    assert!(bridge.await.unwrap_err().is_cancelled());
+    delivery.run_pass().await;
+    drop(channels);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired retry must release delivery rather than reschedule");
+    assert!(db.instance().is_ok());
+    assert_eq!(sent(&http).await.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
     use std::time::Duration;
 

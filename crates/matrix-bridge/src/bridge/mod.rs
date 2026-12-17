@@ -17,6 +17,7 @@ use chaz_core::bridge::delivery::{DeliveryBinding, DeliveryReconciler, DeliveryS
 use chaz_core::bridge::outbound::{
     chunk_message_bytes, is_transient_outbound_status, retry_outbound_chunk,
 };
+use chaz_core::bridge::process::OutboundScope;
 use chaz_core::bridge::{ApprovalDecision, Bridge};
 use chaz_core::bridge_db::BridgeDb;
 use chaz_core::commands::{
@@ -281,7 +282,7 @@ async fn attach_response_callback(
     session_db: &eidetica::Database,
     target: Arc<RoomTarget>,
     server: &Server,
-    login_id: &str,
+    scope: OutboundScope,
     owning_agent: String,
     pending: PendingApprovals,
     route: Arc<ChannelRoute>,
@@ -292,12 +293,13 @@ async fn attach_response_callback(
         attach_approval_watcher(session_db, (*target).clone(), pending, route.clone()).await?;
     let binding = DeliveryBinding::new(
         "matrix",
-        login_id,
+        &route.login_id,
         target.channel(),
         session_db.root_id().to_string(),
     );
     let weak_target = Arc::downgrade(&target);
-    let delivery = DeliveryReconciler::attach(
+    let delivery = DeliveryReconciler::attach_scoped(
+        scope.clone(),
         session_db.clone(),
         DeliveryStore::new(server.registry().chaz_peer().clone()),
         binding,
@@ -307,9 +309,16 @@ async fn attach_response_callback(
         move |chunk| {
             let target = weak_target.upgrade();
             let route = route.clone();
+            let scope = scope.clone();
             Box::pin(async move {
                 let target = target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
-                send_response_chunk((*target).clone(), route, chunk).await
+                let mut detached = route.stop.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = scope.stopped() => anyhow::bail!("Matrix generation stopped"),
+                    _ = detached.wait_for(|stop| *stop) => anyhow::bail!("Matrix route stopped"),
+                    result = send_response_chunk((*target).clone(), route, chunk) => result,
+                }
             })
         },
     )
@@ -2388,7 +2397,8 @@ async fn attach_once(
         session_db,
         target.clone(),
         server,
-        login_id,
+        // ChannelLifetime fences retries even if abort skips AttachedChannel::finish.
+        OutboundScope::new(attached.stopped.clone()),
         owning_agent.to_string(),
         pending,
         route.clone(),
