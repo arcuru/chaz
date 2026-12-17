@@ -17,6 +17,8 @@ pub struct JobMonitorNode {
     pub executor: String,
     pub claimed: bool,
     pub state: Option<JobState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<serde_json::Value>,
     pub unavailable: Option<String>,
     pub task: String,
     pub waits: Vec<JobWait>,
@@ -126,6 +128,7 @@ impl Server {
             executor: String::new(),
             claimed: false,
             state: None,
+            artifact: None,
             unavailable: None,
             task: String::new(),
             waits: Vec::new(),
@@ -144,12 +147,11 @@ impl Server {
                 let request = crate::session::SessionRegistry::read_job_request(&db).await?;
                 node.parent_id = Some(request.parent_id);
                 node.task = request.task;
-                node.state = Some(
-                    crate::session::jobs::status_from_db(&db, &Default::default(), false)
-                        .await?
-                        .state,
-                );
+                let status =
+                    crate::session::jobs::status_from_db(&db, &Default::default(), false).await?;
                 node.waits = crate::session::jobs::job_waits(&db).await?;
+                node.state = Some(status.state);
+                node.artifact = status.artifact;
             }
             Ok::<_, anyhow::Error>(())
         }

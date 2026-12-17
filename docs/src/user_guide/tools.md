@@ -346,7 +346,7 @@ For both spawn tools, optional `output_schema` requests a single JSON object ins
 | `artifact`       | Validated final JSON object (up to 16384 reply bytes). Replaces the Worker `result` or leaves Agent `Succeeded.text` null.       |
 | `contract_error` | `empty_reply`, `too_large`, `invalid_json`, or `schema_mismatch`. Returned with failed state and no artifact or offending reply. |
 
-Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact.
+Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact. `number` checks JSON numeric type, not exact decimal precision: fractional and exponent forms can round or underflow when parsed. Use strings if exact decimal digits are required.
 
 Creates one child session DB with its Directive, publishes its ID to the watched catalog, and returns that handle before the executor accepts or runs it; use `job_status` or `job_wait` to observe completion. See [Agents](agents.md).
 
@@ -732,7 +732,7 @@ For example, in one session:
 
 ### Output safety
 
-Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`) with angle-bracket escaping, preventing prompt injection through tool output.
+Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`). Angle-bracket escaping keeps the payload from closing the wrapper. Complete JSON results from `job_status`, `job_wait`, `spawn_worker`, and `worker_wait` use JSON escapes so decoding preserves keys and values. The payload remains untrusted.
 
 ### Timeouts and rate limits
 

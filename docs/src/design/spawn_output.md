@@ -4,7 +4,7 @@ A parent that asks a reviewer for a verdict should not have to distinguish a ver
 
 ## Contract
 
-Validate the schema before creating a child. Accept at most 4096 compact JSON bytes and eight levels of schema nodes. Every node specifies `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. Objects can declare `properties`, unique `required` names from those properties, and a boolean `additionalProperties` (default true). Arrays require `items`. Reject unsupported keywords rather than silently ignoring constraints. There are no references, regexes or external fetches.
+Validate the schema before creating a child. Accept at most 4096 compact JSON bytes and eight levels of schema nodes. Every node specifies `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. Objects can declare `properties`, unique `required` names from those properties, and a boolean `additionalProperties` (default true). Arrays require `items`. Reject unsupported keywords rather than silently ignoring constraints. There are no references, regexes or external fetches. `integer` requires exact preservation of the integral value. `number` has ordinary JSON parser precision (fractional and exponent forms can round or underflow); use a string to retain exact decimal digits.
 
 Append the schema and a JSON-only instruction to the child Directive. Check the entire final reply (at most 16384 bytes before parsing), without stripping fences, extracting substrings or retrying. Report `empty_reply`, `too_large`, `invalid_json` or `schema_mismatch` in `contract_error`, never a partial artifact or the offending reply. Execution errors and cancellation remain distinct from violations.
 
