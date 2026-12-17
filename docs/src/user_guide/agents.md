@@ -1181,7 +1181,7 @@ For a declared `researcher` Worker:
 
 ## Structured spawn results
 
-Use `output_schema` when the parent needs data, not a conversational answer. The child is instructed to reply with one JSON object. Chaz checks the whole final reply against the schema committed with that child's Directive. It does not extract JSON from prose or retry a failed reply. The original transcript is available separately for inspection, and a valid artifact is still untrusted model output.
+Use `output_schema` when the parent needs data, not a conversational answer. The child is instructed to reply with one JSON object. Chaz checks the whole final reply against the schema committed with that child's Directive. It does not extract JSON from prose or retry a failed reply. The Jobs overview shows validated Agent job artifacts in the Result pane. The original transcript is available separately for inspection, and a valid artifact is still untrusted model output.
 
 Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` returns the outcome directly, or use `worker_wait` in the same invocation for a background Worker. Omitting the schema preserves ordinary replies. Upgrade executors and observers before using `output_schema`. An older executor can substitute its last tool result for an empty reply, and an older observer can expose the raw execution outcome instead of validating it.
 

@@ -13,6 +13,7 @@ fn node(id: &str, task: &str, state: Option<JobState>) -> JobMonitorNode {
         executor: "ed25519:diagnostic-key".into(),
         claimed: true,
         state,
+        artifact: None,
         unavailable: None,
         task: task.into(),
         waits: vec![],
@@ -131,6 +132,25 @@ fn jobs_render_task_status_result_across_terminal_sizes() {
             assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
         }
     }
+}
+
+#[test]
+fn jobs_render_validated_artifact_as_safe_json() {
+    let mut job = node(
+        "structured-job",
+        "Return the verdict",
+        Some(JobState::Succeeded { text: None }),
+    );
+    job.artifact = Some(serde_json::json!({"verdict<10>": "allow\u{202e}\u{1b}[31m"}));
+    let mut app = app(vec![job]);
+    let text = frame(&mut app, 120, 35).0;
+    assert!(text.contains("Result"), "{text}");
+    assert!(
+        text.contains(r#""verdict<10>": "allow�\u001b[31m""#),
+        "{text}"
+    );
+    assert!(!text.contains("no result text recorded"));
+    assert!(!text.contains(['\u{202e}', '\u{1b}']));
 }
 
 #[test]

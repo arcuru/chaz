@@ -4077,11 +4077,16 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             };
             let recorder;
             let allow_empty_reply;
+            let require_final_reply;
             let result = 'dispatch: {
-            let require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+            require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
                 let contract = async {
                     let txn = claim_db.new_transaction().await?;
-                    crate::output_contract::read(&txn, attempt.request_id.as_str()).await
+                    // Linked clarification attempts have their own Directive IDs.
+                    let directive_id = spawn.job_authority.as_ref().map_or(
+                        attempt.request_id.as_str(), |job| job.directive_id.as_str(),
+                    );
+                    crate::output_contract::read(&txn, directive_id).await
                 }.await;
                 match contract {
                     Ok(contract) => contract.is_some(),
@@ -4091,6 +4096,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                         // through the same branch-aware path as execution errors.
                         recorder = make_recorder(None, None);
                         allow_empty_reply = false;
+                        require_final_reply = false;
                         break 'dispatch Err(runtime::TurnError::Failed(crate::output_contract::UNREADABLE.into()));
                     }
                 }
@@ -4331,7 +4337,11 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 if error.contains(EXECUTION_YIELDED) || error.starts_with(runtime::JOB_EXECUTION_YIELDED));
             let mut reply_preflight_failed = false;
             let (final_entry, outbound) = match result {
-                Ok(outcome) if allow_empty_reply && outcome.body.trim().is_empty() => {
+                // Keep over-limit structured replies, even whitespace, as evidence
+                // so both durable observers check the byte cap before emptiness.
+                Ok(outcome) if allow_empty_reply
+                    && !(require_final_reply && outcome.body.len() > crate::output_contract::MAX_REPLY_BYTES)
+                    && outcome.body.trim().is_empty() => {
                     // The terminal empty reply was recorded as the turn's model fact.
                     (None, None)
                 }

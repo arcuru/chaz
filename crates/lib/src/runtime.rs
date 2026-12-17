@@ -3392,8 +3392,18 @@ async fn record_cancelled_calls(
 /// Wrap tool output in XML delimiters for injection defense.
 /// Escapes angle brackets so content cannot close the delimiter.
 pub(crate) fn wrap_tool_output(tool_name: &str, output: &str) -> String {
-    // Escape < and > in tool output to prevent delimiter breakout
-    let escaped = output.replace('<', "&lt;").replace('>', "&gt;");
+    // Structured observations must decode to the same keys and values in the
+    // model context. A complete JSON payload can only contain literal angle
+    // brackets inside strings. Escape them without reserializing any tokens.
+    let escaped = if matches!(
+        tool_name,
+        "job_status" | "job_wait" | "spawn_worker" | "worker_wait"
+    ) && serde_json::from_str::<&serde_json::value::RawValue>(output).is_ok()
+    {
+        output.replace('<', r"\u003c").replace('>', r"\u003e")
+    } else {
+        output.replace('<', "&lt;").replace('>', "&gt;")
+    };
     format!("<tool_output tool=\"{tool_name}\">\n{escaped}\n</tool_output>")
 }
 

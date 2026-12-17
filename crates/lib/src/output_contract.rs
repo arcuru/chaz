@@ -11,7 +11,7 @@ const STORE: &str = "spawn_output_contracts";
 const VERSION: u32 = 1;
 const MAX_SCHEMA_BYTES: usize = 4096;
 const MAX_SCHEMA_DEPTH: usize = 8;
-const MAX_REPLY_BYTES: usize = 16384;
+pub(crate) const MAX_REPLY_BYTES: usize = 16384;
 pub(crate) const UNREADABLE: &str = "Cannot load spawn output contract";
 
 #[derive(Clone, Debug)]
