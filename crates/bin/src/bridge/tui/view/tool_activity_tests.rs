@@ -248,7 +248,7 @@ async fn expanded_file_diff_is_relative_and_keeps_original_copy_and_debug() {
         "path": "fixture.txt",
         "edits": [
             {"old_text": "old\ncontext\n", "new_text": "new\ncontext\n"},
-            {"old_text": "", "new_text": "\tcopy cafe\u{301} \\n literal"}
+            {"old_text": "    copy cafe\u{301} \\n literal", "new_text": "\tcopy cafe\u{301} \\n literal"}
         ],
     })
     .to_string();
@@ -260,7 +260,9 @@ async fn expanded_file_diff_is_relative_and_keeps_original_copy_and_debug() {
     let terminal = draw(&mut app, 120, 50);
     assert!(find_fragment(&terminal, "lines relative to each snippet").is_some());
     assert!(find_fragment(&terminal, "@@ -1,2 +1,2 @@").is_some());
-    assert!(find_fragment(&terminal, "@@ -0,0 +1,1 @@").is_some());
+    assert!(find_fragment(&terminal, "@@ -1,1 +1,1 @@").is_some());
+    assert_diff_style(&terminal, "-    copy café", theme::diff_del());
+    assert_diff_style(&terminal, "+⇥   copy café", theme::diff_add());
     assert!(find_fragment(&terminal, "\\ No newline at end of preview text").is_some());
     assert!(find_fragment(&terminal, "1     -old").is_some());
     assert!(find_fragment(&terminal, "1 +new").is_some());
@@ -269,8 +271,10 @@ async fn expanded_file_diff_is_relative_and_keeps_original_copy_and_debug() {
     assert!(find_fragment(&terminal, "+context").is_none());
     assert!(find_fragment(&terminal, "-context").is_none());
     let rendered = "    copy café \\n literal";
-    let (x, y) = find_fragment(&terminal, rendered).unwrap();
-    assert!(y > find_fragment(&terminal, "Arguments:").unwrap().1);
+    let args_y = find_fragment(&terminal, "Arguments:").unwrap().1;
+    let (x, y) = find_fragment(&terminal, &format!("new_text: {rendered}")).unwrap();
+    let x = x + "new_text: ".len() as u16;
+    assert!(y > args_y);
     input::handle_mouse(
         &mut app,
         mouse(MouseEventKind::Down(MouseButton::Left), x, y),

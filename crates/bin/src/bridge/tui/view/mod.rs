@@ -4429,4 +4429,38 @@ mod transcript_tests {
             );
         }
     }
+
+    /// Compare cold and append-triggered rebuilds with and without a grammar.
+    #[tokio::test]
+    #[ignore]
+    async fn render_cost_with_tagged_code() {
+        let sample = "fn main() {\n    let name = \"Chaz\";\n    println!(\"{name}\");\n}\n";
+        for n in [500, 2_000] {
+            for tag in ["rs", "unknown-rs"] {
+                let mut entries = transcript(n);
+                for message in entries
+                    .iter_mut()
+                    .filter(|e| e.sender == "chaz" && e.entry_type == EntryType::Message)
+                {
+                    message
+                        .content
+                        .push_str(&format!("\n\n```{tag}\n{sample}```"));
+                }
+                let (_instance, mut app) = app_with(entries).await;
+                let mut terminal = Terminal::new(TestBackend::new(160, 48)).unwrap();
+                let start = std::time::Instant::now();
+                terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+                let cold = start.elapsed();
+                let mut incremental = Vec::new();
+                for _ in 0..7 {
+                    show_system_msg(&mut app, "new message".into());
+                    let start = std::time::Instant::now();
+                    terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+                    incremental.push(start.elapsed());
+                }
+                incremental.sort_unstable();
+                println!("entries={n} tag={tag} cold={cold:?} append_frames={incremental:?}");
+            }
+        }
+    }
 }
