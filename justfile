@@ -193,12 +193,8 @@ nix action='check':
         build)
             nix build
             ;;
-        check)
-            nix-fast-build --no-link --skip-cached ${CI:+--no-nom}
-            ;;
-        full)
-            just nix check
-            nix build --no-link
+        check|full)
+            nix flake check --keep-going -L
             ;;
         *)
             echo "Unknown action: {{ action }}"
