@@ -279,7 +279,14 @@ fn highlight_code(
 /// link targets and code, then retain safe original spelling for clipboard use.
 /// The caller's width-keyed transcript cache owns resize invalidation.
 pub(super) fn markdown(content: &str, width: u16) -> Vec<(Line<'static>, String)> {
+    #[cfg(test)]
+    MARKDOWN_CALLS.with(|calls| calls.set(calls.get() + 1));
     markdown_with_styles(content, width, ChazStyles(theme::palette()))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MARKDOWN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn markdown_with_styles(

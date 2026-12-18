@@ -31,6 +31,7 @@ struct Cell {
 /// demand for the rows a pointer or highlight touches, so a long history costs
 /// one copy of its source text rather than a map of every wrapped cell.
 #[derive(Default, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct CopyText {
     width: u16,
     lines: BTreeMap<usize, (String, usize)>,
