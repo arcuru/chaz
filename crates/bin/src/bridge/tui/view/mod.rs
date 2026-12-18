@@ -8,7 +8,7 @@ use chaz_core::server::Server;
 use chaz_core::session::EntryType;
 use chaz_core::util::truncate_chars;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1572,8 +1572,85 @@ pub(super) struct TranscriptCache {
     /// trailing element holds the total. Mirrors ratatui's word wrap by
     /// probing each line on its own, which is how `Paragraph` wraps.
     offsets: Vec<usize>,
-    message_offsets: std::collections::HashMap<String, usize>,
+    message_offsets: HashMap<String, usize>,
     pub(super) copy_text: super::selection::CopyText,
+    markdown: MarkdownCache,
+}
+
+type MarkdownRows = Vec<(Line<'static>, String)>;
+
+struct MarkdownProjection {
+    source: String,
+    rows: MarkdownRows,
+    bytes: usize,
+}
+
+/// Only retain projections used by the latest rebuild, independent of the
+/// layout and its click/selection coordinates. Overflow still renders normally.
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<usize, MarkdownProjection>,
+    bytes: usize,
+}
+
+impl MarkdownCache {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn project(
+        &mut self,
+        previous: &mut HashMap<usize, MarkdownProjection>,
+        index: usize,
+        source: &str,
+        width: u16,
+    ) -> MarkdownRows {
+        let remaining = Self::MAX_BYTES - self.bytes;
+        if let Some(projection) = previous.remove(&index)
+            && projection.source == source
+        {
+            if projection.bytes <= remaining {
+                let rows = projection.rows.clone();
+                self.bytes += projection.bytes;
+                self.entries.insert(index, projection);
+                return rows;
+            }
+            return projection.rows;
+        }
+
+        let rows = content::markdown(source, width);
+        // Account for per-entry overhead, buffers and styled spans as well
+        // as text; short lines and densely highlighted code are not free.
+        let bytes = 128
+            + size_of::<MarkdownProjection>()
+            + source.len()
+            + rows.capacity() * size_of::<(Line<'static>, String)>()
+            + rows
+                .iter()
+                .map(|(line, copy)| {
+                    copy.capacity()
+                        + line.spans.capacity() * size_of::<Span<'static>>()
+                        + line
+                            .spans
+                            .iter()
+                            .map(|span| match &span.content {
+                                std::borrow::Cow::Borrowed(_) => 0,
+                                std::borrow::Cow::Owned(text) => text.capacity(),
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        if bytes <= remaining {
+            self.bytes += bytes;
+            self.entries.insert(
+                index,
+                MarkdownProjection {
+                    source: source.to_owned(),
+                    rows: rows.clone(),
+                    bytes,
+                },
+            );
+        }
+        rows
+    }
 }
 
 impl std::fmt::Debug for TranscriptCache {
@@ -1630,7 +1707,14 @@ fn refresh_transcript(
     if tab.live.render.key == Some(key) {
         return;
     }
-    let mut message_offsets = std::collections::HashMap::new();
+    // Palette is immutable for the lifetime of the TUI. Width is the other
+    // input to Markdown projection besides exact source text.
+    let mut previous = std::mem::take(&mut tab.live.render.markdown).entries;
+    if !tab.live.render.key.is_some_and(|old| old.width == width) {
+        previous = HashMap::new();
+    }
+    let mut markdown = MarkdownCache::default();
+    let mut message_offsets = HashMap::new();
     let (lines, clicks, sources) = build_transcript(
         tab,
         agent_names,
@@ -1638,6 +1722,7 @@ fn refresh_transcript(
         expand_all,
         width,
         &mut message_offsets,
+        |index, source| markdown.project(&mut previous, index, source, width),
     );
     let mut offsets = Vec::with_capacity(lines.len() + 1);
     let mut total = 0usize;
@@ -1660,6 +1745,7 @@ fn refresh_transcript(
         offsets,
         message_offsets,
         copy_text,
+        markdown,
     };
 }
 
@@ -1670,7 +1756,8 @@ fn build_transcript(
     debug_mode: bool,
     expand_all: bool,
     inner_width: u16,
-    message_lines: &mut std::collections::HashMap<String, usize>,
+    message_lines: &mut HashMap<String, usize>,
+    mut markdown: impl FnMut(usize, &str) -> MarkdownRows,
 ) -> (
     Vec<Line<'static>>,
     Vec<(usize, ClickTarget)>,
@@ -1809,7 +1896,7 @@ fn build_transcript(
                 }
                 lines.push(Line::from(vec![Span::styled(label, sender_style)]));
 
-                for (line, body) in content::markdown(&entry.content, inner_width) {
+                for (line, body) in markdown(entry_idx, &entry.content) {
                     sources.push((lines.len(), 2, body));
                     lines.push(line);
                 }
@@ -4400,6 +4487,65 @@ mod transcript_tests {
         app.active_mut().expand_all = true;
         terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
         assert_ne!(app.active().live.render.lines_ptr(), rebuilt);
+    }
+
+    #[tokio::test]
+    async fn markdown_reuse_tracks_source_and_width_and_matches_fresh_layout() {
+        let entries = vec![
+            entry("chaz", "```rs\nlet first = 1;\n```", EntryType::Message),
+            entry("chaz", "```rs\n\tlet second = 2;\n```", EntryType::Message),
+        ];
+        let (_instance, mut app) = app_with(entries).await;
+        app.active_mut().live.entry_ids = vec![Some("first".into()), Some("second".into())];
+        let agents = HashSet::from(["chaz".to_owned()]);
+        let rebuild = |app: &mut App, width, expected_misses| {
+            let tab = app.active_mut();
+            content::MARKDOWN_CALLS.with(|calls| calls.set(0));
+            refresh_transcript(tab, &agents, false, false, width);
+            assert_eq!(
+                content::MARKDOWN_CALLS.with(|calls| calls.get()),
+                expected_misses
+            );
+
+            let cached = std::mem::take(&mut tab.live.render);
+            refresh_transcript(tab, &agents, false, false, width);
+            let fresh = &tab.live.render;
+            assert_eq!(cached.lines, fresh.lines);
+            assert_eq!(cached.offsets, fresh.offsets);
+            assert_eq!(cached.message_offsets, fresh.message_offsets);
+            assert_eq!(cached.copy_text, fresh.copy_text);
+            tab.live.render = cached;
+        };
+        rebuild(&mut app, 80, 2);
+
+        // Historical messages have distinct bodies; only the appended one
+        // should go through Markdown and syntax highlighting.
+        show_system_msg(&mut app, "```rs\nlet appended = 3;\n```".into());
+        rebuild(&mut app, 80, 1);
+
+        // A same-slot update with unchanged metadata (including any row ID)
+        // must invalidate just that projection, not use the old copy body.
+        app.active_mut().entries[1].content = "```rs\n\tlet second = \"e\u{301}\";\n```".into();
+        app.active_mut().touch_transcript();
+        rebuild(&mut app, 80, 1);
+        rebuild(&mut app, 22, 3);
+
+        app.active_mut().entries.truncate(1);
+        app.active_mut().touch_transcript();
+        rebuild(&mut app, 22, 0);
+        assert_eq!(app.active().live.render.markdown.entries.len(), 1);
+    }
+
+    #[test]
+    fn markdown_cache_overflow_keeps_rendering() {
+        let mut cache = MarkdownCache {
+            bytes: MarkdownCache::MAX_BYTES - 1,
+            ..Default::default()
+        };
+        let input = "```rs\nlet answer = 42;\n```";
+        let rows = cache.project(&mut HashMap::new(), 0, input, 80);
+        assert_eq!(rows, content::markdown(input, 80));
+        assert!(cache.entries.is_empty());
     }
 
     /// Render cost by transcript size. Not a pass/fail gate; run with
