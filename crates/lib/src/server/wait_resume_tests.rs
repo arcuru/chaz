@@ -1806,6 +1806,13 @@ fn tool_names(call: &crate::test_support::RecordedCall) -> Vec<String> {
 /// Process A runs an accepted Agent job J that waits on its own unpublished
 /// child G, then dies with J's checkpoint persisted.
 async fn crash_job_parent_while_waiting(fx: &Fixture) -> JobParentCrash {
+    crash_job_parent_while_waiting_with_contract(fx, None).await
+}
+
+async fn crash_job_parent_while_waiting_with_contract(
+    fx: &Fixture,
+    contract: Option<&crate::output_contract::Contract>,
+) -> JobParentCrash {
     let a_mock = Arc::new(MockBackend::new());
     let a = fx.start_with(a_mock.clone()).await;
     let registry = a.server.registry.clone();
@@ -1814,8 +1821,12 @@ async fn crash_job_parent_while_waiting(fx: &Fixture) -> JobParentCrash {
         .attach_agent_to_session(&root.0, &fx.agent)
         .await
         .unwrap();
+    let mut task = "orchestrate".to_owned();
+    if let Some(contract) = contract {
+        contract.instruct(&mut task);
+    }
     let parent = registry
-        .prepare_agent_job(&root.0, "default", "orchestrate")
+        .prepare_agent_job_with_contract(&root.0, "default", &task, contract)
         .await
         .unwrap();
     let parent_job = parent.db.root_id().to_string();
@@ -1869,6 +1880,64 @@ async fn await_branches(db: &eidetica::Database, count: usize) {
     })
     .await
     .expect("resumed execution branch is recorded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
+    use crate::session::jobs::read_job_result;
+    use serde_json::json;
+
+    let (owner, user, faults) = crate::test_support::counting_backend::counting_eidetica().await;
+    let fx = Fixture::with_owner("test", AgentDbConfig::default(), owner, user).await;
+    let contract = crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+    let crashed = crash_job_parent_while_waiting_with_contract(&fx, contract.as_ref()).await;
+    let session = Session::new(
+        ConversationId(crashed.parent_job.clone()),
+        crashed.parent_db.clone(),
+    )
+    .await;
+    let attempt_id = &crashed.checkpoint.attempt_id;
+    let before = session.turn_transcript(attempt_id).await.unwrap();
+    faults.fail_store_reads(Some("spawn_output_contracts"));
+    let holding = fx.start().await;
+    await_branches(&crashed.parent_db, 2).await;
+    await_no_processing(&holding.server, &crashed.parent_job).await;
+    assert!(holding.child_mock.recorded_calls().is_empty());
+    assert!(read_job_result(&crashed.parent_db).await.unwrap().is_none());
+    assert_eq!(session.turn_transcript(attempt_id).await.unwrap(), before);
+    assert_eq!(
+        checkpoints(&crashed.parent_db).await,
+        [crashed.checkpoint.clone()]
+    );
+    holding.server.shutdown().await;
+    drop(holding);
+
+    faults.fail_store_reads(None);
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text("grandchild finished");
+    mock.push_text(r#"{"done":true}"#);
+    let recovered = fx.start_with(mock.clone()).await;
+    await_branches(&crashed.parent_db, 3).await;
+    crashed
+        .registry
+        .publish_agent_job(crashed.grandchild)
+        .await
+        .unwrap();
+    await_calls(&mock, 2).await;
+    await_no_processing(&recovered.server, &crashed.parent_job).await;
+    assert!(wait_result(&mock.recorded_calls()[1]).contains("grandchild finished"));
+    let status = recovered
+        .server
+        .job_status(&crashed.parent_job)
+        .await
+        .unwrap();
+    assert_eq!(status.state, JobState::Succeeded { text: None });
+    assert_eq!(status.artifact, Some(json!({"done":true})));
+    assert_eq!(
+        checkpoints(&crashed.parent_db).await,
+        [finished_checkpoint(crashed.checkpoint)]
+    );
+    recovered.server.shutdown().await;
 }
 
 /// With no claim to lapse, the restarted executor resumes the same wait at

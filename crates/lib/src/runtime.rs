@@ -2633,6 +2633,16 @@ async fn run_prepared_turn(
                         return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
                     }
                     let result = match tools.get(&call.name) {
+                        Some(_)
+                            if matches!(call.name.as_str(), "spawn_agent" | "spawn_worker")
+                                && crate::output_contract::ambiguous_spawn_arguments(
+                                    &call.arguments,
+                                ) =>
+                        {
+                            "Tool error: structured spawn arguments must be unambiguous JSON"
+                                .to_owned()
+                                .into()
+                        }
                         Some(tool) => {
                             let tool: &dyn crate::tool::Tool = &*tool;
                             let native_history =
