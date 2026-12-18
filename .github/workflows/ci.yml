@@ -172,13 +172,15 @@ jobs:
           CI_EVENT_NAME: ${{ github.event_name }}
         run: *checks
 
-      # Tests already compiled these artifacts. Only wrappers/archive remain.
+      # Checks already compiled the dependency artifacts, including Clippy/doc
+      # metadata. List them explicitly so later hosted runs can reuse them.
       # Resolve paths before secrets enter the environment; publication only copies.
       - name: Prepare final outputs
         run: |
           nix build -L --no-link --max-jobs 2 --cores 0 --print-out-paths \
             '.#packages.x86_64-linux.default' \
             '.#legacyPackages.x86_64-linux.test.deps' \
+            '.#legacyPackages.x86_64-linux.test.dev-deps' \
             '.#legacyPackages.x86_64-linux.test.artifacts' \
             '.#legacyPackages.x86_64-linux.test.archive' \
             > "$RUNNER_TEMP/chaz-final-paths"

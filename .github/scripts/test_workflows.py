@@ -165,7 +165,7 @@ class Workflows(unittest.TestCase):
                 "build", "-L", "--no-link", "--max-jobs", "2", "--cores", "0",
                 "--print-out-paths", ".#packages.x86_64-linux.default",
                 *(f".#legacyPackages.x86_64-linux.test.{name}"
-                  for name in ("deps", "artifacts", "archive")),
+                  for name in ("deps", "dev-deps", "artifacts", "archive")),
             ]])
 
     def test_path_listing_failure_remains_fatal_after_log_replay(self):
