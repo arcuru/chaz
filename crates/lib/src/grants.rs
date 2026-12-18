@@ -224,21 +224,43 @@ impl ShellGrant {
 impl FsGrant {
     fn attenuate(base: &FsGrant, narrower: &FsGrant) -> FsGrant {
         FsGrant {
-            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, intersect_paths),
-            allow_write: attenuate_allow(&base.allow_write, &narrower.allow_write, intersect_paths),
+            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, |a, b| {
+                intersect_paths(a, b, true)
+            }),
+            allow_write: attenuate_allow(&base.allow_write, &narrower.allow_write, |a, b| {
+                intersect_paths(a, b, false)
+            }),
         }
     }
 }
 
-fn intersect_paths(base: &[String], narrower: &[String]) -> Vec<String> {
+fn intersect_paths(base: &[String], narrower: &[String], read: bool) -> Vec<String> {
     use crate::tool_host::normalize_lexical;
-    use std::path::Path;
+    use std::path::{Component, Path};
+
+    let has_parent = |path: &Path| path.components().any(|c| c == Component::ParentDir);
 
     let mut out = Vec::new();
     for a in base {
         let a_path = normalize_lexical(Path::new(a));
         for b in narrower {
             let b_path = normalize_lexical(Path::new(b));
+            // Read ceilings are also composed before a tool is selected (e.g.
+            // for scoped jobs). Keep those ceilings independent of the peer's
+            // cwd. Search anchors paths at cwd, whereas read_file compares their
+            // lexical spelling. Retain only prefixes safe in both coordinates.
+            if read
+                && a != b
+                && (a.is_empty()
+                    || b.is_empty()
+                    || a_path.is_absolute() != b_path.is_absolute()
+                    || has_parent(&a_path)
+                    || has_parent(&b_path)
+                    || (!a_path.is_absolute()
+                        && (has_parent(Path::new(a)) || has_parent(Path::new(b)))))
+            {
+                continue;
+            }
             // Use the host's lexical, component-wise comparison. Keep the
             // original spelling of the more restrictive root.
             let root = if b_path.starts_with(&a_path) {

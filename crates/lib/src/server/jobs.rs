@@ -155,11 +155,12 @@ impl Server {
                 .get(&name)
                 .ok_or_else(|| anyhow::anyhow!("parent tool disappeared during admission"))?;
             let policy = self.policies.resolve(tool.as_ref());
+            let per_tool = crate::tool::agent_tool_grant(&parent_agent.grants, &name);
             let grants = policy
                 .grants
                 .attenuate(Some(&strict_capabilities))
                 .attenuate(Some(&parent_agent.capabilities))
-                .attenuate(parent_agent.grants.get(&name))
+                .attenuate(per_tool.as_deref())
                 .attenuate(
                     inherited
                         .as_ref()

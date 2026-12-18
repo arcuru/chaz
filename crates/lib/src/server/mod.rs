@@ -3829,7 +3829,8 @@ impl Server {
 If you need clarification from your parent, end this turn with ONLY {"chaz_needs_input":"your question"} (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job. Continue from the answer in the next Directive; do not repeat completed work."#);
             }
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
-                let effective = parent_ceiling.attenuate(agent_grants.get(name));
+                let per_tool = crate::tool::agent_tool_grant(&agent.grants, name);
+                let effective = parent_ceiling.attenuate(per_tool.as_deref());
                 agent_grants.insert(name.clone(), effective);
             }
         }

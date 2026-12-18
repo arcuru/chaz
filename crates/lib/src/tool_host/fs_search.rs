@@ -95,6 +95,16 @@ fn search(
     if base.as_os_str().len() > MAX_PATH {
         return Err(invalid("Search path is too long"));
     }
+    if base.iter().skip(1).count() > MAX_DEPTH {
+        return Err(invalid(
+            "Search path exceeds the 64-component starting path limit",
+        ));
+    }
+    if base.iter().any(|name| is_git_metadata(name.as_bytes())) {
+        return Err(invalid(
+            "Search path is excluded: .git metadata is not searched",
+        ));
+    }
     let glob = query
         .glob
         .as_deref()
@@ -166,9 +176,6 @@ fn search(
         let Some(name) = components.next() else {
             break None;
         };
-        if name == ".git" {
-            return Ok(scan.finish());
-        }
         if components.peek().is_none()
             && kind(&fd, Path::new(name)).map_err(search_error)? == FileType::RegularFile
         {
@@ -221,6 +228,10 @@ fn search_error(e: io::Error) -> ToolError {
     ToolError::Execution(format!(
         "Cannot open search path (symlinks are not followed): {e}"
     ))
+}
+
+fn is_git_metadata(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b".git")
 }
 
 fn kind(dir: impl AsFd, name: &Path) -> io::Result<FileType> {
@@ -391,13 +402,16 @@ impl Scan<'_> {
                 return;
             };
             let name = entry.file_name().to_bytes();
-            if matches!(name, b"." | b".." | b".git") {
+            if matches!(name, b"." | b"..") {
                 continue;
             }
             self.entries += 1;
             if self.entries > self.entry_limit {
                 self.stop_reason = Some("directory-entry limit");
                 return;
+            }
+            if is_git_metadata(name) {
+                continue;
             }
             if let Ok(name) = std::str::from_utf8(name) {
                 children.push((name.to_owned(), entry.file_type()));
@@ -602,6 +616,31 @@ mod tests {
 
     fn search(query: FileSearch, allow: Option<&Allowlist<String>>) -> Result<String, ToolError> {
         super::search(query, allow, &TurnCancel::new(), MAX_ENTRIES)
+    }
+
+    #[test]
+    fn fs_search_excludes_git_case_variants_in_walks_and_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".GiT")).unwrap();
+        fs::write(root.join(".GiT/metadata.txt"), "").unwrap();
+        fs::write(root.join("visible.txt"), "").unwrap();
+        let allow = Allowlist::Only(vec![root.to_str().unwrap().into()]);
+        assert_eq!(
+            search(glob_query(&root), Some(&allow)).unwrap(),
+            "\"visible.txt\""
+        );
+        for path in [".GiT", ".git", ".GIT/metadata.txt"] {
+            assert!(matches!(search(glob_query(&root.join(path)), Some(&allow)),
+                Err(ToolError::InvalidArgument(message)) if message.contains(".git metadata")));
+        }
+    }
+
+    #[test]
+    fn fs_search_rejects_deep_starts_before_opening_components() {
+        let base = (0..=MAX_DEPTH).fold(PathBuf::from("/"), |p, _| p.join("nonexistent"));
+        assert!(matches!(search(glob_query(&base), None),
+            Err(ToolError::InvalidArgument(message)) if message.contains("starting path limit")));
     }
 
     #[tokio::test]

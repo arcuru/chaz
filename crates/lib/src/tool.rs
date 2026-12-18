@@ -2,6 +2,7 @@ use crate::grants::Grants;
 use crate::tool_host::ToolHost;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -497,10 +498,11 @@ impl ToolContext {
     /// cap, then the per-tool agent override. The runtime calls this before
     /// each tool invocation.
     pub fn resolve_call_grants(&self, policy_grants: &Grants, tool_name: &str) -> Grants {
+        let per_tool = agent_tool_grant(&self.agent_grants, tool_name);
         policy_grants
             .attenuate(Some(&self.session_capabilities))
             .attenuate(Some(&self.agent_capabilities))
-            .attenuate(self.agent_grants.get(tool_name))
+            .attenuate(per_tool.as_deref())
     }
 
     /// Bound a durable child to the parent's current per-tool policy and grants.
@@ -728,10 +730,55 @@ impl ToolPolicyRegistry {
     pub fn resolve(&self, tool: &dyn Tool) -> ToolPolicy {
         let desc = tool.descriptor();
         let policy = tool.default_policy();
-        match self.overrides.get(&desc.name) {
+        let mut policy = match self.overrides.get(&desc.name) {
             Some(overrides) => overrides.apply(policy),
             None => policy,
+        };
+        let legacy = self
+            .overrides
+            .get("read_file")
+            .and_then(|o| o.grants.as_ref());
+        if let Some(read) = legacy_search_read(&desc.name, Some(&policy.grants), legacy) {
+            policy
+                .grants
+                .fs
+                .get_or_insert_with(Default::default)
+                .allow_read = read.clone();
         }
+        policy
+    }
+}
+
+fn legacy_search_read<'a>(
+    name: &str,
+    named: Option<&Grants>,
+    legacy: Option<&'a Grants>,
+) -> Option<&'a crate::grants::Allowlist<String>> {
+    if !matches!(name, "glob" | "grep")
+        || named
+            .and_then(|g| g.fs.as_ref())
+            .is_some_and(|fs| !fs.allow_read.is_permissive())
+    {
+        return None;
+    }
+    legacy
+        .and_then(|g| g.fs.as_ref())
+        .map(|fs| &fs.allow_read)
+        .filter(|read| !read.is_permissive())
+}
+
+pub(crate) fn agent_tool_grant<'a>(
+    grants: &'a HashMap<String, Grants>,
+    name: &str,
+) -> Option<Cow<'a, Grants>> {
+    let named = grants.get(name);
+    match legacy_search_read(name, named, grants.get("read_file")) {
+        Some(read) => {
+            let mut grant = named.cloned().unwrap_or_default();
+            grant.fs.get_or_insert_with(Default::default).allow_read = read.clone();
+            Some(Cow::Owned(grant))
+        }
+        None => named.map(Cow::Borrowed),
     }
 }
 

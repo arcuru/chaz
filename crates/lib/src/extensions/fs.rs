@@ -62,7 +62,7 @@ impl ExtensionInstance for FsInstance {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::config::SecurityConfig;
+    use crate::config::{AgentConfig, SecurityConfig};
     use crate::grants::{Allowlist, FsGrant, ShellGrant, merge_legacy_security};
     use crate::test_support::{fresh_session, tool_context};
     use crate::tool::{Tool, ToolPolicyRegistry, ToolRegistry};
@@ -78,7 +78,7 @@ mod tests {
         fs::write(work.join("file.txt"), "needle\n").unwrap();
         fs::write(root.join("other.txt"), "needle\n").unwrap();
         let sec: SecurityConfig = serde_yaml::from_str(&format!(
-            "tool_policies:\n  read_file:\n    grants:\n      fs:\n        allow_read: []\n  glob:\n    grants:\n      fs:\n        allow_read: [{}]\n  grep:\n    grants:\n      fs:\n        allow_read: []\n",
+            "tool_policies:\n  read_file:\n    grants:\n      fs:\n        allow_read: []\n  glob:\n    grants:\n      fs:\n        allow_read: [{}]\n  grep:\n    timeout: 5\n",
             json!(root)
         ))
         .unwrap();
@@ -88,6 +88,11 @@ mod tests {
         ));
         let (_, session) = fresh_session().await;
         let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+        ctx.agent_grants = serde_yaml::from_str(&format!(
+            "read_file:\n  fs:\n    allow_read: []\nglob:\n  fs:\n    allow_read: [{}]\n",
+            json!(root)
+        ))
+        .unwrap();
         // A Worker shares its owning Agent's capability ceiling; its template
         // chooses tool names, not a separate filesystem grant.
         ctx.agent_capabilities = serde_yaml::from_str(&format!(
@@ -112,6 +117,72 @@ mod tests {
                     matches!(result, Err(crate::tool::ToolError::Execution(message))
                     if message == "Filesystem search is outside the allowed read paths")
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_search_preserves_legacy_only_read_restrictions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        let inside = work.join("file.txt");
+        let outside = root.join("other.txt");
+        fs::write(&inside, "needle\n").unwrap();
+        fs::write(&outside, "needle\n").unwrap();
+        let policies = |read| {
+            let sec: SecurityConfig = serde_yaml::from_str(&format!(
+                "tool_policies:\n  read_file:\n    grants:\n      fs:\n        allow_read: {read}\n"
+            ))
+            .unwrap();
+            ToolPolicyRegistry::new(merge_legacy_security(
+                sec.tool_policies.clone().unwrap(),
+                &sec,
+            ))
+        };
+        let agent = |read| {
+            let config: AgentConfig = serde_yaml::from_str(&format!(
+                "name: legacy\ngrants:\n  read_file:\n    fs:\n      allow_read: {read}\n"
+            ))
+            .unwrap();
+            config.grants.unwrap()
+        };
+        let root_read = json!([work]).to_string();
+        let (_, session) = fresh_session().await;
+        let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+        for (policy, per_tool, session, accepted) in [
+            (Some(root_read.as_str()), None, "{}", true),
+            (None, Some(root_read.as_str()), "{}", true),
+            (Some("[]"), None, "{}", false),
+            (None, Some("[]"), "{}", false),
+            (Some("['.']"), Some(root_read.as_str()), "{}", false),
+            (
+                Some(root_read.as_str()),
+                None,
+                "fs: { allow_read: ['.'] }",
+                false,
+            ),
+        ] {
+            let policy = policy.map_or_else(ToolPolicyRegistry::empty, policies);
+            ctx.agent_grants = per_tool.map(agent).unwrap_or_default();
+            ctx.session_capabilities = serde_yaml::from_str(session).unwrap();
+            for (tool, pattern) in [(&Glob as &dyn Tool, "*.txt"), (&Grep, "needle")] {
+                ctx.grants =
+                    ctx.resolve_call_grants(&policy.resolve(tool).grants, &tool.descriptor().name);
+                for (path, allowed) in [(&inside, accepted), (&outside, false)] {
+                    let result = tool
+                        .execute(json!({"path": path, "pattern": pattern}), &ctx)
+                        .await;
+                    if allowed {
+                        assert!(result.unwrap().starts_with("\"file.txt\""));
+                    } else {
+                        assert!(
+                            matches!(result, Err(crate::tool::ToolError::Execution(message))
+                            if message == "Filesystem search is outside the allowed read paths")
+                        );
+                    }
+                }
             }
         }
     }
