@@ -8,6 +8,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -25,6 +26,7 @@ const MAX_ENTRIES: usize = 50_000;
 const MAX_DEPTH: usize = 64;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_IGNORE: usize = 64 * 1024;
+const READ_CHUNK: usize = 8 * 1024;
 const READ_BUDGET: usize = 128 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_LINE: usize = 1024;
@@ -141,23 +143,10 @@ fn search(
         })
         .transpose()?;
     let mut scan = Scan {
-        query: &query,
-        abandoned,
         glob,
         regex,
-        rules: Vec::new(),
-        entries: 0,
         entry_limit,
-        bytes_read: 0,
-        omitted: BTreeSet::new(),
-        stop_reason: None,
-        skipped: 0,
-        clipped: false,
-        matched: 0,
-        shown: 0,
-        lines: 0,
-        output: String::new(),
-        next: None,
+        ..Scan::new(&query, abandoned)
     };
     // Open every component by handle, never by a re-resolved joined path. In
     // particular, neither a directory swap nor a symlinked .gitignore can
@@ -250,21 +239,72 @@ fn is_repo_root(dir: &OwnedFd) -> io::Result<bool> {
     }
 }
 
-// Bound reads even if a regular file grows between stat and reading.
-fn read(dir: impl AsFd, name: &Path, max: usize, bytes_read: &mut usize) -> io::Result<Vec<u8>> {
-    let fd = openat(dir, name, OPEN_FLAGS, Mode::empty())?;
-    let stat = fstat(&fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_size > max as _ {
-        return Err(io::Error::other("not a regular file or exceeds size limit"));
+// Git treats braces literally. Escape them for globset only outside character
+// classes, where a backslash would itself become a class member.
+fn literal_ignore_braces(line: &str) -> Cow<'_, str> {
+    if line.starts_with('#') || !line.contains(['{', '}']) {
+        return Cow::Borrowed(line);
     }
-    let mut bytes = Vec::new();
-    let read = File::from(fd).take(max as u64 + 1).read_to_end(&mut bytes);
-    *bytes_read += bytes.len();
-    read?;
-    if bytes.len() > max {
-        return Err(io::Error::other("file exceeds size limit"));
+    let mut result = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    let mut classes = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' => result.push('\\'),
+            '\\' => {
+                result.push(c);
+                result.extend(chars.next());
+                continue;
+            }
+            '[' if classes => {
+                let rest = chars.as_str();
+                if let Some(len) = globset_class_end(rest) {
+                    result.push(c);
+                    result.push_str(&rest[..len]);
+                    chars = rest[len..].chars();
+                    continue;
+                }
+                // globset treats the first unclosed '[' and subsequent '['
+                // as literals when used by GitignoreBuilder.
+                classes = false;
+            }
+            _ => {}
+        }
+        result.push(c);
     }
-    Ok(bytes)
+    Cow::Owned(result)
+}
+
+// Locate the end as globset does: initial ']' is a member, and a POSIX
+// class inside brackets has its own closing ']'.
+fn globset_class_end(rest: &str) -> Option<usize> {
+    let mut chars = rest.chars();
+    if rest.starts_with(['!', '^']) {
+        chars.next();
+    }
+    let mut first = true;
+    let mut in_range = false;
+    while let Some(c) = chars.next() {
+        match c {
+            ']' if !first => return Some(rest.len() - chars.as_str().len()),
+            '-' if !first => in_range = !in_range,
+            '[' if !in_range => {
+                if let Some(posix) = chars.as_str().strip_prefix(':') {
+                    let len = posix
+                        .bytes()
+                        .take(8)
+                        .take_while(u8::is_ascii_lowercase)
+                        .count();
+                    if let Some(tail) = posix[len..].strip_prefix(":]") {
+                        chars = tail.chars();
+                    }
+                }
+            }
+            _ => in_range = false,
+        }
+        first = false;
+    }
+    None
 }
 
 struct Scan<'a> {
@@ -287,7 +327,29 @@ struct Scan<'a> {
     next: Option<usize>,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    fn new(query: &'a FileSearch, abandoned: &'a TurnCancel) -> Self {
+        Self {
+            query,
+            abandoned,
+            glob: None,
+            regex: None,
+            rules: Vec::new(),
+            entries: 0,
+            entry_limit: MAX_ENTRIES,
+            bytes_read: 0,
+            omitted: BTreeSet::new(),
+            stop_reason: None,
+            skipped: 0,
+            clipped: false,
+            matched: 0,
+            shown: 0,
+            lines: 0,
+            output: String::new(),
+            next: None,
+        }
+    }
+
     fn stopped(&mut self) -> bool {
         if self.next.is_some() || self.stop_reason.is_some() {
             return true;
@@ -336,7 +398,10 @@ impl Scan<'_> {
                 if self.stopped() {
                     return false;
                 }
-                if builder.add_line(None, line).is_err() {
+                if builder
+                    .add_line(None, &literal_ignore_braces(line))
+                    .is_err()
+                {
                     self.omitted.insert("invalid .gitignore");
                     return false;
                 }
@@ -465,13 +530,67 @@ impl Scan<'_> {
         name: &Path,
         max: usize,
     ) -> Option<io::Result<Vec<u8>>> {
+        if self.stopped() {
+            return None;
+        }
         // Reserve the maximum read before opening; once at the scan limit,
         // the caller can narrow the base or glob rather than rescan blindly.
         if self.bytes_read + max + 1 > READ_BUDGET {
             self.stop_reason = Some("file read budget");
             return None;
         }
-        Some(read(fd, name, max, &mut self.bytes_read))
+        let fd = openat(fd, name, OPEN_FLAGS, Mode::empty());
+        if self.stopped() {
+            return None;
+        }
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let stat = fstat(&fd);
+        if self.stopped() {
+            return None;
+        }
+        match stat {
+            Ok(stat)
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && stat.st_size <= max as _ =>
+            {
+                self.read_chunks(File::from(fd), max)
+            }
+            Ok(_) => Some(Err(io::Error::other(
+                "not a regular file or exceeds size limit",
+            ))),
+            Err(e) => Some(Err(e.into())),
+        }
+    }
+
+    fn read_chunks(&mut self, mut file: impl Read, max: usize) -> Option<io::Result<Vec<u8>>> {
+        if self.stopped() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut chunk = [0; READ_CHUNK];
+        loop {
+            // Probe one byte beyond the cap in case the file grew after stat.
+            let remaining = (max + 1 - bytes.len()).min(chunk.len());
+            let result = file.read(&mut chunk[..remaining]);
+            if let Ok(n) = result {
+                self.bytes_read += n;
+            }
+            if self.stopped() {
+                return None;
+            }
+            match result {
+                Ok(0) => return Some(Ok(bytes)),
+                Ok(n) if bytes.len() + n > max => {
+                    return Some(Err(io::Error::other("file exceeds size limit")));
+                }
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }
 
     fn file(&mut self, fd: &OwnedFd, name: &Path, relative: &Path) {
@@ -719,6 +838,81 @@ mod tests {
             search(glob_query(&oversized), Some(&allow)).unwrap(),
             "[partial search: entries omitted: unreadable or oversized .gitignore]"
         );
+    }
+
+    #[test]
+    fn fs_search_ignore_braces_are_literal_but_query_braces_are_alternation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let allow = Allowlist::Only(vec![root.to_str().unwrap().into()]);
+        fs::write(
+            root.join(".gitignore"),
+            r"item{a,b}.txt
+single{.txt
+keep*.txt
+!keep{a,b}.txt
+escaped\{a,b\}.txt
+class[!]{]}.txt
+posix[[:digit:]{}].txt
+",
+        )
+        .unwrap();
+        for path in [
+            "item{a,b}.txt",
+            "itema.txt",
+            "itemb.txt",
+            "single{.txt",
+            "keep{a,b}.txt",
+            "keepa.txt",
+            "keepb.txt",
+            "escaped{a,b}.txt",
+            "escapeda.txt",
+            "classa}.txt",
+            "class{ }.txt",
+            "class{}.txt",
+            "class]}.txt",
+            "posix{.txt",
+            "posix}.txt",
+            "posix7.txt",
+        ] {
+            fs::write(root.join(path), "").unwrap();
+        }
+        let mut query = glob_query(&root);
+        assert_eq!(
+            search(query.clone(), Some(&allow)).unwrap(),
+            "\"class]}.txt\"\n\"class{ }.txt\"\n\"class{}.txt\"\n\"escapeda.txt\"\n\"itema.txt\"\n\"itemb.txt\"\n\"keep{a,b}.txt\""
+        );
+        query.glob = Some("{item,keep}{a,b}.txt".into());
+        assert_eq!(
+            search(query, Some(&allow)).unwrap(),
+            "\"itema.txt\"\n\"itemb.txt\""
+        );
+    }
+
+    #[test]
+    fn fs_search_mid_read_stop_accounts_for_bytes_without_another_read() {
+        let mut query = glob_query(Path::new("/"));
+        let cancel = TurnCancel::new();
+        let abandoned = TurnCancel::new();
+        query.cancel = Some(cancel.clone());
+        let mut scan = Scan::new(&query, &abandoned);
+        let reader = ReadFn(|chunk: &mut [u8]| {
+            assert!(!cancel.is_cancelled(), "read called after cancellation");
+            assert_eq!(chunk.len(), READ_CHUNK);
+            cancel.cancel();
+            Ok(chunk.len())
+        });
+        assert!(scan.read_chunks(reader, MAX_TEXT).is_none());
+        assert_eq!(scan.bytes_read, READ_CHUNK);
+        assert_eq!(scan.finish(), "[partial search: stopped at cancellation]");
+    }
+
+    struct ReadFn<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for ReadFn<F> {
+        fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+            (self.0)(chunk)
+        }
     }
 
     #[test]

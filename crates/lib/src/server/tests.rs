@@ -8116,12 +8116,20 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
         serde_json::json!({"query": "tools", "period": null}).to_string(),
     )]);
     mock.push_text("done");
-    let policies = Arc::new(crate::tool::ToolPolicyRegistry::empty());
+    let policies = Arc::new(crate::tool::ToolPolicyRegistry::new(HashMap::from([(
+        "read_file".into(),
+        serde_json::from_value(serde_json::json!({
+            "grants": {"fs": {"allow_read": ["/policy/a", "/policy/b/child"]}}
+        }))
+        .unwrap(),
+    )])));
     let tools = Arc::new(ToolRegistry::new());
     tools.register(crate::tools::ChazTool {
         policies: policies.clone(),
     });
     tools.register(crate::tools::Calculate);
+    tools.register(crate::tools::Glob);
+    tools.register(crate::tools::Grep);
     tools.register(crate::tools::GetTime);
     let host = Arc::new(crate::test_support::MockHost::new());
     let backend = BackendManager::with_mock(
@@ -8147,10 +8155,21 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
     );
     let (parent, parent_db) = seed_agent(&server, &registry, "parent").await;
     let mut parent_cfg = parent_db.read_config().await.unwrap();
-    parent_cfg.tools = Some(vec!["calculate".into(), "chaz".into()]);
+    parent_cfg.tools = Some(
+        ["calculate", "chaz", "glob", "grep"]
+            .map(str::to_owned)
+            .into(),
+    );
     parent_cfg.grants.insert("calculate".into(), serde_json::from_value(serde_json::json!({
         "shell": {"allow": []}, "network": {"endpoints": []}, "fs": {"allow_read": [], "allow_write": []}
     })).unwrap());
+    parent_cfg.grants.insert(
+        "read_file".into(),
+        serde_json::from_value(serde_json::json!({
+            "fs": {"allow_read": ["/policy/a/child", "/policy/b"]}
+        }))
+        .unwrap(),
+    );
     parent_db.write_config(&parent_cfg).await.unwrap();
     let parent_agent = registry.agents.build_from_db_config("parent", &parent_cfg);
     registry.agents.upsert(parent_agent);
@@ -8205,7 +8224,7 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
         rows.iter()
             .map(|r| r["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["calculate", "chaz"]
+        ["calculate", "chaz", "glob", "grep"]
     );
     assert_eq!(
         rows[0]["effective_grants"],
@@ -8223,6 +8242,12 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
         rows[0]["effective_grants"]["fs"]["allow_read"],
         serde_json::json!([])
     );
+    for (row, name) in rows[2..].iter().zip(["glob", "grep"]) {
+        let expected = serde_json::json!(["/policy/a/child", "/policy/b/child"]);
+        assert_eq!(row["effective_grants"]["fs"]["allow_read"], expected);
+        let ceiling = serde_json::to_value(&accepted.definition.tool_ceilings[name]).unwrap();
+        assert_eq!(ceiling["fs"]["allow_read"], expected);
+    }
     assert!(host.recorded_calls().is_empty());
     server.shutdown().await;
 }
