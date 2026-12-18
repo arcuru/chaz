@@ -19,21 +19,7 @@ async fn install_worker_fixture(
     server: &Arc<Server>,
     registry: &crate::session::SessionRegistry,
 ) -> (crate::instance::ServerSlot, Arc<MockBackend>) {
-    let (_, adb) = seed_agent(server, registry, "default").await;
-    adb.write_config(&AgentDbConfig {
-        workers: vec![crate::agent_db::WorkerDbConfig {
-            name: "helper".into(),
-            tools: Some(vec![]),
-            max_spawn_depth: Some(2),
-            ..Default::default()
-        }],
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    server
-        .hydrate_agent_from_db(server.agents.default_agent().unwrap())
-        .await;
+    seed_worker_template(server, registry).await;
     let slot = crate::instance::ServerSlot::default();
     slot.set(server.clone());
     let child = Arc::new(MockBackend::new());
@@ -49,6 +35,192 @@ async fn install_worker_fixture(
         server: slot.clone(),
     });
     (slot, child)
+}
+
+async fn seed_worker_template(server: &Server, registry: &crate::session::SessionRegistry) {
+    let (_, adb) = seed_agent(server, registry, "default").await;
+    adb.write_config(&AgentDbConfig {
+        workers: vec![crate::agent_db::WorkerDbConfig {
+            name: "helper".into(),
+            tools: Some(vec![]),
+            max_spawn_depth: Some(2),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    server
+        .hydrate_agent_from_db(server.agents.default_agent().unwrap())
+        .await;
+}
+
+async fn empty_responses_backend(expected_calls: u64) -> (wiremock::MockServer, BackendManager) {
+    use crate::config::{Backend, BackendType, ModelApi};
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let wire = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status":"completed", "output":[{
+                "type":"message", "role":"assistant", "status":"completed",
+                "content":[{"type":"output_text", "text":""}]
+            }]
+        })))
+        .expect(expected_calls)
+        .mount(&wire)
+        .await;
+    let mut config = Backend::new(BackendType::OpenAICompatible);
+    config.api_base = Some(wire.uri());
+    config.api_key = Some("test-only-token".into());
+    config.api = Some(ModelApi::Responses);
+    let backend = BackendManager::new(
+        &Some(vec![config]),
+        crate::test_support::empty_secrets().await,
+    );
+    (wire, backend)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_empty_output_text_settles_agent_contract_only() {
+    use crate::session::jobs::JobState;
+
+    let (wire, backend) = empty_responses_backend(2).await;
+    let (_owner, server, registry) = server_fixture_backend(
+        Arc::new(crate::tool_host::NativeToolHost::new()),
+        Arc::new(crate::test_support::context_hub().await),
+        Some(backend),
+    )
+    .await;
+    let (agent, _) = seed_agent(&server, &registry, "default").await;
+    let (parent, _) = registry.create_session(Some("agent-parent")).await.unwrap();
+    registry
+        .attach_agent_to_session(&parent.0, &agent)
+        .await
+        .unwrap();
+    server.start_resident_session_watcher();
+    let contract = crate::output_contract::parse(Some(&serde_json::json!({"type":"object"})))
+        .unwrap()
+        .unwrap();
+    for contract in [None, Some(&contract)] {
+        let id = server
+            .submit_agent_job_with_contract(&parent.0, "default", "return a verdict", contract)
+            .await
+            .unwrap();
+        let status = server.wait_job(&id, ASYNC_TEST_TIMEOUT).await.unwrap();
+        let JobState::Failed { ref message } = status.state else {
+            panic!("expected a failure, got {status:?}");
+        };
+        assert_eq!(
+            status.contract_error,
+            contract.map(|_| "empty_reply"),
+            "{status:?}"
+        );
+        assert!(status.artifact.is_none());
+        if contract.is_none() {
+            assert!(
+                message.contains("Empty response: Responses returned no text"),
+                "{message}"
+            );
+        }
+        assert_eq!(server.job_status(&id).await.unwrap(), status);
+    }
+    server.shutdown().await;
+    wire.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_empty_output_text_settles_worker_contract() {
+    use crate::session::worker_links::{WorkerTerminal, latest_worker_outcome, worker_spawns};
+    use serde_json::json;
+
+    let (wire, backend) = empty_responses_backend(1).await;
+    let (_owner, server, registry) = server_fixture().await;
+    seed_worker_template(&server, &registry).await;
+    let slot = crate::instance::ServerSlot::default();
+    slot.set(server.clone());
+    server.tools.register(crate::tools::SpawnWorker {
+        server: slot.clone(),
+        backend,
+        security: crate::test_support::permissive_security(),
+    });
+    let parent = Arc::new(MockBackend::new());
+    parent.push_tool_calls([(
+        "spawn".into(),
+        "spawn_worker".into(),
+        json!({
+            "name":"helper", "task":"return a verdict", "model":"test-model",
+            "output_schema":{"type":"object"}
+        })
+        .to_string(),
+    )]);
+    parent.push_text("parent finished");
+    let (sid, db) = server
+        .registry
+        .create_session(Some("worker-parent"))
+        .await
+        .unwrap();
+    let (security, approval_task) =
+        crate::test_support::security_with_decision(crate::bridge::ApprovalDecision::Approve);
+    server
+        .register_session(
+            &db,
+            BackendManager::with_mock(parent.clone(), crate::test_support::empty_secrets().await),
+            Some("default".into()),
+            security.approval_callback,
+        )
+        .await
+        .unwrap();
+    Session::new(sid.clone(), db.clone())
+        .await
+        .add_entry(SessionEntry {
+            sender: "user".into(),
+            content: "delegate".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Directive,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    await_call_count(&parent, 2).await;
+    await_no_processing(&server, &sid.0).await;
+
+    let expected = runtime::wrap_tool_output(
+        "spawn_worker",
+        &json!({
+            "state":"failed", "contract_error":"empty_reply"
+        })
+        .to_string(),
+    );
+    let calls = parent.recorded_calls();
+    assert!(calls[1].messages.iter().any(|message| matches!(message,
+        runtime::RuntimeMessage::ToolResult {call_id, content} if call_id == "spawn" && content == &expected
+    )), "{:?}", calls[1].messages);
+    let links = worker_spawns(&db).await.unwrap();
+    let [link] = links.as_slice() else {
+        panic!("expected one Worker spawn");
+    };
+    let (_, db) = server
+        .registry
+        .open_session(&link.child_session_id)
+        .await
+        .unwrap();
+    let (outcome, reply) = latest_worker_outcome(&db, &link.directive_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.terminal, WorkerTerminal::NoReply);
+    assert!(reply.is_none());
+    approval_task.abort();
+    server.shutdown().await;
+    slot.clear();
+    wire.verify().await;
 }
 
 struct Parent {

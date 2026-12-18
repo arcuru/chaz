@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo, SendPolicy},
+    backends::{ChatCallOptions, ChatContext, LLMBackend, MessageRole, ModelInfo},
     config::{Backend, ModelApi, ReasoningControl, ReasoningEffort, ReasoningSummary},
     error::LlmError,
     openai::OpenAI,
@@ -288,7 +288,7 @@ impl Responses {
             model,
             prompt_cache_key,
             None,
-            SendPolicy::Ordinary,
+            ChatCallOptions::default(),
         )
         .await
     }
@@ -300,7 +300,7 @@ impl Responses {
         model: &str,
         prompt_cache_key: Option<&str>,
         max_output_tokens: Option<u32>,
-        send_policy: SendPolicy,
+        options: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         let api_key = self
             .backend
@@ -330,7 +330,8 @@ impl Responses {
             .ok_or_else(|| LlmError::Configuration {
                 message: "API base URL not configured".into(),
             })?;
-        let client = send_policy
+        let client = options
+            .send_policy
             .http_client_builder()
             .timeout(self.backend.request_timeout())
             .build()
@@ -378,13 +379,14 @@ impl Responses {
         // Only a provider-reported error is a rejection; local decoding
         // failures of a completed response are not attributed to the request.
         let provider_error = response.error.is_some();
-        let mut result = parse_response(response, model).map_err(|error| {
-            if provider_error {
-                rejected(error)
-            } else {
-                error
-            }
-        })?;
+        let mut result =
+            parse_response(response, model, options.require_final_reply).map_err(|error| {
+                if provider_error {
+                    rejected(error)
+                } else {
+                    error
+                }
+            })?;
         let origin = json!(origin);
         let (provider_extra, metadata) = match &mut result {
             LLMResponse::Text {
@@ -618,7 +620,11 @@ fn error_message(error: &Value) -> String {
     }
 }
 
-fn parse_response(response: Response, requested_model: &str) -> Result<LLMResponse, LlmError> {
+fn parse_response(
+    response: Response,
+    requested_model: &str,
+    require_final_reply: bool,
+) -> Result<LLMResponse, LlmError> {
     if let Some(error) = response.error {
         let code = error
             .get("code")
@@ -650,6 +656,7 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
         });
     }
     let mut text = String::new();
+    let mut has_output_text = false;
     let mut calls = Vec::new();
     for item in &response.output {
         match item.get("type").and_then(Value::as_str) {
@@ -667,6 +674,7 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
                         _ => continue,
                     };
                     text.push_str(required_string(part, field)?);
+                    has_output_text |= field == "text";
                 }
             }
             Some("function_call") => {
@@ -686,7 +694,7 @@ fn parse_response(response: Response, requested_model: &str) -> Result<LLMRespon
             _ => {} // Opaque output (including reasoning) must still replay in order.
         }
     }
-    if calls.is_empty() && text.is_empty() {
+    if calls.is_empty() && text.is_empty() && !(require_final_reply && has_output_text) {
         return Err(LlmError::EmptyResponse {
             message: "Responses returned no text, refusal or function calls".into(),
         });

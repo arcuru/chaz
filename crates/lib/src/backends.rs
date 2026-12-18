@@ -18,11 +18,19 @@ use crate::{
     tool::ToolDefinition,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SendPolicy {
+    #[default]
     Ordinary,
     /// This request carries history admitted for only one provider send.
     SingleAdmission,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ChatCallOptions {
+    pub(crate) send_policy: SendPolicy,
+    /// A spawn output contract must validate even an explicitly empty final reply.
+    pub(crate) require_final_reply: bool,
 }
 
 impl SendPolicy {
@@ -133,11 +141,11 @@ impl BackendClient {
         model: &str,
         cache: &crate::cache::CacheOptions,
         prompt_cache_key: Option<&str>,
-        send_policy: SendPolicy,
+        options: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         with_backend!(self,
-            b => b.chat_with_cache_impl(messages, tools, model, cache, None, send_policy).await,
-            responses => b.chat_with_tools_impl(messages, tools, model, prompt_cache_key, None, send_policy).await
+            b => b.chat_with_cache_impl(messages, tools, model, cache, None, options.send_policy).await,
+            responses => b.chat_with_tools_impl(messages, tools, model, prompt_cache_key, None, options).await
         )
     }
 }
@@ -822,7 +830,7 @@ impl BackendManager {
         let limit = Some(max_output_tokens.min(backend.max_output_tokens()));
         with_backend!(client,
             b => b.chat_with_cache_impl(messages, &[], &resolved, &cache, limit, SendPolicy::Ordinary).await,
-            responses => b.chat_with_tools_impl(messages, &[], &resolved, None, limit, SendPolicy::Ordinary).await
+            responses => b.chat_with_tools_impl(messages, &[], &resolved, None, limit, ChatCallOptions::default()).await
         )
     }
 
@@ -851,25 +859,25 @@ impl BackendManager {
         resolved_model: &str,
         cache: &crate::cache::CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_send_policy(
+        self.chat_with_options(
             model,
             messages,
             tools,
             resolved_model,
             cache,
-            SendPolicy::Ordinary,
+            ChatCallOptions::default(),
         )
         .await
     }
 
-    pub(crate) async fn chat_with_send_policy(
+    pub(crate) async fn chat_with_options(
         &self,
         model: Option<&str>,
         messages: &[RuntimeMessage],
         tools: &[ToolDefinition],
         resolved_model: &str,
         cache: &crate::cache::CacheOptions,
-        send_policy: SendPolicy,
+        options: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         if let Some(mock) = &self.mock {
             return mock
@@ -897,7 +905,7 @@ impl BackendManager {
                 resolved_model,
                 cache,
                 key.as_deref(),
-                send_policy,
+                options,
             )
             .await
     }
@@ -1494,13 +1502,16 @@ mod tests {
         ));
         assert!(matches!(
             manager
-                .chat_with_send_policy(
+                .chat_with_options(
                     Some("test-model"),
                     &[RuntimeMessage::User("context".into())],
                     &[],
                     "test-model",
                     &crate::extensions::context::default_cache_options(),
-                    SendPolicy::SingleAdmission,
+                    ChatCallOptions {
+                        send_policy: SendPolicy::SingleAdmission,
+                        ..Default::default()
+                    },
                 )
                 .await,
             Err(LlmError::TruncatedOutput { .. })
@@ -1556,13 +1567,16 @@ mod tests {
             let messages = [RuntimeMessage::User("synthetic context".into())];
             assert!(
                 manager
-                    .chat_with_send_policy(
+                    .chat_with_options(
                         Some("test-model"),
                         &messages,
                         &[],
                         "test-model",
                         &crate::extensions::context::default_cache_options(),
-                        SendPolicy::SingleAdmission,
+                        ChatCallOptions {
+                            send_policy: SendPolicy::SingleAdmission,
+                            ..Default::default()
+                        },
                     )
                     .await
                     .is_err()
