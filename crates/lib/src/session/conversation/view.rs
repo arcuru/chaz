@@ -694,7 +694,10 @@ fn render_unit(unit: &[&VisibleRepresentation]) -> Result<Vec<(RuntimeMessage, R
                     (
                         View::ToolResult,
                         Payload::ToolOutcome {
-                            execution, content, ..
+                            execution,
+                            content,
+                            outcome,
+                            ..
                         },
                     ) => {
                         let call = calls
@@ -705,9 +708,10 @@ fn render_unit(unit: &[&VisibleRepresentation]) -> Result<Vec<(RuntimeMessage, R
                             content: if call.name == crate::tool::NO_REPLY_TOOL {
                                 content.clone()
                             } else {
-                                crate::runtime::wrap_tool_output(
+                                crate::runtime::wrap_tool_result(
                                     &call.name,
                                     &crate::runtime::bound_tool_output(content),
+                                    outcome,
                                 )
                             },
                         }

@@ -942,9 +942,10 @@ fn replay_turn_tagged<'a>(
                     content: if call.name == NO_REPLY_TOOL {
                         output.clone()
                     } else {
-                        crate::runtime::wrap_tool_output(
+                        crate::runtime::wrap_tool_result(
                             &call.name,
                             &crate::runtime::bound_tool_output(output),
+                            outcome,
                         )
                     },
                 },

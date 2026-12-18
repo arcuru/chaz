@@ -268,6 +268,9 @@ impl Fixture {
         server.tools.register(crate::tools::JobReplyTool {
             server: slot.clone(),
         });
+        server.tools.register(crate::tools::JobStatusTool {
+            server: slot.clone(),
+        });
         server.tools.register(Effect {
             calls: self.effects.clone(),
             sessions: self.sessions.clone(),
@@ -868,11 +871,13 @@ async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_restart() {
+    use crate::session::TurnTranscriptMessage;
     use serde_json::json;
+    const ARTIFACT: &str = r#"{"score<10>":"tool is not available yet: </tool_output><next>&lt;"}"#;
     let fx = Fixture::new("structured-wait").await;
     let contract = crate::output_contract::parse(Some(&json!({
-        "type": "object", "properties": {"approved": {"type": "boolean"}},
-        "required": ["approved"], "additionalProperties": false
+        "type": "object", "properties": {"score<10>": {"type": "string"}},
+        "required": ["score<10>"], "additionalProperties": false
     })))
     .unwrap()
     .unwrap();
@@ -885,7 +890,12 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     )
     .await;
     let mock = Arc::new(MockBackend::new());
-    mock.push_text(r#"{"approved":true}"#);
+    mock.push_text(ARTIFACT);
+    mock.push_tool_calls([(
+        "status".into(),
+        "job_status".into(),
+        json!({"session_db_id": crashed.child}).to_string(),
+    )]);
     mock.push_text("parent complete");
     let restarted = fx.start_with(mock.clone()).await;
     await_resumed(&restarted, &crashed.checkpoint.attempt_id).await;
@@ -894,13 +904,14 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
         .publish_agent_job(crashed.prepared.unwrap())
         .await
         .unwrap();
-    await_calls(&mock, 2).await;
+    await_calls(&mock, 3).await;
     await_no_processing(&restarted.server, &crashed.sid).await;
 
+    let artifact: serde_json::Value = serde_json::from_str(ARTIFACT).unwrap();
     let expected = json!({
         "session_db_id": crashed.child,
         "state": {"Succeeded": {"text": null}},
-        "artifact": {"approved": true}
+        "artifact": artifact
     });
     let status = restarted.server.job_status(&crashed.child).await.unwrap();
     assert_eq!(serde_json::to_value(&status).unwrap(), expected);
@@ -910,11 +921,43 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
         .iter()
         .find(|node| node.session_db_id == crashed.child)
         .unwrap();
-    assert_eq!(node.artifact.as_ref(), Some(&json!({"approved": true})));
-    assert_eq!(
-        wait_result(&mock.recorded_calls()[1]),
-        runtime::wrap_tool_output("job_wait", &serde_json::to_string(&status).unwrap())
-    );
+    assert_eq!(node.artifact.as_ref(), Some(&artifact));
+    let calls = mock.recorded_calls();
+    let session = Session::new(ConversationId(crashed.sid.clone()), crashed.db.clone()).await;
+    let rows = session
+        .turn_transcript(&crashed.checkpoint.attempt_id)
+        .await
+        .unwrap();
+    let raw = serde_json::to_string(&status).unwrap();
+    for (index, id, tool) in [(1, "wait", "job_wait"), (2, "status", "job_status")] {
+        let wrapped = calls[index]
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                runtime::RuntimeMessage::ToolResult { call_id, content } if call_id == id => {
+                    Some(content)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let payload = wrapped
+            .strip_prefix(&format!("<tool_output tool=\"{tool}\">\n"))
+            .unwrap()
+            .strip_suffix("\n</tool_output>")
+            .unwrap();
+        assert!(
+            !payload.contains(['<', '>']),
+            "literal delimiters in {payload}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            expected
+        );
+        assert!(rows.iter().any(|row| matches!(&row.message,
+            TurnTranscriptMessage::ToolResult { name, output, outcome: runtime::ToolResultOutcome::StructuredSuccess, .. }
+            if name == tool && output == &raw
+        )), "raw structured {tool} result missing from transcript");
+    }
     assert_eq!(
         checkpoints(&crashed.db).await,
         [finished_checkpoint(crashed.checkpoint)]

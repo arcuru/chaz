@@ -517,9 +517,9 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                 &message,
                 runtime::RuntimeRecord::ToolResult {
                     name,
-                    outcome: runtime::ToolResultOutcome::Success,
+                    outcome,
                     ..
-                } if name == "matrix__send"
+                } if name == "matrix__send" && outcome.is_success()
             );
             let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) as u64;
             let record = transcript_record(
@@ -766,7 +766,7 @@ pub(crate) fn display_entries_for_record(
             outcome,
             ..
         } => {
-            let output = if *outcome != runtime::ToolResultOutcome::Success {
+            let output = if !outcome.is_success() {
                 format!("{name}: ERROR: {output}")
             } else {
                 let truncated = crate::util::truncate_chars(output, 500);
