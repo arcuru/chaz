@@ -410,6 +410,9 @@ impl SessionRegistry {
             !target.is_empty() && !task.is_empty(),
             "job target and task are required"
         );
+        if let Some(contract) = contract {
+            super::jobs::input::validate_output_contract(contract)?;
+        }
         let parent_root = eidetica::entry::ID::parse(parent_id)?;
         // An adopted same-service parent may postdate this AccountSession's key-map
         // snapshot. Reuse its registry-bound, service-validated identity.

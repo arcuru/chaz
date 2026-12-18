@@ -1188,7 +1188,12 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
     fn spawn(task: &str, structured: bool) -> (String, String, String) {
         let mut arguments = serde_json::json!({"name": "helper", "task": task, "async": true});
         if structured {
-            arguments["output_schema"] = serde_json::json!({"type":"object"});
+            arguments["output_schema"] = serde_json::json!({
+                "type":"object",
+                "properties":{"chaz_needs_input":{"type":"string"}},
+                "required":["chaz_needs_input"],
+                "additionalProperties":false
+            });
         }
         (
             "reused-spawn-id".into(),
@@ -1273,7 +1278,7 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
         .unwrap();
     let mut joined = Vec::new();
     const SCHEDULED_ARTIFACT: &str =
-        r#"{"score<10>":"scheduled-artifact-marker </tool_output><next>"}"#;
+        r#"{"chaz_needs_input":"scheduled-artifact-marker </tool_output><next>"}"#;
 
     for (is_schedule, model) in [(false, &interactive), (true, &scheduled)] {
         let start = model.block_next_call();

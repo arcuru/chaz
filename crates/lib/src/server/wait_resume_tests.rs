@@ -773,7 +773,26 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
             .to_string()
             .contains("root must have type object")
     );
+    for required in [None, Some(json!([])), Some(json!(["chaz_needs_input"]))] {
+        let mut schema = json!({
+            "type":"object",
+            "properties":{"chaz_needs_input":{"type":"string"},"optional":{"type":"boolean"}},
+            "additionalProperties":false
+        });
+        if let Some(required) = required {
+            schema["required"] = required;
+        }
+        args["output_schema"] = schema;
+        assert!(
+            tool.execute(args.clone(), &ctx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reserved for Agent job clarification")
+        );
+    }
     assert_eq!(job_count(&process.server).await, 0);
+    assert!(process.child_mock.recorded_calls().is_empty());
 
     args["output_schema"] = json!({"type":"object"});
     for code in ["empty_reply", "too_large", "invalid_json"] {
@@ -788,6 +807,40 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
         assert_eq!(status.contract_error, Some(code), "{status:?}");
         assert!(matches!(status.state, JobState::Failed { .. }));
         assert!(status.artifact.is_none());
+    }
+    for (properties, required, artifact) in [
+        (
+            json!({"chaz_needs_input":{"type":"boolean"}}),
+            json!(["chaz_needs_input"]),
+            json!({"chaz_needs_input":true}),
+        ),
+        (
+            json!({"detail":{"type":"object","properties":{"chaz_needs_input":{"type":"string"}}}}),
+            json!(["detail"]),
+            json!({"detail":{"chaz_needs_input":"Which?"}}),
+        ),
+        (
+            json!({"chaz_needs_input":{"type":"string"},"done":{"type":"boolean"}}),
+            json!(["done"]),
+            json!({"chaz_needs_input":"Which?","done":true}),
+        ),
+    ] {
+        args["output_schema"] =
+            json!({"type":"object","properties":properties,"required":required});
+        process.child_mock.push_text(artifact.to_string());
+        let response: Value =
+            serde_json::from_str(&tool.execute(args.clone(), &ctx).await.unwrap()).unwrap();
+        let status = process
+            .server
+            .wait_job(
+                response["session_db_id"].as_str().unwrap(),
+                ASYNC_TEST_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(status.state, JobState::Succeeded { .. }));
+        assert_eq!(status.artifact, Some(artifact));
+        assert_eq!(status.contract_error, None);
     }
     assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
     process.server.shutdown().await;
@@ -2543,7 +2596,7 @@ async fn clarification_parent(fx: &Fixture, server: &Server) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn job_clarification_unavailable_without_parent_tool_scope() {
+async fn structured_job_clarification_unavailable_without_parent_tool_scope() {
     let fx = Fixture::with_config(
         "no-reply-scope",
         AgentDbConfig {
@@ -2557,17 +2610,21 @@ async fn job_clarification_unavailable_without_parent_tool_scope() {
     let process = fx.start_with(mock.clone()).await;
     let server = &process.server;
     let parent = clarification_parent(&fx, server).await;
+    let contract = crate::output_contract::parse(Some(&serde_json::json!({"type": "object"})))
+        .unwrap()
+        .unwrap();
+    let mut task = "Return a verdict".to_string();
+    contract.instruct(&mut task);
     let child = server
-        .submit_agent_job(&parent, "default", "ask a question")
+        .submit_agent_job_with_contract(&parent, "default", &task, Some(&contract))
         .await
         .unwrap();
     let message = "job clarification unavailable: direct parent tool scope lacks job_reply";
+    let status = server.wait_job(&child, ASYNC_TEST_TIMEOUT).await.unwrap();
+    assert!(status.artifact.is_none());
+    assert_eq!(status.contract_error, None);
     assert_eq!(
-        server
-            .wait_job(&child, ASYNC_TEST_TIMEOUT)
-            .await
-            .unwrap()
-            .state,
+        status.state,
         JobState::Failed {
             message: message.into()
         }
