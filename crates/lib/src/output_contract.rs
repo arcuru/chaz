@@ -99,6 +99,14 @@ pub(crate) fn parse(schema: Option<&Value>) -> Result<Option<Contract>, String> 
     }))
 }
 
+/// Detect opt-in from raw top-level members without interpreting any value
+/// or relying on a `Value` parse that can collapse duplicate decoded names.
+pub(crate) fn ambiguous_spawn_arguments(arguments: &str) -> bool {
+    serde_json::from_str::<HashMap<String, &RawValue>>(arguments)
+        .is_ok_and(|members| members.contains_key("output_schema"))
+        && serde_json::from_str::<StrictJson>(arguments).is_err()
+}
+
 impl Contract {
     pub(crate) fn schema(&self) -> &Value {
         &self.schema
@@ -121,7 +129,7 @@ impl Contract {
         if reply.trim().is_empty() {
             return Err("empty_reply");
         }
-        serde_json::from_str::<StrictReply>(reply).map_err(|_| "invalid_json")?;
+        serde_json::from_str::<StrictJson>(reply).map_err(|_| "invalid_json")?;
         let value = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
         let raw = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
         if !matches_schema(self.schema(), &value, raw) {
@@ -133,15 +141,15 @@ impl Contract {
 
 // Inspect the original JSON with serde_json's recursion limit intact. Value and the
 // token maps used for schema matching would otherwise silently collapse duplicate keys.
-struct StrictReply;
+struct StrictJson;
 
-impl<'de> Deserialize<'de> for StrictReply {
+impl<'de> Deserialize<'de> for StrictJson {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(Self)
     }
 }
 
-impl<'de> Visitor<'de> for StrictReply {
+impl<'de> Visitor<'de> for StrictJson {
     type Value = Self;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

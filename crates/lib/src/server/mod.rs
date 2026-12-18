@@ -4091,6 +4091,10 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 match contract {
                     Ok(contract) => contract.is_some(),
                     Err(error) => {
+                        if resume.is_some() {
+                            warn!(%error, session_db_id, attempt_id = %attempt.attempt_id, "Cannot load spawn output contract; holding checkpointed attempt");
+                            return;
+                        }
                         warn!(%error, session_db_id, "Cannot load spawn output contract");
                         // No model or tool work ran. Settle the claimed attempt
                         // through the same branch-aware path as execution errors.

@@ -1057,6 +1057,121 @@ async fn native_worker_links_precede_execution_and_resolve_each_exact_result() {
     slot.clear();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
+    use crate::session::{TurnTranscriptMessage, worker_links::worker_spawns};
+
+    let (_owner, server, slot, child) = worker_fixture().await;
+    server.tools.register(crate::tools::SpawnAgent {
+        server: slot.clone(),
+    });
+    child.push_text(r#"{"done":true}"#);
+    child.push_text("ordinary reply");
+    let mock = Arc::new(MockBackend::new());
+    let mut rejected = Vec::new();
+    let mut controls = Vec::new();
+    for (tool, target) in [
+        ("spawn_agent", r#""agent_ref":"default""#),
+        ("spawn_worker", r#""name":"helper""#),
+    ] {
+        for (index, schema) in [
+            r#""output_schema":{"type":"array","ty\u0070e":"object"}"#,
+            r#""output_schema":{"type":"object","properties":{"x":{"type":"number","type":"string"}}}"#,
+            r#""output_schema":null,"output\u005fschema":{"type":"object"}"#,
+        ].into_iter().enumerate() {
+            rejected.push((format!("{tool}-{index}"), tool.into(), format!(r#"{{{target},"task":"do not run",{schema}}}"#)));
+        }
+        controls.push((
+            format!("{tool}-structured"),
+            tool.into(),
+            format!(r#"{{{target},"task":"structured","output\u005fschema":{{"type":"object"}}}}"#),
+        ));
+        controls.push((
+            format!("{tool}-legacy"),
+            tool.into(),
+            format!(r#"{{{target},"task":"overwritten","task":"legacy"}}"#),
+        ));
+    }
+    mock.push_tool_calls(rejected);
+    mock.push_tool_calls(controls);
+    mock.push_text("parent complete");
+    let (sid, db) = server
+        .registry
+        .create_session(Some("spawn-parent"))
+        .await
+        .unwrap();
+    let (security, approval_task) =
+        crate::test_support::security_with_decision(crate::bridge::ApprovalDecision::Approve);
+    server
+        .register_session(
+            &db,
+            BackendManager::with_mock(mock.clone(), crate::test_support::empty_secrets().await),
+            Some("default".into()),
+            security.approval_callback,
+        )
+        .await
+        .unwrap();
+    let mut session = Session::new(sid.clone(), db.clone()).await;
+    session
+        .add_entry(SessionEntry {
+            sender: "user".into(),
+            content: "delegate".into(),
+            timestamp: Utc::now(),
+            entry_type: EntryType::Directive,
+            metadata: None,
+            routing: None,
+        })
+        .await
+        .unwrap();
+    await_call_count(&mock, 3).await;
+    await_no_processing(&server, &sid.0).await;
+
+    let attempts = session.attempts_for_test().await;
+    let rows = session
+        .turn_transcript(&attempts[0].attempt_id)
+        .await
+        .unwrap();
+    let calls = mock.recorded_calls();
+    for tool in ["spawn_agent", "spawn_worker"] {
+        for index in 0..3 {
+            let id = format!("{tool}-{index}");
+            let diagnostic = "Tool error: structured spawn arguments must be unambiguous JSON";
+            assert!(rows.iter().any(|row| matches!(&row.message,
+                TurnTranscriptMessage::ToolResult { call_id, output, outcome: runtime::ToolResultOutcome::Error, .. }
+                if call_id == &id && output == diagnostic
+            )), "missing rejection for {id}");
+            assert!(calls[1].messages.iter().any(|message| matches!(message,
+                runtime::RuntimeMessage::ToolResult { call_id, content }
+                if call_id == &id && content == &runtime::wrap_tool_output(tool, diagnostic)
+            )));
+        }
+    }
+    let sessions = server.registry.list_sessions().await.unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|row| row
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("job-stage:")))
+            .count(),
+        2
+    );
+    assert_eq!(worker_spawns(&db).await.unwrap().len(), 2);
+    let child_calls = child.recorded_calls();
+    assert_eq!(child_calls.len(), 2);
+    assert!(child_calls[0].messages.iter().any(|m| matches!(m, runtime::RuntimeMessage::User(text) if text.contains("Reply with only one JSON object"))));
+    assert!(
+        child_calls[1]
+            .messages
+            .iter()
+            .any(|m| matches!(m, runtime::RuntimeMessage::User(text) if text == "legacy"))
+    );
+    approval_task.abort();
+    server.shutdown().await;
+    slot.clear();
+}
+
 #[tokio::test]
 async fn prepared_worker_reference_and_catalog_are_not_execution_requests() {
     use crate::session::worker_links::*;
