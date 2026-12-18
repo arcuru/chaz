@@ -234,11 +234,26 @@ impl FsGrant {
     }
 }
 
+/// A parent may cancel only a normal component, never the root or another
+/// parent. Checking the original spelling matters: lexical normalization can
+/// hide underflow (e.g. `../../src` becomes `src`).
+fn has_path_underflow(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut depth = 0;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth == 0 => return true,
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn intersect_paths(base: &[String], narrower: &[String], read: bool) -> Vec<String> {
     use crate::tool_host::normalize_lexical;
-    use std::path::{Component, Path};
-
-    let has_parent = |path: &Path| path.components().any(|c| c == Component::ParentDir);
+    use std::path::Path;
 
     let mut out = Vec::new();
     for a in base {
@@ -254,10 +269,8 @@ fn intersect_paths(base: &[String], narrower: &[String], read: bool) -> Vec<Stri
                 && (a.is_empty()
                     || b.is_empty()
                     || a_path.is_absolute() != b_path.is_absolute()
-                    || has_parent(&a_path)
-                    || has_parent(&b_path)
-                    || (!a_path.is_absolute()
-                        && (has_parent(Path::new(a)) || has_parent(Path::new(b)))))
+                    || has_path_underflow(Path::new(a))
+                    || has_path_underflow(Path::new(b)))
             {
                 continue;
             }
@@ -851,6 +864,34 @@ mod tests {
         let merged = base.attenuate(Some(&narrower)).fs.unwrap();
         // /work/sub is within /work; /etc reaches outside the ceiling → dropped.
         assert_eq!(merged.allow_write, only(&["/work/sub"]));
+    }
+
+    #[test]
+    fn fs_read_intersection_retains_relative_roots_without_parent_underflow() {
+        let intersect = |a: &str, b: &str| {
+            FsGrant::attenuate(
+                &FsGrant {
+                    allow_read: only(&[a]),
+                    ..Default::default()
+                },
+                &FsGrant {
+                    allow_read: only(&[b]),
+                    ..Default::default()
+                },
+            )
+            .allow_read
+        };
+        for root in ["project/../src", "project/child/../../src"] {
+            assert_eq!(intersect(root, "src/lib"), only(&["src/lib"]));
+            assert_eq!(intersect("src/lib", root), only(&["src/lib"]));
+            assert_eq!(intersect(root, "src-other/lib"), only(&[]));
+        }
+        for root in ["../src", "../../src", "project/../../../src", "/src", ""] {
+            assert_eq!(intersect(root, "src/lib"), only(&[]), "{root:?}");
+            assert_eq!(intersect("src/lib", root), only(&[]), "{root:?}");
+        }
+        assert_eq!(intersect("../../src", "../../src"), only(&["../../src"]));
+        assert_eq!(intersect("/../../src", "/src/lib"), only(&[]));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat};
+use rustix::fs::{AtFlags, Dir, DirEntry, FileType, Mode, OFlags, fstat, open, openat, statat};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -31,6 +31,7 @@ const READ_BUDGET: usize = 128 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_LINE: usize = 1024;
 const SEARCH_BUSY: &str = "Filesystem search is busy; try again after another search finishes";
+const IGNORED_START: &str = "[search path is excluded by .gitignore]";
 static SEARCH_SLOTS: Semaphore = Semaphore::const_new(4);
 
 pub(super) async fn request(
@@ -152,6 +153,9 @@ fn search(
     // particular, neither a directory swap nor a symlinked .gitignore can
     // redirect reading past the authorized subtree. Keep the in-grant handles
     // so we can find the nearest repository before applying any ignore rules.
+    if scan.stopped() {
+        return Ok(scan.finish());
+    }
     let mut fd = open("/", OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())
         .map_err(io::Error::from)
         .map_err(search_error)?;
@@ -176,6 +180,9 @@ fn search(
             }
             break Some(name);
         }
+        if scan.stopped() {
+            return Ok(scan.finish());
+        }
         let child = openat(&fd, name, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())
             .map_err(io::Error::from)
             .map_err(search_error)?;
@@ -197,26 +204,34 @@ fn search(
         }
     }
     for (path, fd) in &directories[start..] {
-        if scan.stopped() || scan.ignored(path, true) || !scan.add_rules(fd, path) {
+        if scan.stopped() {
+            return Ok(scan.finish());
+        }
+        if scan.ignored(path, true) {
+            return Ok(IGNORED_START.into());
+        }
+        if !scan.add_rules(fd, path) {
             return Ok(scan.finish());
         }
     }
     let (path, fd) = directories.pop().expect("search base handle");
     drop(directories);
+    if scan.stopped() {
+        return Ok(scan.finish());
+    }
     if let Some(name) = leaf {
-        if !scan.ignored(&base, false) {
-            scan.file(&fd, name, name);
+        if scan.ignored(&base, false) {
+            return Ok(IGNORED_START.into());
         }
-    } else if !scan.stopped() {
+        scan.file(&fd, name, name);
+    } else {
         scan.children(&fd, &path, Path::new(""), 0);
     }
     Ok(scan.finish())
 }
 
 fn search_error(e: io::Error) -> ToolError {
-    ToolError::Execution(format!(
-        "Cannot open search path (symlinks are not followed): {e}"
-    ))
+    ToolError::Execution(format!("Cannot access search path: {e}"))
 }
 
 fn is_git_metadata(name: &[u8]) -> bool {
@@ -373,6 +388,9 @@ impl<'a> Scan<'a> {
     }
 
     fn add_rules(&mut self, fd: &OwnedFd, dir: &Path) -> bool {
+        if self.stopped() {
+            return false;
+        }
         let path = Path::new(".gitignore");
         match kind(fd, path) {
             Ok(FileType::Symlink) => return true, // Git does not follow these either.
@@ -453,37 +471,16 @@ impl<'a> Scan<'a> {
     }
 
     fn children(&mut self, fd: &OwnedFd, absolute: &Path, relative: &Path, depth: usize) {
+        if self.stopped() {
+            return;
+        }
         let Ok(dir) = Dir::read_from(fd) else {
             self.omitted.insert("directory enumeration failed");
             return;
         };
-        let mut children = Vec::new();
-        for entry in dir {
-            if self.stopped() {
-                return;
-            }
-            let Ok(entry) = entry else {
-                self.omitted.insert("directory enumeration failed");
-                return;
-            };
-            let name = entry.file_name().to_bytes();
-            if matches!(name, b"." | b"..") {
-                continue;
-            }
-            self.entries += 1;
-            if self.entries > self.entry_limit {
-                self.stop_reason = Some("directory-entry limit");
-                return;
-            }
-            if is_git_metadata(name) {
-                continue;
-            }
-            if let Ok(name) = std::str::from_utf8(name) {
-                children.push((name.to_owned(), entry.file_type()));
-            } else {
-                self.omitted.insert("non-UTF-8 directory entry name");
-            }
-        }
+        let Some(mut children) = self.collect_children(dir) else {
+            return;
+        }; // The iterator's descriptor is closed before recursing.
         children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (name, file_type) in children {
             if self.stopped() {
@@ -509,6 +506,9 @@ impl<'a> Scan<'a> {
             let absolute = absolute.join(name);
             match file_type {
                 FileType::Directory if !self.ignored(&absolute, true) => {
+                    if self.stopped() {
+                        return;
+                    }
                     match openat(fd, name, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty()) {
                         Ok(child) => self.directory(&child, &absolute, &path, depth + 1),
                         Err(_) => {
@@ -522,6 +522,40 @@ impl<'a> Scan<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn collect_children(
+        &mut self,
+        mut dir: impl Iterator<Item = rustix::io::Result<DirEntry>>,
+    ) -> Option<Vec<(String, FileType)>> {
+        let mut children = Vec::new();
+        while !self.stopped() {
+            let Some(entry) = dir.next() else {
+                return Some(children);
+            };
+            let Ok(entry) = entry else {
+                self.omitted.insert("directory enumeration failed");
+                return None;
+            };
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            self.entries += 1;
+            if self.entries > self.entry_limit {
+                self.stop_reason = Some("directory-entry limit");
+                return None;
+            }
+            if is_git_metadata(name) {
+                continue;
+            }
+            if let Ok(name) = std::str::from_utf8(name) {
+                children.push((name.to_owned(), entry.file_type()));
+            } else {
+                self.omitted.insert("non-UTF-8 directory entry name");
+            }
+        }
+        None
     }
 
     fn read_bounded(
@@ -762,6 +796,71 @@ mod tests {
             Err(ToolError::InvalidArgument(message)) if message.contains("starting path limit")));
     }
 
+    #[test]
+    fn fs_search_checks_cancellation_before_advancing_directory_iterator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let query = glob_query(tmp.path());
+        let fd = open(tmp.path(), OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty()).unwrap();
+
+        // Simulate cancellation during directory open, or during the first
+        // iterator step. The following next() could start another system call.
+        for cancel_before_first in [true, false] {
+            let cancel = TurnCancel::new();
+            if cancel_before_first {
+                cancel.cancel();
+            }
+            let mut scan = Scan::new(&query, &cancel);
+            let mut advances = 0;
+            let dir = Dir::read_from(&fd).unwrap().inspect(|_| {
+                assert!(
+                    !cancel.is_cancelled(),
+                    "advanced a cancelled directory scan"
+                );
+                advances += 1;
+                cancel.cancel();
+            });
+            assert!(scan.collect_children(dir).is_none());
+            assert_eq!(advances, usize::from(!cancel_before_first));
+            assert_eq!(scan.finish(), "[partial search: stopped at cancellation]");
+        }
+    }
+
+    #[test]
+    fn fs_search_read_budget_counts_ignore_bytes_and_keeps_partial_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let rules = "hidden.txt\n";
+        let text = "needle\n";
+        fs::write(root.join(".gitignore"), rules).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        let mut query = glob_query(&root);
+        query.grep = Some(GrepQuery {
+            pattern: "needle".into(),
+            literal: true,
+            ignore_case: false,
+            context: 0,
+        });
+        let cancel = TurnCancel::new();
+        let mut scan = Scan {
+            glob: Some(GlobBuilder::new("*.txt").build().unwrap().compile_matcher()),
+            regex: Some(Regex::new("needle").unwrap()),
+            // After loading the rules there is room to reserve exactly one
+            // file. Without charging the rules, both tiny files would fit.
+            bytes_read: READ_BUDGET - (MAX_TEXT + 1) - rules.len(),
+            ..Scan::new(&query, &cancel)
+        };
+        let fd = open(&root, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        scan.directory(&fd, &root, Path::new(""), 0);
+        assert!(scan.rules.is_empty(), "restore rules even on early stop");
+        assert_eq!(scan.bytes_read, READ_BUDGET - (MAX_TEXT + 1) + text.len());
+        assert_eq!(
+            scan.finish(),
+            "\"a.txt\":1\n1:needle\n[partial search: stopped at file read budget]"
+        );
+    }
+
     #[tokio::test]
     async fn fs_search_dropped_waiter_keeps_slot_until_blocking_work_exits() {
         static SLOT: Semaphore = Semaphore::const_new(1);
@@ -989,6 +1088,7 @@ posix[[:digit:]{}].txt
             (&checkout, "\"a-nested/outer.txt\"\n\"visible.txt\""),
             (&root, "[no results]"),
             (&root.join("plain"), "[no results]"),
+            (&root.join("ignored"), IGNORED_START),
         ] {
             assert_eq!(
                 search(query(base, None), Some(&allow)).unwrap(),
@@ -999,9 +1099,9 @@ posix[[:digit:]{}].txt
         }
         for (file, expected) in [
             ("a-nested/outer.txt", "\"outer.txt\":1\n1:needle"),
-            ("a-nested/inner.txt", "[no results]"),
-            ("b-symlink/outer.txt", "[no results]"),
-            ("outer.txt", "[no results]"),
+            ("a-nested/inner.txt", IGNORED_START),
+            ("b-symlink/outer.txt", IGNORED_START),
+            ("outer.txt", IGNORED_START),
             ("visible.txt", "\"visible.txt\":1\n1:needle"),
         ] {
             let grep = GrepQuery {

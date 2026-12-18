@@ -7485,7 +7485,7 @@ async fn published_job_is_adopted_without_creating_another_child() {
 }
 
 #[tokio::test]
-async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
+async fn accepted_job_restart_preserves_pre_upgrade_tools_and_agent_db_depth() {
     use crate::commands::{Command, CommandContext, CommandOutcome, dispatch};
     use crate::session::jobs::{JobState, read_accepted_job};
     use eidetica::service::ServiceServer;
@@ -7542,6 +7542,7 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
         )
         .await;
         executor.agent_index().register(entries[1].clone());
+        executor.tools.register(crate::tools::ReadFile);
         let permits = executor
             .semaphore
             .clone()
@@ -7594,6 +7595,10 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
         let accepted = read_accepted_job(&child).await.unwrap().unwrap();
         assert_eq!(accepted.definition.max_call_depth, 3);
         assert_eq!(
+            accepted.definition.allowed_tools,
+            ["calculate", "read_file"]
+        );
+        assert_eq!(
             executor.job_status(&id).await.unwrap().state,
             JobState::Queued
         );
@@ -7602,18 +7607,31 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
         drop(permits);
 
         // A new executor rebuilds the registry from unchanged YAML, not the old
-        // process's /agent set-updated runtime entries. The service retains the DBs.
+        // process's /agent set-updated runtime entries. The service retains the
+        // DBs, but the new binary registers the added tools before adoption.
         let fresh_agents = Arc::new(seed_registry(&config));
         assert_eq!(fresh_agents.get("default").unwrap().max_spawn_depth, 2);
         assert_eq!(fresh_agents.get("target").unwrap().max_spawn_depth, 2);
-        let (restarted, next_mock) =
-            published_executor_with_mock(&settings, fresh_agents, entries[0].clone()).await;
+        let next_mock = Arc::new(crate::test_support::MockBackend::new());
+        let (restarted, _) = published_executor_using_mock_and_hub(
+            &settings,
+            fresh_agents,
+            entries[0].clone(),
+            next_mock.clone(),
+            Arc::new(crate::test_support::context_hub().await),
+            false,
+        )
+        .await;
         restarted.agent_index().register(entries[1].clone());
+        restarted.tools.register(crate::tools::ReadFile);
+        restarted.tools.register(crate::tools::Glob);
+        restarted.tools.register(crate::tools::Grep);
         let _permits = restarted
             .semaphore
             .clone()
             .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)
             .unwrap();
+        restarted.start_resident_session_watcher();
         assert_eq!(
             restarted
                 .validate_accepted_job(&child)
@@ -7629,6 +7647,14 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
         .await
         .expect("restart must adopt the original queued child");
         assert_eq!(
+            restarted.sessions.lock().await[&id]
+                .parent_tools
+                .as_ref()
+                .unwrap()
+                .permitted_names(),
+            accepted.definition.allowed_tools
+        );
+        assert_eq!(
             restarted.job_status(&id).await.unwrap().state,
             JobState::Queued
         );
@@ -7637,6 +7663,35 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
             read_accepted_job(&child).await.unwrap(),
             Some(accepted.clone())
         );
+
+        // Changing a pinned tool's grant is not a registry addition.
+        let parent_agent_db = restarted
+            .registry()
+            .open_agent_db(&entries[0].db_id, Some(&entries[0].pubkey))
+            .await
+            .unwrap()
+            .unwrap();
+        let original_parent = parent_agent_db.read_config().await.unwrap();
+        let mut narrowed_parent = original_parent.clone();
+        narrowed_parent.grants.insert(
+            "read_file".into(),
+            serde_json::from_value(serde_json::json!({"fs": {"allow_read": []}})).unwrap(),
+        );
+        parent_agent_db
+            .write_config(&narrowed_parent)
+            .await
+            .unwrap();
+        let refused = restarted.validate_accepted_job(&child).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("accepted job authority differs from parent"),
+            "{refused}"
+        );
+        parent_agent_db
+            .write_config(&original_parent)
+            .await
+            .unwrap();
 
         // Hydration is not permission to rewrite an accepted ceiling. A real DB
         // policy change must still fail depth/authority validation, in either direction.
