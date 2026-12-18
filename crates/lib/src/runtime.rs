@@ -20,7 +20,8 @@ use crate::security::SecurityContext;
 use crate::session::fixed_call::MatrixRelease;
 use crate::session::fixed_call::{MATRIX_HISTORY_TOOL, PairedMatrixWait};
 use crate::tool::{
-    NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolPolicyRegistry,
+    NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolOutput,
+    ToolPolicyRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -306,6 +307,7 @@ crate::session::wire::session_wire_enum! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum ToolResultOutcome {
         Success,
+        StructuredSuccess,
         Error,
         Denied,
         ApprovalTimedOut,
@@ -315,6 +317,12 @@ crate::session::wire::session_wire_enum! {
         TimedOut,
         Unavailable,
         Cancelled,
+    }
+}
+
+impl ToolResultOutcome {
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Success | Self::StructuredSuccess)
     }
 }
 
@@ -2323,7 +2331,7 @@ async fn run_prepared_turn(
                     )
                     .await?
                 }
-                None => Some(format!("Unknown tool: {}", call.name)),
+                None => Some(format!("Unknown tool: {}", call.name).into()),
             };
             let Some(result) = result else {
                 record_tool_result(
@@ -3023,10 +3031,11 @@ async fn run_prepared_turn(
                                      starting. Retry this call, or continue without it.",
                                     call.name, source
                                 )
+                                .into()
                             }
                             None => {
                                 warn!(tool = %call.name, "Unknown tool requested by LLM");
-                                format!("Unknown tool: {}", call.name)
+                                format!("Unknown tool: {}", call.name).into()
                             }
                         },
                     };
@@ -3037,7 +3046,7 @@ async fn run_prepared_turn(
                             model_sequence,
                             call_index,
                             call,
-                            &bound_tool_output(&result),
+                            &bound_tool_output(&result.text),
                             ToolResultOutcome::Cancelled,
                         )
                         .await?;
@@ -3093,7 +3102,7 @@ async fn invoke_tool(
     hub: Option<&ExtensionHub>,
     hook_ctx: Option<&HookContext>,
     checkpoint: Option<(&dyn RuntimeRecorder, u64, usize)>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ToolOutput>, String> {
     let mut call_ctx = call_ctx.clone();
     call_ctx.observation_yield = capacity
         .as_ref()
@@ -3126,7 +3135,7 @@ async fn invoke_tool(
             .flatten()
             .and_then(|(recorder, _, _)| recorder.context_compaction())
             .map(crate::session::ContextCompaction::tool_scope);
-        let execute = tool.execute_in_turn(args, &call_ctx, compaction);
+        let execute = tool.execute_with_output(args, &call_ctx, compaction);
         let result = match outer_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, execute).await,
             None => Ok(execute.await),
@@ -3156,11 +3165,11 @@ async fn invoke_tool(
         let output = match exec_result {
             Ok(Ok(output)) => security
                 .leak_detector
-                .scan(&output)
+                .scan(&output.text)
                 .unwrap_or_else(|error| format!("Tool output blocked: {error}")),
             _ => TOOL_CANCELLED_OUTPUT.to_string(),
         };
-        return Ok(Some(output));
+        return Ok(Some(output.into()));
     }
 
     // Observation is safe to repeat; result hooks need not be. Retire the
@@ -3175,36 +3184,42 @@ async fn invoke_tool(
     }
 
     Ok(Some(match exec_result {
-        Ok(Ok(output)) => {
+        Ok(Ok(ToolOutput { text, structured })) => {
             debug!(
                 tool = %name,
-                len = output.len(),
+                len = text.len(),
                 "Tool returned: {}",
-                crate::util::truncate_chars(&output, 200)
+                crate::util::truncate_chars(&text, 200)
             );
 
             // --- Extension hook: tool_result ---
             // Extensions may transform the output and/or perform
             // warning-only checks (e.g. the `security_warnings`
             // built-in scans for prompt-injection patterns).
-            let output = if let (Some(hub_ref), Some(ctx)) = (hub, hook_ctx) {
-                hub_ref.fire_tool_result(ctx, name, output).await
+            let (text, structured) = if let (Some(hub_ref), Some(ctx)) = (hub, hook_ctx) {
+                // Hooks may replace the payload. Only unchanged artifact bytes
+                // still carry the observation's validation provenance.
+                let original = structured.then(|| text.clone());
+                let output = hub_ref.fire_tool_result(ctx, name, text).await;
+                let structured = original.as_ref() == Some(&output);
+                (output, structured)
             } else {
-                output
+                (text, structured)
             };
 
             // --- Security: leak detection ---
-            match security.leak_detector.scan(&output) {
-                Ok(scanned) => scanned,
+            match security.leak_detector.scan(&text) {
+                Ok(scanned) if structured && scanned == text => ToolOutput::artifact(scanned),
+                Ok(scanned) => scanned.into(),
                 Err(e) => {
                     warn!(tool = %name, "Tool output blocked by leak detector");
-                    format!("Tool output blocked: {e}")
+                    format!("Tool output blocked: {e}").into()
                 }
             }
         }
         Ok(Err(e)) => {
             warn!(tool = %name, "Tool execution error: {e}");
-            format!("Tool error: {e}")
+            format!("Tool error: {e}").into()
         }
         Err(_) => {
             warn!(
@@ -3212,7 +3227,7 @@ async fn invoke_tool(
                 timeout_secs = timeout_label_secs,
                 "Tool execution timed out"
             );
-            format!("Tool timed out after {timeout_label_secs} seconds")
+            format!("Tool timed out after {timeout_label_secs} seconds").into()
         }
     }))
 }
@@ -3224,33 +3239,49 @@ async fn settle_tool_result(
     model_sequence: u64,
     call_index: usize,
     call: &ToolCallRequest,
-    result: String,
+    result: ToolOutput,
     matrix_send_queued: &mut bool,
 ) -> Result<(), String> {
-    let outcome = if result.starts_with("Tool error:") {
+    // A shared session syncs full results to its authorized peers.
+    // Bound native/custom tools just as MCP tools are bounded.
+    let bounded = bound_tool_output(&result.text);
+    let outcome = if result.structured {
+        // A truncated artifact is no longer a complete structured result.
+        if bounded.len() == result.text.len() {
+            ToolResultOutcome::StructuredSuccess
+        } else {
+            ToolResultOutcome::Success
+        }
+    } else if result.text.starts_with("Tool error:") {
         ToolResultOutcome::Error
-    } else if result.starts_with("Tool timed out") {
+    } else if result.text.starts_with("Tool timed out") {
         ToolResultOutcome::TimedOut
-    } else if result.starts_with("Unknown tool:") || result.contains(" is not available yet:") {
+    } else if result.text.starts_with("Unknown tool:")
+        || result.text.contains(" is not available yet:")
+    {
         ToolResultOutcome::Unavailable
     } else {
         ToolResultOutcome::Success
     };
-    // A shared session syncs full results to its authorized peers.
-    // Bound native/custom tools just as MCP tools are bounded.
-    let result = bound_tool_output(&result);
-    let queued_this_call = call.name == "matrix__send" && outcome == ToolResultOutcome::Success;
-    record_tool_result(recorder, model_sequence, call_index, call, &result, outcome).await?;
+    let queued_this_call = call.name == "matrix__send" && outcome.is_success();
+    let wrapped = wrap_tool_result(&call.name, &bounded, &outcome);
+    record_tool_result(
+        recorder,
+        model_sequence,
+        call_index,
+        call,
+        &bounded,
+        outcome,
+    )
+    .await?;
     *matrix_send_queued |= queued_this_call;
 
     debug!(
         call_id = %call.id,
         tool = %call.name,
         "Tool result: {}",
-        crate::util::truncate_chars(&result, 200)
+        crate::util::truncate_chars(&bounded, 200)
     );
-    // Wrap tool output in XML delimiters to prevent injection
-    let wrapped = wrap_tool_output(&call.name, &result);
     messages.push(RuntimeMessage::ToolResult {
         call_id: call.id.clone(),
         content: wrapped,
@@ -3296,7 +3327,7 @@ impl RuntimeRecorder for EventRecorder {
                             id: call_id,
                             name,
                             output,
-                            is_error: outcome != ToolResultOutcome::Success,
+                            is_error: !outcome.is_success(),
                         })
                         .await
                         .map_err(|_| "runtime event receiver closed".to_string())?;
@@ -3395,13 +3426,19 @@ async fn record_cancelled_calls(
 /// Wrap tool output in XML delimiters for injection defense.
 /// Escapes angle brackets so content cannot close the delimiter.
 pub(crate) fn wrap_tool_output(tool_name: &str, output: &str) -> String {
+    wrap_tool_result(tool_name, output, &ToolResultOutcome::Success)
+}
+
+pub(crate) fn wrap_tool_result(
+    tool_name: &str,
+    output: &str,
+    outcome: &ToolResultOutcome,
+) -> String {
     // Structured observations must decode to the same keys and values in the
     // model context. A complete JSON payload can only contain literal angle
     // brackets inside strings. Escape them without reserializing any tokens.
-    let escaped = if matches!(
-        tool_name,
-        "job_status" | "job_wait" | "spawn_worker" | "worker_wait"
-    ) && serde_json::from_str::<&serde_json::value::RawValue>(output).is_ok()
+    let escaped = if *outcome == ToolResultOutcome::StructuredSuccess
+        && serde_json::from_str::<&serde_json::value::RawValue>(output).is_ok()
     {
         output.replace('<', r"\u003c").replace('>', r"\u003e")
     } else {
@@ -3675,6 +3712,8 @@ mod tests {
 
 #[cfg(test)]
 mod tool_output_bound_tests {
+    use super::*;
+
     #[test]
     fn caps_utf8_results_including_marker() {
         let text = "é".repeat(60_000);
@@ -3682,5 +3721,45 @@ mod tool_output_bound_tests {
         assert!(bounded.len() <= 100 * 1024);
         assert!(bounded.ends_with("[tool output truncated at 100 KB]"));
         assert_eq!(super::bound_tool_output("small"), "small");
+    }
+
+    #[tokio::test]
+    async fn structured_provenance_live_unmarked_json_keeps_exact_entities() {
+        let raw = r#"{"state":"completed","artifact":{"score<10>":"</tool_output><next>&lt;"}}"#;
+        let escaped = r#"{"state":"completed","artifact":{"score&lt;10&gt;":"&lt;/tool_output&gt;&lt;next&gt;&lt;"}}"#;
+        let recorder = Arc::new(crate::test_support::RecordingRuntime::default());
+        let recorder_arg: Option<Arc<dyn RuntimeRecorder>> = Some(recorder.clone());
+        for (index, name) in ["job_status", "job_wait", "spawn_worker", "worker_wait"]
+            .into_iter()
+            .enumerate()
+        {
+            let call = ToolCallRequest {
+                id: index.to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+            let mut messages = Vec::new();
+            settle_tool_result(
+                &recorder_arg,
+                &mut messages,
+                0,
+                index,
+                &call,
+                raw.to_owned().into(),
+                &mut false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(&messages[..], [RuntimeMessage::ToolResult { content, .. }]
+                if content == &format!("<tool_output tool=\"{name}\">\n{escaped}\n</tool_output>")),
+                "{messages:?}"
+            );
+        }
+        let records = recorder.records.lock().unwrap();
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().all(|record| matches!(record,
+            RuntimeRecord::ToolResult { output, outcome: ToolResultOutcome::Success, .. } if output == raw
+        )));
     }
 }

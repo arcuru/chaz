@@ -4,7 +4,8 @@ use crate::security::SecurityContext;
 use crate::session::worker_links::{self, WorkerTerminal};
 use crate::session::{EntryType, Session, SessionEntry};
 use crate::tool::{
-    ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolPolicy,
+    ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolOutput,
+    ToolPolicy,
 };
 use serde_json::Value;
 use std::future::Future;
@@ -92,7 +93,20 @@ impl Tool for SpawnWorker {
         &'a self,
         arguments: Value,
         ctx: &'a ToolContext,
-    ) -> Pin<Box<dyn Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_output(arguments, ctx, None)
+                .await
+                .map(|r| r.text)
+        })
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+        _compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
         Box::pin(async move {
             let server = self
                 .server
@@ -269,7 +283,8 @@ impl Tool for SpawnWorker {
             if is_async {
                 return Ok(format!(
                     "Worker '{name}' spawned asynchronously in session {child_session_db_id}"
-                ));
+                )
+                .into());
             }
 
             // Submission is complete. Only observation remains, so let the
@@ -296,7 +311,7 @@ impl Tool for SpawnWorker {
                     return Ok(structured_response(structured));
                 }
                 return match (result.outcome.terminal, result.entry) {
-                    (WorkerTerminal::Reply, Some(entry)) => Ok(entry.content),
+                    (WorkerTerminal::Reply, Some(entry)) => Ok(entry.content.into()),
                     (_, Some(entry)) => Err(entry.content.into()),
                     _ => Err("Worker completed without a reply".into()),
                 };
@@ -304,7 +319,7 @@ impl Tool for SpawnWorker {
             // Direct helpers outside a persisted runtime retain unknown origin.
             let session = Session::new(conversation_id, session_db).await;
             match session.latest_entry() {
-                Some(e) if e.entry_type == EntryType::Message => Ok(e.content.clone()),
+                Some(e) if e.entry_type == EntryType::Message => Ok(e.content.clone().into()),
                 Some(e) if e.entry_type == EntryType::Error => Err(e.content.clone().into()),
                 _ => Err("No response from worker".into()),
             }
@@ -346,6 +361,19 @@ impl Tool for WorkerWait {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
+            self.execute_with_output(arguments, ctx, None)
+                .await
+                .map(|r| r.text)
+        })
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+        _compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
             let id = arguments
                 .get("session_db_id")
                 .and_then(Value::as_str)
@@ -365,7 +393,7 @@ impl Tool for WorkerWait {
                     "Worker result unavailable for this invocation"
                 })?;
             let Some(result) = outcome else {
-                return Ok(serde_json::json!({"state": "pending"}).to_string());
+                return Ok(serde_json::json!({"state": "pending"}).to_string().into());
             };
             if let Some(structured) = result.structured {
                 return Ok(structured_response(structured));
@@ -380,17 +408,21 @@ impl Tool for WorkerWait {
                 Some(entry) => serde_json::json!({"state": state, "result": entry.content}),
                 None => serde_json::json!({"state": state}),
             }
-            .to_string())
+            .to_string()
+            .into())
         })
     }
 }
 
-fn structured_response(result: Result<Value, &'static str>) -> String {
+fn structured_response(result: Result<Value, &'static str>) -> ToolOutput {
     match result {
-        Ok(artifact) => serde_json::json!({"state": "completed", "artifact": artifact}),
-        Err(code) => serde_json::json!({"state": "failed", "contract_error": code}),
+        Ok(artifact) => ToolOutput::artifact(
+            serde_json::json!({"state": "completed", "artifact": artifact}).to_string(),
+        ),
+        Err(code) => serde_json::json!({"state": "failed", "contract_error": code})
+            .to_string()
+            .into(),
     }
-    .to_string()
 }
 
 async fn observe_worker(

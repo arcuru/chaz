@@ -413,7 +413,7 @@ pub(super) fn plan_exact_wait(
                 | ToolResultOutcome::ApprovalTimedOut
                 | ToolResultOutcome::ApprovalChannelUnavailable => output.clone(),
                 ToolResultOutcome::Success if name == crate::tool::NO_REPLY_TOOL => output.clone(),
-                _ => crate::runtime::wrap_tool_output(name, output),
+                _ => crate::runtime::wrap_tool_result(name, output, outcome),
             };
             if !matches!(
                 outcome,
@@ -421,7 +421,7 @@ pub(super) fn plan_exact_wait(
             ) {
                 rate_limited_calls.push((name.clone(), result.timestamp));
             }
-            matrix_send_queued |= name == "matrix__send" && *outcome == ToolResultOutcome::Success;
+            matrix_send_queued |= name == "matrix__send" && outcome.is_success();
             message_sequences.push(*sequence);
             messages.push(RuntimeMessage::ToolResult {
                 call_id: call.id.clone(),
