@@ -157,14 +157,23 @@ impl Fixture {
     }
 
     async fn with_config(name: &str, config: AgentDbConfig) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let (owner, mut user) = Instance::create_backend(
+        let (owner, user) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password(name, "test-password"),
         )
         .await
         .unwrap();
+        Self::with_owner(name, config, owner, user).await
+    }
+
+    async fn with_owner(
+        name: &str,
+        config: AgentDbConfig,
+        owner: Instance,
+        mut user: eidetica::AccountSession,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(format!("{name}.sock"));
         crate::test_support::provision_roots(&mut user).await;
         let (agent_db, pubkey) = create_agent_db(
             &mut user,
@@ -847,11 +856,12 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_empty_or_malformed_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work() {
+async fn unreadable_spawn_contract_settles_agent_execution_before_model_work() {
     use crate::session::jobs::{JobTerminal, read_job_result};
     use serde_json::{Value, json};
 
-    let fx = Fixture::new("invalid-stored-contract").await;
+    let (owner, user, faults) = crate::test_support::counting_backend::counting_eidetica().await;
+    let fx = Fixture::with_owner("test", AgentDbConfig::default(), owner, user).await;
     let process = fx.start().await;
     let registry = &process.server.registry;
     let (sid, _) = registry
@@ -863,9 +873,11 @@ async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work
         .await
         .unwrap();
     let contract = crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+    const CONTRACTS: &str = "spawn_output_contracts";
     for invalid in [
-        json!({"version": 2, "schema": {"type": "object"}}),
-        json!({"version": 1}),
+        Some(json!({"version": 2, "schema": {"type": "object"}})),
+        Some(json!({"version": 1})),
+        None,
     ] {
         let prepared = registry
             .prepare_agent_job_with_contract(&sid.0, "default", "child task", contract.as_ref())
@@ -883,13 +895,37 @@ async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work
         let [(directive, _)] = directives.as_slice() else {
             panic!("expected one staged Directive")
         };
-        txn.get_store::<eidetica::store::Table<Value>>("spawn_output_contracts")
-            .await
-            .unwrap()
-            .set(directive, invalid)
+        let store = txn
+            .get_store::<eidetica::store::Table<Value>>(CONTRACTS)
             .await
             .unwrap();
-        txn.commit().await.unwrap();
+        if let Some(invalid) = invalid {
+            store.set(directive, invalid).await.unwrap();
+            txn.commit().await.unwrap();
+        } else {
+            assert!(
+                crate::output_contract::read(&txn, "legacy-directive")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                crate::output_contract::read(&txn, directive)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            faults.fail_store_reads(Some(CONTRACTS));
+            let txn = db.new_transaction().await.unwrap();
+            let raw = txn
+                .get_store::<eidetica::store::Table<Value>>(CONTRACTS)
+                .await
+                .unwrap()
+                .get(directive)
+                .await
+                .unwrap_err();
+            assert!(matches!(raw, eidetica::Error::Backend(_)) && raw.is_not_found());
+        }
         let child = registry.publish_agent_job(prepared).await.unwrap();
         let receipt = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -919,6 +955,7 @@ async fn invalid_stored_spawn_contract_settles_agent_execution_before_model_work
         assert!(process.server.job_status(&child.0).await.is_err());
         assert!(process.child_mock.recorded_calls().is_empty());
     }
+    faults.fail_store_reads(None);
     process.server.shutdown().await;
 }
 

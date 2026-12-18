@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
-use eidetica::{Transaction, store::Table};
+use eidetica::{
+    Transaction,
+    store::{StoreError, Table},
+};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -61,7 +64,13 @@ pub(crate) async fn read(txn: &Transaction, directive: &str) -> anyhow::Result<O
             parse(Some(&record.schema))
                 .map_err(|error| anyhow::anyhow!("invalid stored spawn output contract: {error}"))
         }
-        Err(error) if error.is_not_found() => Ok(None),
+        // Missing history or auth is not evidence that this job was uncontracted.
+        Err(eidetica::Error::Store(error))
+            if matches!(error.as_ref(), StoreError::KeyNotFound { store, key }
+                if store == STORE && key == directive) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
