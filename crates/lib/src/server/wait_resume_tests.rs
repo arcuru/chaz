@@ -1906,8 +1906,8 @@ async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
     assert!(read_job_result(&crashed.parent_db).await.unwrap().is_none());
     assert_eq!(session.turn_transcript(attempt_id).await.unwrap(), before);
     assert_eq!(
-        checkpoints(&crashed.parent_db).await,
-        [crashed.checkpoint.clone()]
+        checkpoints(&crashed.parent_db).await.as_slice(),
+        std::slice::from_ref(&crashed.checkpoint)
     );
     holding.server.shutdown().await;
     drop(holding);
