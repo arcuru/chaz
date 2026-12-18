@@ -100,7 +100,8 @@
             # These checks need unoptimized code, not multi-GiB debug symbols.
             CARGO_PROFILE_DEV_DEBUG = "0";
           };
-        releaseArtifacts = craneLib.buildDepsOnly releaseArgs;
+        # Release consumers need compiled dependencies; dev checks cache metadata separately.
+        releaseArtifacts = craneLib.buildDepsOnly (releaseArgs // {cargoCheckCommand = "true";});
         releaseBuildArgs = releaseArgs // {cargoArtifacts = releaseArtifacts;};
         # Clippy and rustdoc use dependency metadata, not linked debug binaries.
         debugArtifacts = craneLib.buildDepsOnly (debugArgs
@@ -361,7 +362,7 @@
         checks = {
           build = chaz-unwrapped;
           # Include the default wrapper in the same local build graph.
-          wrapped = chaz;
+          wrapped = config.packages.default;
           test = chaz-test;
           lint = mkAggregate "lint" lintDefaults;
           doc = chaz-doc;
