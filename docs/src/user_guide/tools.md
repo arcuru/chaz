@@ -348,6 +348,8 @@ For both spawn tools, optional `output_schema` requests a single JSON object ins
 
 Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact. `number` checks JSON numeric type, not exact decimal precision: fractional and exponent forms can round or underflow when parsed. Use strings if exact decimal digits are required.
 
+Replies with duplicate member names (including names that are equal after decoding JSON escapes) or the reserved member name `$serde_json::private::RawValue` return `invalid_json`. This applies to every object in the reply, even in unconstrained properties.
+
 Creates one child session DB with its Directive, publishes its ID to the watched catalog, and returns that handle before the executor accepts or runs it; use `job_status` or `job_wait` to observe completion. See [Agents](agents.md).
 
 ```json

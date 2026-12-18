@@ -1,9 +1,10 @@
 //! Bounded JSON output contracts for agent replies.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use eidetica::{Transaction, store::Table};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -111,12 +112,73 @@ impl Contract {
         if reply.trim().is_empty() {
             return Err("empty_reply");
         }
+        serde_json::from_str::<StrictReply>(reply).map_err(|_| "invalid_json")?;
         let value = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
         let raw = serde_json::from_str(reply).map_err(|_| "invalid_json")?;
         if !matches_schema(self.schema(), &value, raw) {
             return Err("schema_mismatch");
         }
         Ok(value)
+    }
+}
+
+// Inspect the original JSON with serde_json's recursion limit intact. Value and the
+// token maps used for schema matching would otherwise silently collapse duplicate keys.
+struct StrictReply;
+
+impl<'de> Deserialize<'de> for StrictReply {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictReply {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("unambiguous JSON")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            // Value treats this private raw_value marker as a request to reparse a string.
+            // Reject it in any position: serialization can reorder object members.
+            if key == "$serde_json::private::RawValue" || !keys.insert(key) {
+                return Err(de::Error::custom("duplicate or reserved JSON member name"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
     }
 }
 
@@ -348,6 +410,63 @@ mod tests {
                 "{reply}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_decoded_reply_keys() {
+        let contract = parse(Some(&json!({"type": "object"}))).unwrap().unwrap();
+        for reply in [r#"{"x":1,"x":2}"#, r#"{"extra":[[{"x":1,"\u0078":1}]]}"#] {
+            assert_eq!(
+                contract.validate(Some(reply)),
+                Err("invalid_json"),
+                "{reply}"
+            );
+        }
+        assert_eq!(
+            contract.validate(Some(r#"{"extra":[{"\u0078":1},{"x":2}]}"#)),
+            Ok(json!({"extra":[{"x":1},{"x":2}]}))
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_reply_keys_under_primitive_schema_and_in_extras() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"flag": {"type": "boolean"}},
+            "required": ["flag"]
+        });
+        let contract = parse(Some(&schema)).unwrap().unwrap();
+        for reply in [
+            r#"{"flag":{"$serde_json::private::RawValue":"true"}}"#,
+            r#"{"flag":true,"extra":[{"\u0024serde_json::private::RawValue":"null"}]}"#,
+            r#"{"flag":true,"extra":{"ordinary":1,"$serde_json::private::RawValue":"null"}}"#,
+        ] {
+            assert_eq!(
+                contract.validate(Some(reply)),
+                Err("invalid_json"),
+                "{reply}"
+            );
+        }
+        assert_eq!(
+            contract.validate(Some(
+                r#"{"flag":true,"extra":"$serde_json::private::RawValue"}"#
+            )),
+            Ok(json!({"flag":true,"extra":"$serde_json::private::RawValue"}))
+        );
+    }
+
+    #[test]
+    fn keeps_reply_nesting_bounded_in_extras() {
+        let contract = parse(Some(&json!({"type": "object"}))).unwrap().unwrap();
+        let reply = |depth: usize| {
+            format!(
+                "{{\"extra\":{}null{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert!(contract.validate(Some(&reply(126))).is_ok());
+        assert_eq!(contract.validate(Some(&reply(127))), Err("invalid_json"));
     }
 
     #[test]
