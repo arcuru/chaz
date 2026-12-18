@@ -11,7 +11,7 @@
 //! - Tool execution is wrapped in a timeout
 //! - Content from tool outputs is scanned for injection patterns (warning-only)
 
-use crate::backends::{BackendManager, SendPolicy};
+use crate::backends::{BackendManager, ChatCallOptions, SendPolicy};
 use crate::bridge::ApprovalDecision;
 use crate::error::LlmError;
 use crate::extension::projection::{self, ContextSource, ProjectedRequest};
@@ -766,12 +766,12 @@ async fn llm_call_with_retry(
     resolved_model: &str,
     max_retries: u32,
     cache: &crate::cache::CacheOptions,
-    send_policy: SendPolicy,
+    options: ChatCallOptions,
 ) -> Result<LLMResponse, LlmError> {
     let mut last_error = None;
     for attempt in 0..=max_retries {
         match backend
-            .chat_with_send_policy(model, messages, tools, resolved_model, cache, send_policy)
+            .chat_with_options(model, messages, tools, resolved_model, cache, options)
             .await
         {
             Ok(response) => return Ok(response),
@@ -1577,7 +1577,10 @@ impl<'a> RoundProjector<'a> {
             self.resolved_model,
             max_retries,
             cache,
-            send_policy,
+            ChatCallOptions {
+                send_policy,
+                require_final_reply: self.tool_ctx.require_final_reply,
+            },
         )
         .await;
         if let Ok(response) = &response {
