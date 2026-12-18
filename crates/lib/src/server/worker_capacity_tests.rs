@@ -1160,12 +1160,14 @@ async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
     assert_eq!(worker_spawns(&db).await.unwrap().len(), 2);
     let child_calls = child.recorded_calls();
     assert_eq!(child_calls.len(), 2);
-    assert!(child_calls[0].messages.iter().any(|m| matches!(m, runtime::RuntimeMessage::User(text) if text.contains("Reply with only one JSON object"))));
+    // A Worker inherits its parent's Agent identity, so its Directive
+    // is rendered as an assistant message in the model context.
+    assert!(child_calls[0].messages.iter().any(|m| matches!(m, runtime::RuntimeMessage::Assistant(text) if text.contains("Reply with only one JSON object"))));
     assert!(
         child_calls[1]
             .messages
             .iter()
-            .any(|m| matches!(m, runtime::RuntimeMessage::User(text) if text == "legacy"))
+            .any(|m| matches!(m, runtime::RuntimeMessage::Assistant(text) if text == "legacy"))
     );
     approval_task.abort();
     server.shutdown().await;
