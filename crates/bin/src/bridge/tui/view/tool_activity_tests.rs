@@ -272,8 +272,9 @@ async fn expanded_file_diff_is_relative_and_keeps_original_copy_and_debug() {
     assert!(find_fragment(&terminal, "-context").is_none());
     let rendered = "    copy café \\n literal";
     let args_y = find_fragment(&terminal, "Arguments:").unwrap().1;
-    let (x, y) = find_fragment(&terminal, &format!("new_text: {rendered}")).unwrap();
-    let x = x + "new_text: ".len() as u16;
+    let new_text_prefix = r#""new_text": "#;
+    let (x, y) = find_fragment(&terminal, &format!("{new_text_prefix}{rendered}")).unwrap();
+    let x = x + new_text_prefix.width() as u16;
     assert!(y > args_y);
     input::handle_mouse(
         &mut app,
