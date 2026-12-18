@@ -318,6 +318,7 @@
           test = {
             default = chaz-test;
             deps = releaseArtifacts;
+            dev-deps = debugArtifacts;
             artifacts = chaz-test-artifacts;
             archive = chaz-test-archive;
           };
