@@ -18,6 +18,23 @@ struct Ask {
     chaz_needs_input: String,
 }
 
+/// Reject explicitly contracted artifacts that can be mistaken for an `Ask`.
+/// Broad schemas remain valid; the reply parser still gives `Ask` precedence.
+pub(in crate::session) fn validate_output_contract(
+    contract: &crate::output_contract::Contract,
+) -> anyhow::Result<()> {
+    const FIELD: &str = "chaz_needs_input";
+    let schema = contract.schema();
+    let requires_another_field = schema["required"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name.as_str() != Some(FIELD)));
+    ensure!(
+        schema["properties"][FIELD]["type"].as_str() != Some("string") || requires_another_field,
+        "output_schema permits a singleton string '{FIELD}', which is reserved for Agent job clarification; rename it or require another property"
+    );
+    Ok(())
+}
+
 fn bounded(text: &str) -> bool {
     text.len() <= 4096 && !text.trim().is_empty()
 }
