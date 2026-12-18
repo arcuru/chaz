@@ -2595,6 +2595,59 @@ async fn clarification_parent(fx: &Fixture, server: &Server) -> String {
     parent.0
 }
 
+async fn assert_structured_job_reply_is_not_clarification(reply: &str, error: &'static str) {
+    for can_reply in [true, false] {
+        let fx = if can_reply {
+            Fixture::new("structured-reply-scope").await
+        } else {
+            Fixture::with_config(
+                "structured-no-reply-scope",
+                AgentDbConfig {
+                    tools: Some(vec!["job_wait".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+        };
+        let mock = Arc::new(MockBackend::new());
+        mock.push_text(reply);
+        let process = fx.start_with(mock).await;
+        let server = &process.server;
+        let parent = clarification_parent(&fx, server).await;
+        let contract = crate::output_contract::parse(Some(&serde_json::json!({"type": "object"})))
+            .unwrap()
+            .unwrap();
+        let child = server
+            .submit_agent_job_with_contract(&parent, "default", "Return a verdict", Some(&contract))
+            .await
+            .unwrap();
+        let status = server.wait_job(&child, ASYNC_TEST_TIMEOUT).await.unwrap();
+        assert!(
+            matches!(status.state, JobState::Failed { .. }),
+            "{status:?}"
+        );
+        assert_eq!(status.contract_error, Some(error), "{status:?}");
+        assert!(status.artifact.is_none());
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_clarification_rejects_positional_array_as_schema_mismatch() {
+    assert_structured_job_reply_is_not_clarification(r#"["Which?"]"#, "schema_mismatch").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_job_clarification_checks_untrimmed_reply_size() {
+    let ask = r#"{"chaz_needs_input":"Which?"}"#;
+    let reply = format!(
+        "{}{}",
+        " ".repeat(crate::output_contract::MAX_REPLY_BYTES + 1 - ask.len()),
+        ask
+    );
+    assert_structured_job_reply_is_not_clarification(&reply, "too_large").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn structured_job_clarification_unavailable_without_parent_tool_scope() {
     let fx = Fixture::with_config(
@@ -2714,7 +2767,8 @@ async fn job_clarification_invalid_or_ninth_question_fails_durably() {
             JobState::Failed { message: "invalid job clarification: question must be nonblank and at most 4096 UTF-8 bytes".into() });
     }
 
-    mock.push_text(r#"{"chaz_needs_input":"Which?"}"#);
+    // Uncontracted jobs retain the legacy positional Ask form.
+    mock.push_text(r#"["Which?"]"#);
     let child = server
         .submit_agent_job(&parent, "default", "ask repeatedly")
         .await
