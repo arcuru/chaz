@@ -3084,6 +3084,9 @@ pub(crate) const JOB_WAIT_TOOL: &str = "job_wait";
 /// Shell cleanup/reporting only; host execution still stops at its exact limit.
 const SHELL_REPORT_GRACE: Duration = Duration::from_secs(1);
 
+const STRUCTURED_OUTPUT_ERROR: &str =
+    "Tool error: structured tool output could not be delivered intact";
+
 /// Run one admitted call and turn its outcome into the model-visible result.
 /// `job_wait` yields for its whole call; submission tools yield only after
 /// committing the child. Regain capacity outside the tool timeout, before
@@ -3185,33 +3188,38 @@ async fn invoke_tool(
 
     Ok(Some(match exec_result {
         Ok(Ok(ToolOutput { text, structured })) => {
-            debug!(
-                tool = %name,
-                len = text.len(),
-                "Tool returned: {}",
-                crate::util::truncate_chars(&text, 200)
-            );
+            if !structured {
+                debug!(
+                    tool = %name,
+                    len = text.len(),
+                    "Tool returned: {}",
+                    crate::util::truncate_chars(&text, 200)
+                );
+            }
 
             // --- Extension hook: tool_result ---
             // Extensions may transform the output and/or perform
             // warning-only checks (e.g. the `security_warnings`
             // built-in scans for prompt-injection patterns).
-            let (text, structured) = if let (Some(hub_ref), Some(ctx)) = (hub, hook_ctx) {
-                // Hooks may replace the payload. Only unchanged artifact bytes
-                // still carry the observation's validation provenance.
+            let (text, hook_changed) = if let (Some(hub_ref), Some(ctx)) = (hub, hook_ctx) {
                 let original = structured.then(|| text.clone());
                 let output = hub_ref.fire_tool_result(ctx, name, text).await;
-                let structured = original.as_ref() == Some(&output);
-                (output, structured)
+                let hook_changed = original.is_some_and(|original| original != output);
+                (output, hook_changed)
             } else {
-                (text, structured)
+                (text, false)
             };
 
             // --- Security: leak detection ---
-            match security.leak_detector.scan(&text) {
-                Ok(scanned) if structured && scanned == text => ToolOutput::artifact(scanned),
-                Ok(scanned) => scanned.into(),
-                Err(e) => {
+            // Keep provenance through both safeguards: changing validated bytes
+            // must fail the result, not downgrade it to ordinary text.
+            match (structured, security.leak_detector.scan(&text)) {
+                (true, Ok(scanned)) if !hook_changed && scanned == text => {
+                    ToolOutput::artifact(scanned)
+                }
+                (true, _) => STRUCTURED_OUTPUT_ERROR.to_owned().into(),
+                (false, Ok(scanned)) => scanned.into(),
+                (false, Err(e)) => {
                     warn!(tool = %name, "Tool output blocked by leak detector");
                     format!("Tool output blocked: {e}").into()
                 }
@@ -3244,13 +3252,13 @@ async fn settle_tool_result(
 ) -> Result<(), String> {
     // A shared session syncs full results to its authorized peers.
     // Bound native/custom tools just as MCP tools are bounded.
-    let bounded = bound_tool_output(&result.text);
+    let mut bounded = bound_tool_output(&result.text);
     let outcome = if result.structured {
-        // A truncated artifact is no longer a complete structured result.
-        if bounded.len() == result.text.len() {
+        if bounded == result.text {
             ToolResultOutcome::StructuredSuccess
         } else {
-            ToolResultOutcome::Success
+            bounded = STRUCTURED_OUTPUT_ERROR.to_owned();
+            ToolResultOutcome::Error
         }
     } else if result.text.starts_with("Tool error:") {
         ToolResultOutcome::Error

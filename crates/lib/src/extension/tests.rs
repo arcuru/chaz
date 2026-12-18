@@ -9,6 +9,230 @@ use crate::types::ConversationId;
 #[path = "tool_call_failure_tests.rs"]
 mod tool_call_failure_tests;
 
+mod structured_output_safeguards {
+    use super::*;
+    use crate::runtime::{RuntimeRecord, ToolResultOutcome};
+    use crate::security::{LeakDetector, LeakPolicy};
+    use crate::test_support::{MockBackend, RecordingRuntime, empty_secrets, permissive_security};
+    use crate::tool::{Tool, ToolContext, ToolDescriptor, ToolError, ToolOutput};
+    use serde_json::Value;
+    use std::{future::Future, pin::Pin};
+
+    const UNCHANGED: &str = r#"{"artifact":"<intact>"}"#;
+    const WITH_SECRET: &str = r#"{"artifact":"sk-abc123def456ghi789jkl012mno"}"#;
+    const REJECTED: &str = "Tool error: structured tool output could not be delivered intact";
+
+    struct FixtureOutput(bool, String);
+
+    impl Tool for FixtureOutput {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                name: "job_status".into(),
+                description: "Test observation".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _: Value,
+            _: &'a ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+            Box::pin(async { Ok(self.1.clone()) })
+        }
+
+        fn execute_with_output<'a>(
+            &'a self,
+            _: Value,
+            _: &'a ToolContext,
+            _: Option<&'a dyn crate::session::CompactToolScope>,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(ToolOutput {
+                    text: self.1.clone(),
+                    structured: self.0,
+                })
+            })
+        }
+    }
+
+    struct AppendSpace;
+
+    impl handler::HookHandlerToolResult for AppendSpace {
+        fn on_tool_result<'a>(
+            &'a self,
+            _: &'a str,
+            mut output: String,
+        ) -> handler::HandlerFuture<'a, String> {
+            output.push(' ');
+            Box::pin(async move { output })
+        }
+    }
+
+    async fn check(
+        raw: &str,
+        structured: bool,
+        transform: bool,
+        policy: LeakPolicy,
+        expected: &str,
+        model_text: &str,
+        outcome: ToolResultOutcome,
+    ) {
+        let mut hub = test_hub().await;
+        if transform {
+            let ext = TestExt::new("append-space").tool_result(Arc::new(AppendSpace));
+            hub.install_all(vec![Arc::new(ext)]).await.unwrap();
+        }
+        let (_instance, session) = crate::test_support::fresh_session().await;
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register(FixtureOutput(structured, raw.into()));
+        let mut ctx = crate::test_support::tool_context(session, tools);
+        ctx.active_extensions = all_active(&["append-space"]);
+        let security = crate::security::SecurityContext {
+            leak_detector: LeakDetector::new(policy),
+            ..permissive_security()
+        };
+        let mock = Arc::new(MockBackend::new());
+        mock.push_tool_calls([("call".into(), "job_status".into(), "{}".into())]);
+        mock.push_text("done");
+        let backend =
+            crate::backends::BackendManager::with_mock(mock.clone(), empty_secrets().await);
+        let recorder = Arc::new(RecordingRuntime::default());
+        crate::runtime::execute_with_recorder(
+            None,
+            vec![RuntimeMessage::User("go".into())],
+            &backend,
+            &security,
+            &ctx,
+            &crate::tool::ToolPolicyRegistry::empty(),
+            Some(recorder.clone()),
+            Some(&hub),
+            None,
+            crate::runtime::ModelCallScope::default(),
+        )
+        .await
+        .unwrap();
+
+        let records = recorder.records.lock().unwrap();
+        let results: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                RuntimeRecord::ToolResult {
+                    output, outcome, ..
+                } => Some((output.as_str(), outcome)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results == [(expected, &outcome)],
+            "expected a single recorded tool result with outcome {outcome:?} and exact safe bytes"
+        );
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        let results: Vec<_> = calls[1]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                RuntimeMessage::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results
+                == [format!(
+                    "<tool_output tool=\"job_status\">\n{model_text}\n</tool_output>"
+                )],
+            "expected a single model-visible tool result with exact safe bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_mutation_rejects_structured_output() {
+        check(
+            UNCHANGED,
+            true,
+            true,
+            LeakPolicy::Redact,
+            REJECTED,
+            REJECTED,
+            ToolResultOutcome::Error,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn redaction_rejects_structured_output() {
+        check(
+            WITH_SECRET,
+            true,
+            false,
+            LeakPolicy::Redact,
+            REJECTED,
+            REJECTED,
+            ToolResultOutcome::Error,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leak_block_rejects_structured_output() {
+        check(
+            WITH_SECRET,
+            true,
+            false,
+            LeakPolicy::Block,
+            REJECTED,
+            REJECTED,
+            ToolResultOutcome::Error,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn truncation_rejects_structured_output() {
+        let raw = serde_json::json!({"artifact": "a".repeat(100 * 1024)}).to_string();
+        check(
+            &raw,
+            true,
+            false,
+            LeakPolicy::Redact,
+            REJECTED,
+            REJECTED,
+            ToolResultOutcome::Error,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_structured_output_keeps_provenance() {
+        check(
+            UNCHANGED,
+            true,
+            false,
+            LeakPolicy::Redact,
+            UNCHANGED,
+            r#"{"artifact":"\u003cintact\u003e"}"#,
+            ToolResultOutcome::StructuredSuccess,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn legacy_text_still_accepts_hook_mutation_and_redaction() {
+        let expected = r#"{"artifact":"[REDACTED:OpenAI API key]"} "#;
+        check(
+            WITH_SECRET,
+            false,
+            true,
+            LeakPolicy::Redact,
+            expected,
+            expected,
+            ToolResultOutcome::Success,
+        )
+        .await;
+    }
+}
+
 #[test]
 fn builtin_ref_carries_binary_version() {
     let r = ExtensionRef::builtin("heartbeat");
