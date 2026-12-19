@@ -375,8 +375,8 @@ pub struct ToolContext {
     pub profile: ToolProfile,
     /// Stable for every turn in a session attached to Matrix.
     pub allow_no_reply: bool,
-    /// Terminal reply action for this exact spawn directive, never inherited via ScopedTools.
-    pub(crate) output_contract: Option<crate::output_contract::Contract>,
+    /// A contracted spawn must observe empty model text, never fall back to tool output.
+    pub require_final_reply: bool,
     /// Handle to the current session (for tools that need to write entries, e.g. compact)
     pub session: std::sync::Arc<tokio::sync::Mutex<crate::session::Session>>,
     /// Per-session active-extension set, used by `HookContext` to filter
@@ -467,8 +467,7 @@ impl ToolContext {
     /// Mirror the terminal action into context budgeting and the model request.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.tools.definitions(&self.profile);
-        if let Some(contract) = &self.output_contract {
-            defs.retain(|def| def.name != crate::output_contract::FINISH);
+        if let Some(contract) = &self.tools.output_contract {
             defs.push(ToolDefinition {
                 name: crate::output_contract::FINISH.into(),
                 description: "Submit the final object as the arguments of this sole call. Correct any validation error and retry.".into(),
@@ -1030,6 +1029,8 @@ pub struct ScopedTools {
     allowed: Option<Vec<String>>,
     active_extensions: Option<std::collections::HashSet<String>>,
     matrix_history: bool,
+    /// Only the current Directive can supply this action. Never inherit it in narrow().
+    pub(crate) output_contract: Option<crate::output_contract::Contract>,
 }
 
 impl ScopedTools {
@@ -1039,6 +1040,7 @@ impl ScopedTools {
             allowed,
             active_extensions: None,
             matrix_history: false,
+            output_contract: None,
         }
     }
 
@@ -1137,6 +1139,7 @@ impl ScopedTools {
             allowed: narrowed,
             active_extensions: self.active_extensions.clone(),
             matrix_history: false,
+            output_contract: None,
         }
     }
 

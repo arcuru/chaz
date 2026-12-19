@@ -4035,7 +4035,7 @@ If you need clarification from your parent, send ONLY {"chaz_needs_input":"your 
             // when spawning a child, but `with_active_extensions` here
             // re-asserts the current session's set in case the parent was
             // built from a different lineage.
-            let scoped_tools = match spawn.parent_tools {
+            let mut scoped_tools = match spawn.parent_tools {
                 Some(parent) => parent.narrow(allowed_tools.as_deref()),
                 None => ScopedTools::new(tools, allowed_tools),
             }
@@ -4109,6 +4109,11 @@ If you need clarification from your parent, send ONLY {"chaz_needs_input":"your 
                 None
             };
             require_final_reply = output_contract.is_some();
+            if require_final_reply {
+                // Queued and paused v1 Directives may still request JSON text.
+                system_prompt.push_str("\n\nFor the final result, call finish alone with the object as its arguments. This supersedes any instruction to reply with JSON text. Text is only for permitted clarification questions.");
+            }
+            scoped_tools.output_contract = output_contract;
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
                 agent_identity,
@@ -4123,8 +4128,8 @@ If you need clarification from your parent, send ONLY {"chaz_needs_input":"your 
                 max_call_depth,
                 tools: scoped_tools,
                 profile,
-                allow_no_reply: output_contract.is_none() && attachment.as_ref().is_some_and(|a| a.conversational_replies),
-                output_contract,
+                allow_no_reply: !require_final_reply && attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                require_final_reply,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4257,7 +4262,7 @@ If you need clarification from your parent, send ONLY {"chaz_needs_input":"your 
             }
 
             recorder = make_recorder(effective_model.as_deref(), context_snapshot);
-            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.output_contract.is_some();
+            allow_empty_reply = tool_ctx.allow_no_reply || require_final_reply;
 
             let scope = runtime::ModelCallScope {
                 cache: assembled.cache,

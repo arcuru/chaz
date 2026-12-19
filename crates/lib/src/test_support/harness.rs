@@ -160,7 +160,7 @@ pub(crate) fn tool_context_with_host(
         tools: ScopedTools::new(registry, None),
         profile: ToolProfile::default(),
         allow_no_reply: false,
-        output_contract: None,
+        require_final_reply: false,
         session,
         active_extensions: Default::default(),
         grants: Default::default(),
