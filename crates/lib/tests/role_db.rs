@@ -181,6 +181,8 @@ async fn malformed_records_are_not_disclosed_or_repaired() -> Result<()> {
         let before = db.snapshot().await?;
         let err = role.read(None).await.err().expect("invalid record");
         assert_eq!(format!("{err:#}"), expected);
+        assert!(RoleDb::open(&account, role.id(), &key).await.is_err());
+        assert!(role.read(Some(&first)).await.is_err());
         assert!(role.publish(&first, THIRD).await.is_err());
         assert!(role.retire(&first).await.is_err());
         assert_eq!(db.snapshot().await?, before);
