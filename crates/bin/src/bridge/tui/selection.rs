@@ -7,12 +7,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Color,
     widgets::{Paragraph, Widget, Wrap},
 };
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use super::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Point {
@@ -30,6 +31,7 @@ struct Cell {
 /// demand for the rows a pointer or highlight touches, so a long history costs
 /// one copy of its source text rather than a map of every wrapped cell.
 #[derive(Default, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct CopyText {
     width: u16,
     lines: BTreeMap<usize, (String, usize)>,
@@ -274,6 +276,7 @@ impl Selection {
         let Some((start, end)) = self.bounds() else {
             return;
         };
+        let palette = theme::palette();
         for (row, cells) in text.visible(self.scroll..self.scroll + self.area.height as usize) {
             for (x, cell) in cells.iter().enumerate() {
                 if cell.start < end && cell.end > start {
@@ -281,8 +284,8 @@ impl Selection {
                         self.area.x + x as u16,
                         self.area.y + (row - self.scroll) as u16,
                     )]
-                        .set_bg(Color::Blue)
-                        .set_fg(Color::White);
+                        .set_bg(palette.selected_bg)
+                        .set_fg(palette.selected_fg);
                 }
             }
         }

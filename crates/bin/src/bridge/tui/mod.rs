@@ -474,7 +474,7 @@ pub(super) struct Completion {
     pub selected: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ClickTarget {
     OverlayDismiss,
     HelpCommand(&'static str),

@@ -4,7 +4,7 @@ use chaz_core::session::forks::Preview;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, Paragraph, Wrap},
 };
 
 pub(in crate::bridge) struct Picker {
@@ -121,7 +121,7 @@ pub(super) fn preview_result(app: &mut App, ticket: u64, result: Result<Preview,
 }
 
 pub(super) fn render(f: &mut ratatui::Frame, picker: &Picker, popup: Rect) {
-    f.render_widget(Clear, popup);
+    theme::clear_surface(f, popup);
     let block = Block::bordered()
         .title(" New chat from quoted dialogue through a reply ")
         .border_style(theme::accent());

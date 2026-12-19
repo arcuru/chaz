@@ -256,6 +256,9 @@ pub(super) fn recompute_completion(app: &mut App) {
 /// for a command whose arguments the user is already typing), so Tab there
 /// doesn't wipe what they've written.
 fn accept_completion(app: &mut App) {
+    if app.has_pending_approval() {
+        return;
+    }
     let Some(tpl) = app
         .completion
         .as_ref()
@@ -511,6 +514,15 @@ pub(super) fn mouse_is_actionable(m: &MouseEvent) -> bool {
     )
 }
 
+pub(super) fn click_target_at(app: &App, col: u16, row: u16) -> Option<ClickTarget> {
+    // Regions are recorded outer-to-inner; prefer the most specific hit.
+    app.click_regions
+        .iter()
+        .rev()
+        .find(|r| r.hit(col, row))
+        .map(|r| r.target)
+}
+
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome> {
     if app.settings_too_small() {
         return None;
@@ -632,17 +644,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         return None;
     }
 
-    // Left-click — find the innermost hit region. `click_regions` is pushed in
-    // outer-to-inner order during render (overlay backdrop first, rows next),
-    // so iterate in reverse to prefer the most specific hit.
-    let (col, row) = (m.column, m.row);
-    let hit = app
-        .click_regions
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| r.hit(col, row));
-    let hit = hit?;
+    let target = click_target_at(app, m.column, m.row)?;
     if matches!(app.mode, TuiMode::Settings(_))
         && app.overlay.is_none()
         && (app.agent_diff.is_some()
@@ -652,7 +654,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             || app.has_pending_approval())
         && !(app.has_pending_approval()
             && matches!(
-                hit.target,
+                target,
                 ClickTarget::ApprovalApprove
                     | ClickTarget::ApprovalDeny
                     | ClickTarget::ApprovalApproveAll
@@ -660,7 +662,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     {
         return None;
     }
-    match hit.target {
+    match target {
         ClickTarget::OverlayDismiss => {
             app.overlay = None;
         }
@@ -682,6 +684,9 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             recompute_completion(app);
         }
         ClickTarget::CompletionSelect(i) => {
+            if app.has_pending_approval() {
+                return None;
+            }
             let n = app.completion.as_ref().map_or(0, |c| c.matches.len());
             if i < n {
                 if let Some(c) = app.completion.as_mut() {
@@ -1008,6 +1013,8 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 && let Some((tpl, _)) = c.matches.get(c.selected)
                 && command_extends(&app.input, tpl)
             {
+                // If approval has hidden the popup, this is still a
+                // completion keystroke, not a request to send the draft.
                 accept_completion(app);
                 return None;
             }
@@ -1054,7 +1061,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 return action;
             }
         }
-        KeyCode::Tab => {
+        KeyCode::Tab if !app.has_pending_approval() => {
             // Open the popup if it isn't already (user typed `/agent ` then
             // paused), then insert the highlighted command. Selection is
             // moved with the arrow keys.
@@ -1065,7 +1072,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 accept_completion(app);
             }
         }
-        KeyCode::BackTab => {
+        KeyCode::BackTab if !app.has_pending_approval() => {
             // Shift+Tab moves the selection up, mirroring Up.
             if let Some(c) = app.completion.as_mut() {
                 let n = c.matches.len();
@@ -1074,7 +1081,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 }
             }
         }
-        KeyCode::Up => {
+        KeyCode::Up if app.completion.is_none() || !app.has_pending_approval() => {
             // When the completion popup is open, arrows move the selection;
             // otherwise they scroll the chat history as before.
             if let Some(c) = app.completion.as_mut() {
@@ -1087,7 +1094,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 *off = off.saturating_add(3);
             }
         }
-        KeyCode::Down => {
+        KeyCode::Down if app.completion.is_none() || !app.has_pending_approval() => {
             if let Some(c) = app.completion.as_mut() {
                 let n = c.matches.len();
                 if n > 0 {

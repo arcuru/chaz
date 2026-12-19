@@ -189,19 +189,15 @@ It never sends a queued or uncertain write again for you.
 ## Interface Layout
 
 ```text
-+--[ Chaz ]------------------------------------------+
-| user:                                               |
-|   What's the current time?                          |
-|                                                     |
-| default thinking...                                 |
-|   > get_time({})                                    |
-|   < get_time: 2026-04-15T10:30:00Z                 |
-|                                                     |
-| default:                                            |
-|   The current time is 10:30 AM UTC.                 |
-|                                                     |
-+-----------------------------------------------------+
-| tui | ctx ~7.7k/128k (6.0%) tok | agent: default | model: gpt-5 | 1.5k/0.2k tok • 0% cached |
+ tui ×
+│› user:
+│  What's the current time?
+│
+│◆ default:
+│  The current time is 10:30 AM UTC.
+│
+ ━─────── ctx ~7.7k/128k (6.0%) tok  agent: default · model: gpt-5
+ 1.5k/0.2k tok • 0% cached • $0.0100  tui
 +--[ > ]----------------------------------------------+
 | type here...                                        |
 +-----------------------------------------------------+
@@ -211,20 +207,54 @@ The TUI has four main pieces:
 
 1. **Tab bar** — one tab per open conversation view. `Ctrl+N` opens and focuses a new session tab without closing the current one. Click to switch, `×` to close, or use `Ctrl+H`/`Ctrl+L` for the previous/next tab. Closing a view never deletes, detaches, or stops its session; closing the last one returns to the [session hub](#session-hub). The right side lists the keys that fit.
 2. **Messages area** — conversation history with all entry types
-3. **Status bar** — session name, context usage/budget, then the agent and model. A single-agent
-   session shows `agent: <name> | model: <model>`; a multi-agent session lists
+3. **Status bar** — context meter, agent and model above sync notices, usage, cost and session name. A single-agent
+   session shows `agent: <name> · model: <model>`; a multi-agent session lists
    the whole roster with the host marked `*` and each agent's model
-   (`agents: alpha*→opus, beta→haiku`), collapsing to a count if it would
-   overflow. `ctx <used>/<max> (<percent>%) tok` shows the host's last reported input
-   count, effective input budget, and occupancy percentage (see [Context usage](#context-usage)).
-   After the agent/model comes the session's
-   running token totals and cost (`<prompt>/<completion> tok • <cached>% cached
-• $<cost>`), summed across **all** agents. `DEBUG` / `EXP` indicators append
-   when those modes are on, and `⚠ refresh failed` appends while the tab's last
-   background read failed (see [Responsiveness](#responsiveness-and-background-refresh)).
+   (`agents: alpha*→opus, beta→haiku`), collapsing to a count and the marked
+   host (with its model if it fits). `ctx <used>/<max> (<percent>%) tok` shows the
+   resolved agent's latest input count, effective input budget, and occupancy
+   percentage. In a multi-agent session `ctx(<agent>)` names the owner, which
+   need not be the host (see [Context usage](#context-usage)).
+   The meter disappears when usage is unknown or space is tight. The second row shows
+   running totals (`<prompt>/<completion> tok • <cached>% cached • $<cost>`)
+   across **all** agents. `DEBUG` / `EXP` indicate enabled modes. Notices such as
+   `⚠ refresh failed (cached)` take priority over totals when space runs out
+   (see [Responsiveness](#responsiveness-and-background-refresh)). When only one
+   status row fits, it keeps the session name and mode flags instead of context and totals.
 4. **Input box** — type messages and commands. Slash commands open an inline completion popup with grouped categories; arrow keys move the highlight. The input wraps at the terminal edge and grows with the draft, capped so it never takes the whole frame (a long draft squeezes the transcript instead); past that cap the box scrolls to keep the cursor visible. Use `Alt+Enter` for a new line, `Enter` to send, and `Left`/`Right` to move by a visible character (including combined Unicode characters).
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
+
+## Choosing a theme and reading previews
+
+Set `tui_theme` at the top level of `config.yaml` and restart Chaz.
+The palette belongs to the local TUI, not the session. It does not sync to other peers.
+
+| `tui_theme` | Colors                                           |
+| ----------- | ------------------------------------------------ |
+| `dark`      | Dark canvas with muted highlights (default)      |
+| `light`     | Light canvas and dark text                       |
+| `ansi`      | Terminal background, foreground and named colors |
+
+Fenced code uses the language tag to select a bundled syntax. Unknown languages
+and oversized blocks keep plain code styling. The language label and syntax
+colors are display-only: dragging over the code copies just the text.
+
+File previews show the **request**, not proof of a successful write. `edit_file`
+line numbers start at each replacement snippet. `write_file` shows proposed
+content only: Chaz does not read the old file to draw a preview. `⇥` marks a
+tab in the preview; copying the arguments preserves the actual tab. Check the
+tool result for the outcome.
+
+1. Set `tui_theme: light`, restart, and open a chat with a fenced `rust` block.
+   Drag over `fn main() {}`. The clipboard should contain `fn main() {}` without the tag.
+2. Expand an `edit_file` call replacing `red` with `blue`. Look for `@@ -1,1 +1,1 @@`,
+   a deletion marked `-` and an addition marked `+`. A pending approval can also show
+   this preview if the visible arguments are complete and there is space.
+3. If the preview is missing, widen the terminal and inspect the arguments.
+   A clipped request cannot be reconstructed. If you cannot verify a proposed edit,
+   deny it and request a smaller change. If colors are hard to read, restart with
+   `tui_theme: ansi` to use your terminal palette.
 
 ## Reading messages and tool output
 
@@ -232,7 +262,7 @@ An ordinary launch opens the [session hub](#session-hub) rather than any convers
 | ------------------------------ | ------------------------------------------------------------------------------------------------- |
 | Message Markdown               | Headings, emphasis, lists, readable links and indented code                                       |
 | GFM pipe tables                | Library-rendered headers, rows, inline styles and column alignment; narrow panes may wrap the box |
-| Inline and fenced code         | Accent text on a dark background; code indentation and literal escapes are retained               |
+| Inline and fenced code         | Themed code surface; code indentation and literal escapes are retained                            |
 | Collapsed tool run             | Two clipped rows: agent, run label, call count, lifecycle and outcome counts                      |
 | Click either run-summary row   | Show or hide that run's tools; agent prose stays visible                                          |
 | Click a nested tool header     | Show or hide complete recorded arguments, result and provenance                                   |
@@ -375,8 +405,8 @@ until a background retry succeeds.
 
 ## Tables follow the pane
 
-Message Markdown is rendered by `tui-markdown`, using Chaz's colors and code
-background without syntax highlighting. Chaz passes the available pane width to
+Message Markdown is rendered by `tui-markdown`, with syntax highlighting applied
+separately to tagged code blocks. Chaz passes the available pane width to
 the library and rebuilds tables on resize; scrolling reuses the rendered text.
 Lists, blockquotes and table layout follow the library's behavior. A soft line
 break becomes a space.
@@ -426,8 +456,8 @@ messages and Matrix delivery do not change.
 ## Context usage
 
 The status bar's `ctx 57k/1M (5.7%) tok` pair is separate from running
-prompt/completion totals. It uses the host agent's latest call, not the sum of
-all tool-loop inputs. While a request is held, Chaz estimates its actual
+prompt/completion totals. It uses the latest call matching the TUI's resolved
+agent and model, not the sum of all tool-loop inputs. While a request is held, Chaz estimates its actual
 projected messages and tool definitions locally. A reported input count replaces
 that estimate, including a reported zero. `~` on the context numerator identifies local token counting rather than a
 provider report. Neither count includes messages arriving after that call.
@@ -479,6 +509,8 @@ For example:
 ## Commands
 
 The TUI catalogs every built-in slash command in its inline completion popup — type `/` to open it, `Tab` / arrow keys to navigate, `Enter` to insert. Submit `/help` to open the scrollable catalog, where clicking a row inserts a template. From an open conversation with a draft, use `F1` → `Tab` → **Read slash command reference** to browse the same catalog without replacing the draft. The list below is grouped the same way.
+
+When a tool approval appears, the completion popup is hidden and the draft stays unchanged. `Tab` and `Enter` won't insert a hidden suggestion or submit the partial command. After you answer the approval, completion resumes. If your click on a suggestion coincides with the approval appearing, click again on the visible approval button to answer it.
 
 ### Session
 
