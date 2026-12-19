@@ -84,7 +84,12 @@ impl Server {
         let lanes = Arc::new(ProbeLanes::new(self.registry.chaz_peer().clone()));
         let mut watches = JoinSet::new();
         let mut started = HashMap::new();
-        let mut initial = true;
+        // Each historical watch holds a receiver through its first attempt.
+        // Observe completion alongside catalog changes, never ahead of them:
+        // fresh roots must still be picked up while backfill is blocked.
+        let (backfill, ticket) = watch::channel(());
+        let mut initial = Some(ticket);
+        let mut reconciling = true;
         loop {
             let rows = match self.registry.resident_session_rows().await {
                 Ok(rows) => rows,
@@ -110,9 +115,10 @@ impl Server {
                 let server = self.clone();
                 let lanes = lanes.clone();
                 let (scope, closed) = watch::channel(());
+                let ticket = initial.clone();
                 let task = watches.spawn(async move {
                     server
-                        .watch_resident_session(row, &lanes, initial, closed)
+                        .watch_resident_session(row, &lanes, ticket, closed)
                         .await
                 });
                 started.insert(id, (scope, task.id()));
@@ -120,9 +126,13 @@ impl Server {
             // Removing a row closes its scope. A probe already committing or
             // registering is allowed to finish; do not abort a lease acquisition.
             started.retain(|id, _| eligible.contains(id));
-            initial = false;
+            initial = None;
             loop {
                 tokio::select! {
+                    _ = backfill.closed(), if reconciling => {
+                        self.initial_adoption_complete.store(true, std::sync::atomic::Ordering::Release);
+                        reconciling = false;
+                    }
                     changed = catalog.changed() => {
                         if changed.is_err() { return; }
                         break;
@@ -149,9 +159,10 @@ impl Server {
         self: Arc<Self>,
         row: SessionIndex,
         lanes: &ProbeLanes,
-        historical: bool,
+        mut ticket: Option<watch::Receiver<()>>,
         mut closed: watch::Receiver<()>,
     ) -> Option<String> {
+        let historical = ticket.is_some();
         let id = &row.session_db_id;
         if is_job(&row) {
             loop {
@@ -162,6 +173,7 @@ impl Server {
                     }
                     self.adopt_indexed_job(id).await
                 };
+                drop(ticket.take());
                 match settled {
                     Ok(true) => return None,
                     Ok(false) => debug!(session_db_id = id, "Indexed job is not yet adoptable"),
@@ -205,6 +217,7 @@ impl Server {
                     debug!(session_db_id = id, %error, "Cannot start local session watch; retrying this root")
                 }
             }
+            drop(ticket.take());
             drop(permit);
             tokio::select! {
                 _ = closed.changed() => return None,
@@ -249,6 +262,7 @@ impl Server {
                 self.probe_resident_session(id, &db, &frontier, &mut observation, lanes)
                     .await
             };
+            drop(ticket.take());
             let delay = match result {
                 Ok(active) => {
                     observation.observed.clone_from(&frontier);
@@ -599,7 +613,7 @@ mod tests {
             let lanes = lanes.clone();
             async move {
                 server
-                    .watch_resident_session(row, &lanes, true, closed)
+                    .watch_resident_session(row, &lanes, Some(watch::channel(()).1), closed)
                     .await
             }
         });

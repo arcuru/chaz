@@ -723,6 +723,11 @@ pub struct Server {
     /// startup work releases the gate. Paired with `startup_ready_flag`
     /// (the flag is the source of truth; this just avoids a poll loop).
     startup_ready_notify: Arc<tokio::sync::Notify>,
+    /// True once the resident executor's first scan of indexed sessions has
+    /// settled (immediately for non-executors). With the startup gate, this
+    /// is the recovery progress reconnect supervision waits for; a metadata
+    /// answer alone is not.
+    initial_adoption_complete: AtomicBool,
     /// Single-owner guard behind [`Server::claim_runtime`]. In-process today
     /// (a [`LocalRuntimeLease`]); the seam a daemon-arbitrated eidetica lease
     /// drops into later. See `server::runtime_lease`.
@@ -832,6 +837,7 @@ impl Server {
             // tests) never gate.
             startup_ready_flag: Arc::new(AtomicBool::new(true)),
             startup_ready_notify: Arc::new(tokio::sync::Notify::new()),
+            initial_adoption_complete: AtomicBool::new(!executor_authorized),
             runtime_lease: Arc::new(LocalRuntimeLease::new()),
             runtime_mode: std::sync::RwLock::new(RuntimeMode::Auto),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -956,6 +962,12 @@ impl Server {
         self.startup_ready_flag.store(false, Ordering::Release);
     }
 
+    /// Whether this generation has reconciled after startup: the processing
+    /// gate is open and the first resident adoption scan has settled.
+    pub fn startup_reconciled(&self) -> bool {
+        self.is_startup_ready() && self.initial_adoption_complete.load(Ordering::Acquire)
+    }
+
     /// Release the message-processing gate — the deferred startup work has
     /// reconciled agent config and turns may now run. Idempotent; wakes any
     /// parked `process_session` callers.
@@ -1066,24 +1078,37 @@ impl Server {
     /// Idempotent and intentionally awaited by reconnect supervision before a
     /// replacement Server is built.
     pub async fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
-        if let Some(engine) = self.routine_engine() {
-            engine.stop();
-        }
+        self.begin_shutdown();
         let tasks = self
             .owned_tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
             .collect::<Vec<_>>();
-        for task in &tasks {
-            task.abort();
-        }
         for task in tasks {
             let _ = task.await;
         }
         self.extensions.shutdown_turn_complete().await;
+    }
+
+    /// Synchronously fence this generation: refuse new work, stop routines
+    /// and request cancellation of every owned task without awaiting it.
+    /// A cancelled task never resumes, even when a retired connection wakes
+    /// its pending read. [`Self::shutdown`] joins the tasks afterwards.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+        if let Some(engine) = self.routine_engine() {
+            engine.stop();
+        }
+        for task in self
+            .owned_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+        {
+            task.abort();
+        }
     }
 
     pub(crate) fn track_task(&self, task: tokio::task::JoinHandle<()>) {
@@ -2464,6 +2489,13 @@ impl Server {
             }
         }
 
+        self.deregister_session_local(session_db_id).await;
+    }
+
+    /// Remove this session's in-process runtime state without any database
+    /// access or `session_shutdown` hook. Used by [`Self::deregister_session`]
+    /// and by abnormal generation teardown after the connection is retired.
+    pub(crate) async fn deregister_session_local(&self, session_db_id: &str) {
         // Drop the cached active set so a future re-register starts fresh.
         let mut cache = self.active_extensions.lock().await;
         cache.remove(session_db_id);

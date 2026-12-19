@@ -9,12 +9,15 @@
 //! identity; a service client shares the daemon's login, already holds the
 //! agent database, and only publishes its login pointer.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eidetica::Instance;
 use eidetica::sync::DatabaseTicket;
-use tokio::sync::Notify;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock, watch};
 use tracing::{info, warn};
 
 use crate::agent_db::LoginRef;
@@ -28,7 +31,7 @@ use crate::session::BootstrapOutcome;
 
 /// How long transport tasks get to observe the shutdown signal before they
 /// are aborted.
-const TRANSPORT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+const TRANSPORT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// What distinguishes one bridge executable from another in startup
 /// diagnostics and login pointers.
@@ -281,24 +284,102 @@ pub async fn publish_service_login(
     Ok(())
 }
 
+/// Outbound work belonging to one bridge generation. The fence is monotonic:
+/// its sender sets it to true or closes it, never reopening the scope.
+#[derive(Clone)]
+pub struct OutboundScope {
+    fenced: watch::Receiver<bool>,
+    parent: Handle,
+    active: Arc<RwLock<()>>,
+}
+
+impl OutboundScope {
+    /// Capture the parent runtime, before entering an isolated transport.
+    pub fn new(fenced: watch::Receiver<bool>) -> Self {
+        Self {
+            fenced,
+            parent: Handle::current(),
+            active: Arc::new(RwLock::new(())),
+        }
+    }
+
+    /// Wait for the fence, including one already raised or closed.
+    pub async fn stopped(&self) {
+        let _ = self.receiver().wait_for(|stopped| *stopped).await;
+    }
+
+    pub fn receiver(&self) -> watch::Receiver<bool> {
+        self.fenced.clone()
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        *self.fenced.borrow() || self.fenced.has_changed().is_err()
+    }
+
+    pub(super) fn runtime(&self) -> &Handle {
+        &self.parent
+    }
+
+    /// Admit work only before the fence. Work holding the guard may finish.
+    pub async fn enter(&self) -> Option<OwnedRwLockReadGuard<()>> {
+        let permit = tokio::select! {
+            biased;
+            // A nested admission (e.g. attachment's initial pass) must not
+            // wait behind a drain that is waiting on its enclosing permit.
+            _ = self.stopped() => return None,
+            permit = self.active.clone().read_owned() => permit,
+        };
+        (!self.is_stopped()).then_some(permit)
+    }
+
+    /// After the fence, wait for all admitted work to release its permits.
+    pub async fn drain(&self) {
+        self.stopped().await;
+        drop(self.active.write().await);
+    }
+
+    /// Run attachment work on the parent runtime. Dropping the caller's
+    /// join future cannot cancel the work or release its permit early.
+    pub async fn register<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = self
+            .enter()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("bridge outbound scope is fenced"))?;
+        self.parent
+            .spawn(async move {
+                let _permit = permit;
+                work.await
+            })
+            .await?
+    }
+}
+
 /// One bridge generation: the application runtime built on one connection
 /// plus the transport tasks (one per login) running against it. Torn down
-/// as a unit — transports first, then the runtime — before a service
-/// reconnect constructs the next generation.
+/// as a unit — transports first, then outbound work, then the application
+/// runtime — before a service reconnect constructs the next generation.
 pub struct BridgeGeneration {
     built: BuiltServer,
     tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
     shutdown: Arc<Notify>,
+    fenced: watch::Sender<bool>,
+    outbound: OutboundScope,
 }
 
 impl BridgeGeneration {
     /// `shutdown` is the cooperative signal every transport task of this
     /// generation selects on.
     pub fn new(built: BuiltServer, shutdown: Arc<Notify>) -> Self {
+        let (fenced, receiver) = watch::channel(false);
         Self {
             built,
             tasks: Vec::new(),
             shutdown,
+            fenced,
+            outbound: OutboundScope::new(receiver),
         }
     }
 
@@ -314,13 +395,69 @@ impl BridgeGeneration {
         self.shutdown.clone()
     }
 
+    pub fn outbound_scope(&self) -> OutboundScope {
+        self.outbound.clone()
+    }
+
     /// Run one transport task as part of this generation.
-    pub fn spawn(
-        &mut self,
-        task: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
-    ) {
+    pub fn spawn(&mut self, task: impl Future<Output = anyhow::Result<()>> + Send + 'static) {
         self.tasks.push(tokio::spawn(task));
     }
+
+    /// Run a transport on its own runtime so SDK-spawned async workers are
+    /// dropped before the transport join completes. `true` means fenced.
+    pub fn spawn_isolated<F>(
+        &mut self,
+        make: impl FnOnce(watch::Receiver<bool>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.tasks.push(spawn_isolated_transport(
+            make,
+            self.fenced.subscribe(),
+            TRANSPORT_SHUTDOWN_GRACE,
+        ));
+    }
+}
+
+fn spawn_isolated_transport<F>(
+    make: impl FnOnce(watch::Receiver<bool>) -> F + Send + 'static,
+    mut fenced: watch::Receiver<bool>,
+    grace: Duration,
+) -> tokio::task::JoinHandle<anyhow::Result<()>>
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    // Keep the blocking owner itself joinable: abort cannot detach its
+    // runtime cleanup once the closure is running.
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(async move {
+            if fenced.has_changed().is_err() || *fenced.borrow() {
+                return Ok(());
+            }
+            let task = make(fenced.clone());
+            tokio::pin!(task);
+            tokio::select! {
+                biased;
+                // A change fences the generation; a closed sender also stops it.
+                _ = fenced.changed() => match tokio::time::timeout(grace, task).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!(?grace, "Transport shutdown timed out; stopping its runtime");
+                        Ok(())
+                    }
+                },
+                result = &mut task => result,
+            }
+        });
+        // The wrapper has been dropped. Shut down the async workers without
+        // waiting for any SDK blocking work to finish.
+        runtime.shutdown_background();
+        result
+    })
 }
 
 impl ServiceGeneration for BridgeGeneration {
@@ -343,6 +480,38 @@ impl ServiceGeneration for BridgeGeneration {
     }
 
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+        self.stop_transports().await;
+        self.built.try_shutdown_with_cause(cause).await
+    }
+
+    fn reconciled(&self) -> bool {
+        self.built.server.startup_reconciled()
+    }
+
+    fn fence_handle(&self) -> impl FnOnce() + use<> {
+        let fenced = self.fenced.clone();
+        let shutdown = self.shutdown.clone();
+        let tasks: Vec<_> = self.tasks.iter().map(|task| task.abort_handle()).collect();
+        let fence = self.built.fence_handle();
+        move || {
+            fenced.send_replace(true);
+            shutdown.notify_waiters();
+            for task in tasks {
+                task.abort();
+            }
+            fence();
+        }
+    }
+
+    async fn abandon(&mut self) -> Result<(), String> {
+        self.stop_transports().await;
+        self.built.try_abandon().await
+    }
+}
+
+impl BridgeGeneration {
+    async fn stop_transports(&mut self) {
+        self.fenced.send_replace(true);
         self.shutdown.notify_waiters();
         while let Some(task) = self.tasks.last_mut() {
             if tokio::time::timeout(TRANSPORT_SHUTDOWN_GRACE, &mut *task)
@@ -354,7 +523,7 @@ impl ServiceGeneration for BridgeGeneration {
             }
             self.tasks.pop();
         }
-        self.built.try_shutdown_with_cause(cause).await
+        self.outbound.drain().await;
     }
 }
 
@@ -376,6 +545,154 @@ pub async fn run_direct(mut generation: BridgeGeneration) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn outbound_registration_drains_even_after_its_caller_is_cancelled() {
+        let (fence, receiver) = watch::channel(false);
+        let scope = OutboundScope::new(receiver);
+        let (started, running) = oneshot::channel();
+        let (release, finish) = oneshot::channel();
+        let (done, mut completed) = oneshot::channel();
+        let caller = tokio::spawn({
+            let scope = scope.clone();
+            async move {
+                scope
+                    .register(async move {
+                        started.send(()).unwrap();
+                        finish.await?;
+                        done.send(()).unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        timeout(TEST_DEADLINE, running).await.unwrap().unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        drop(fence);
+        let drain = scope.drain();
+        tokio::pin!(drain);
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        assert!(
+            timeout(TEST_DEADLINE, scope.enter())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        release.send(()).unwrap();
+        timeout(TEST_DEADLINE, drain).await.unwrap();
+        completed.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_transport_joins_worker_cleanup_after_abort_and_grace_timeout() {
+        // Hold the worker in Drop so the test can inspect the join mid-cleanup.
+        struct WorkerCleanup {
+            started: Arc<Notify>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Drop for WorkerCleanup {
+            fn drop(&mut self) {
+                self.started.notify_one();
+                let _ = self.release.recv_timeout(TEST_DEADLINE);
+            }
+        }
+
+        let (fence, fenced) = watch::channel(false);
+        let (worker_running, running) = oneshot::channel();
+        let (fence_observed, observed) = oneshot::channel();
+        let (wrapper_lifetime, mut wrapper_dropped) = oneshot::channel::<()>();
+        let (release, cleanup_release) = std::sync::mpsc::channel();
+        let cleanup_started = Arc::new(Notify::new());
+        let cleanup = WorkerCleanup {
+            started: cleanup_started.clone(),
+            release: cleanup_release,
+        };
+        let task = spawn_isolated_transport(
+            move |mut fenced| async move {
+                let _wrapper_lifetime = wrapper_lifetime;
+                tokio::spawn(async move {
+                    let _cleanup = cleanup;
+                    worker_running.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                });
+                fenced.changed().await?;
+                assert!(*fenced.borrow());
+                fence_observed.send(()).unwrap();
+                std::future::pending().await
+            },
+            fenced,
+            Duration::from_millis(20),
+        );
+
+        timeout(TEST_DEADLINE, running).await.unwrap().unwrap();
+        task.abort();
+        fence.send_replace(true);
+        timeout(TEST_DEADLINE, observed).await.unwrap().unwrap();
+        timeout(TEST_DEADLINE, cleanup_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            wrapper_dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(!task.is_finished(), "worker cleanup still owns the runtime");
+        release.send(()).unwrap();
+        timeout(TEST_DEADLINE, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_transport_allows_graceful_stop_when_fenced() {
+        let (fence, fenced) = watch::channel(false);
+        let (running, started) = oneshot::channel();
+        let (stopped, mut graceful) = oneshot::channel();
+        let task = spawn_isolated_transport(
+            move |mut fenced| async move {
+                running.send(()).unwrap();
+                fenced.changed().await?;
+                assert!(*fenced.borrow());
+                stopped.send(()).unwrap();
+                Ok(())
+            },
+            fenced,
+            TEST_DEADLINE,
+        );
+
+        timeout(TEST_DEADLINE, started).await.unwrap().unwrap();
+        fence.send_replace(true);
+        timeout(TEST_DEADLINE, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        graceful.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_transport_skips_start_after_fence() {
+        let (fence, _) = watch::channel(false);
+        fence.send_replace(true);
+        let task = spawn_isolated_transport::<std::future::Ready<_>>(
+            |_| panic!("pre-fenced transport must not start"),
+            fence.subscribe(),
+            TEST_DEADLINE,
+        );
+        timeout(TEST_DEADLINE, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn the_example_names_the_legacy_store_and_login_and_the_service_form() {

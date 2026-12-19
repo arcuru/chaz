@@ -11,6 +11,59 @@ approval, discovery, and native data operations. Long-lived service executors
 replace a failed connection only after tearing down the complete prior Chaz
 runtime, then rebuild hooks and reconcile durable request state.
 
+`instance::supervise_service` owns each generation. Its liveness probe is a
+read with a deadline (`SERVICE_READ_DEADLINE`); expiry is a typed
+`ConnectError::Unresponsive` generation fault, not a transient disconnect,
+because one ordered service connection cannot make progress past a stuck
+response. For cold daemon startup and service rebuilds, `ServiceStartup`
+bounds the pre-login open (socket connection, handshake and instance metadata
+read) with the same deadline. A deadline or shutdown drops that unfinished
+open and closes the socket; no login or data write has started. An immediate
+transport error still follows the normal reconnect backoff on a rebuild.
+
+After open, `ServiceStartup` probes during login and runtime construction,
+including catalog reads and bridge login publication. These phases share one
+shutdown listener with supervision. The deadline bounds each probe, not the
+entire login or build. A plain transport EOF is transient whether the build or
+the probe sees it first. If the probe wins, the guard fences any existing
+runtime, retires the connection, and drains the build, discarding any late
+login or abandoning any late runtime before returning. Shutdown takes priority,
+and a non-transient build error is preserved. Startup recognizes socket loss
+from login, native Eidetica errors from catalog reads, and the registry's
+read-only root reference lookup, including calls released by retirement.
+Rejected credentials, unusable root references without socket loss, protocol
+errors, and unrelated I/O failures do not qualify. Root initialization errors
+are not retried: creation or reference writes may already have committed.
+Cold startup returns the error to its caller. During a rebuild, a disconnected
+candidate that was never installed can be retried with bounded backoff.
+Probe timeout still latches a terminal fault. Retirement cannot roll back
+started writes; supervision does not resubmit them.
+
+On an ordinary disconnect, supervision retires the socket first, then runs
+replacement shutdown before trying to reconnect. In contrast, requested
+shutdown of an installed runtime keeps the connection available for
+database-backed shutdown hooks and continues to probe while cleanup runs. If
+the service fails during that cleanup, supervision fences and retires the
+connection, then drains the same cleanup without restarting it. For an
+installed-generation fault, supervision instead fences first (stops admission
+and aborts owned tasks without awaiting them), then calls Eidetica's
+`RemoteConnection::retire` so every clone is closed and pending callers settle
+with native errors. Abort precedes retirement so no task resumes on a failed
+read. `ServiceGeneration::abandon` then joins that work and deregisters
+sessions locally, skipping database-backed shutdown hooks. A second disconnect
+of an installed generation is terminal until a successful probe started after
+`ServiceGeneration::reconciled` (startup gate open and first resident
+adoption scan settled) re-arms recovery. A fault leaves supervision
+quiescent until an explicit stop rather than restart cycling.
+
+Discord serializes each poll of a reply, prompt, reaction or delivery retry
+with the generation fence. Text and reaction callbacks hand approval decisions
+to the parent runtime before removing a pending prompt. Canceling a callback
+can suppress its reply but cannot cancel an admitted decision. Shutdown waits
+for those decisions, registrations and delivery progress writes to settle. It cannot
+retract requests already submitted to Discord. An unacknowledged chunk stays
+pending for the replacement, which uses the same nonce.
+
 ## System Diagram
 
 ```mermaid
