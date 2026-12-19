@@ -197,6 +197,8 @@ struct ChannelRoute {
     active: Mutex<bool>,
     stop: tokio::sync::watch::Sender<bool>,
     feedback: std::sync::Weak<Mutex<feedback::Feedback>>,
+    #[cfg(test)]
+    ack_gate: (tokio::sync::Notify, Mutex<()>),
 }
 impl ChannelRoute {
     async fn guard(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, bool>> {
@@ -312,13 +314,7 @@ async fn attach_response_callback(
             let scope = scope.clone();
             Box::pin(async move {
                 let target = target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
-                let mut detached = route.stop.subscribe();
-                tokio::select! {
-                    biased;
-                    _ = scope.stopped() => anyhow::bail!("Matrix generation stopped"),
-                    _ = detached.wait_for(|stop| *stop) => anyhow::bail!("Matrix route stopped"),
-                    result = send_response_chunk((*target).clone(), route, chunk) => result,
-                }
+                send_response_chunk((*target).clone(), route, chunk, scope).await
             })
         },
     )
@@ -330,26 +326,27 @@ async fn send_response_chunk(
     target: RoomTarget,
     route: Arc<ChannelRoute>,
     chunk: chaz_core::bridge::delivery::OutboundChunk,
+    scope: OutboundScope,
 ) -> anyhow::Result<()> {
     info!(channel = %route.channel, body_bytes = chunk.body.len(), "Delivering Matrix response");
     let content = RoomMessageEventContent::text_markdown(&chunk.body);
     let txn_id = OwnedTransactionId::from(chunk.idempotency_key);
-    retry_outbound_chunk(
+    let send = retry_outbound_chunk(
         || {
             let target = target.clone();
             let content = content.clone();
             let txn_id = txn_id.clone();
-            let route = route.clone();
+            let route = &route;
             let reply = chunk.matrix_reply.as_ref();
             async move {
                 // Re-check on each retry as well as each chunk. A sync or
                 // detach during backoff must not send to an obsolete route.
-                let _guard = route.guard().await?;
+                let guard = route.guard().await?;
                 let cache = route.feedback.upgrade();
                 let reserved = if let (Some(cache), Some(reply)) = (&cache, reply)
                     && feedback::plaintext(target.room())
                 {
-                    cache.lock().await.reserve(reply, &route)
+                    cache.lock().await.reserve(reply, route)
                 } else {
                     false
                 };
@@ -357,15 +354,7 @@ async fn send_response_chunk(
                     .send_with_transaction_id(content, &txn_id)
                     .await
                     .map_err(anyhow::Error::new)?;
-                if reserved && let (Some(cache), Some(reply)) = (cache, reply) {
-                    let mut cache = cache.lock().await;
-                    if feedback::plaintext(target.room()) {
-                        cache.acknowledge(reply, &route, id);
-                    } else {
-                        cache.reset_room(target.room().room_id());
-                    }
-                }
-                Ok(())
+                Ok((guard, id, cache.filter(|_| reserved)))
             }
         },
         |error: &anyhow::Error| {
@@ -373,8 +362,31 @@ async fn send_response_chunk(
                 .downcast_ref::<matrix_sdk::Error>()
                 .is_some_and(is_transient_matrix_send_error)
         },
-    )
-    .await
+    );
+    // Stop may interrupt the request or its backoff, but not bookkeeping
+    // after SDK success. Keep the route gate through feedback and let the
+    // scoped reconciler drain the receipt and durable progress.
+    let mut detached = route.stop.subscribe();
+    let (_guard, id, cache) = tokio::select! {
+        biased;
+        _ = scope.stopped() => anyhow::bail!("Matrix generation stopped"),
+        _ = detached.wait_for(|stop| *stop) => anyhow::bail!("Matrix route stopped"),
+        result = send => result?,
+    };
+    #[cfg(test)]
+    {
+        route.ack_gate.0.notify_one();
+        drop(route.ack_gate.1.lock().await);
+    }
+    if let (Some(cache), Some(reply)) = (cache, chunk.matrix_reply.as_ref()) {
+        let mut cache = cache.lock().await;
+        if feedback::plaintext(target.room()) {
+            cache.acknowledge(reply, &route, id);
+        } else {
+            cache.reset_room(target.room().room_id());
+        }
+    }
+    Ok(())
 }
 
 // Give the server ample time beyond the renewal interval; the SDK typing_notice
@@ -2382,6 +2394,8 @@ async fn attach_once(
         active: Mutex::new(true),
         stop,
         feedback: Arc::downgrade(&attached.feedback),
+        #[cfg(test)]
+        ack_gate: Default::default(),
     });
     drop(route.guard().await?);
     let typing = typing::attach(session_db, target.room().clone(), stopped).await?;

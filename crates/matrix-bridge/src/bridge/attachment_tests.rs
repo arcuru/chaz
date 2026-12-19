@@ -119,6 +119,7 @@ impl Fixture {
             session_db_id: db.root_id().to_string(),
             active: Mutex::new(true),
             stop,
+            ack_gate: Default::default(),
             feedback: Default::default(),
         })
     }
@@ -399,6 +400,7 @@ async fn outbound_route_refuses_both_ambiguities_and_explicit_detach_restores_or
                     RoomTarget::timeline(room.clone()),
                     route.clone(),
                     chunk,
+                    OutboundScope::new(route.stop.subscribe()),
                 ))
             }
         },
@@ -635,6 +637,7 @@ async fn detach_stops_delivery_and_approval_observers_without_history_replay() {
                     RoomTarget::timeline(room.clone()),
                     route.clone(),
                     chunk,
+                    OutboundScope::new(route.stop.subscribe()),
                 ))
             }
         },
@@ -1256,6 +1259,120 @@ async fn approval_reaction_cannot_resolve_another_rooms_request() {
         Some(ApprovalDecision::Approve)
     );
     assert!(pending.slots.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn matrix_response_stop_drains_only_acknowledged_chunks() {
+    use std::time::Duration;
+
+    for acknowledged in [false, true] {
+        let fx = Fixture::new().await;
+        let db = fx.bound().await;
+        let server = fx.server().await;
+        let (http, room) = mock_room().await;
+        if !acknowledged {
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/.*"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"event_id":"$late"}))
+                        .set_delay(Duration::from_secs(60)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&http)
+                .await;
+        }
+        let attach = async || {
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let attached = Arc::new(Channels {
+                bindings: Mutex::new(Some(HashMap::new())),
+                stopped,
+                observer_tasks: Default::default(),
+                feedback: Default::default(),
+            });
+            attach_once(
+                &attached,
+                &db,
+                RoomTarget::timeline(room.clone()),
+                &server,
+                LOGIN,
+                "default",
+                Arc::new(ApprovalRelay {
+                    slots: Mutex::default(),
+                }),
+            )
+            .await
+            .unwrap();
+            let channel = attached
+                .bindings
+                .lock()
+                .await
+                .take()
+                .unwrap()
+                .into_values()
+                .next()
+                .unwrap();
+            (stop, channel)
+        };
+        let receipts = async || {
+            Session::new(ConversationId(db.root_id().to_string()), db.clone())
+                .await
+                .entries()
+                .iter()
+                .filter(|entry| entry.bridge_role() == Some(BridgeEventRole::Receipt))
+                .count()
+        };
+        let (stop, channel) = attach().await;
+        let route = channel.route.clone();
+        let gate = route.ack_gate.1.lock().await;
+        let write = tokio::spawn({
+            let db = db.clone();
+            async move { outbound(&db, ROOM, "response").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if acknowledged {
+                route.ack_gate.0.notified().await;
+            } else {
+                while sent(&http).await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .expect("response must reach the intended SDK boundary");
+        stop.send_replace(true);
+        let mut finish = Box::pin(channel.finish());
+        if acknowledged {
+            assert!(futures::poll!(&mut finish).is_pending());
+        }
+        drop(gate);
+        tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap();
+        write.await.unwrap();
+        assert_eq!(receipts().await, usize::from(acknowledged));
+        let (_stop, next) = tokio::time::timeout(Duration::from_secs(5), attach())
+            .await
+            .unwrap();
+        let paths: Vec<_> = http
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.url.path().to_owned())
+            .filter(|p| p.contains("/send/m.room.message/"))
+            .collect();
+        assert_eq!(paths.len(), if acknowledged { 1 } else { 2 });
+        assert_eq!(
+            paths.first(),
+            paths.last(),
+            "retry must reuse the transaction"
+        );
+        assert_eq!(receipts().await, 1);
+        next.finish().await;
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]
