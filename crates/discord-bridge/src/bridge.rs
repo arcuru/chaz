@@ -114,7 +114,7 @@ impl Bridge for DiscordBridge {
         let mut client = tokio::select! {
             biased;
             () = self.scope.stopped() => return Ok(()),
-            client = Client::builder(&token, intents).event_handler(handler) => client?,
+            client = Client::builder(&token, intents).event_handler(Gateway(Arc::new(handler))) => client?,
         };
 
         info!(
@@ -179,7 +179,7 @@ impl Handler {
 
     /// Inbound path, fallible so the trait method can log uniformly. Returns
     /// `Ok(())` for ignored messages (bot/self/not-allowed).
-    async fn handle_message(&self, ctx: &Context, msg: &Message) -> anyhow::Result<()> {
+    async fn handle_message(self: &Arc<Self>, ctx: &Context, msg: &Message) -> anyhow::Result<()> {
         // Never react to bots (covers our own messages and other integrations).
         if msg.author.bot {
             return Ok(());
@@ -234,12 +234,16 @@ impl Handler {
             return Ok(());
         }
 
-        let channel = msg.channel_id.get().to_string();
+        self.record_message(ctx.http.clone(), msg).await
+    }
 
-        // Resolve (or create) the session bound to this channel. On create this
-        // binds the channel into the session DB, attaches the owning agent as
-        // host (delegating session auth to the agent DB), and exposes the
-        // session on this bridge — so the daemon discovers and runs it.
+    // Creation can write long before add_entry. Admit the whole operation
+    // once, not just the delivery registration inside it.
+    async fn record_message(
+        self: &Arc<Self>,
+        http: Arc<Http>,
+        msg: &Message,
+    ) -> anyhow::Result<()> {
         let Some(agent_entry) = self.owning_agent_entry() else {
             error!(
                 owning_agent = %self.owning_agent,
@@ -247,45 +251,43 @@ impl Handler {
             );
             return Ok(());
         };
-        let (_conv_id, session_db) = self
-            .server
+        let channel_id = msg.channel_id;
+        let channel = channel_id.get().to_string();
+        let entry = inbound_user_entry(
+            "discord",
+            &self.login_id,
+            &channel,
+            &msg.author.name,
+            msg.author.global_name.clone(),
+            &msg.content,
+            Some(msg.id.get().to_string()),
+        );
+        let handler = self.clone();
+        self.scope
+            .register(async move {
+                let (id, db) = handler.channel_session(&agent_entry, &channel).await?;
+                handler.attach_once(http, channel_id, &db, &id.0).await?;
+                Session::try_new(id, db).await?.add_entry(entry).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn channel_session(
+        &self,
+        agent: &DbEntry,
+        channel: &str,
+    ) -> anyhow::Result<(ConversationId, eidetica::Database)> {
+        self.server
             .registry()
             .get_or_create_channel_session(
-                &agent_entry,
+                agent,
                 &self.login_id,
                 "discord",
                 &self.login_id,
-                &channel,
+                channel,
             )
-            .await?;
-        let session_db_id = session_db.root_id().to_string();
-
-        // Install the reconciler once per session: outbound delivery is the
-        // lib's job; we only supply the Discord send closure.
-        self.attach_once(
-            ctx.http.clone(),
-            msg.channel_id,
-            &session_db,
-            &session_db_id,
-        )
-        .await?;
-
-        // Stamp transport provenance so an agent's reply routes back here. This
-        // is the bridge's whole inbound job — the daemon runs the agent.
-        let display = msg.author.global_name.clone();
-        let mut session = Session::new(ConversationId(session_db_id), session_db).await;
-        session
-            .add_entry(inbound_user_entry(
-                "discord",
-                &self.login_id,
-                &channel,
-                &msg.author.name,
-                display,
-                &msg.content,
-                Some(msg.id.get().to_string()),
-            ))
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Install durable outbound delivery for `(channel, session)` exactly once
@@ -302,55 +304,50 @@ impl Handler {
         session_db_id: &str,
     ) -> anyhow::Result<()> {
         let key = (channel_id.get().to_string(), session_db_id.to_string());
-        let attached = self.attached.clone();
-        let pending = self.pending.clone();
-        let session_db = session_db.clone();
+        // Both callers already hold a generation permit. Don't require a
+        // second admission to finish a write after the gateway closes.
+        let mut attached = tokio::select! {
+            biased;
+            () = self.scope.stopped() => return Ok(()),
+            attached = self.attached.lock() => attached,
+        };
+        if attached.contains_key(&key) {
+            return Ok(());
+        }
         let binding = DeliveryBinding::new("discord", &self.login_id, &key.0, session_db_id);
         let store = DeliveryStore::new(self.server.registry().chaz_peer().clone());
-        let agents = self.server.agents_arc();
-        let owner = self.owning_agent.clone();
         let scope = self.scope.clone();
-        // Registration includes progress writes and the first delivery pass.
-        // Keep it on the generation runtime even if Serenity drops this handler.
-        self.scope
-            .register(async move {
-                let mut attached = attached.lock().await;
-                if attached.contains_key(&key) {
-                    return Ok(());
-                }
-                // Same session DB, two watchers: deliver agent replies, and surface
-                // tool-approval prompts the daemon proxied here.
-                attach_approval_watcher(
-                    &session_db,
+        // Same session DB, two watchers: deliver agent replies, and surface
+        // tool-approval prompts the daemon proxied here.
+        attach_approval_watcher(
+            session_db,
+            http.clone(),
+            channel_id,
+            self.pending.clone(),
+            scope.clone(),
+        )
+        .await?;
+        let reconciler = DeliveryReconciler::attach_scoped(
+            scope.clone(),
+            session_db.clone(),
+            store,
+            binding,
+            self.server.agents_arc(),
+            self.owning_agent.clone(),
+            |body| chunk_message_chars(body, DISCORD_MESSAGE_LIMIT),
+            move |chunk| {
+                Box::pin(send_chunk(
+                    scope.receiver(),
                     http.clone(),
                     channel_id,
-                    pending,
-                    scope.clone(),
-                )
-                .await?;
-                let reconciler = DeliveryReconciler::attach_scoped(
-                    scope.clone(),
-                    session_db,
-                    store,
-                    binding,
-                    agents,
-                    owner,
-                    |body| chunk_message_chars(body, DISCORD_MESSAGE_LIMIT),
-                    move |chunk| {
-                        Box::pin(send_chunk(
-                            scope.receiver(),
-                            http.clone(),
-                            channel_id,
-                            chunk,
-                        ))
-                    },
-                )
-                .await?;
-                info!(session_db_id = %key.1, "Discord outbound delivery installed");
-                attached.insert(key, reconciler);
-                Ok(())
-            })
-            .await
+                    chunk,
+                ))
+            },
+        )
+        .await?;
+        info!(session_db_id = %key.1, "Discord outbound delivery installed");
+        attached.insert(key, reconciler);
+        Ok(())
     }
 
     /// On connect, reattach every Discord channel already bound to this login
@@ -358,7 +355,7 @@ impl Handler {
     /// Discovered by walking the owning agent's session registry — the sessions
     /// exposed on this bridge — and reading each session's bindings. Mirrors
     /// the Matrix bridge's startup reattach.
-    async fn reattach_existing_channels(&self, http: Arc<Http>) {
+    async fn reattach_existing_channels(self: &Arc<Self>, http: Arc<Http>) {
         let Some(agent_entry) = self.owning_agent_entry() else {
             info!("Owning agent not hosted yet; skipping startup reattach");
             return;
@@ -403,14 +400,19 @@ impl Handler {
     /// Install the response-delivery reconciler for an already-bound channel
     /// (no inbound entry, no agent run — the daemon runs the agent).
     async fn reattach_channel(
-        &self,
+        self: &Arc<Self>,
         http: Arc<Http>,
         channel: &str,
         session_db_id: &str,
     ) -> anyhow::Result<()> {
-        let (_conv_id, session_db) = self.server.registry().open_session(session_db_id).await?;
         let channel_id = ChannelId::new(channel.parse::<u64>()?);
-        self.attach_once(http, channel_id, &session_db, session_db_id)
+        let handler = self.clone();
+        let id = session_db_id.to_owned();
+        self.scope
+            .register(async move {
+                let (_, db) = handler.server.registry().open_session(&id).await?;
+                handler.attach_once(http, channel_id, &db, &id).await
+            })
             .await
     }
 
@@ -418,7 +420,7 @@ impl Handler {
     /// first; everything else normalizes to `/<inner>` and runs through the
     /// shared parser/dispatch — the same grammar Matrix and the TUI use.
     async fn handle_command(
-        &self,
+        self: &Arc<Self>,
         ctx: &Context,
         msg: &Message,
         inner: &str,
@@ -461,7 +463,7 @@ impl Handler {
 
     /// Run a parsed shared command against this channel's session.
     async fn dispatch_shared(
-        &self,
+        self: &Arc<Self>,
         cmd: commands::Command,
         channel_id: ChannelId,
     ) -> anyhow::Result<CommandOutcome> {
@@ -472,16 +474,12 @@ impl Handler {
                 self.owning_agent
             )));
         };
-        let (_conv_id, session_db) = self
-            .server
-            .registry()
-            .get_or_create_channel_session(
-                &agent_entry,
-                &self.login_id,
-                "discord",
-                &self.login_id,
-                &channel,
-            )
+        // A command can create a channel too. Drain the binding, not
+        // arbitrary command execution or the gateway reply.
+        let handler = self.clone();
+        let (_, session_db) = self
+            .scope
+            .register(async move { handler.channel_session(&agent_entry, &channel).await })
             .await?;
         let session_db_id = session_db.root_id().to_string();
         let backend = BackendManager::new(&self.config.backends, self.secrets.clone());
@@ -999,11 +997,15 @@ async fn while_open(mut shutdown: watch::Receiver<bool>, event: impl Future<Outp
     }
 }
 
+// Serenity borrows its event handler. Keep an owned handle for work that
+// must outlive the callback and its isolated transport runtime.
+struct Gateway(Arc<Handler>);
+
 #[async_trait]
-impl EventHandler for Handler {
+impl EventHandler for Gateway {
     async fn message(&self, ctx: Context, msg: Message) {
-        while_open(self.scope.receiver(), async {
-            if let Err(e) = self.handle_message(&ctx, &msg).await {
+        while_open(self.0.scope.receiver(), async {
+            if let Err(e) = self.0.handle_message(&ctx, &msg).await {
                 error!(channel = %msg.channel_id, "Discord inbound error: {e}");
             }
         })
@@ -1011,14 +1013,14 @@ impl EventHandler for Handler {
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
-        while_open(self.scope.receiver(), async {
+        while_open(self.0.scope.receiver(), async {
             info!(bot = %ready.user.name, "Discord bridge connected");
             // Remember our own id so we ignore the seed reactions we post on
             // approval prompts.
-            *self.bot_id.lock().await = Some(ready.user.id);
+            *self.0.bot_id.lock().await = Some(ready.user.id);
             // Reattach already-bound channels so the daemon's scheduled output
             // flows without an inbound message first.
-            self.reattach_existing_channels(ctx.http.clone()).await;
+            self.0.reattach_existing_channels(ctx.http.clone()).await;
         })
         .await;
     }
@@ -1027,15 +1029,15 @@ impl EventHandler for Handler {
     /// reacted-to message up in `pending` and write the decision back into its
     /// session DB.
     async fn reaction_add(&self, ctx: Context, add: Reaction) {
-        while_open(self.scope.receiver(), async {
-            let bot_id = *self.bot_id.lock().await;
+        while_open(self.0.scope.receiver(), async {
+            let bot_id = *self.0.bot_id.lock().await;
             let channel_id = add.channel_id;
             if let Err(e) = handle_approval_reaction(
-                &self.scope,
+                &self.0.scope,
                 add,
-                &self.pending,
+                &self.0.pending,
                 bot_id,
-                &self.allowed_users,
+                &self.0.allowed_users,
                 &ctx.http,
             )
             .await
@@ -1141,6 +1143,213 @@ mod tests {
             .ratelimiter_disabled(true)
             .build();
         (listener, http)
+    }
+
+    async fn inbound_server() -> (Instance, Arc<Server>) {
+        use chaz_core::{
+            agent::{Agent, AgentRegistry},
+            agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
+            extension::ExtensionHub,
+            hosted_index::HostedIndex,
+            security::{LeakDetector, LeakPolicy, SecurityContext},
+            session::SessionRegistry,
+            tool::{ToolPolicyRegistry, ToolRegistry},
+            tool_host::NativeToolHost,
+        };
+
+        let (instance, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("inbound", "test-password"),
+        )
+        .await
+        .unwrap();
+        let config = AgentDbConfig::default();
+        let (db, pubkey) = create_agent_db(
+            &mut user,
+            "default",
+            &config,
+            &AgentMeta {
+                display_name: Some("default".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        instance.enable_sync().await.unwrap();
+        let agents = Arc::new(AgentRegistry::default());
+        agents
+            .register(Agent::from_db_config("default", &config))
+            .unwrap();
+        let registry = Arc::new(
+            SessionRegistry::new(instance.clone(), user, agents.clone())
+                .await
+                .unwrap(),
+        );
+        let index = HostedIndex::empty("agent");
+        index.register(DbEntry {
+            db_id: db.id(),
+            pubkey,
+            display_name: "default".into(),
+        });
+        let secrets = SecretStore::new(registry.chaz_peer().clone()).await;
+        let server = Server::new(
+            registry,
+            agents,
+            index,
+            HostedIndex::empty("bank"),
+            HostedIndex::empty("skill_bank"),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToolPolicyRegistry::empty()),
+            SecurityContext {
+                leak_detector: LeakDetector::new(LeakPolicy::default()),
+                auto_approved_tools: HashSet::new(),
+                approval_callback: None,
+            },
+            HashMap::new(),
+            Default::default(),
+            Arc::new(NativeToolHost::new()),
+            Arc::new(ExtensionHub::new()),
+            BackendManager::new(&None, secrets),
+            Arc::new(chaz_core::mcp::McpRegistry::new()),
+            None,
+        );
+        (instance, server)
+    }
+
+    async fn inbound_handler(server: Arc<Server>) -> (watch::Sender<bool>, Arc<Handler>) {
+        let (stop, gate) = watch::channel(false);
+        let secrets = SecretStore::new(server.registry().chaz_peer().clone()).await;
+        let handler = Handler {
+            scope: OutboundScope::new(gate),
+            server,
+            login_id: "test-login".into(),
+            owning_agent: "default".into(),
+            secrets,
+            config: Config::default(),
+            allowed_users: Default::default(),
+            attached: Default::default(),
+            seen_messages: Default::default(),
+            message_counts: Default::default(),
+            pending: Arc::new(ApprovalRelay {
+                slots: Mutex::default(),
+            }),
+            bot_id: Default::default(),
+        };
+        (stop, Arc::new(handler))
+    }
+
+    fn inbound_message(id: u64, content: &str) -> Message {
+        let mut msg = Message::default();
+        msg.id = MessageId::new(id);
+        msg.channel_id = TEST_CHANNEL;
+        msg.author.id = UserId::new(9);
+        msg.author.name = "test-user".into();
+        msg.content = content.into();
+        msg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_message_callbacks_leave_admitted_inbounds_for_drain() {
+        for after_publication in [false, true] {
+            assert!(
+                timeout(Duration::from_secs(10), canceled_inbound(after_publication))
+                    .await
+                    .is_ok(),
+                "inbound timed out (after_publication={after_publication})"
+            );
+        }
+    }
+
+    async fn canceled_inbound(after_publication: bool) {
+        let (_instance, server) = inbound_server().await;
+        let (_listener, http) = offline_discord_http().await;
+        let http = Arc::new(http);
+        let (stop, handler) = inbound_handler(server.clone()).await;
+        let agent = handler.owning_agent_entry().unwrap();
+        let channel = TEST_CHANNEL.get().to_string();
+        let registry = server.registry();
+        let login = &handler.login_id;
+        let find = || registry.find_channel_session(&agent, login, "discord", login, &channel);
+        let gate = if after_publication {
+            Some(handler.attached.lock().await)
+        } else {
+            None
+        };
+
+        let first = inbound_message(11, "first inbound");
+        tokio::task::yield_now().await;
+        let mut callback = Box::pin(while_open(handler.scope.receiver(), async {
+            handler.record_message(http.clone(), &first).await.unwrap();
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // The first poll registers the work, but its spawned task cannot run
+        // until this test yields on the current-thread runtime.
+        assert!(callback.as_mut().poll(&mut cx).is_pending());
+        let published = if after_publication {
+            Some(loop {
+                if let Some((conv, db)) = find().await.unwrap() {
+                    let session = Session::try_new(conv, db.clone()).await.unwrap();
+                    assert!(
+                        session.entries().is_empty(),
+                        "inbound must wait for attachment"
+                    );
+                    break db.root_id().to_string();
+                }
+                tokio::task::yield_now().await;
+            })
+        } else {
+            None
+        };
+        stop.send_replace(true);
+        assert!(callback.as_mut().poll(&mut cx).is_ready());
+        drop(callback);
+        let mut drained = Box::pin(handler.scope.drain());
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
+        drop(gate);
+        drained.await;
+
+        let (_, db) = find()
+            .await
+            .unwrap()
+            .expect("drain must leave a published session");
+        let sid = db.root_id().to_string();
+        if let Some(published) = published {
+            assert_eq!(published, sid);
+        }
+
+        let second = inbound_message(12, "second inbound");
+        assert!(handler.record_message(http.clone(), &second).await.is_err());
+        let (_next_stop, next) = inbound_handler(server.clone()).await;
+        next.record_message(http, &second).await.unwrap();
+        let (conv, db) = find().await.unwrap().unwrap();
+        assert_eq!(db.root_id().to_string(), sid);
+        let session = Session::try_new(conv, db).await.unwrap();
+        let inbounds: Vec<_> = session
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let source = entry.routing.as_ref()?.source.as_ref()?;
+                (source.transport == "discord"
+                    && source.login_id == login.as_str()
+                    && source.channel == channel)
+                    .then_some((source.message_id.as_deref(), entry.content.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            inbounds,
+            [
+                (Some("11"), "first inbound"),
+                (Some("12"), "second inbound")
+            ]
+        );
+        assert_eq!(
+            registry
+                .find_sessions_by_source(&format!("discord:{channel}"))
+                .await
+                .unwrap(),
+            [sid],
+        );
+        server.shutdown().await;
     }
 
     #[tokio::test]

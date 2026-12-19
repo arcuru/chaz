@@ -11,8 +11,14 @@ approval, discovery, and native data operations. Long-lived service executors
 replace a failed connection only after tearing down the complete prior Chaz
 runtime, then rebuild hooks and reconcile durable request state.
 
-`instance::supervise_service` owns each generation. Its liveness probe is a
-read with a deadline (`SERVICE_READ_DEADLINE`); expiry is a typed
+`instance::supervise_service` borrows the caller's installed generation. The
+caller must signal shutdown and keep awaiting supervision. The daemon and
+service bridges share that signal with `ServiceStartup` because supervision
+awaits each rebuild directly. Dropping either future can interrupt cleanup
+or discard a candidate that already started background tasks.
+
+The liveness probe is a read with a deadline (`SERVICE_READ_DEADLINE`);
+expiry is a typed
 `ConnectError::Unresponsive` generation fault, not a transient disconnect,
 because one ordered service connection cannot make progress past a stuck
 response. For cold daemon startup and service rebuilds, `ServiceStartup`
@@ -55,6 +61,15 @@ of an installed generation is terminal until a successful probe started after
 `ServiceGeneration::reconciled` (startup gate open and first resident
 adoption scan settled) re-arms recovery. A fault leaves supervision
 quiescent until an explicit stop rather than restart cycling.
+
+Discord hands ordinary messages to the parent runtime after filtering and
+quota checks. One admission covers channel creation, binding, host registration,
+publication, delivery setup and the inbound entry write. A shared command also
+drains its channel lookup or creation, not the command itself. A healthy stop
+rejects new work and waits for admitted writes even if Serenity drops the
+callback. The next message reuses the published session. A service fault can
+still interrupt writes: lookup only finds sessions exposed on this login. It
+cannot repair an unpublished session or replay a missing message.
 
 Discord serializes each poll of a reply, prompt, reaction or delivery retry
 with the generation fence. Text and reaction callbacks hand approval decisions

@@ -342,6 +342,8 @@ impl ServiceGeneration for crate::server::BuiltServer {
 
 /// One shutdown listener across cold construction, supervision and rebuilds.
 /// Clones share the same signal, even while a build owns the supervisor's poll.
+/// Drive construction futures to completion. Dropping one can discard a
+/// candidate without draining started writes or stopping background tasks.
 #[derive(Clone)]
 pub struct ServiceStartup {
     shutdown: futures::future::Shared<futures::future::BoxFuture<'static, Option<ShutdownSignal>>>,
@@ -592,8 +594,14 @@ fn is_transient_rebuild_error(error: &anyhow::Error) -> bool {
         )
 }
 
-/// Supervise a borrowed generation. Terminal/error exits and reconnection all
-/// settle its cleanup first; cancellation leaves ownership with the caller.
+/// Borrow the caller's installed generation and settle its cleanup before
+/// returning or rebuilding.
+///
+/// # Cancellation
+/// Signal shutdown and keep awaiting supervision. A rebuild is awaited
+/// directly, so it must observe the same signal (see [`ServiceStartup`]).
+/// Dropping supervision releases the borrow but does not finish cleanup
+/// or preserve a candidate owned by the rebuild future.
 pub async fn supervise_service<G, Rebuild, RebuildFuture, Shutdown, ShutdownFuture>(
     generation: &mut G,
     rebuild: Rebuild,
@@ -609,7 +617,8 @@ where
     supervise_service_within(generation, rebuild, shutdown, SERVICE_READ_DEADLINE).await
 }
 
-/// [`supervise_service`] with an explicit liveness-read deadline.
+/// [`supervise_service`] with an explicit liveness-read deadline and the
+/// same requirement to signal shutdown rather than cancel the future.
 ///
 /// A disconnect rebuilds at most once per recovery epoch: the replacement must
 /// pass a probe started after startup reconciliation to re-arm recovery.
@@ -777,8 +786,9 @@ async fn fault_until_shutdown<T>(
     Err(error)
 }
 
-/// No replacement over unresolved old ownership. The borrow survives cancelled
-/// close/reconnect futures; the old generation is replaced only after success.
+/// Clean up the installed generation before reconnecting and replace it only
+/// on success. Cancellation leaves the old value in the caller's slot, not
+/// necessarily running. It does not preserve an in-flight candidate.
 pub async fn replace_service_generation<G, Reconnect, ReconnectFuture>(
     generation: &mut G,
     reconnect: Reconnect,

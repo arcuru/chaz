@@ -284,8 +284,8 @@ pub async fn publish_service_login(
     Ok(())
 }
 
-/// Outbound work belonging to one bridge generation. The fence is monotonic:
-/// its sender sets it to true or closes it, never reopening the scope.
+/// Delivery and durable callback work belonging to one bridge generation.
+/// The sender sets the fence to true or closes it, never reopening the scope.
 #[derive(Clone)]
 pub struct OutboundScope {
     fenced: watch::Receiver<bool>,
@@ -338,7 +338,7 @@ impl OutboundScope {
         drop(self.active.write().await);
     }
 
-    /// Run attachment work on the parent runtime. Dropping the caller's
+    /// Run admitted work on the parent runtime. Dropping the caller's
     /// join future cannot cancel the work or release its permit early.
     pub async fn register<T: Send + 'static>(
         &self,
