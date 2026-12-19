@@ -689,7 +689,7 @@ pub(super) async fn fixture_reload(
 mod hydration_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use eidetica::backend::database::InMemory;
     use eidetica::{Instance, NewAccount};
@@ -716,7 +716,7 @@ mod tests {
         (instance, app)
     }
 
-    pub(super) fn tab(id: &str, db: eidetica::Database) -> Tab {
+    pub(in crate::bridge::tui) fn tab(id: &str, db: eidetica::Database) -> Tab {
         Tab {
             job: None,
             session_db_id: id.to_string(),

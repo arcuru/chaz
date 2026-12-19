@@ -42,6 +42,7 @@ mod activity_backend;
 mod branches;
 mod bridge_impl;
 mod components;
+mod composer_ui;
 mod creation;
 mod field_sheet;
 mod forks;
@@ -78,6 +79,7 @@ pub(super) type TaggedApproval = (String, u64, ApprovalExchange);
 
 enum Action {
     Key(KeyEvent),
+    Composer(composer_ui::Loaded),
     Mouse(MouseEvent),
     ApprovalRequest(TaggedApproval),
     /// A background catalog fetch finished. `Ok` carries the live model
@@ -674,6 +676,7 @@ pub(super) struct ListScroll {
 }
 
 pub(super) struct App {
+    composer_view: chaz_core::extension::composer::ComposerView,
     agent_defaults: HashMap<eidetica::entry::ID, components::Defaults>,
     agent_config_errors: HashMap<eidetica::entry::ID, String>,
     visible_peer_agents: std::ops::Range<usize>,
@@ -891,6 +894,7 @@ impl App {
     fn hub(agent_names: HashSet<String>) -> Self {
         Self {
             agent_defaults: HashMap::new(),
+            composer_view: Default::default(),
             agent_config_errors: HashMap::new(),
             visible_peer_agents: 0..0,
             jobs: jobs::JobsView::default(),

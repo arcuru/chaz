@@ -2,7 +2,7 @@
 use super::*;
 use eidetica::{Database, Snapshot, WriteCallback};
 use std::sync::{Mutex, atomic::AtomicU64};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, TryAcquireError, oneshot};
 
 static NEXT_OBSERVATION: AtomicU64 = AtomicU64::new(1);
 
@@ -10,8 +10,8 @@ pub(super) fn next_id() -> u64 {
     NEXT_OBSERVATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Preparing a tab can outlive the navigation that requested it: dropping an
-/// in-progress native verification read can lose another watch's publication.
+/// Admitted work outlives its caller: dropping a native verification read can
+/// lose another watch's publication, and dropping a commit is not rollback.
 /// Admission is before spawn, and shutdown drains only already admitted work.
 pub(super) struct Preparations {
     permits: Arc<Semaphore>,
@@ -23,6 +23,8 @@ pub(super) struct Sender {
     wake: Arc<Notify>,
     reads: Arc<Preparations>,
     preparations: Arc<Preparations>,
+    pub(super) composer_reads: Arc<Preparations>,
+    pub(super) composer_writes: Arc<Preparations>,
     bookmarks: branches::Bookmarks,
 }
 
@@ -38,6 +40,8 @@ pub(super) fn channel_with_bookmarks(bookmarks: branches::Bookmarks) -> (Sender,
             wake: wake.clone(),
             reads: Arc::new(Preparations::new(4)),
             preparations: Arc::new(Preparations::new(2)),
+            composer_reads: Arc::new(Preparations::new(2)),
+            composer_writes: Arc::new(Preparations::new(1)),
             bookmarks,
         },
         wake,
@@ -63,7 +67,12 @@ impl Sender {
     }
 
     pub(super) async fn drain(&self) {
-        tokio::join!(self.preparations.drain(), self.reads.drain());
+        tokio::join!(
+            self.preparations.drain(),
+            self.reads.drain(),
+            self.composer_reads.drain(),
+            self.composer_writes.drain(),
+        );
     }
 }
 
@@ -80,6 +89,22 @@ impl Preparations {
         work: impl Future<Output = Result<T, String>> + Send + 'static,
     ) -> Result<T, String> {
         let permit = self.acquire().await?;
+        self.run(permit, work).await
+    }
+
+    pub(super) fn try_prepare<T: Send + 'static>(
+        self: Arc<Self>,
+        work: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) -> Result<impl Future<Output = Result<T, String>> + Send + 'static, TryAcquireError> {
+        let permit = self.permits.clone().try_acquire_owned()?;
+        Ok(async move { self.run(permit, work).await })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        work: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) -> Result<T, String> {
         let (reply, result) = oneshot::channel();
         {
             let mut tasks = self.tasks.lock().expect("preparation lock poisoned");
@@ -95,7 +120,7 @@ impl Preparations {
         result.await.map_err(|_| "Presentation reader stopped")?
     }
 
-    pub(super) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    pub(super) async fn acquire(&self) -> Result<OwnedSemaphorePermit, String> {
         self.permits
             .clone()
             .acquire_owned()

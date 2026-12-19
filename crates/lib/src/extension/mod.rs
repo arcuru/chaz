@@ -19,6 +19,7 @@
 
 pub mod agent_state;
 pub mod caps;
+pub mod composer;
 pub mod context_strategy;
 pub mod durable_context;
 pub mod handler;
@@ -628,6 +629,11 @@ pub trait Extension: Send + Sync {
     /// Undeclared keys are not exposed through the generic field editor.
     fn setting_fields(&self) -> &'static [SettingField] {
         &[]
+    }
+
+    /// Optional pure TUI declaration, discovered without a runtime instance.
+    fn composer_ui(&self) -> Option<&'static composer::ComposerUi> {
+        None
     }
 
     // ---- Cap-based install path -----------------------------------------

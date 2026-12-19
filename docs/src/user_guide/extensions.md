@@ -9,6 +9,37 @@ Individual agents can also opt out of an extension just for themselves
 
 The `/extensions` command controls activation and settings.
 
+## Composer widgets and shortcuts
+
+Native extensions can add plain-text rows above or below the composer. The TUI looks up the active providers in its own build, even when connected to a separate executor. It checks both the session and the responding agent's activation, and requires existing native Write access. A widget is optional: an unavailable provider is hidden, and rows disappear before the composer, an approval prompt, or a service notice loses space.
+
+| Control                                            | What it does                                                                                                                                               |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/extensions add NAME` / `/extensions remove NAME` | Show or hide that extension's contribution for the current session without a model turn. Agent opt-outs still apply.                                       |
+| Bare **F3–F12** (if declared)                      | Run a local state-only action in unobstructed writable chat. Modified keys, reported repeats/releases, observers, approvals, and overlays do not dispatch. |
+| **F1**, **F2**, and other host or editor keys      | Remain owned by the TUI. Duplicate eligible claims disable that key for every claimant and produce a warning in the TUI log.                               |
+
+State belongs to the pair of session root and extension name in this peer's `chaz_peer` database. It survives tab closure, TUI restart, and disable/re-enable; it neither travels to another peer nor follows a fork. If a value is unavailable, the TUI hides the affected widget and suppresses its shortcuts until a later read succeeds. The [native API](../architecture/extensions.md#composer-ui-declarations) explains how extensions declare rows and actions.
+
+Local TUIs running as the same OS user can share that peer. Only one composer shortcut can update it at a time, even across sessions. If an action is already pending in this TUI, it shows `Composer shortcut busy; retry after it finishes`. If the shared lock is busy or unavailable, it shows `Composer shortcut not applied; retry`. There is no write queue.
+
+The TUI waits up to 10 seconds for a shortcut result. If it reports `Composer shortcut outcome unknown; check state before using it again`, the write may still finish. The TUI refreshes the widget but does not repeat the shortcut. An unchanged widget just after the timeout does not mean the write failed. Switching tabs stops waiting for the old tab's result and lets the new tab read its widget without waiting for that write.
+
+The lock uses the effective OS user's account home, not `$HOME` or XDG settings. That home must be an existing absolute directory, owned by the effective user and not writable by group or others. The effective user must be able to create or write the private `.chaz-composer-locks` directory (mode `0700`) and its lock files (mode `0600`). If these requirements are not met, shortcuts do not write; widgets can still display. The lock does not span machines or OS accounts.
+
+### Walk through a counter
+
+The counter is a native test extension, not a built-in you can enable in a stock TUI. Run the fixtures from the source tree without a model or a live terminal:
+
+```sh
+nix run .#test -- -E 'test(composer_counter_works_on_both_install_paths) | test(composer_unix_clients_reject_overlapping_write_and_reopen)'
+```
+
+1. On both catalog install paths, the first session projects `Count: 0` above the composer and `F4: increment` below it. The fixture applies F4 twice and reopens the session: it reads `Count: 2` with no session log changes. The second session remains at `Count: 0`.
+2. Disabling `counter` at the session or agent hides it and rejects its key. Re-enabling restores `Count: 2`. Adding `other-counter` then rejects F4 with `F4: conflicting composer shortcuts (counter, other-counter)`.
+3. With an unsupported saved state version, the fixture reads no counter row but can still use `other-counter` on F5. Restoring the saved value brings back `Count: 2`.
+4. A separate fixture starts at `Count: 0` with two clients connected to a disposable Unix socket. While the first update is staged, the second receives `composer write busy; retry shortcut`. After the first commits, the second retries; a newly connected client reads `Count: 2`. This fixture uses a temporary lock directory.
+
 ## Built-in extension catalog
 
 These ship in the chaz binary today. The "Provides" column lists the

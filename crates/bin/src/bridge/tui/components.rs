@@ -629,22 +629,5 @@ pub(super) fn select_agent(
     meta: &SessionMeta,
     keys: &[PublicKey],
 ) -> (String, Option<DbEntry>) {
-    let index = server.agent_index();
-    let agents = server.agents();
-    let hosted = keys
-        .iter()
-        .filter_map(|key| index.find_by_pubkey(key))
-        .find(|entry| agents.get(&entry.display_name).is_some());
-    if let Some(entry) = hosted {
-        return (entry.display_name.clone(), Some(entry));
-    }
-    let name = meta
-        .agent_name
-        .as_deref()
-        .and_then(|name| agents.get(name))
-        .or_else(|| agents.default_agent())
-        .map(|agent| agent.name)
-        .unwrap_or_default();
-    let entry = index.find_by_name(&name);
-    (name, entry)
+    server.frontend_agent(meta, keys)
 }

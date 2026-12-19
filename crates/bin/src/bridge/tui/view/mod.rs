@@ -51,7 +51,7 @@ pub(super) use content::plain_command_text;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
-mod list_tests;
+pub(super) mod list_tests;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
@@ -860,6 +860,33 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                 .saturating_sub(3 + approval_h + ext_status_h + backend_status_h)
                 .max(3),
         );
+    // Optional rows only use space left after the complete host layout.
+    let mut widget_budget = f
+        .area()
+        .height
+        .saturating_sub(3 + approval_h + ext_status_h + backend_status_h + composer_h);
+    let widget_rows = |above: bool, budget: &mut u16| {
+        let limit = *budget as usize;
+        let rows: Vec<_> = app
+            .composer_view
+            .rows
+            .values()
+            .filter_map(|text| {
+                if above {
+                    text.above.as_ref()
+                } else {
+                    text.below.as_ref()
+                }
+            })
+            .filter(|line| !line.trim().is_empty())
+            .take(limit)
+            .cloned()
+            .collect();
+        *budget -= rows.len() as u16;
+        rows
+    };
+    let above = widget_rows(true, &mut widget_budget);
+    let below = widget_rows(false, &mut widget_budget);
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -870,7 +897,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         Constraint::Length(if app.active().live.worker_observer {
             1
         } else {
-            composer_h
+            composer_h + above.len() as u16 + below.len() as u16
         }),
     ])
     .split(f.area());
@@ -1325,9 +1352,25 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .branch
         .as_ref()
         .map(super::branches::View::prompt);
+    let [above_area, composer_area, below_area] = Layout::vertical([
+        Constraint::Length(above.len() as u16),
+        Constraint::Min(0),
+        Constraint::Length(below.len() as u16),
+    ])
+    .areas(chunks[6]);
+    for (area, rows) in [(above_area, above), (below_area, below)] {
+        for (i, row) in rows.iter().enumerate() {
+            let line = content::clipped(row, area.width);
+            widgets::status_strip(
+                f,
+                Rect::new(area.x, area.y + i as u16, area.width, 1),
+                &line,
+            );
+        }
+    }
     render_composer(
         f,
-        chunks[6],
+        composer_area,
         &composer,
         if let Some(prompt) = &branch_prompt {
             prompt
@@ -1341,7 +1384,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         app.overlay.is_none(),
         app.overlay.is_none() && !has_approval,
     );
-    render_completion_popup(f, app, chunks[1], chunks[6]);
+    render_completion_popup(f, app, chunks[1], composer_area);
 }
 
 fn render_composer(
@@ -3214,6 +3257,52 @@ mod chat_frame_tests {
     /// read them back off the tail of the buffer.
     fn composer_rows(rows: &[String], box_height: usize) -> Vec<String> {
         rows[rows.len() - box_height..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn composer_widgets_clip_and_yield_to_the_host_layout() {
+        let mut app = test_app("draft", 5).await;
+        app.composer_view.rows.insert(
+            "fixture",
+            chaz_core::extension::composer::ComposerText {
+                above: Some("above\u{1b}[31m\n界界界界界界界界界界".into()),
+                below: Some("below".into()),
+            },
+        );
+        let (rows, cursor) = draw(&mut app, 18, 16);
+        let find = |prefix: &str| {
+            rows.iter()
+                .position(|line| line.starts_with(prefix))
+                .unwrap()
+        };
+        assert!(find("above") < find("╭ > "));
+        assert!(find("╰") < find("below"));
+        assert!(!rows.join("\n").contains('\u{1b}'));
+        assert!(rows[find("above")].contains('…'));
+        assert_eq!(
+            rows[cursor.1 as usize].chars().take(6).collect::<String>(),
+            "│draft"
+        );
+
+        let (decision_tx, _rx) = tokio::sync::oneshot::channel();
+        app.active_mut().pending_approval = Some(chaz_core::bridge::ApprovalExchange {
+            info: chaz_core::tool::ToolApprovalInfo {
+                name: "fixture".into(),
+                arguments_display: "{}".into(),
+                risk_level: chaz_core::tool::RiskLevel::Low,
+            },
+            decision_tx,
+        });
+        app.backend_notice = Some("Offline".into());
+        let (rows, _) = draw(&mut app, 32, 11);
+        let screen = rows.join("\n");
+        for text in ["approval", "Offline", "draft"] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        assert!(
+            !screen.contains("above") && !screen.contains("below"),
+            "{screen}"
+        );
     }
 
     #[tokio::test]
