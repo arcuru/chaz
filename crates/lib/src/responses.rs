@@ -679,7 +679,14 @@ fn parse_response(
             }
             Some("function_call") => {
                 let arguments = required_string(item, "arguments")?;
-                if !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object()) {
+                let name = required_string(item, "name")?;
+                // The runtime must settle a contracted finish call, including
+                // bad JSON, with feedback paired to the unchanged native item.
+                let contracted_finish =
+                    require_final_reply && name == crate::output_contract::FINISH;
+                if !contracted_finish
+                    && !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
+                {
                     return Err(LlmError::InvalidRequest {
                         message: "Responses function arguments are not a complete JSON object"
                             .into(),
@@ -687,7 +694,7 @@ fn parse_response(
                 }
                 calls.push(ToolCallRequest {
                     id: required_string(item, "call_id")?.into(),
-                    name: required_string(item, "name")?.into(),
+                    name: name.into(),
                     arguments: arguments.into(),
                 });
             }

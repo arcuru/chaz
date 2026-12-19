@@ -201,7 +201,7 @@ impl<'de> Deserialize<'de> for RespBlock {
         }
 
         // Internally tagged serde enums buffer fields before decoding them,
-        // losing the original bytes needed to validate spawn arguments.
+        // losing the original bytes needed to validate spawn and finish arguments.
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         let tag: Tag = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
         match tag.kind.as_str() {
@@ -212,7 +212,9 @@ impl<'de> Deserialize<'de> for RespBlock {
             "tool_use" => {
                 let ToolUse { id, name, input } =
                     serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
-                let arguments = if crate::output_contract::is_spawn_tool(&name) {
+                let arguments = if crate::output_contract::is_spawn_tool(&name)
+                    || name == crate::output_contract::FINISH
+                {
                     input.get().to_owned()
                 } else {
                     serde_json::from_str::<Value>(input.get())
@@ -1367,18 +1369,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_wire_preserves_raw_spawn_inputs_for_admission() {
+    async fn anthropic_wire_preserves_raw_spawn_and_finish_inputs() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
         let server = MockServer::start().await;
         let agent = r#"{"agent_ref":"default","task":"review","output_schema":{"type":"array","ty\u0070e":"object"}}"#;
         let worker = r#"{"name":"helper","task":"review","output_schema":null,"output\u005fschema":{"type":"object"}}"#;
+        let fractional = r#"{"n":1.00000000000000001}"#;
+        let duplicate = r#"{"n":1,"n":2}"#;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
                 format!(
                     r#"{{"stop_reason":"tool_use","content":[
                       {{"id":"a","name":"spawn_agent","input":{agent},"type":"tool_use"}},
                       {{"type":"tool_use","id":"w","name":"spawn_worker","input":{worker}}},
+                      {{"type":"tool_use","id":"f1","name":"finish","input":{fractional}}},
+                      {{"type":"tool_use","id":"f2","name":"finish","input":{duplicate}}},
                       {{"type":"tool_use","id":"r","name":"mcp__fs__read","input":{{"path":"x", "path":"y"}}}}
                     ]}}"#
                 ),
@@ -1400,7 +1406,7 @@ mod tests {
         else {
             panic!("expected tool calls");
         };
-        assert_eq!(tool_calls.len(), 3);
+        assert_eq!(tool_calls.len(), 5);
         for (call, (name, raw)) in tool_calls
             .iter()
             .zip([("spawn_agent", agent), ("spawn_worker", worker)])
@@ -1412,7 +1418,22 @@ mod tests {
                 &serde_json::from_str(raw).unwrap()
             ));
         }
-        assert_eq!(tool_calls[2].arguments, r#"{"path":"y"}"#);
+        let schema = serde_json::json!({
+            "type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]
+        });
+        let contract = crate::output_contract::parse(Some(&schema))
+            .unwrap()
+            .unwrap();
+        for (call, (raw, code)) in tool_calls[2..4].iter().zip([
+            (fractional, "schema_mismatch:"),
+            (duplicate, "invalid_json:"),
+        ]) {
+            assert_eq!(call.name, crate::output_contract::FINISH);
+            assert_eq!(call.arguments, raw);
+            let error = contract.finish(&call.arguments).unwrap_err();
+            assert!(error.starts_with(code), "{error}");
+        }
+        assert_eq!(tool_calls[4].arguments, r#"{"path":"y"}"#);
     }
 
     /// The `max_tokens` value carried by a `/messages` request body.
