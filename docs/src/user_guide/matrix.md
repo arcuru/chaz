@@ -124,6 +124,12 @@ check after a failure. That message is not submitted as a turn; resend it
 once the room is available again. The bridge does not reset the room's session
 to get it online.
 
+If the bridge reports `could not record Matrix join checkpoint`, an allowed
+sender can deliberately [start fresh](#start-fresh-in-the-same-room) with
+`!chaz clear` on the main timeline of a normal room. The command still has
+to pass the join and clear replay checks. This replaces the binding and retries
+startup with the new session; it does not fix or overwrite the old checkpoint.
+
 ### Search and read older room messages on demand
 
 `matrix__history` is an opt-in tool for a separately provisioned direct Matrix

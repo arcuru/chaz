@@ -3115,13 +3115,12 @@ mod tests {
         matrix_join::record(&db, "!new-room", first_join)
             .await
             .unwrap();
-        assert_eq!(
-            matrix_join::Checkpoint::read(&db, "!new-room")
-                .await
-                .unwrap()
-                .previous_before(first_join),
-            None
-        );
+        let fresh = user.open_database(db.root_id()).await.unwrap();
+        let checkpoint = matrix_join::Checkpoint::read(&fresh, "!new-room")
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.previous_before(first_join), None);
+        assert_eq!(checkpoint.previous_before("$future"), Some(first_join));
 
         matrix_join::record(&db, room, "$join").await.unwrap();
         // The live request and first rejoin descend from the same frontier.

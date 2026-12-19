@@ -542,12 +542,16 @@ Rows committed concurrently after that baseline are not included and remain
 queued. Rows imported by older Matrix bridges keep their existing consumed
 baseline; current bridges don't import pre-join history.
 
-The Matrix join window remembers the current and previous observed join IDs,
-not which transcript rows were consumed. The previous ID must be explicit
-(null on a first join with no saved boundary). A malformed window fails closed;
-only an absent window permits reading the old import marker. A restart in the
-same membership does not advance the window, and recording a rejoin does not
-consume concurrently queued live messages or rewrite the import marker.
+The Matrix join window remembers the current and previous observed join
+membership event IDs, not which transcript rows were consumed. Validation checks
+the structure (a JSON object with an explicit previous field, nonblank IDs,
+and no identical current and previous IDs), not Matrix event ID syntax. The
+previous ID is null on a first join with no saved boundary. A malformed window
+fails closed; only an absent window permits reading the old import marker.
+An unchanged membership event ID does not advance the window. A profile update
+can replace that event and advance the window without leaving and rejoining.
+Recording a new event does not consume concurrently queued live messages or
+rewrite the import marker.
 
 Checkpoint writes use the same frontier-bound legacy-history guard as ingress.
 They refuse both valid ConversationStore v1 and partial v1 traces. There is no

@@ -1414,14 +1414,13 @@ impl Bridge for MatrixBridge {
                         };
                         // Apply the join cutoff before commands or address checks:
                         // delayed history must not execute an old command either.
-                        let binding_command = command_inner.as_deref().is_some_and(|inner| {
-                            matches!(inner.split_whitespace().next(), Some("attach" | "detach"))
-                        });
+                        let verb = command_inner.as_deref().and_then(|inner| inner.split_whitespace().next());
+                        let binding_command = matches!(verb, Some("attach" | "detach"));
+                        let clear_command = verb == Some("clear");
                         if let Some(gate) = startup_rooms.get(&room_id).filter(|gate| !gate.ready()) {
-                            // Explicit binding repair can resolve legacy ambiguity.
-                            // Don't bypass a cutoff failure, wait on the
-                            // startup job, or route the event that triggers its retry.
-                            if !binding_command || !gate.can_repair_binding() {
+                            // Only explicit repair proceeds to the cutoff checks.
+                            // Never route the event that triggers a startup retry.
+                            if !gate.can_repair(verb) {
                                 if let Some(jobs) = retries.upgrade() {
                                     gate.start(&mut jobs.lock().unwrap(), history, room);
                                 }
@@ -1444,9 +1443,6 @@ impl Bridge for MatrixBridge {
                             }
                         };
                         let clear_pending = clear_record.as_ref().is_some_and(clear::Record::is_pending);
-                        let clear_command = command_inner.as_deref().is_some_and(|inner| {
-                            inner.split_whitespace().next() == Some("clear")
-                        });
                         // A clear (including a retry after unbinding) performs
                         // its own exact checks. Normal routing is unchanged.
                         if let Some(expected) = managed_session.filter(|_| !clear_command && !clear_pending) {
@@ -1609,7 +1605,14 @@ impl Bridge for MatrixBridge {
                                         &target, managed_chat.then_some(workspace.as_ref()),
                                         event.sender.as_str(), &event.event_id, clear_record,
                                     ).await {
-                                        Ok(id) => format!("Started a fresh Chaz session: {id}. The previous session and Matrix history were kept."),
+                                        Ok(id) => {
+                                            if let Some(gate) = startup_rooms.get(&room_id).filter(|gate| !gate.ready())
+                                                && let Some(jobs) = retries.upgrade()
+                                            {
+                                                gate.after_clear(&mut jobs.lock().unwrap(), history.clone(), room.clone());
+                                            }
+                                            format!("Started a fresh Chaz session: {id}. The previous session and Matrix history were kept.")
+                                        },
                                         Err(e) => format!("!chaz Error: clear did not finish: {e:#}"),
                                     };
                                     notice(&target, text).await;
