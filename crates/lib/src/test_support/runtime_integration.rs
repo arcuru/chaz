@@ -27,11 +27,13 @@ use crate::tool::{
 
 /// Echoes the `text` argument back; counts invocations.
 struct EchoTool {
+    name: &'static str,
     calls: Arc<AtomicUsize>,
 }
 impl EchoTool {
     fn new() -> Self {
         Self {
+            name: "echo",
             calls: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -39,7 +41,7 @@ impl EchoTool {
 impl Tool for EchoTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
-            name: "echo".to_string(),
+            name: self.name.to_string(),
             description: "Return the `text` argument back to the caller.".to_string(),
             parameters: json!({
                 "type": "object",
@@ -577,6 +579,169 @@ async fn no_reply_remains_available_after_repeated_tools_past_ten_rounds() {
         assert_eq!(names(i), names(0));
     }
     assert_eq!(mock.pending(), 0);
+}
+
+#[tokio::test]
+async fn finish_rejects_entire_batch_before_effects_and_accepts_a_solo_retry() {
+    for names in [["echo", "finish"], ["finish", "echo"], ["finish", "finish"]] {
+        let (_instance, session) = fresh_session().await;
+        let echo = EchoTool::new();
+        let invocations = echo.calls.clone();
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(echo);
+        let ctx = tool_context(session, registry);
+        let mock = Arc::new(MockBackend::new());
+        let ids = ["first", "second"];
+        mock.push_tool_calls(ids.into_iter().zip(names).map(|(id, name)| {
+            let args = if name == "echo" {
+                json!({"text": "must not run"})
+            } else {
+                json!({"premature": id})
+            };
+            (id.into(), name.into(), args.to_string())
+        }));
+        mock.push_tool_calls([(
+            "retry".into(),
+            "finish".into(),
+            r#"{"accepted":true}"#.into(),
+        )]);
+
+        let outcome = run_contracted_turn(ctx, mock.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{names:?}: solo retry failed: {error}"));
+
+        assert_eq!(outcome.body, r#"{"accepted":true}"#, "{names:?}");
+        assert_eq!(invocations.load(Ordering::SeqCst), 0, "{names:?}");
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2, "{names:?}");
+        assert!(calls[0].tools.iter().any(|tool| tool.name == "echo"));
+        assert!(calls[0].tools.iter().any(|tool| tool.name == "finish"));
+        assert!(
+            calls[1].messages.iter().any(|message| matches!(
+                message,
+                RuntimeMessage::AssistantToolCalls { tool_calls, .. }
+                    if tool_calls.iter().map(|call| call.id.as_str()).eq(ids)
+            )),
+            "{names:?}: retry must retain the rejected batch"
+        );
+        let results: Vec<_> = calls[1]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                RuntimeMessage::ToolResult { call_id, content } => Some((call_id, content)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), ids.len(), "{names:?}: {results:?}");
+        for id in ids {
+            assert!(
+                results
+                    .iter()
+                    .any(|(call_id, content)| call_id.as_str() == id
+                        && content.contains("Tool error:")
+                        && content.contains("sole tool call")),
+                "{names:?}: missing rejection for {id}: {results:?}"
+            );
+        }
+    }
+}
+
+async fn run_contracted_turn(
+    mut ctx: ToolContext,
+    mock: Arc<MockBackend>,
+) -> Result<runtime::RuntimeOutcome, String> {
+    ctx.tools.output_contract =
+        crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+    ctx.require_final_reply = true;
+    let backend = BackendManager::with_mock(mock, empty_secrets().await);
+    runtime::execute(
+        Some("mock-model"),
+        vec![RuntimeMessage::User("Submit a result".into())],
+        &backend,
+        &permissive_security(),
+        &ctx,
+        &ToolPolicyRegistry::empty(),
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn finish_requires_a_tool_capable_backend_before_calling_it() {
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let mock = Arc::new(MockBackend::new().with_supports_tools(false));
+    mock.push_text("must not use a text fallback");
+
+    let result = run_contracted_turn(ctx, mock.clone()).await;
+
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("tool-capable")),
+        "{result:?}"
+    );
+    assert!(mock.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn finish_rejects_a_scoped_registered_name_collision_before_calling_the_backend() {
+    let (_instance, session) = fresh_session().await;
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register(EchoTool {
+        name: "finish",
+        ..EchoTool::new()
+    });
+    let ctx = tool_context(session, registry);
+    assert!(ctx.tools.get("finish").is_some());
+    let mock = Arc::new(MockBackend::new());
+    mock.push_tool_calls([("submit".into(), "finish".into(), "{}".into())]);
+
+    let result = run_contracted_turn(ctx, mock.clone()).await;
+
+    assert!(
+        result.as_ref().is_err_and(|e| e.contains("reserved")),
+        "{result:?}"
+    );
+    assert!(mock.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn finish_is_available_with_an_empty_registry() {
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let mock = Arc::new(MockBackend::new());
+    mock.push_tool_calls([("submit".into(), "finish".into(), r#"{"done":true}"#.into())]);
+
+    let outcome = run_contracted_turn(ctx, mock.clone()).await.unwrap();
+
+    assert_eq!(outcome.body, r#"{"done":true}"#);
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tools.len(), 1);
+    assert_eq!(calls[0].tools[0].name, "finish");
+}
+
+#[tokio::test]
+async fn fourth_invalid_finish_ends_the_turn_without_a_body() {
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let mock = Arc::new(MockBackend::new());
+    for i in 1..=4 {
+        mock.push_tool_calls([(format!("invalid-{i}"), "finish".into(), "[]".into())]);
+    }
+    mock.push_tool_calls([("too-late".into(), "finish".into(), "{}".into())]);
+
+    let outcome = run_contracted_turn(ctx, mock.clone()).await.unwrap();
+
+    assert!(outcome.body.is_empty());
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.tools.iter().any(|t| t.name == "finish"))
+    );
+    assert_eq!(mock.pending(), 1, "must not request a fifth submission");
 }
 
 #[tokio::test]
