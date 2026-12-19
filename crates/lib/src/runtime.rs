@@ -326,6 +326,10 @@ impl ToolResultOutcome {
     }
 }
 
+const MAX_FINISH_REJECTIONS: usize = 4;
+const MAX_REJECTED_BATCH_BYTES: usize = 128 * 1024;
+const MAX_REJECTED_BATCH_CALLS: usize = 32;
+
 fn finish_submission(
     contract: Option<&crate::output_contract::Contract>,
     calls: &[ToolCallRequest],
@@ -2558,8 +2562,8 @@ async fn run_prepared_turn(
                 if matches!(finish, Some(Err(_))) {
                     // Bound the whole retained exchange, including any native
                     // provider copy and siblings, before cloning or recording it.
-                    let mut buffer = vec![0; 128 * 1024];
-                    if rejected_finishes >= 4 || tool_calls.len() > 32 || serde_json::to_writer(
+                    let mut buffer = vec![0; MAX_REJECTED_BATCH_BYTES];
+                    if rejected_finishes >= MAX_FINISH_REJECTIONS || tool_calls.len() > MAX_REJECTED_BATCH_CALLS || serde_json::to_writer(
                         buffer.as_mut_slice(), &(&content, &tool_calls, &provider_extra, &metadata),
                     ).is_err() {
                         return Err("Rejected finish response exceeds retention limit".into());
@@ -2589,7 +2593,7 @@ async fn run_prepared_turn(
                     Some(Err(error)) => (None, Some(error)),
                     None => (silent.then(String::new), None),
                 };
-                let exhausted = rejection.is_some() && rejected_finishes >= 4;
+                let exhausted = rejection.is_some() && rejected_finishes >= MAX_FINISH_REJECTIONS;
                 if terminal.is_some() || exhausted {
                     let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
                     let native = provider_extra.contains_key(crate::responses::OUTPUT_ITEMS);

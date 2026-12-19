@@ -722,6 +722,18 @@ async fn finish_is_available_with_an_empty_registry() {
 }
 
 #[tokio::test]
+async fn finish_refuses_oversized_rejections_before_a_retry() {
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let mock = Arc::new(MockBackend::new());
+    mock.push_tool_calls([("huge".into(), "finish".into(), " ".repeat(128 * 1024))]);
+    mock.push_tool_calls([("late".into(), "finish".into(), "{}".into())]);
+    let result = run_contracted_turn(ctx, mock.clone()).await;
+    assert!(result.is_err_and(|e| e.contains("retention limit")));
+    assert_eq!(mock.recorded_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn fourth_invalid_finish_ends_the_turn_without_a_body() {
     let (_instance, session) = fresh_session().await;
     let ctx = tool_context(session, Arc::new(ToolRegistry::new()));

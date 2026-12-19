@@ -364,7 +364,11 @@ Creates one child session DB with its Directive, publishes its ID to the watched
 
 `finish` is a runtime terminal action, like `no_reply`, not a registered tool. Only a spawned Agent or Worker turn with a stored `output_schema` gets it. The child needs a tool-capable model; no tool grant or allowlist entry is needed, even when ordinary tools are disabled.
 
-Call `finish` by itself in a model response. Pass the object as the arguments directly: for a schema with a boolean `approved` field, call `finish({"approved":true})`, not `finish({"artifact":{"approved":true}})`. Valid arguments end the child turn immediately and flow as compact JSON through the usual spawn result. Invalid arguments return a diagnostic to the child, for example `schema_mismatch: check required fields, types and extra properties; retry finish`. The child can correct the call in the same turn. Plain final text never submits an artifact: an Agent may send a [clarification question](agents.md#pausing-an-agent-job-for-clarification), but otherwise the parent sees `contract_error: empty_reply`. An object passed to `finish` is data even if it has the same shape as a question.
+Pass the object directly: `finish({"approved":true})`, not `finish({"artifact":{"approved":true}})`. It must be the sole call. If the model includes other calls, none run. Accompanying prose stays in the transcript. A valid submission ends the turn unless pending steering supersedes it, in which case the child reviews the new input and submits again.
+
+Invalid arguments return feedback such as `schema_mismatch: check required fields, types and extra properties; retry finish`. The child gets up to three corrections per turn. A fourth rejection or ordinary final text instead of `finish` yields `contract_error: empty_reply`. An Agent can still send a [clarification question](agents.md#pausing-an-agent-job-for-clarification) as final text. If the parent lacks `job_reply`, the job fails without `contract_error`. An object passed to `finish` is data even if it looks like a question.
+
+A missing tool-capable model or a conflicting tool named `finish` in the child's scope fails before the model call. A rejected batch above 32 calls or 128 KiB of encoded response data (including provider metadata) fails execution instead of starting another correction. A backend that returns no message or text item can also report an execution error rather than an empty reply.
 
 ### job_status / job_wait
 
