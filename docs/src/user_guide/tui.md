@@ -220,7 +220,8 @@ The TUI has four main pieces:
    across **all** agents. `DEBUG` / `EXP` indicate enabled modes. Notices such as
    `⚠ refresh failed (cached)` take priority over totals when space runs out
    (see [Responsiveness](#responsiveness-and-background-refresh)). When only one
-   status row fits, it keeps the session name and mode flags instead of context and totals.
+   status row fits, notices come first, followed by the session name and mode flags
+   as space permits. Context and totals are hidden.
 4. **Input box** — type messages and commands. Slash commands open an inline completion popup with grouped categories; arrow keys move the highlight. The input wraps at the terminal edge and grows with the draft, capped so it never takes the whole frame (a long draft squeezes the transcript instead); past that cap the box scrolls to keep the cursor visible. Use `Alt+Enter` for a new line, `Enter` to send, and `Left`/`Right` to move by a visible character (including combined Unicode characters).
 
 An ordinary launch opens the [session hub](#session-hub) rather than any conversation; there is no built-in default session.
