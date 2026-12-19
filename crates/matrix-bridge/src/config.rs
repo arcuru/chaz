@@ -36,12 +36,15 @@ pub struct MatrixBridgeConfig {
     #[serde(default = "default_label")]
     pub label: String,
 
+    /// Verified public identity for service accounts with duplicate bridge keys.
+    pub matrix_bridge_key: Option<String>,
+
     /// Password that unlocks the bridge settings DB's encrypted credentials
     /// store. A `${ENV}` reference is resolved at seed time.
     pub unlock_password: String,
 
-    /// The per-agent logins this bridge manages. Raw login ids must be
-    /// non-empty and distinct; loading refuses otherwise.
+    /// The per-agent logins this bridge manages. Login ids must be non-empty
+    /// and address distinct, non-overlapping credential paths.
     #[serde(default, deserialize_with = "validated_logins")]
     pub logins: Vec<MatrixLoginConfig>,
     /// One explicitly provisioned fixed room on a direct bridge peer.
@@ -91,30 +94,17 @@ pub struct MatrixLoginConfig {
     pub login: LoginConfig,
 }
 
-/// Deserialize `logins`, rejecting an empty raw login id or two entries with
-/// the same raw id. Ids are compared byte-for-byte, as stored. An empty id
-/// would make the per-login state directory the parent of every other
-/// login's; duplicates would overwrite each other's seeded credentials.
 fn validated_logins<'de, D>(deserializer: D) -> Result<Vec<MatrixLoginConfig>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let logins = Vec::<MatrixLoginConfig>::deserialize(deserializer)?;
-    let mut seen = std::collections::HashSet::new();
-    for (index, entry) in logins.iter().enumerate() {
-        let id = entry.login.login_id();
-        if id.is_empty() {
-            return Err(serde::de::Error::custom(format!(
-                "logins[{index}] has an empty login id; set a non-empty `id:` or `username:`"
-            )));
-        }
-        if !seen.insert(id) {
-            return Err(serde::de::Error::custom(format!(
-                "logins[{index}] repeats login id {id:?}; every login needs a distinct id"
-            )));
-        }
-    }
+    validate_login_ids(&logins).map_err(serde::de::Error::custom)?;
     Ok(logins)
+}
+
+pub(crate) fn validate_login_ids(logins: &[MatrixLoginConfig]) -> anyhow::Result<()> {
+    BridgeDb::validate_credential_login_ids(logins.iter().map(|entry| entry.login.login_id()))
 }
 
 fn default_label() -> String {
@@ -184,17 +174,18 @@ impl MatrixBridgeConfig {
     /// Seed every configured login's credentials into `bridge_db`, encrypting
     /// them under the resolved unlock password. Idempotent — re-seeding a
     /// `login_id` replaces its prior value — so this is safe to run on every
-    /// direct-owner boot. Any unresolved `${ENV}` reference (unlock password or a login
-    /// password) aborts before writing anything for that login.
+    /// direct-owner boot. Resolve all `${ENV}` references before writing
+    /// credentials together in one transaction.
     pub async fn seed_into(&self, bridge_db: &BridgeDb) -> anyhow::Result<()> {
         let unlock = self.resolve_unlock_password()?;
-        for entry in &self.logins {
-            let (login_id, creds) = entry.to_credentials()?;
-            bridge_db
-                .seed_credentials(&login_id, &creds, &unlock)
-                .await?;
-        }
-        Ok(())
+        let credentials = self
+            .logins
+            .iter()
+            .map(MatrixLoginConfig::to_credentials)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        bridge_db
+            .seed_credentials_batch(&credentials, &unlock)
+            .await
     }
 }
 
@@ -337,7 +328,7 @@ logins:
     }
 
     #[test]
-    fn empty_and_duplicate_login_ids_are_rejected_at_load() {
+    fn empty_and_conflicting_login_ids_are_rejected_at_load() {
         for (entries, needle) in [
             (vec![("@a:hs", Some(""))], "empty login id"),
             (vec![("", None)], "empty login id"),
@@ -345,6 +336,11 @@ logins:
             (
                 vec![("@a:hs", None), ("@b:hs", Some("@a:hs"))],
                 "repeats login id",
+            ),
+            (vec![("@a:hs.org", None), ("@a:hs", None)], "ancestor"),
+            (
+                vec![("@a:hs.org", None), ("@b:hs", Some("@a:hs..org"))],
+                "same credential path",
             ),
         ] {
             let error = serde_yaml::from_str::<MatrixBridgeConfig>(&with_logins(&entries))
@@ -359,6 +355,7 @@ logins:
             vec![("@a:hs", None), ("@A:hs", None)],
             vec![("@a:hs", None), ("@a:hs", Some(" @a:hs"))],
             vec![("@a:hs", None), ("@a:hs", Some("alias"))],
+            vec![("@a:hs.org", None), ("@a:hs.net", None)],
         ] {
             let cfg: MatrixBridgeConfig = serde_yaml::from_str(&with_logins(&entries)).unwrap();
             assert_eq!(cfg.logins.len(), 2);
@@ -424,6 +421,20 @@ logins:
         let cfg: MatrixBridgeConfig =
             serde_yaml::from_str(&sample_with("UNLOCK", "CHAZ_MATRIX_NEVER_SET_XYZ")).unwrap();
         assert!(cfg.logins[0].to_credentials().is_err());
+    }
+
+    #[tokio::test]
+    async fn seed_into_resolves_all_login_secrets_before_writing() {
+        let yaml = with_logins(&[("@a:hs", None), ("@b:hs", None)])
+            + "    password: ${CHAZ_MATRIX_NEVER_SET_BATCH_XYZ}\n";
+        let cfg: MatrixBridgeConfig = serde_yaml::from_str(&yaml).unwrap();
+        let (_user, db) = test_bridge_db().await;
+        let before = db.database().snapshot().await.unwrap();
+        assert!(cfg.seed_into(&db).await.is_err());
+        assert_eq!(
+            db.database().snapshot().await.unwrap().tips(),
+            before.tips()
+        );
     }
 
     #[tokio::test]

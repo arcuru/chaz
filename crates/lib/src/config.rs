@@ -1253,6 +1253,7 @@ fn known_config_keys() -> HashSet<&'static str> {
         "logins",
         "matrix_history",
         "matrix_history.",
+        "matrix_bridge_key",
         "matrix_history_serving",
         "matrix_history_serving.",
     ] {
