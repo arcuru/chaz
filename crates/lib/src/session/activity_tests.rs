@@ -1,16 +1,46 @@
-//! Synthetic native materialization / service RPC observations, not a production benchmark.
+//! Synthetic native materialization and service RPC regressions.
 use super::*;
 use crate::test_support::counting_backend::counting_eidetica;
 use eidetica::service::{
     ServiceServer,
-    protocol::{ServiceRequest, read_frame, write_frame},
+    protocol::{DatabaseOp, ServiceRequest, read_frame, write_frame},
 };
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Instant;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+
+async fn relay_service<F: Future<Output = ()>>(
+    listener: UnixListener,
+    socket: PathBuf,
+    mut observe: impl FnMut(DatabaseOp) -> F,
+) {
+    let (client, _) = listener.accept().await.unwrap();
+    let service = UnixStream::connect(socket).await.unwrap();
+    let (mut input, mut output) = client.into_split();
+    let (mut replies, mut requests) = service.into_split();
+    let upstream = async {
+        while let Some(frame) = read_frame::<_, serde_json::Value>(&mut input)
+            .await
+            .unwrap()
+        {
+            if let Ok(ServiceRequest::AuthenticatedDb(request)) =
+                serde_json::from_value(frame.clone())
+            {
+                observe(request.op).await;
+            }
+            write_frame(&mut requests, &frame).await.unwrap();
+        }
+    };
+    let downstream = async {
+        let _ = tokio::io::copy(&mut replies, &mut output).await;
+    };
+    tokio::select! { _ = upstream => {}, _ = downstream => {} }
+}
 
 async fn seed(user: &mut eidetica::AccountSession, history: usize) -> Database {
     let key = user.get_default_key().unwrap();
@@ -126,33 +156,14 @@ async fn activity_polling_component_baseline() {
             let service = ServiceServer::bind(owner.clone(), &socket).await.unwrap();
             let (shutdown, receiver) = watch::channel(());
             let service_task = tokio::spawn(service.run(receiver));
-            let listener = tokio::net::UnixListener::bind(&proxy_socket).unwrap();
+            let listener = UnixListener::bind(&proxy_socket).unwrap();
             let rpcs = Arc::new(AtomicUsize::new(0));
             let proxy = tokio::spawn({
                 let rpcs = rpcs.clone();
-                async move {
-                    let (client, _) = listener.accept().await.unwrap();
-                    let service = tokio::net::UnixStream::connect(socket).await.unwrap();
-                    let (mut input, mut output) = client.into_split();
-                    let (mut replies, mut requests) = service.into_split();
-                    let upstream = async {
-                        while let Some(frame) = read_frame::<_, serde_json::Value>(&mut input)
-                            .await
-                            .unwrap()
-                        {
-                            if let Ok(ServiceRequest::AuthenticatedDb(_)) =
-                                serde_json::from_value(frame.clone())
-                            {
-                                rpcs.fetch_add(1, Ordering::SeqCst);
-                            }
-                            write_frame(&mut requests, &frame).await.unwrap();
-                        }
-                    };
-                    let downstream = async {
-                        let _ = tokio::io::copy(&mut replies, &mut output).await;
-                    };
-                    tokio::select! { _ = upstream => {}, _ = downstream => {} }
-                }
+                relay_service(listener, socket, move |_| {
+                    rpcs.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(())
+                })
             });
             let client = eidetica::Instance::connect(format!("unix://{}", proxy_socket.display()))
                 .await
@@ -216,6 +227,129 @@ async fn activity_polling_component_baseline() {
             service_task.await.unwrap().unwrap();
         }
     }
+}
+
+const CONTRACT_STORE: &str = "conversation_contract_v1";
+
+fn is_contract_probe(op: &DatabaseOp) -> bool {
+    matches!(op, DatabaseOp::GetStoreTipsUpToEntries { store, .. } if store == CONTRACT_STORE)
+}
+
+async fn record_same_join_with_service_drift(history: usize, partial_v1: bool) -> (usize, usize) {
+    let (owner, _user, db) = test_helpers::test_session_db().await;
+    let room = "!room";
+    let join = "$same";
+    matrix_join::record(&db, room, "$previous").await.unwrap();
+    matrix_join::record(&db, room, join).await.unwrap();
+    // Separate commits grow the main DAG without adding any v1 store tips.
+    for n in 0..history {
+        let txn = db.new_transaction().await.unwrap();
+        txn.get_store::<DocStore>(META_STORE)
+            .await
+            .unwrap()
+            .set_string("fixture-history", n.to_string())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let concurrent = db.new_transaction().await.unwrap();
+    let store = if partial_v1 {
+        CONTRACT_STORE
+    } else {
+        META_STORE
+    };
+    concurrent
+        .get_store::<DocStore>(store)
+        .await
+        .unwrap()
+        .set_string("fixture-drift", "not a descriptor")
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("owner.sock");
+    let proxy_socket = dir.path().join("proxy.sock");
+    let service = ServiceServer::bind(owner, &socket).await.unwrap();
+    let (shutdown, receiver) = watch::channel(());
+    let service_task = tokio::spawn(service.run(receiver));
+    let listener = UnixListener::bind(&proxy_socket).unwrap();
+    let (observations, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (arm, mut armed) = tokio::sync::oneshot::channel::<eidetica::Transaction>();
+    let proxy = tokio::spawn(relay_service(listener, socket, move |op| {
+        // new_transaction_at validates the selected snapshot's tip before
+        // transaction_context takes a second snapshot for the store probes.
+        let inject = if matches!(op, DatabaseOp::GetEntry { .. }) {
+            armed.try_recv().ok()
+        } else {
+            None
+        };
+        let observations = observations.clone();
+        async move {
+            // The caller already selected its frontier. Advance it locally
+            // before the service can answer the first named probe.
+            let injected = match inject {
+                Some(txn) => Some(txn.commit().await.unwrap()),
+                None => None,
+            };
+            observations.send((op, injected)).unwrap();
+        }
+    }));
+    let client = eidetica::Instance::connect(format!("unix://{}", proxy_socket.display()))
+        .await
+        .unwrap();
+    let remote_user = client.login_account("test", "test-password").await.unwrap();
+    let remote = remote_user.open_database(db.root_id()).await.unwrap();
+    while seen.try_recv().is_ok() {} // Exclude connection setup from the budget.
+
+    assert!(arm.send(concurrent).is_ok());
+    let result = matrix_join::record(&remote, room, join).await;
+    let (mut requests, mut gets, mut probes) = (0, 0, 0);
+    let mut injected_tip = None;
+    while let Ok((op, injected)) = seen.try_recv() {
+        requests += 1;
+        gets += usize::from(matches!(op, DatabaseOp::GetEntry { .. }));
+        probes += usize::from(is_contract_probe(&op));
+        assert!(!matches!(op, DatabaseOp::SubmitSignedEntry { .. }));
+        if let Some(id) = injected {
+            assert_eq!(probes, 0, "injection must precede the first probe");
+            assert!(injected_tip.replace(id).is_none());
+        }
+    }
+    if partial_v1 {
+        assert!(result.unwrap_err().to_string().contains("read-only"));
+    } else {
+        result.unwrap();
+        assert_eq!(probes, 2, "the benign drift should need one retry");
+    }
+    assert!(
+        requests <= 64 && gets <= 16,
+        "{history} commits: {requests} RPCs, {gets} GetEntry calls"
+    );
+    assert_eq!(
+        db.snapshot().await.unwrap().tips(),
+        &[injected_tip.expect("did not reach the injected drift")],
+        "only the injected transaction may commit"
+    );
+    let checkpoint = matrix_join::Checkpoint::read(&db, room).await.unwrap();
+    assert_eq!(checkpoint.previous_before(join), Some("$previous"));
+    assert_eq!(checkpoint.previous_before("$future"), Some(join));
+
+    proxy.abort();
+    let _ = proxy.await;
+    drop(shutdown);
+    service_task.await.unwrap().unwrap();
+    (requests, gets)
+}
+
+#[tokio::test]
+async fn matrix_join_service_frontier_drift_is_bounded_and_refuses_partial_v1() {
+    let (small_rpcs, small_gets) = record_same_join_with_service_drift(2, false).await;
+    let (long_rpcs, long_gets) = record_same_join_with_service_drift(96, false).await;
+    assert!(
+        long_rpcs <= small_rpcs + 4 && long_gets <= small_gets + 2,
+        "same-join request growth: RPCs {small_rpcs} -> {long_rpcs}, GetEntry {small_gets} -> {long_gets}"
+    );
+    record_same_join_with_service_drift(96, true).await;
 }
 
 #[tokio::test]

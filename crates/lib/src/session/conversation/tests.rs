@@ -7,7 +7,7 @@ use crate::{
     config::ContextConfig,
     context::{AssembledContext, ContextBuilder},
     runtime::{RuntimeMessage, ToolCallRequest, ToolResultOutcome},
-    session::{EntryType, Session, SessionEntry},
+    session::{EntryType, Session, SessionEntry, matrix_join},
 };
 use eidetica::store::DocStore;
 use serde::Serialize;
@@ -212,6 +212,7 @@ async fn v1_reader_keeps_old_call_and_legacy_prefix_through_signed_merge() {
     let (instance, _account, db) = super::super::test_helpers::test_session_db().await;
     let mut session = new_session(&db).await;
     let first = session.add_entry(entry("pinned legacy")).await.unwrap();
+    matrix_join::record(&db, "!room", "$saved").await.unwrap();
     let second = session
         .add_entry(SessionEntry {
             timestamp: "2026-10-06T00:01:00Z".parse().unwrap(),
@@ -378,6 +379,14 @@ async fn v1_reader_keeps_old_call_and_legacy_prefix_through_signed_merge() {
     assert!(
         writer
             .add_entry(entry("must not append a legacy row"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("read-only")
+    );
+    assert_eq!(db.snapshot().await.unwrap(), head);
+    assert!(
+        matrix_join::record(&db, "!room", "$next")
             .await
             .unwrap_err()
             .to_string()
@@ -708,7 +717,31 @@ async fn v1_reader_replays_complete_native_unit_and_no_undated_boundary() {
 
 #[tokio::test]
 async fn v1_reader_never_treats_orphan_format_as_legacy() {
-    let (_instance, _account, db) = super::super::test_helpers::test_session_db().await;
+    let (instance, _account, db) = super::super::test_helpers::test_session_db().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("checkpoint.sock");
+    let service = eidetica::service::ServiceServer::bind(instance.clone(), &socket)
+        .await
+        .unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(service.run(receiver));
+    let client = eidetica::Instance::connect(format!("unix://{}", socket.display()))
+        .await
+        .unwrap();
+    let user = client.login_account("test", "test-password").await.unwrap();
+    let remote = user.open_database(db.root_id()).await.unwrap();
+    matrix_join::record(&remote, "!room", "$first")
+        .await
+        .unwrap();
+    let fresh = user.open_database(db.root_id()).await.unwrap();
+    assert_eq!(
+        matrix_join::Checkpoint::read(&fresh, "!room")
+            .await
+            .unwrap()
+            .previous_before("$next"),
+        Some("$first")
+    );
+
     let mut session = new_session(&db).await;
     session.add_entry(entry("legacy original")).await.unwrap();
     let legacy = db.snapshot().await.unwrap();
@@ -751,4 +784,24 @@ async fn v1_reader_never_treats_orphan_format_as_legacy() {
     );
     assert!(session.add_entry(entry("must not write")).await.is_err());
     assert_eq!(db.snapshot().await.unwrap(), head);
+    for handle in [&db, &remote] {
+        assert!(
+            matrix_join::record(handle, "!room", "$next")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        assert_eq!(db.snapshot().await.unwrap(), head);
+    }
+    let fresh = user.open_database(db.root_id()).await.unwrap();
+    assert_eq!(
+        matrix_join::Checkpoint::read(&fresh, "!room")
+            .await
+            .unwrap()
+            .previous_before("$next"),
+        Some("$first")
+    );
+    drop(shutdown);
+    task.await.unwrap().unwrap();
 }

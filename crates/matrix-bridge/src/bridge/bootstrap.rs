@@ -45,8 +45,23 @@ pub(super) struct StartupRoom {
 #[derive(Default)]
 struct Attempt {
     running: bool,
-    binding_unavailable: bool,
+    repair: Option<Repair>,
     retry_after: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Repair {
+    Binding,
+    Checkpoint,
+}
+
+impl std::fmt::Display for Repair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Binding => "could not resolve Matrix room binding",
+            Self::Checkpoint => "could not record Matrix join checkpoint",
+        })
+    }
 }
 
 impl StartupRoom {
@@ -54,9 +69,26 @@ impl StartupRoom {
         *self.ready.borrow()
     }
 
-    pub(super) fn can_repair_binding(&self) -> bool {
+    // This only admits a command to the normal join and clear cutoff checks.
+    // A rejected checkpoint never grants access to the old session.
+    pub(super) fn can_repair(&self, verb: Option<&str>) -> bool {
         let attempt = self.attempt.lock().unwrap();
-        !attempt.running && attempt.binding_unavailable
+        !attempt.running
+            && matches!(
+                (attempt.repair, verb),
+                (Some(Repair::Binding), Some("attach" | "detach"))
+                    | (Some(Repair::Checkpoint), Some("clear"))
+            )
+    }
+
+    pub(super) fn after_clear(
+        self: &Arc<Self>,
+        jobs: &mut JoinSet<()>,
+        history: Arc<JoinHistory>,
+        room: Room,
+    ) {
+        self.attempt.lock().unwrap().retry_after = None;
+        self.start(jobs, history, room);
     }
 
     pub(super) async fn wait_ready(&self) {
@@ -81,7 +113,7 @@ impl StartupRoom {
             return;
         }
         attempt.running = true;
-        attempt.binding_unavailable = false;
+        attempt.repair = None;
         drop(attempt);
         while let Some(result) = jobs.try_join_next() {
             if let Err(error) = result {
@@ -102,8 +134,8 @@ impl StartupRoom {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    attempt.0.attempt.lock().unwrap().binding_unavailable =
-                        error.is::<ResolveBinding>();
+                    attempt.0.attempt.lock().unwrap().repair =
+                        error.downcast_ref::<Repair>().copied();
                     error!(room_id = %room.room_id(), "Matrix join cutoff unavailable: {error:#}");
                 }
             }
@@ -149,18 +181,10 @@ impl RoomHistory {
     }
 }
 
-#[derive(Debug)]
-struct ResolveBinding;
-
-impl std::fmt::Display for ResolveBinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not resolve Matrix room binding")
-    }
-}
-
 struct JoinWindow {
     join_id: String,
     before: HashSet<String>,
+    published: Option<eidetica::entry::ID>,
     binding_checked: bool,
 }
 
@@ -245,6 +269,7 @@ impl JoinHistory {
                 state.join = Some(JoinWindow {
                     join_id,
                     before,
+                    published: None,
                     binding_checked: false,
                 });
             }
@@ -258,16 +283,37 @@ impl JoinHistory {
             if read_room_mode(bridge_db, login_id, room_id).await? != RoomMode::ThreadedSessions {
                 let agent = owning_agent_entry(server, owning_agent)
                     .ok_or_else(|| anyhow::anyhow!("owning agent {owning_agent} not hosted"))?;
-                let (_, db) = server
-                    .registry()
-                    .get_or_create_conversational_channel_session(
-                        &agent, login_id, "matrix", login_id, room_id,
-                    )
-                    .await
-                    .context(ResolveBinding)?;
+                // Publish once to refresh sync and wake the daemon. On a
+                // checkpoint retry, re-resolve the actual exposed binding
+                // without appending an identical registry row each time.
+                let registry = server.registry();
+                let retry = if let Some(id) = &window.published {
+                    registry
+                        .find_channel_session(&agent, login_id, "matrix", login_id, room_id)
+                        .await
+                        .context(Repair::Binding)?
+                        .filter(|(_, db)| db.root_id() == id)
+                } else {
+                    None
+                };
+                let db = match retry {
+                    Some((_, db)) => db,
+                    None => {
+                        let (_, db) = registry
+                            .get_or_create_conversational_channel_session(
+                                &agent, login_id, "matrix", login_id, room_id,
+                            )
+                            .await
+                            .context(Repair::Binding)?;
+                        window.published = Some(db.root_id().clone());
+                        db
+                    }
+                };
                 let (_connection, db) = self.checkpoint_db(db).await?;
                 confirm_join(room, user_id, &window.join_id).await?;
-                matrix_join::record(&db, room_id, &window.join_id).await?;
+                matrix_join::record(&db, room_id, &window.join_id)
+                    .await
+                    .context(Repair::Checkpoint)?;
             }
             window.binding_checked = true;
             info!(room_id, "Matrix join cutoff ready");

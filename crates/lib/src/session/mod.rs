@@ -3099,7 +3099,7 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_join_checkpoint_keeps_the_previous_join_across_restart() {
-        let (_instance, _user, db) = test_session_db().await;
+        let (_instance, user, db) = test_session_db().await;
         let room = "!room";
         let txn = db.new_transaction().await.unwrap();
         let meta = txn.get_store::<DocStore>(META_STORE).await.unwrap();
@@ -3108,7 +3108,47 @@ mod tests {
             .unwrap();
         txn.commit().await.unwrap();
 
-        for join in ["$join", "$join", "$rejoin", "$rejoin"] {
+        let mut session = Session::new(ConversationId("matrix".into()), db.clone()).await;
+        session.add_entry(entry_at("user", 1, None)).await.unwrap();
+        session.ensure_turn_schema_baseline().await.unwrap();
+        let first_join = "$first";
+        matrix_join::record(&db, "!new-room", first_join)
+            .await
+            .unwrap();
+        let fresh = user.open_database(db.root_id()).await.unwrap();
+        let checkpoint = matrix_join::Checkpoint::read(&fresh, "!new-room")
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.previous_before(first_join), None);
+        assert_eq!(checkpoint.previous_before("$future"), Some(first_join));
+
+        matrix_join::record(&db, room, "$join").await.unwrap();
+        // The live request and first rejoin descend from the same frontier.
+        let live = db.new_transaction().await.unwrap();
+        let source = TransportRef {
+            transport: "matrix".into(),
+            login_id: "fixture".into(),
+            channel: room.into(),
+            sender: Some("@user:example".into()),
+            sender_display: None,
+            message_id: Some("$live".into()),
+        };
+        let live_id = live
+            .get_store::<Table<SessionEntry>>("entries")
+            .await
+            .unwrap()
+            .insert(entry_at(
+                "user",
+                0,
+                Some(EntryRouting {
+                    source: Some(source.clone()),
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap();
+
+        for join in ["$join", "$rejoin"] {
             matrix_join::record(&db, room, join).await.unwrap();
             let checkpoint = matrix_join::Checkpoint::read(&db, room).await.unwrap();
             let previous = if join == "$join" { "$legacy" } else { "$join" };
@@ -3127,8 +3167,37 @@ mod tests {
                 .unwrap(),
             "$legacy"
         );
-        let session = Session::new(ConversationId("matrix".into()), db).await;
-        assert!(session.entries().is_empty());
+        live.commit().await.unwrap();
+        assert_eq!(db.snapshot().await.unwrap().tips().len(), 2);
+        drop(session);
+        let reopened = user.open_database(db.root_id()).await.unwrap();
+        let session = Session::try_new(ConversationId("matrix".into()), reopened.clone())
+            .await
+            .unwrap();
+        let before = reopened.snapshot().await.unwrap();
+        matrix_join::record(&reopened, room, "$rejoin")
+            .await
+            .unwrap();
+        assert_eq!(reopened.snapshot().await.unwrap(), before);
+        assert_eq!(
+            matrix_join::Checkpoint::read(&reopened, room)
+                .await
+                .unwrap()
+                .previous_before("$rejoin"),
+            Some("$join")
+        );
+        assert_eq!(session.entries().len(), 2);
+        let requests = session
+            .turn_requests(|_| false, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, TurnRequestId::parse(live_id));
+        assert_eq!(requests[0].state, TurnRequestState::Queued);
+        assert_eq!(
+            requests[0].entry.routing.as_ref().unwrap().source,
+            Some(source)
+        );
     }
 
     #[tokio::test]
@@ -3143,6 +3212,36 @@ mod tests {
         txn.commit().await.unwrap();
         assert!(matrix_join::record(&db, "!room", "$join").await.is_err());
         assert!(matrix_join::Checkpoint::read(&db, "!room").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_matrix_join_window_does_not_fall_back_or_advance() {
+        let (_instance, _user, db) = test_session_db().await;
+        for malformed in [
+            r#"["$join",null]"#,
+            r#"{"current":"$join"}"#,
+            r#"{"previous":null}"#,
+            r#"{"current":"$join","previous":null,"previous":"$old"}"#,
+            r#"{"current":"","previous":null}"#,
+            r#"{"current":"$join","previous":""}"#,
+            r#"{"current":"$join","previous":"$join"}"#,
+        ] {
+            let txn = db.new_transaction().await.unwrap();
+            let meta = txn.get_store::<DocStore>(META_STORE).await.unwrap();
+            meta.set_string("matrix_join:!room", "$legacy")
+                .await
+                .unwrap();
+            meta.set_string("matrix_join_window:!room", malformed)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            let before = db.snapshot().await.unwrap();
+            let read = matrix_join::Checkpoint::read(&db, "!room").await;
+            let record = matrix_join::record(&db, "!room", "$next").await;
+            assert_eq!(db.snapshot().await.unwrap(), before, "{malformed}");
+            assert!(read.is_err(), "{malformed}");
+            assert!(record.is_err(), "{malformed}");
+        }
     }
 
     #[tokio::test]
