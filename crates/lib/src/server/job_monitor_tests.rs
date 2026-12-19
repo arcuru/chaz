@@ -958,3 +958,201 @@ async fn service_job_steering_close_race_refuses_late_publication() {
 async fn service_job_steering_monitor_records_actual_child_wait() {
     Box::pin(service_steering(true, None, false, true)).await;
 }
+
+#[tokio::test]
+async fn service_job_monitor_discovers_non_default_hosted_agent() {
+    use crate::session::{
+        execution,
+        jobs::{AcceptedAgentJob, StagedAgentDefinition, require_observer_write},
+    };
+    use eidetica::{service::ServiceServer, store::DocStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("monitor.sock");
+    let (owner, mut user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("monitor", "test-password"),
+    )
+    .await
+    .unwrap();
+    crate::test_support::provision_roots(&mut user).await;
+    let config = AgentDbConfig::default();
+    let meta = AgentMeta::default();
+    create_agent_db(&mut user, "default", &config, &meta)
+        .await
+        .unwrap();
+    let (other, other_key) = create_agent_db(&mut user, "other", &config, &meta)
+        .await
+        .unwrap();
+    let service = ServiceServer::bind(owner, &socket).await.unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let service_task = tokio::spawn(service.run(receiver));
+    let settings = crate::config::EideticaConfig {
+        connection: format!("unix://{}", socket.display()),
+        login: crate::config::EideticaLoginConfig {
+            username: "monitor".into(),
+            password: Some("test-password".into()),
+        },
+        sync: None,
+    };
+    let connect = || async {
+        let connection =
+            crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
+                .await
+                .unwrap();
+        Arc::new(
+            crate::session::SessionRegistry::new(
+                connection.instance,
+                connection.user,
+                Arc::new(AgentRegistry::with_default_agent()),
+            )
+            .await
+            .unwrap(),
+        )
+    };
+    let seed = connect().await;
+    let (parent, _) = seed.create_session(Some("tui")).await.unwrap();
+    let task = "observe synthetic claimed job";
+    // Persist the accepted job and projection without admission or execution.
+    let prepared = seed
+        .prepare_agent_job(&parent.0, "other", task)
+        .await
+        .unwrap();
+    let child_db = prepared.db.clone();
+    let other_id = other.id();
+    let child_id = ConversationId(child_db.root_id().to_string());
+    let child = Session::new(child_id, child_db.clone()).await;
+    let mut directives = child.entries_with_ids();
+    let (directive_id, entry) = directives.next().unwrap();
+    assert_eq!(entry.entry_type, EntryType::Directive);
+    assert_eq!(entry.content, task);
+    assert!(directives.next().is_none());
+    let txn = child_db.new_transaction().await.unwrap();
+    let accepted = AcceptedAgentJob {
+        parent_id: parent.0.clone(),
+        definition: StagedAgentDefinition {
+            target: "other".into(),
+            task: task.into(),
+            executor_pubkey: other_key.to_string(),
+            call_depth: 1,
+            max_call_depth: 4,
+            allowed_tools: vec![],
+            tool_ceilings: Default::default(),
+            capability_ceiling: Default::default(),
+        },
+        directive_id: directive_id.as_str().to_string(),
+    };
+    txn.get_store::<DocStore>("job_acceptance")
+        .await
+        .unwrap()
+        .set_string("v1", serde_json::to_string(&accepted).unwrap())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let child = seed.publish_agent_job(prepared).await.unwrap();
+    execution::activate_fresh(&child_db).await.unwrap();
+    execution::participate(
+        &child_db,
+        &execution::job_executor(&other_id.to_string(), &other_key.to_string()),
+    )
+    .await
+    .unwrap();
+    let (queue, peer) = seed
+        .ensure_executor_db(&other_id, &other_key)
+        .await
+        .unwrap();
+    crate::executor_db::reconcile_job(
+        &queue,
+        &child_db,
+        &accepted,
+        &other_id.to_string(),
+        &peer.to_string(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let registry = connect().await;
+    let client = client_server_fixture_from_registry(registry.clone()).await;
+    let targeted = {
+        let user = registry.user_lock().await;
+        crate::hosted_index::build_targeted(&user, &[], &["default".into()])
+            .await
+            .unwrap()
+            .0
+    };
+    assert_eq!(targeted.len(), 1);
+    for entry in targeted.list() {
+        assert_eq!(entry.display_name, "default");
+        client.agent_index.register(entry);
+    }
+    assert!(!client.hosted_indices_are_complete());
+    assert!(!client.is_executor_authorized());
+
+    // Independently prove the same fresh service login can read the exact
+    // projection and both sessions with existing authority.
+    let queues = registry
+        .agent_executor_queues(&other_id, &other_key)
+        .await
+        .unwrap();
+    assert_eq!(queues.len(), 1);
+    assert!(queues[0].unavailable.is_none());
+    let rows = &queues[0].jobs;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_db_id, child.0);
+    assert_eq!(rows[0].parent_session_db_id, parent.0);
+    assert_eq!(rows[0].last_recorded, JobState::Queued);
+    for id in [&parent.0, &child.0] {
+        let (_, db) = registry.open_session(id).await.unwrap();
+        require_observer_write(&db).await.unwrap();
+    }
+    let (_, parent_db) = registry.open_session(&parent.0).await.unwrap();
+    let before_parent = parent_db.snapshot().await.unwrap().into_tips();
+    let before_child = child_db.snapshot().await.unwrap().into_tips();
+    let before_catalog = registry.list_sessions().await.unwrap().len();
+    let from_targeted = client.job_monitor().await.unwrap();
+
+    // Positive control: only widen the discovery index, on the same login.
+    client.load_hosted_indices().await.unwrap();
+    let from_full = client.job_monitor().await.unwrap();
+    for (label, monitor) in [
+        ("full-index control", from_full),
+        ("targeted startup", from_targeted),
+    ] {
+        assert!(
+            monitor.nodes.iter().any(|node| {
+                node.session_db_id == child.0
+                    && node.parent_id.as_deref() == Some(parent.0.as_str())
+                    && node.agent == "other"
+                    && node.claimed
+                    && node.unavailable.is_none()
+                    && node.state == Some(JobState::Queued)
+                    && node.task == task
+            }),
+            "{label}: {monitor:#?}"
+        );
+        assert!(
+            monitor.nodes.iter().any(|node| {
+                node.session_db_id == parent.0 && !node.claimed && node.unavailable.is_none()
+            }),
+            "{label}: {monitor:#?}"
+        );
+    }
+    assert!(!client.is_watching_session(&child.0).await);
+    assert!(!client.is_watching_session(&parent.0).await);
+    assert!(
+        client.agents.get("other").is_none(),
+        "monitoring loaded an Agent runtime"
+    );
+    assert_eq!(
+        before_catalog,
+        registry.list_sessions().await.unwrap().len()
+    );
+    assert_eq!(before_child, child_db.snapshot().await.unwrap().into_tips());
+    assert_eq!(
+        before_parent,
+        parent_db.snapshot().await.unwrap().into_tips()
+    );
+    drop(shutdown);
+    service_task.await.unwrap().unwrap();
+}

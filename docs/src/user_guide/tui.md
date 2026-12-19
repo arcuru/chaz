@@ -1846,7 +1846,9 @@ See `dev/tui-pty/README.md` for isolation details and failure artifact locations
 
 `/jobs` (or `Ctrl+G`) opens the local Jobs monitor. It follows the Agent DB's
 stable per-executor references, then reads the job Session DB for attempt and
-result evidence. A projection row is discovery, not execution authority.
+result evidence. Opening Jobs discovers sources across locally hosted Agents,
+not just the Agents loaded at startup. A projection row is discovery, not
+execution authority.
 
 Local v1 requires **existing Write authority** on the observed databases;
 Admin is also supported, but not required. This includes the Agent/executor

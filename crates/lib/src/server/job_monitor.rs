@@ -32,6 +32,9 @@ pub struct JobMonitor {
 
 impl Server {
     pub async fn job_monitor(&self) -> anyhow::Result<JobMonitor> {
+        // Targeted client startup omits other hosted Agents. Complete only
+        // discovery here; observing Jobs must not initialize Agent runtimes.
+        self.load_hosted_indices().await?;
         let mut monitor = JobMonitor::default();
         let mut nodes = BTreeMap::new();
         for agent in self.agent_index.list() {
