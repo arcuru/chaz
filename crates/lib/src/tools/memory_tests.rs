@@ -90,7 +90,7 @@ fn make_ctx(agent_name: &str, session: Arc<TokioMutex<Session>>) -> ToolContext 
         tools: ScopedTools::new(Arc::new(ToolRegistry::new()), None),
         profile: ToolProfile::default(),
         allow_no_reply: false,
-        output_contract: None,
+        require_final_reply: false,
         session,
         grants: crate::grants::Grants::default(),
         session_capabilities: crate::grants::Grants::default(),

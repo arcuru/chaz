@@ -119,7 +119,7 @@ impl PathFixture {
             tools: ScopedTools::new(Arc::new(ToolRegistry::new()), None),
             profile: Default::default(),
             allow_no_reply: false,
-            output_contract: None,
+            require_final_reply: false,
             session: session.clone(),
             active_extensions: Default::default(),
             grants: Default::default(),
