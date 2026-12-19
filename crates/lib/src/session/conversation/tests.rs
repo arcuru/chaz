@@ -733,6 +733,14 @@ async fn v1_reader_never_treats_orphan_format_as_legacy() {
     matrix_join::record(&remote, "!room", "$first")
         .await
         .unwrap();
+    let fresh = user.open_database(db.root_id()).await.unwrap();
+    assert_eq!(
+        matrix_join::Checkpoint::read(&fresh, "!room")
+            .await
+            .unwrap()
+            .previous_before("$next"),
+        Some("$first")
+    );
 
     let mut session = new_session(&db).await;
     session.add_entry(entry("legacy original")).await.unwrap();
@@ -786,6 +794,14 @@ async fn v1_reader_never_treats_orphan_format_as_legacy() {
         );
         assert_eq!(db.snapshot().await.unwrap(), head);
     }
+    let fresh = user.open_database(db.root_id()).await.unwrap();
+    assert_eq!(
+        matrix_join::Checkpoint::read(&fresh, "!room")
+            .await
+            .unwrap()
+            .previous_before("$next"),
+        Some("$first")
+    );
     drop(shutdown);
     task.await.unwrap().unwrap();
 }

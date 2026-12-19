@@ -747,6 +747,58 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
         })))
         .mount(&http)
         .await;
+    // A malformed checkpoint quarantines this binding, not the whole login.
+    let tx = old.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("meta")
+        .await
+        .unwrap()
+        .set_string(
+            format!("matrix_join_window:{ROOM}"),
+            r#"{"current":"$join"}"#,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    mock_join_window(&http).await;
+    let history = Arc::new(JoinHistory::new(
+        server.clone(),
+        BridgeDb::from_database(fx.registry.chaz_peer().clone()),
+        Arc::new(Config::default()),
+        LOGIN.into(),
+        "default".into(),
+        workspace::RoomIndex::default(),
+    ));
+    let gate = Arc::new(bootstrap::StartupRoom::default());
+    let mut jobs = tokio::task::JoinSet::new();
+    assert!(!gate.can_repair(Some("clear")));
+    gate.start(&mut jobs, history.clone(), room.clone());
+    jobs.join_next().await.unwrap().unwrap();
+    assert!(!gate.ready());
+    for verb in [None, Some("attach"), Some("detach"), Some("info")] {
+        assert!(!gate.can_repair(verb));
+    }
+    assert!(gate.can_repair(Some("clear")));
+    let agent = fx
+        .registry
+        .open_agent_db(&fx.agent.db_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = agent.database().snapshot().await.unwrap();
+    for _ in 0..2 {
+        let err = history.bootstrap(&room).await.unwrap_err();
+        assert_eq!(err.to_string(), "could not record Matrix join checkpoint");
+        assert_eq!(agent.database().snapshot().await.unwrap(), before);
+    }
+    let slot = history.room(ROOM);
+    let mut window = slot.lock().await;
+    history
+        .bootstrap_locked(&room, false, &mut window)
+        .await
+        .unwrap();
+    assert!(window.is_prejoin("$prejoin-0"));
+    assert!(!window.is_prejoin(clear_event.as_str()));
+    drop(window);
     let store = clear::Store::new(&server, LOGIN.into());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let attached = Arc::new(Channels {
@@ -807,42 +859,10 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     assert!(!cutoff.allows(&room, &complete, "$clear").await.unwrap());
     assert!(store.read(OTHER_ROOM).await.unwrap().is_none());
 
-    // Cold bootstrap retains at most one bounded page of IDs ordered by the
-    // server, including pre-clear IDs, but doesn't copy any message bodies.
-    Mock::given(method("GET"))
-        .and(path_regex("/_matrix/client/v3/rooms/.*/state$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "event_id":"$join", "type":"m.room.member", "state_key": LOGIN,
-            "content":{"membership":"join"}
-        }])))
-        .mount(&http)
-        .await;
-    let before: Vec<_> = (0..101).map(|i| json!({
-        "event_id": format!("$prejoin-{i}"), "type": "m.room.message",
-        "sender": "@manager:example.com", "content": {"msgtype":"m.text", "body":"pre-join sentinel"},
-        "origin_server_ts": 999999
-    })).collect();
-    Mock::given(method("GET"))
-        .and(path_regex(r"/_matrix/client/v3/rooms/.*/context/.*join$"))
-        .and(query_param("limit", "200"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "start":"older", "event":{"event_id":"$join", "origin_server_ts":20},
-            "events_before":before, "events_after":[{"event_id":"$live", "origin_server_ts":1}]
-        })))
-        .expect(1)
-        .mount(&http)
-        .await;
-    let history = JoinHistory::new(
-        server.clone(),
-        BridgeDb::from_database(fx.registry.chaz_peer().clone()),
-        Arc::new(Config::default()),
-        LOGIN.into(),
-        "default".into(),
-        workspace::RoomIndex::default(),
-    );
+    gate.after_clear(&mut jobs, history.clone(), room.clone());
+    jobs.join_next().await.unwrap().unwrap();
+    assert!(gate.ready());
     history.bootstrap(&room).await.unwrap();
-    history.bootstrap(&room).await.unwrap();
-    let slot = history.room(ROOM);
     let window = slot.lock().await;
     assert!(window.is_prejoin("$prejoin-0"));
     assert!(window.is_prejoin("$prejoin-99"));
@@ -870,6 +890,34 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     for channel in attached.bindings.lock().await.take().unwrap().into_values() {
         channel.finish().await;
     }
+}
+
+async fn mock_join_window(http: &MockServer) {
+    // Cold bootstrap retains at most one bounded page of IDs ordered by the
+    // server, including pre-clear IDs, but doesn't copy any message bodies.
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/rooms/.*/state$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "event_id":"$join", "type":"m.room.member", "state_key": LOGIN,
+            "content":{"membership":"join"}
+        }])))
+        .mount(http)
+        .await;
+    let before: Vec<_> = (0..101).map(|i| json!({
+        "event_id": format!("$prejoin-{i}"), "type": "m.room.message",
+        "sender": "@manager:example.com", "content": {"msgtype":"m.text", "body":"pre-join sentinel"},
+        "origin_server_ts": 999999
+    })).collect();
+    Mock::given(method("GET"))
+        .and(path_regex(r"/_matrix/client/v3/rooms/.*/context/.*join$"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "start":"older", "event":{"event_id":"$join", "origin_server_ts":20},
+            "events_before":before, "events_after":[{"event_id":"$live", "origin_server_ts":1}]
+        })))
+        .expect(1)
+        .mount(http)
+        .await;
 }
 
 #[tokio::test]

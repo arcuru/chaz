@@ -3,7 +3,7 @@
 use eidetica::{Database, store::DocStore};
 use serde::{Deserialize, Serialize};
 
-use super::{META_STORE, Session};
+use super::{META_STORE, conversation::contract, history::require_legacy_format};
 
 #[derive(Debug, Default)]
 pub struct Checkpoint(Option<Join>);
@@ -66,8 +66,22 @@ impl Checkpoint {
     }
 }
 
+// Retry one racing commit, never substitute a newer format check for the
+// transaction's actual parents. Sustained drift leaves the room quarantined.
+async fn checkpoint_transaction(db: &Database) -> anyhow::Result<eidetica::Transaction> {
+    for _ in 0..2 {
+        let frontier = db.snapshot().await?;
+        let txn = db.new_transaction_at(&frontier).await?;
+        if let Some(found) = contract::probe_traces(db, &frontier, &txn).await? {
+            require_legacy_format(found)?;
+            return Ok(txn);
+        }
+    }
+    anyhow::bail!("Matrix checkpoint frontier changed during both attempts")
+}
+
 pub async fn record(db: &Database, room: &str, join: &str) -> anyhow::Result<()> {
-    let txn = Session::legacy_history_transaction(db).await?;
+    let txn = checkpoint_transaction(db).await?;
     anyhow::ensure!(!join.trim().is_empty(), "empty Matrix join event ID");
     let meta = txn.get_store::<DocStore>(META_STORE).await?;
     let saved = Checkpoint::read_from(&meta, room).await?.0;

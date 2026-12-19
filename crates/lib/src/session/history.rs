@@ -202,6 +202,14 @@ impl From<SessionEntry> for DisplayRow {
     }
 }
 
+pub(super) fn require_legacy_format(has_traces: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !has_traces,
+        "v1 conversation is read-only; this path requires legacy session history"
+    );
+    Ok(())
+}
+
 impl Session {
     /// Legacy runtime/ingress gate during the reader-first rollout.
     pub(crate) async fn require_legacy_history(database: &Database) -> anyhow::Result<()> {
@@ -420,11 +428,7 @@ impl HistoryRead<'_> {
     }
 
     pub(super) fn require_legacy(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(self.format, Format::Legacy),
-            "v1 conversation is read-only; this path requires legacy session history"
-        );
-        Ok(())
+        require_legacy_format(matches!(self.format, Format::ConversationV1(_)))
     }
 
     /// Inspect original signed Store atoms, including invalid deltas. No

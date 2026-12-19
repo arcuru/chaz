@@ -186,17 +186,39 @@ pub(crate) async fn has_traces(
     frontier: &Snapshot,
     txn: &Transaction,
 ) -> Result<bool> {
+    if let Some(found) = probe_traces(db, frontier, txn).await? {
+        return Ok(found);
+    }
+    // Historical readers cannot move to the newer service frontier.
+    for store in FORMAT_STORES {
+        if !super::super::execution::store_entries_at(db, store, frontier)
+            .await?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// None means the service returned tips for a different frontier. Current-only
+/// writers can discard their transaction rather than walk historical entries.
+pub(crate) async fn probe_traces(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> Result<Option<bool>> {
     let index = txn.get_index().await?;
     // One registry read covers both fixed names and the reserved path prefix.
     let registered = index.list().await?;
     for store in FORMAT_STORES {
         if registered.iter().any(|name| name.as_str() == *store) {
             index.get_entry(store).await?;
-            return Ok(true);
+            return Ok(Some(true));
         }
     }
     if registered.iter().any(|name| super::paths::is_store(name)) {
-        return Ok(true);
+        return Ok(Some(true));
     }
     // The local lookup is structural only, at Session's accepted frontier;
     // never use the raw backend to fetch bodies or inspect unverified history.
@@ -208,7 +230,7 @@ pub(crate) async fn has_traces(
                 .await?
                 .is_empty()
             {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
     } else {
@@ -226,24 +248,17 @@ pub(crate) async fn has_traces(
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>(),
         );
-        if &current == frontier {
-            return Ok(names.iter().any(|name| {
-                context
-                    .subtree_parents
-                    .get(name)
-                    .is_none_or(|tips| !tips.is_empty())
-            }));
+        if &current != frontier {
+            return Ok(None);
         }
-        for store in FORMAT_STORES {
-            if !super::super::execution::store_entries_at(db, store, frontier)
-                .await?
-                .is_empty()
-            {
-                return Ok(true);
-            }
-        }
+        return Ok(Some(names.iter().any(|name| {
+            context
+                .subtree_parents
+                .get(name)
+                .is_none_or(|tips| !tips.is_empty())
+        })));
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 /// Detect writes in legacy semantic stores outside the pinned prefix, including
