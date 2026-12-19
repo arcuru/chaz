@@ -10,13 +10,13 @@ use crate::extension::{
 use crate::extensions::skills::SkillsExtension;
 use crate::role_db::RoleDb;
 use crate::runtime::RuntimeMessage;
-use crate::session::SessionRegistry;
 use crate::session::jobs::{JobState, read_accepted_job};
+use crate::session::{Session, SessionRegistry};
 use crate::test_support::{MockBackend, context_hub, permissive_security};
 use eidetica::auth::types::{AuthKey, Permission, SigKey};
 use eidetica::backend::database::Sqlite;
-use eidetica::store::Table;
-use eidetica::{AccountSession, Instance, NewAccount};
+use eidetica::store::{DocStore, Table};
+use eidetica::{AccountSession, Database, Instance, NewAccount};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,11 @@ const ADDENDUM_A: &str = "alpha-private-addendum";
 const ADDENDUM_B: &str = "beta-private-addendum";
 const R1: &str = "shared-role-first-instructions";
 const R2: &str = "shared-role-second-instructions";
+const SAME_NAME_ROLE: &str = "different-role-with-the-same-name";
+const LEGACY_ROLE: &str = "legacy-session-role-metadata";
 const LIVE_SKILL: &str = "alpha-live-skill-catalog-marker";
+const HISTORICAL_TASK: &str = "Run the already accepted unbound review";
+const INVALID_PIN_TASK: &str = "Review after the accepted pin becomes invalid";
 const DONE: &str = "fixture job finished";
 
 /// Keep the real per-session catalog but skip the Global disk scan and tools.
@@ -133,6 +137,38 @@ async fn add_live_skill(server: &Server) {
     txn.commit().await.unwrap();
 }
 
+/// A reversible storage fault after durable acceptance, not a rejected new submission.
+async fn replace_stored_pin(
+    db: &Database,
+    mut acceptance: crate::session::jobs::AcceptedAgentJob,
+    revision: Option<&str>,
+) -> anyhow::Result<()> {
+    let txn = db.new_transaction().await?;
+    let store = txn.get_store::<DocStore>("job_request").await?;
+    let doc = store.get_all().await?;
+    let mut request = doc
+        .get("v2")
+        .and_then(eidetica::crdt::doc::Value::as_doc)
+        .expect("bound request")
+        .clone();
+    if let Some(revision) = revision {
+        // Keep both records consistent so validation reaches exact Role lookup.
+        acceptance.pin.as_mut().unwrap().role.revision = revision.into();
+    }
+    request.set(
+        "pin",
+        serde_json::to_string(&acceptance.pin.as_ref().unwrap())?,
+    );
+    store.set_node("v2", request).await?;
+    // Only the fixture bypasses the strict writer, to exercise the reader.
+    txn.get_store::<DocStore>("job_acceptance")
+        .await?
+        .set_string("v2", serde_json::to_string(&acceptance)?)
+        .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
 async fn assert_dispatch(
     server: &Server,
     mock: &MockBackend,
@@ -165,7 +201,15 @@ async fn assert_dispatch(
         "{task}: {call:?}"
     );
     let request = format!("{:?}", call.messages);
-    for marker in [ADDENDUM_A, ADDENDUM_B, R1, R2, LIVE_SKILL] {
+    for marker in [
+        ADDENDUM_A,
+        ADDENDUM_B,
+        R1,
+        R2,
+        SAME_NAME_ROLE,
+        LEGACY_ROLE,
+        LIVE_SKILL,
+    ] {
         if expected.contains(&marker) {
             assert!(
                 call.messages.iter().any(
@@ -212,6 +256,12 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
                     .await?;
                 }
                 let (role, admin_key) = RoleDb::create(&mut user, "reviewer", R1).await?;
+                let (same_name, _) = RoleDb::create(&mut user, "reviewer", SAME_NAME_ROLE).await?;
+                assert_ne!(role.id(), same_name.id());
+                assert_eq!(
+                    role.read(None).await?.display_name,
+                    same_name.read(None).await?.display_name
+                );
                 let reader = user.add_private_key(None).await?;
                 let admin = user.open_database_with_key(role.id(), &admin_key).await?;
                 let txn = admin.new_transaction().await?;
@@ -231,78 +281,156 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
             // before constructing any of the new executor's resources.
             let root = role.id().clone();
             let owner = instance.clone();
-            let (old_id, old_acceptance, parent_a, parent_b, reader) = tokio::spawn(async move {
-                let (server, mock) = Box::pin(boot(owner, user)).await?;
-                let a = server.agent_index().find_by_name(A).unwrap().db_id;
-                let b = server.agent_index().find_by_name(B).unwrap().db_id;
-                let first = role.read(None).await?.revision;
-                assert!(
-                    server
-                        .bind_role(&a, role.id(), &"0".repeat(64), &reader)
-                        .await
-                        .is_err()
-                );
-                let (parent_a, parent_b) = (parent(&server, A).await, parent(&server, B).await);
-                let downgrade = server
-                    .submit_agent_job(&parent_b, A, "staged before binding")
-                    .await?;
-                for id in [&a, &b] {
-                    server.bind_role(id, role.id(), &first, &reader).await?;
-                }
-                let stale = server
-                    .submit_agent_job(&parent_b, &a.to_string(), "staged before adoption")
-                    .await?;
-                let held = server
-                    .semaphore
-                    .clone()
-                    .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)?;
-                let old_id = server.submit_agent_job(&parent_b, A, old_task).await?;
-                let (_, child) = server.registry().open_session(&old_id).await?;
-                assert!(server.adopt_indexed_job(&old_id).await?);
-                let accepted = read_accepted_job(&child)
-                    .await?
-                    .expect("durable acceptance before Role update");
-                assert_eq!(accepted.definition.target, A);
-                let pin = accepted.pin.as_ref().unwrap();
-                assert_eq!(pin.agent_id, a.to_string());
-                assert_eq!(pin.role.revision, first);
-                assert!(!serde_json::to_string(&accepted)?.contains(R1));
-                let second = role.publish(&first, R2).await?;
-                server.bind_role(&a, role.id(), &second, &reader).await?;
-                role.retire(&second).await?;
-                assert_eq!(
-                    server
-                        .bind_role(&b, role.id(), &second, &reader)
-                        .await
-                        .unwrap_err()
-                        .to_string(),
-                    "Role retired"
-                );
-                for id in [downgrade, stale] {
-                    assert!(server.adopt_indexed_job(&id).await?);
-                    let (_, db) = server.registry().open_session(&id).await?;
-                    assert!(read_accepted_job(&db).await?.is_none());
+            let (old_id, old_acceptance, historical_id, invalid_id, parent_a, parent_b, reader) =
+                tokio::spawn(async move {
+                    let (server, mock) = Box::pin(boot(owner, user)).await?;
+                    let a = server.agent_index().find_by_name(A).unwrap().db_id;
+                    let b = server.agent_index().find_by_name(B).unwrap().db_id;
+                    let first = role.read(None).await?.revision;
                     assert!(
-                        crate::session::jobs::read_job_rejection(&db)
+                        server
+                            .bind_role(&a, role.id(), &"0".repeat(64), &reader)
+                            .await
+                            .is_err()
+                    );
+                    let (parent_a, parent_b) = (parent(&server, A).await, parent(&server, B).await);
+                    let held = server
+                        .semaphore
+                        .clone()
+                        .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)?;
+                    let historical_id = server
+                        .submit_agent_job(&parent_b, A, HISTORICAL_TASK)
+                        .await?;
+                    assert!(server.adopt_indexed_job(&historical_id).await?);
+                    let (sid, historical_db) =
+                        server.registry().open_session(&historical_id).await?;
+                    assert!(
+                        read_accepted_job(&historical_db)
                             .await?
                             .unwrap()
-                            .contains("adopted Role differs")
+                            .pin
+                            .is_none()
                     );
-                }
-                server.shutdown().await;
-                assert!(
-                    mock.recorded_calls().is_empty(),
-                    "old job must not start before restart"
-                );
-                drop(held);
-                Ok::<_, anyhow::Error>((old_id, accepted, parent_a, parent_b, reader))
-            })
-            .await??;
+                    Session::new(sid, historical_db)
+                        .await
+                        .update_meta(|meta| {
+                            meta.role_name = Some("reviewer".into());
+                            meta.role_prompt = Some(LEGACY_ROLE.into());
+                        })
+                        .await?;
+                    let downgrade = server
+                        .submit_agent_job(&parent_b, A, "staged before binding")
+                        .await?;
+                    for id in [&a, &b] {
+                        server.bind_role(id, role.id(), &first, &reader).await?;
+                    }
+                    let stale = server
+                        .submit_agent_job(&parent_b, &a.to_string(), "staged before adoption")
+                        .await?;
+                    let old_id = server.submit_agent_job(&parent_b, A, old_task).await?;
+                    let (_, child) = server.registry().open_session(&old_id).await?;
+                    assert!(server.adopt_indexed_job(&old_id).await?);
+                    let accepted = read_accepted_job(&child)
+                        .await?
+                        .expect("durable acceptance before Role update");
+                    assert_eq!(accepted.definition.target, A);
+                    let pin = accepted.pin.as_ref().unwrap();
+                    assert_eq!(pin.agent_id, a.to_string());
+                    assert_eq!(pin.role.role_id, role.id().to_string());
+                    assert_eq!(pin.role.revision, first);
+                    assert!(!serde_json::to_string(&accepted)?.contains(R1));
+                    let invalid_id = server
+                        .submit_agent_job(&parent_b, A, INVALID_PIN_TASK)
+                        .await?;
+                    assert!(server.adopt_indexed_job(&invalid_id).await?);
+                    assert_eq!(
+                        server.job_status(&invalid_id).await?.state,
+                        JobState::Queued
+                    );
+                    let second = role.publish(&first, R2).await?;
+                    server.bind_role(&a, role.id(), &second, &reader).await?;
+                    role.retire(&second).await?;
+                    assert_eq!(
+                        server
+                            .bind_role(&b, role.id(), &second, &reader)
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        "Role retired"
+                    );
+                    for id in [downgrade, stale] {
+                        assert!(server.adopt_indexed_job(&id).await?);
+                        let (_, db) = server.registry().open_session(&id).await?;
+                        assert!(read_accepted_job(&db).await?.is_none());
+                        assert!(
+                            crate::session::jobs::read_job_rejection(&db)
+                                .await?
+                                .unwrap()
+                                .contains("adopted Role differs")
+                        );
+                    }
+                    server.shutdown().await;
+                    assert!(
+                        mock.recorded_calls().is_empty(),
+                        "old job must not start before restart"
+                    );
+                    drop(held);
+                    Ok::<_, anyhow::Error>((
+                        old_id,
+                        accepted,
+                        historical_id,
+                        invalid_id,
+                        parent_a,
+                        parent_b,
+                        reader,
+                    ))
+                })
+                .await??;
 
             // Restart Chaz, not the storage owner. No Server, index, registry,
             // AccountSession or model mock is reused on the second boot.
             let user = instance.login_account("role-jobs", PASSWORD).await?;
             let (server, mock) = Box::pin(boot(instance, user)).await?;
+            let (_, invalid_db) = server.registry().open_session(&invalid_id).await?;
+            let valid = read_accepted_job(&invalid_db)
+                .await?
+                .expect("accepted bound job");
+            let missing_revision = "0".repeat(64);
+            for (revision, expected_error) in [
+                (missing_revision.as_str(), "unknown Role revision"),
+                ("not-a-revision", "malformed JSON job record"),
+            ] {
+                replace_stored_pin(&invalid_db, valid.clone(), Some(revision)).await?;
+                assert_eq!(
+                    server
+                        .adopt_indexed_job(&invalid_id)
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    expected_error
+                );
+                assert!(
+                    mock.recorded_calls().is_empty(),
+                    "invalid pin reached the backend"
+                );
+            }
+            replace_stored_pin(&invalid_db, valid, None).await?;
+            assert_dispatch(
+                &server,
+                &mock,
+                &invalid_id,
+                INVALID_PIN_TASK,
+                &[ADDENDUM_A, R1],
+            )
+            .await;
+            assert_dispatch(
+                &server,
+                &mock,
+                &historical_id,
+                HISTORICAL_TASK,
+                &[ADDENDUM_A],
+            )
+            .await;
             for (target, parent, task, addendum, role) in [
                 (
                     A,
