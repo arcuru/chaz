@@ -15,6 +15,7 @@ use tokio::sync::watch;
 /// A countable stand-in for an effectful tool run before the wait.
 struct Effect {
     calls: Arc<AtomicUsize>,
+    rate_limit: Option<u32>,
     sessions: Arc<std::sync::Mutex<Vec<std::sync::Weak<Mutex<Session>>>>>,
     retain: Arc<std::sync::Mutex<Option<Arc<Mutex<Session>>>>>,
     keep: Arc<AtomicBool>,
@@ -26,6 +27,13 @@ impl crate::tool::Tool for Effect {
             name: "effect".into(),
             description: "Count an external effect".into(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn default_policy(&self) -> crate::tool::ToolPolicy {
+        crate::tool::ToolPolicy {
+            rate_limit: self.rate_limit,
+            ..Default::default()
         }
     }
 
@@ -163,6 +171,7 @@ struct Fixture {
     settings: crate::config::EideticaConfig,
     agent: DbEntry,
     effects: Arc<AtomicUsize>,
+    effect_rate_limit: Option<u32>,
     sessions: Arc<std::sync::Mutex<Vec<std::sync::Weak<Mutex<Session>>>>>,
     retain: Arc<std::sync::Mutex<Option<Arc<Mutex<Session>>>>>,
     keep: Arc<AtomicBool>,
@@ -231,6 +240,7 @@ impl Fixture {
                 pubkey,
             },
             effects: Arc::new(AtomicUsize::new(0)),
+            effect_rate_limit: None,
             sessions: Default::default(),
             retain: Default::default(),
             keep: Default::default(),
@@ -308,6 +318,7 @@ impl Fixture {
         });
         server.tools.register(Effect {
             calls: self.effects.clone(),
+            rate_limit: self.effect_rate_limit,
             sessions: self.sessions.clone(),
             retain: self.retain.clone(),
             keep: self.keep.clone(),
@@ -2554,7 +2565,8 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
     use runtime::{LLMResponse, RuntimeMessage, ToolCallRequest};
     use serde_json::json;
 
-    let fx = Fixture::new("structured-steered-wait").await;
+    let mut fx = Fixture::new("structured-steered-wait").await;
+    fx.effect_rate_limit = Some(1);
     let live = Arc::new(MockBackend::new());
     let a = fx.start_with(live.clone()).await;
     let registry = a.server.registry.clone();
@@ -2583,11 +2595,17 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
         .unwrap();
 
     let gates: Vec<_> = (0..4).map(|_| live.block_next_call()).collect();
-    live.push_tool_calls([(
-        "superseded".into(),
-        "finish".into(),
-        r#"{"approved":true}"#.into(),
-    )]);
+    let prose = "I recommend approval.";
+    live.push_response(Ok(LLMResponse::ToolCalls {
+        content: Some(prose.into()),
+        tool_calls: vec![ToolCallRequest {
+            id: "superseded".into(),
+            name: "finish".into(),
+            arguments: r#"{"approved":true}"#.into(),
+        }],
+        provider_extra: Default::default(),
+        metadata: None,
+    }));
     live.push_text(" \n");
     live.push_response(Ok(LLMResponse::Text {
         content: String::new(),
@@ -2598,7 +2616,14 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
         metadata: None,
     }));
     live.push_text("");
-    live.push_tool_calls([("rejected".into(), "finish".into(), "{}".into())]);
+    live.push_tool_calls([
+        (
+            "rejected".into(),
+            "finish".into(),
+            r#"{"approved":true}"#.into(),
+        ),
+        ("batch-effect".into(), "effect".into(), "{}".into()),
+    ]);
     live.push_tool_calls([wait_call(&child.db.root_id().to_string(), 240)]);
     registry.publish_agent_job(parent).await.unwrap();
     for (sequence, gate) in gates.into_iter().enumerate() {
@@ -2632,11 +2657,15 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
     let live_calls = live.recorded_calls();
     assert_eq!(live_calls.len(), 6);
     assert_eq!(checkpoint.model_sequence, 5);
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 0);
     a.server.shutdown().await;
     drop(a);
 
     let replay = Arc::new(MockBackend::new());
     replay.push_text("child complete");
+    for id in ["first-effect", "second-effect"] {
+        replay.push_tool_calls([(id.into(), "effect".into(), "{}".into())]);
+    }
     replay.push_tool_calls([(
         "final".into(),
         "finish".into(),
@@ -2649,8 +2678,8 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
     b.server.shutdown().await;
 
     let calls = replay.recorded_calls();
-    let [_, continuation] = calls.as_slice() else {
-        panic!("expected one child response and one resumed call");
+    let [_, continuation, after_first, after_second] = calls.as_slice() else {
+        panic!("expected one child call and three resumed calls");
     };
     let [prefix @ .., wait, result] = continuation.messages.as_slice() else {
         panic!("missing paired wait exchange");
@@ -2668,6 +2697,35 @@ async fn superseded_finish_and_rejections_match_live_context_after_wait_restart(
         "replay changed the model's pre-wait context"
     );
     assert!(!prefix.contains(&RuntimeMessage::Assistant(String::new())));
+    for id in ["rejected", "batch-effect"] {
+        assert!(
+            prefix.iter().any(|message| matches!(message,
+                RuntimeMessage::ToolResult { call_id, content }
+                    if call_id == id && content.contains("Batch rejected")
+            )),
+            "missing batch rejection for {id}"
+        );
+    }
+    for (call, id, expected) in [
+        (after_first, "first-effect", "effect ran"),
+        (after_second, "second-effect", "Rate limited: effect"),
+    ] {
+        assert!(
+            call.messages.iter().any(|message| matches!(message,
+                RuntimeMessage::ToolResult { call_id, content }
+                    if call_id == id && content.contains(expected)
+            )),
+            "missing {expected:?} result for {id}"
+        );
+    }
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    assert!(
+        prefix.iter().any(|message| matches!(message,
+            RuntimeMessage::AssistantToolCalls { content: Some(text), tool_calls, .. }
+                if text == prose && matches!(tool_calls.as_slice(), [ToolCallRequest { id, .. }] if id == "superseded")
+        )),
+        "the superseded finish's prose must survive in live and replayed context"
+    );
     assert_eq!(
         serde_json::to_value(status).unwrap()["artifact"],
         json!({"approved": false})
@@ -2933,6 +2991,8 @@ async fn waiting_parent(fx: &Fixture, seconds: u64, worker: bool, hints: bool) -
     waiting_parent_on(fx, fx.start().await, seconds, worker, hints, None).await
 }
 
+const OLD_CONTRACT_TASK: &str = "Reply with only one JSON object";
+
 async fn waiting_parent_on(
     fx: &Fixture,
     process: Process,
@@ -2954,8 +3014,13 @@ async fn waiting_parent_on(
         .attach_agent_to_session(&sid.0, &fx.agent)
         .await
         .unwrap();
+    let task = if contract.is_some() {
+        OLD_CONTRACT_TASK
+    } else {
+        "child task"
+    };
     let child = registry
-        .prepare_agent_job_with_contract(&sid.0, "default", "child task", contract)
+        .prepare_agent_job_with_contract(&sid.0, "default", task, contract)
         .await
         .unwrap();
     let mock = Arc::new(MockBackend::new());
@@ -3510,8 +3575,9 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     assert_eq!(status.artifact, None);
     assert!(!question_id.is_empty());
     assert_eq!(question, "Which?");
+    let initial_calls = parent.process.child_mock.recorded_calls();
     assert!(
-        parent.process.child_mock.recorded_calls()[0]
+        initial_calls[0]
             .messages
             .iter()
             .any(|message| matches!(message,
@@ -3625,13 +3691,30 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
         .map(|entry| entry.content.as_str())
         .collect();
     assert_eq!(directives.len(), 2, "only the valid reply adds a Directive");
-    assert_eq!(directives[0], "child task");
+    assert_eq!(
+        directives[0],
+        if contract.is_some() {
+            OLD_CONTRACT_TASK
+        } else {
+            "child task"
+        }
+    );
     assert!(directives[1].contains(reply), "{directives:?}");
     let calls = restarted.child_mock.recorded_calls();
     assert_eq!(calls.len(), 1, "only the new child turn reaches the model");
     assert!(calls[0].messages.iter().any(
         |message| matches!(message, runtime::RuntimeMessage::User(text) if text.contains(reply))
     ));
+    if contract.is_some() {
+        for (turn, call) in [("initial", &initial_calls[0]), ("linked reply", &calls[0])] {
+            assert!(
+                call.messages.iter().any(|message| matches!(message,
+                    runtime::RuntimeMessage::System(text) if text.contains("call finish")
+                )),
+                "the {turn} system prompt must override the old output protocol"
+            );
+        }
+    }
 
     let finish = calls[0].tools.iter().find(|tool| tool.name == "finish");
     assert_eq!(
