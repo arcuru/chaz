@@ -72,6 +72,41 @@ impl BridgeDb {
         &self.database
     }
 
+    /// Validate login IDs against the dotted paths used by the credentials store.
+    /// Different IDs must not address the same path or a parent and child.
+    pub fn validate_credential_login_ids<'a>(
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> anyhow::Result<()> {
+        use std::collections::BTreeMap;
+
+        let mut paths = BTreeMap::new();
+        for (index, id) in ids.into_iter().enumerate() {
+            let path = eidetica::crdt::doc::path::normalize_path(id);
+            anyhow::ensure!(
+                !path.is_empty(),
+                "logins[{index}] has an empty login id or credential path; set a non-empty `id:` or `username:`"
+            );
+            if let Some(prior) = paths.insert(path, id) {
+                if prior == id {
+                    anyhow::bail!(
+                        "logins[{index}] repeats login id {id:?}; every login needs a distinct id"
+                    );
+                }
+                anyhow::bail!("login ids {prior:?} and {id:?} share the same credential path");
+            }
+        }
+        for (path, id) in &paths {
+            for (end, _) in path.match_indices('.') {
+                if let Some(ancestor) = paths.get(&path[..end]) {
+                    anyhow::bail!(
+                        "login id {ancestor:?} is an ancestor of {id:?} in the credentials store"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Write (or overwrite) the `creds` value for `login_id`, encrypting it
     /// under `unlock_password`. `T` is whatever the bridge wants to persist —
     /// chaz-core never inspects it. Initializes the store on first use; opens
@@ -84,17 +119,56 @@ impl BridgeDb {
         creds: &T,
         unlock_password: &str,
     ) -> anyhow::Result<()> {
-        let json = serde_json::to_string(creds)?;
+        self.seed_credentials_batch(&[(login_id, creds)], unlock_password)
+            .await
+    }
+
+    /// Seed a batch in one transaction. An empty batch does not open or
+    /// initialize the store. Existing dotted paths keep their on-disk layout;
+    /// an existing leaf records no original spelling of its normalized path.
+    pub async fn seed_credentials_batch<T: Serialize>(
+        &self,
+        credentials: &[(impl AsRef<str>, T)],
+        unlock_password: &str,
+    ) -> anyhow::Result<()> {
+        use eidetica::crdt::doc::Value;
+
+        if credentials.is_empty() {
+            return Ok(());
+        }
+        Self::validate_credential_login_ids(credentials.iter().map(|(id, _)| id.as_ref()))?;
         let txn = self.database.new_transaction().await?;
         let mut store = txn
             .get_store::<PasswordStore<DocStore>>(CREDENTIALS_STORE)
             .await?;
         if store.is_initialized() {
             store.open(unlock_password)?;
+            let existing = store.inner().await?.get_all().await?;
+            for (id, _) in credentials {
+                let id = id.as_ref();
+                let path = eidetica::crdt::doc::path::normalize_path(id);
+                // A scalar at a proper prefix would be replaced by a Doc;
+                // a Doc at the target would be replaced by the new scalar.
+                for (end, _) in path.match_indices('.') {
+                    let ancestor = &path[..end];
+                    anyhow::ensure!(
+                        matches!(existing.get(ancestor), None | Some(Value::Doc(_))),
+                        "stored credential path {ancestor:?} is an ancestor of login id {id:?}"
+                    );
+                }
+                anyhow::ensure!(
+                    matches!(existing.get(&path), None | Some(Value::Text(_))),
+                    "credential path for login id {id:?} conflicts with a stored subtree or non-credential value"
+                );
+            }
         } else {
             store.initialize(unlock_password, Doc::new()).await?;
         }
-        store.inner().await?.set_string(login_id, &json).await?;
+        let inner = store.inner().await?;
+        for (id, creds) in credentials {
+            let json = serde_json::to_string(creds)?;
+            inner.set_string(id.as_ref(), json).await?;
+        }
         txn.commit().await?;
         Ok(())
     }
@@ -168,7 +242,13 @@ pub async fn create_bridge_db(
         .await?;
     let mut settings = Doc::new();
     settings.set("name", bridge_db_name(label).as_str());
-    let database = user.create_database(settings, &key).await?;
+    // Never publish a named root without its marker. Account key creation
+    // precedes genesis; a lost reply may mean the key already owns a DB.
+    let database = user.create_database_with_init(settings, &key, async |txn| {
+        crate::db_kind::stage_marker(txn, crate::db_kind::KIND_BRIDGE, label).await
+    }).await.map_err(|error| anyhow::Error::new(error).context(format!(
+        "bridge database creation failed after allocating key {key}; check account tracking before retrying"
+    )))?;
     info!(
         bridge = label,
         db_id = %database.root_id(),
@@ -176,9 +256,7 @@ pub async fn create_bridge_db(
         "Created bridge settings DB"
     );
 
-    let bridge = BridgeDb::from_database(database);
-    crate::db_kind::write_marker(bridge.database(), crate::db_kind::KIND_BRIDGE, label).await?;
-    Ok((bridge, key))
+    Ok((BridgeDb::from_database(database), key))
 }
 
 /// Look up an existing bridge settings DB by label on this peer's `AccountSession`.
@@ -356,28 +434,131 @@ mod tests {
 
     #[tokio::test]
     async fn distinct_logins_coexist_in_one_bridge_db() {
-        // A bridge may hold several logins; each `login_id` is independent.
         let (_user, db) = peer_with_bridge_db().await;
-        db.seed_credentials("@chaz:example", &matrix_creds("@chaz:example", "a"), "pw")
-            .await
-            .unwrap();
-        db.seed_credentials("@other:example", &matrix_creds("@other:example", "b"), "pw")
-            .await
-            .unwrap();
+        let batch = [
+            ("@chaz:example.org", matrix_creds("@chaz:example.org", "a")),
+            ("@chaz:example.net", matrix_creds("@chaz:example.net", "b")),
+        ];
+        db.seed_credentials_batch(&batch, "pw").await.unwrap();
+        db.seed_credentials(
+            "@chaz:example.org",
+            &matrix_creds("@chaz:example.org", "c"),
+            "pw",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
-            db.read_credentials::<TestCreds>("@chaz:example", "pw")
+            db.read_credentials::<TestCreds>("@chaz:example.org", "pw")
                 .await
                 .unwrap()
                 .map(|c| c.secret),
-            Some("a".to_string())
+            Some("c".to_string())
         );
         assert_eq!(
-            db.read_credentials::<TestCreds>("@other:example", "pw")
+            db.read_credentials::<TestCreds>("@chaz:example.net", "pw")
                 .await
                 .unwrap()
                 .map(|c| c.secret),
             Some("b".to_string())
         );
+    }
+
+    struct FallibleCredential(Option<&'static str>);
+
+    impl Serialize for FallibleCredential {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self.0 {
+                Some(value) => serializer.serialize_str(value),
+                None => Err(serde::ser::Error::custom("fixture serialization failure")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn later_serialization_failure_rolls_back_earlier_credential() {
+        let (_user, db) = peer_with_bridge_db().await;
+        db.seed_credentials("first", &"original", "pw")
+            .await
+            .unwrap();
+        let before = db.database().snapshot().await.unwrap();
+        let error = db
+            .seed_credentials_batch(
+                &[
+                    ("first", FallibleCredential(Some("replacement"))),
+                    ("second", FallibleCredential(None)),
+                ],
+                "pw",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "fixture serialization failure");
+        assert_eq!(
+            db.database().snapshot().await.unwrap().tips(),
+            before.tips()
+        );
+        assert_eq!(
+            db.read_credentials::<String>("first", "pw")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_conflicts_before_serializing_or_writing() {
+        let (_user, db) = peer_with_bridge_db().await;
+        let before = db.database().snapshot().await.unwrap();
+        for (first, second) in [("a.b", "a"), ("a", "a.b")] {
+            let error = db
+                .seed_credentials_batch(
+                    &[
+                        (first, FallibleCredential(None)),
+                        (second, FallibleCredential(None)),
+                    ],
+                    "pw",
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("ancestor"), "{error}");
+        }
+        assert_eq!(
+            db.database().snapshot().await.unwrap().tips(),
+            before.tips()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_protects_stored_credentials_not_in_the_batch() {
+        let (_user, db) = peer_with_bridge_db().await;
+        for (stored, incoming) in [("a", "a.b"), ("x.y", "x")] {
+            db.seed_credentials(stored, &"original", "pw")
+                .await
+                .unwrap();
+            let before = db.database().snapshot().await.unwrap();
+            let error = db
+                .seed_credentials_batch(
+                    &[
+                        ("other", FallibleCredential(None)),
+                        (incoming, FallibleCredential(None)),
+                    ],
+                    "pw",
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("stored"), "{error}");
+            assert_eq!(
+                db.database().snapshot().await.unwrap().tips(),
+                before.tips()
+            );
+            assert_eq!(
+                db.read_credentials::<String>(stored, "pw")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("original")
+            );
+        }
     }
 }

@@ -499,7 +499,8 @@ fn validate(config: &EideticaConfig) -> Result<(), ConnectError> {
     Ok(())
 }
 
-pub(crate) fn is_service_connection(connection: &str) -> bool {
+/// Whether the connector treats this target as a Unix service client.
+pub fn is_service_connection(connection: &str) -> bool {
     connection
         .trim()
         .split_once("://")

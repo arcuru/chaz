@@ -47,10 +47,20 @@ pub async fn write_marker(
     display_name: &str,
 ) -> anyhow::Result<()> {
     let txn = database.new_transaction().await?;
+    stage_marker(&txn, kind, display_name).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Stage both marker fields inside the caller's transaction (including genesis).
+pub async fn stage_marker(
+    txn: &Transaction,
+    kind: &str,
+    display_name: &str,
+) -> eidetica::Result<()> {
     let store = txn.get_store::<DocStore>(META_STORE).await?;
     store.set_string(KIND_KEY, kind).await?;
     store.set_string(DISPLAY_NAME_KEY, display_name).await?;
-    txn.commit().await?;
     Ok(())
 }
 

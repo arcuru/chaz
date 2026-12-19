@@ -171,54 +171,88 @@ created under the wrong database.
 These commands apply only to Matrix bridges with a Unix Eidetica service
 connection. Direct Matrix owners and Discord keep their existing setup flow.
 
-| Command (after `chaz-matrix -c FILE`) | What it does                                                                                                                                                                           |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `settings init`                       | Adopt the unique existing settings DB for this label, or create one if none exists, and seed configured logins. Run before first start or after changing credentials or login filters. |
-| `settings repair FULL_ID`             | Bind the verified original settings DB by its full Eidetica root ID. Does not create a DB or change keys or credentials.                                                               |
-| No subcommand                         | Open the recorded settings DB and read credentials for the configured logins. Never searches by name or seeds credentials.                                                             |
+| Command (after `chaz-matrix -c FILE`)        | What it does                                                                                               |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `settings init`                              | Use the recorded root, or adopt or create one if none is recorded, and seed the configured logins.         |
+| `settings repair FULL_ID`                    | Bind the verified original, already marked root without creating a DB or changing keys or credentials.     |
+| `settings finish-creation FULL_ID OWNER_KEY` | Mark a verified, admin-owned legacy root containing only its genesis entry. Does not change the reference. |
+| No subcommand                                | Open the recorded root and read credentials without discovering databases or seeding credentials.          |
 
 The Eidetica account records one exact settings root per Matrix `label`.
+Labels such as `work` and `work.bot` are distinct. Login IDs, in contrast,
+are dotted credential paths. Don't use `work` and `work.bot` as login IDs in
+the same database: one would overwrite the other. Empty dot segments don't
+distinguish paths. For commands that take `FULL_ID`, use the full database root ID, not
+a prefix, label, or ID of another entry in the database's history.
 The reference does not grant access: the account still needs its settings DB
-key, and the target must have the right database name and bridge marker. The
-settings DB's owner key is separate from the Matrix bridge identity key.
-Normal startup also checks that the decrypted credentials match the config,
-including the login identity and message filters, before starting any login.
-It does not print credential differences.
+key, and the target must have the right database name and bridge marker.
+Normal startup checks that the decrypted per-login fields match the config
+before starting any login; it does not print credential differences. Inherited
+top-level filters are not part of that comparison (see [Matrix login filters](matrix.md#login-filters)).
 
-Use **one designated initializer per service account and label**. Stop every
-bridge using that pair before running init or repair. Don't overlap setup
-commands on the same account, even across labels: the bridge identity key is
-shared. Use different settings labels for Matrix and Discord on the same
-account. If multiple Matrix runtime configs share a label, use one
-initializer config with all their logins and the same unlock password. Don't put
-`settings init` in `ExecStartPre`; ordinary restarts don't need it and may
-overlap other ordinary restarts.
+Use **one designated initializer per service account and label**. Before any
+`settings` command, stop **all bridges using that Eidetica account**, including
+Discord and bridges with other labels. Do not overlap setup commands on the
+account: the bridge identity key is shared. Use different settings labels for
+Matrix and Discord. If multiple Matrix runtime configs share a label, use one
+initializer config with all their logins and the same unlock password.
 
-### Adopt or recover existing service settings
+### Initialize before the first start or upgrade restart
 
-1. Stop the bridges for that account and label. Keep the same Eidetica
-   service login, `label`, unlock password, and login credentials. A bridge
-   upgraded from an older service-client version may report:
+1. Stop all bridges on the account. When upgrading an existing service
+   installation, keep the same Eidetica service login, `label`, unlock password,
+   and Matrix login credentials. Run `settings init` with the new binary
+   **before** starting or restarting it, including under systemd. Skipping
+   initialization on an older installation can give:
 
    ```text
    Matrix service settings for label "matrix" are not initialized; run `settings init` with the bridge stopped
    ```
 
 2. Run `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings init`. If there
-   is one valid legacy settings DB, init keeps its ID. On fresh storage it
-   creates one only after checking all tracked databases. It prints
-   `Matrix service settings initialized:` followed by the full ID and exits
-   without logging into Matrix. Record that ID with the settings backup.
-3. Start the bridges normally. If a reference is stale, invalid, or points
-   at an inaccessible DB, neither startup nor init falls back to creating a
-   replacement. Check the selected service account, restore access and keys
-   from the original account backup if necessary, and retry after transient
-   service errors. If the reference itself is wrong or discovery finds more
-   than one match, verify the original ID from backup or administrative
-   records and run `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings repair FULL_ID`
-   before restarting. Don't pick a root by name alone. If credentials are
-   missing or changed, rerun exclusive `settings init` with the original
-   unlock password and the intended login config before starting the bridges.
+   is one valid legacy settings DB, init keeps its ID. With no recorded root,
+   init creates one only after inspecting the tracked databases and finding
+   no match. It prints `Matrix service settings initialized:` followed by
+   the full ID and exits without logging into Matrix. Record that ID with the
+   settings backup.
+3. Start the bridges normally. Ordinary restarts with unchanged settings don't
+   need init. To rotate a Matrix login password or change a per-login filter,
+   stop all account bridges again, update the config or secret environment, and
+   run `settings init` with the original unlock password before restarting.
+   This updates the encrypted login credentials; it does not rotate the
+   store's `unlock_password`.
+
+### Recover service settings without replacing the database
+
+- **Stale reference or ambiguous discovery.** Neither startup nor init creates
+  a replacement for a bad reference. Check the service account and restore
+  access and keys as needed. To repair the reference, verify the original root
+  against a trusted prior `LoginRef.bridge_db_id` or backup, then run
+  `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings repair FULL_ID`.
+  Don't choose a root by name alone. Run `settings init` before starting if
+  the logins still need seeding or updating.
+- **A tracked database cannot be inspected.** Even an unrelated database can
+  block discovery: init cannot prove there is no match. If a verified, marked
+  settings root already exists, exact repair as above does not require discovery.
+  For a fresh setup with no original root, restore access to the uninspectable
+  database before retrying init; don't create a replacement to bypass the check.
+- **Duplicate `bridge` identity keys.** Set the optional top-level
+  `matrix_bridge_key: 'FULL_PUBLIC_KEY'` in the initializer and runtime configs
+  to select the independently verified original Matrix bridge identity. Use
+  the full public key, not a fingerprint or the settings database's owner key.
+  Without a verified identity, stop rather than guessing or deleting keys.
+- **Legacy creation stopped before writing the marker.** Use
+  `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings finish-creation FULL_ID OWNER_KEY`
+  only for the original admin-owned, unmarked settings root with no entries
+  beyond genesis. Independently verify both arguments from the original
+  `Created bridge settings DB` log: use `db_id` and the full owner public `key`,
+  not the Matrix bridge identity key. The command only writes the marker; it
+  does not set or repair the reference or seed credentials. Follow it with
+  `settings init`. If you cannot verify the original root and key, don't mark
+  the database.
+- **Creation failed.** A failed create may leave unused keys in the Eidetica
+  account. Preserve the keys and inspect the account, tracked roots, and
+  creation log before retrying; don't assume the attempt left no state.
 
 ## Fresh-state service rehearsal (no automatic migration)
 
@@ -291,9 +325,11 @@ eidetica:
 
 Secret fields (`unlock_password`, the Matrix `password`, the Discord
 `bot_token`) accept `${ENV}` references and are resolved at startup, so the file
-itself never has to hold a plaintext secret. The resolved credentials are sealed
-into the bridge's encrypted settings DB on first run and re-sealed (idempotently)
-on every boot, so editing the config and restarting is how you rotate them.
+itself never has to hold a plaintext secret. Direct owners and Discord seal
+credentials into the encrypted settings DB at startup. Matrix service clients
+seal them with `settings init`, not at startup. Use the
+[service initialization procedure](#initialize-before-the-first-start-or-upgrade-restart)
+after changing a Matrix service login password.
 
 ## Literal secrets and file permissions
 
@@ -531,8 +567,12 @@ Restart=on-failure
 ```
 
 Prefer `systemd` credentials / an `EnvironmentFile` over inline `Environment=`
-for the secrets. Matrix service clients read their provisioned settings on
-restart. Direct owners and Discord still reseed from config on startup.
+for the secrets. For Matrix service clients, stop all bridge units using the
+account and run `settings init` as a separate maintenance step before first
+start, the upgrade restart, or a restart after changing per-login credentials
+or filters. Use the deployed binary and the unit's config and secret values.
+Do not put init in `ExecStartPre`: it could overlap other bridges and would run
+on every restart. Direct owners and Discord still reseed from config on startup.
 
 ## How credentials are stored
 

@@ -38,7 +38,9 @@ Example with a shared room:
 The steps below use a direct Eidetica owner with a provisioned store. If the bridge
 shares the executor's service login instead, use the [service connection
 settings](bridges.md#connection-settings), omit `ticket:` and skip the share and
-approval steps.
+approval steps. You **must** run [`settings init` with all bridges on the
+Eidetica account stopped](bridges.md#initialize-before-the-first-start-or-upgrade-restart)
+before the first start or the upgrade restart, including under systemd.
 
 1. **Create a Matrix account** for the bot. The project's local transport fixture
    uses Synapse; it does not establish that another homeserver supports the same
@@ -98,10 +100,33 @@ approval steps.
    `/sharing approve <id>`) and restart the bridge — see
    [Transport Bridges → Setup](bridges.md#setup).
 
-The bot checks the inviter and live senders against the effective `allow_list`
-regex. If neither sets one, nobody matches. An explicit `allow_list: ""`, by
-contrast, matches every sender except the bot itself. This
-filter is not a promise to exclude other authors from room history.
+### Login filters
+
+For `allow_list` and `room_size_limit`, a per-login value overrides the
+top-level fallback. The bot checks the inviter and live senders against the
+effective `allow_list` regex. If neither level sets one, nobody matches.
+An explicit `allow_list: ""` matches every sender except the bot itself.
+This filter is not a promise to exclude other authors from room history.
+
+For a Matrix service client, startup compares only the stored per-login
+fields, not the inherited top-level values. Changing a top-level fallback
+alone takes effect on restart without reseeding an already initialized store.
+Adding, changing, or removing a per-login filter requires `settings init`
+before restart, even if the inherited value would yield the same behavior.
+For example, moving `allow_list` from a login to the top level changes the
+stored per-login field from an explicit regex to unset. If you restart without
+running init, startup can report:
+
+```text
+Matrix settings credentials for login "@chaz:example" are missing or differ from config; run `settings init` with the bridge stopped
+```
+
+Stop all bridges on the Eidetica account and run init with the intended config.
+
+The same maintenance step applies when rotating a Matrix service login
+password: update its configured value (or secret environment), run init with
+the existing `unlock_password`, then restart. See [service settings recovery](bridges.md#recover-service-settings-without-replacing-the-database)
+if the original settings root or identity cannot be opened.
 
 On joining an ordinary room, the bridge creates or reuses its session without
 importing earlier messages. The transcript reflects what the bridge observed

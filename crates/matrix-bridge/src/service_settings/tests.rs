@@ -108,6 +108,68 @@ async fn first_use_requires_init_and_adopts_unique_legacy_root() {
 }
 
 #[tokio::test]
+async fn interrupted_creation_keeps_marker_in_genesis_and_reuses_exact_root() {
+    let mut user = account().await;
+    let cfg = config();
+    // Crash after genesis, before seeding or publishing the reference.
+    let (db, owner) = create_bridge_db(&mut user, &cfg.label).await.unwrap();
+    assert_eq!(tips(&db).await, vec![db.id()]);
+    assert!(
+        finish_creation(&user, &cfg.label, &db.id(), &owner.to_string())
+            .await
+            .is_err()
+    );
+    assert!(load(&user, &cfg).await.is_err());
+    assert_eq!(initialize(&mut user, &cfg).await.unwrap(), db.id());
+    assert_eq!(load(&user, &cfg).await.unwrap().0, db.id());
+}
+
+#[tokio::test]
+async fn legacy_unmarked_genesis_requires_explicit_owner_and_root() {
+    let mut user = account().await;
+    let cfg = config();
+    let name = bridge_db_name(&cfg.label);
+    let owner = user.add_private_key(Some(&name)).await.unwrap();
+    let mut settings = Doc::new();
+    settings.set("name", name.as_str());
+    let db = user.create_database(settings, &owner).await.unwrap();
+    let id = db.root_id();
+    let before = account_state(&user, &cfg).await;
+    assert!(initialize(&mut user, &cfg).await.is_err());
+    assert!(repair(&user, &cfg.label, id).await.is_err());
+    assert!(
+        finish_creation(&user, &cfg.label, id, "wrong")
+            .await
+            .is_err()
+    );
+    assert_eq!(before, account_state(&user, &cfg).await);
+    finish_creation(&user, &cfg.label, id, &owner.to_string())
+        .await
+        .unwrap();
+    assert_eq!(before, account_state(&user, &cfg).await);
+    assert_eq!(&initialize(&mut user, &cfg).await.unwrap(), id);
+    assert_eq!(&load(&user, &cfg).await.unwrap().0, id);
+}
+
+#[tokio::test]
+async fn duplicate_bridge_keys_require_a_verified_pin() {
+    let mut user = account().await;
+    let mut cfg = config();
+    let id = initialize(&mut user, &cfg).await.unwrap();
+    let original = load(&user, &cfg).await.unwrap().1;
+    user.add_private_key(Some(BRIDGE_KEY_NAME)).await.unwrap();
+    let before = account_state(&user, &cfg).await;
+    assert!(initialize(&mut user, &cfg).await.is_err());
+    assert!(load(&user, &cfg).await.is_err());
+    cfg.matrix_bridge_key = Some(user.find_key(&id).unwrap().unwrap().to_string());
+    assert!(initialize(&mut user, &cfg).await.is_err());
+    cfg.matrix_bridge_key = Some(original.to_string());
+    assert_eq!(initialize(&mut user, &cfg).await.unwrap(), id);
+    assert_eq!(load(&user, &cfg).await.unwrap().1, original);
+    assert_eq!(before, account_state(&user, &cfg).await);
+}
+
+#[tokio::test]
 async fn stale_config_and_bad_unlock_do_not_write() {
     let mut user = account().await;
     let mut cfg = config();

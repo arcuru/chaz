@@ -46,6 +46,13 @@ All notable changes to this project will be documented in this file.
   could send the request to a path, host, or private address the grant
   denies. A 3xx response is now returned as-is; `web_fetch` reports its
   `Location`, and fetching that URL is a new request checked against the grant.
+- Matrix bridges using an Eidetica service connection now open settings by exact
+  database root and no longer discover or reseed them at startup. Before the
+  first start, upgrade restart, or restart after changing a login password or
+  per-login filter, stop all bridges on the account (including Discord) and run
+  `chaz-matrix -c FILE settings init`. Top-level filter changes alone don't
+  require reseeding. See the [service settings guide](docs/src/user_guide/bridges.md#matrix-service-settings-initialize-once-restart-by-id)
+  for exact-root repair and interrupted creation recovery. #333
 
 ## [0.3.0](https://github.com/arcuru/chaz/compare/v0.2.0...v0.3.0) - 2024-10-25
 

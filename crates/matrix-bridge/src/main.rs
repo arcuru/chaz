@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use chaz_core::bridge::Bridge;
 use chaz_core::bridge::process::{self, BridgeGeneration, LoginOutcome, LoginSpec, SyncIdentity};
-use chaz_core::bridge_db::{create_bridge_db, find_bridge_db};
+use chaz_core::bridge_db::{BridgeDb, create_bridge_db, find_bridge_db};
 use chaz_core::bridge_identity::{BRIDGE_KEY_NAME, BridgeIdentity, ensure_bridge_key};
 use chaz_core::config::Config;
 use chaz_core::instance::{self, ConnectedInstance, InstanceOwnership};
@@ -33,10 +33,14 @@ use chaz_matrix_bridge::service_settings;
 use chaz_matrix_bridge::{MatrixBridge, MatrixBridgeConfig, MatrixCredentials};
 
 use clap::Parser;
+use eidetica::AccountSession;
 use eidetica::auth::crypto::PublicKey;
 use eidetica::entry::ID;
 use tokio::sync::Notify;
 use tracing::{info, warn};
+
+#[cfg(all(test, unix))]
+mod settings_tests;
 
 #[derive(Parser)]
 #[command(author, version, about = "Standalone Matrix bridge for chaz", long_about = None)]
@@ -82,6 +86,8 @@ enum SettingsCommand {
     Init,
     /// Rebind to the verified original settings root without touching credentials or keys.
     Repair { full_id: String },
+    /// Complete an interrupted legacy creation using the original logged root and owner key.
+    FinishCreation { full_id: String, owner_key: String },
 }
 
 #[derive(clap::Args)]
@@ -299,33 +305,14 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| dirs::state_dir().map(|d| d.join("chaz-matrix")))
         .ok_or_else(|| anyhow::anyhow!("could not determine a state directory"))?;
 
+    if let Some(Command::Settings(settings)) = args.command {
+        return run_settings(&config, &bridge_cfg, &base, settings).await;
+    }
+
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
     let mut connected = process::connect(&config, process::MATRIX, &base).await?;
     let ownership = connected.capabilities.ownership();
-
-    if let Some(Command::Settings(settings)) = args.command {
-        anyhow::ensure!(
-            ownership == InstanceOwnership::Service,
-            "`settings` requires an Eidetica service connection"
-        );
-        match settings {
-            SettingsCommand::Init => {
-                anyhow::ensure!(
-                    bridge_cfg.matrix_history_serving.is_none(),
-                    "Matrix history serving requires a direct peer"
-                );
-                let id = service_settings::initialize(&mut connected.user, &bridge_cfg).await?;
-                println!("Matrix service settings initialized: {id}");
-            }
-            SettingsCommand::Repair { full_id } => {
-                let id = ID::parse(&full_id)?;
-                service_settings::repair(&connected.user, &bridge_cfg.label, &id).await?;
-                println!("Matrix service settings reference repaired: {id}");
-            }
-        }
-        return Ok(());
-    }
     std::fs::create_dir_all(&base)?;
 
     // `--print-pubkey` resolves the bridge's identity and stops here.
@@ -334,7 +321,9 @@ async fn main() -> anyhow::Result<()> {
             InstanceOwnership::Direct => {
                 ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?
             }
-            InstanceOwnership::Service => service_settings::existing_identity(&connected.user)?,
+            InstanceOwnership::Service => {
+                service_settings::existing_identity(&connected.user, &bridge_cfg)?
+            }
         };
         println!("{key}");
         return Ok(());
@@ -486,6 +475,49 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn run_settings(
+    config: &Config,
+    bridge_cfg: &MatrixBridgeConfig,
+    base: &Path,
+    command: SettingsCommand,
+) -> anyhow::Result<()> {
+    // Match the shared connector's Unix scheme check without opening a
+    // direct backend or starting its configured sync transports.
+    if let Some(eidetica) = &config.eidetica {
+        anyhow::ensure!(
+            instance::is_service_connection(&eidetica.connection),
+            "`settings` requires an Eidetica service connection"
+        );
+    }
+    let mut connected = process::connect(config, process::MATRIX, base).await?;
+    anyhow::ensure!(
+        connected.capabilities.ownership() == InstanceOwnership::Service,
+        "`settings` requires an Eidetica service connection"
+    );
+    match command {
+        SettingsCommand::Init => {
+            anyhow::ensure!(
+                bridge_cfg.matrix_history_serving.is_none(),
+                "Matrix history serving requires a direct peer"
+            );
+            let id = service_settings::initialize(&mut connected.user, bridge_cfg).await?;
+            println!("Matrix service settings initialized: {id}");
+        }
+        SettingsCommand::FinishCreation { full_id, owner_key } => {
+            let id = ID::parse(&full_id)?;
+            service_settings::finish_creation(&connected.user, &bridge_cfg.label, &id, &owner_key)
+                .await?;
+            println!("Matrix service settings marker restored: {id}; run `settings init`");
+        }
+        SettingsCommand::Repair { full_id } => {
+            let id = ID::parse(&full_id)?;
+            service_settings::repair(&connected.user, &bridge_cfg.label, &id).await?;
+            println!("Matrix service settings reference repaired: {id}");
+        }
+    }
+    Ok(())
+}
+
 /// Everything a service reconnect needs to rebuild the generation. The
 /// credentials were read before the first generation; a rebuild reuses them
 /// rather than reopening the bridge DB on the new connection.
@@ -495,6 +527,14 @@ struct RebuildContext {
     bridge_key: PublicKey,
     bridge_db_id: String,
     ready: Vec<ReadyLogin>,
+}
+
+/// Open room settings on this generation's connection. Reconnect uses the
+/// root selected at startup rather than an old handle or a fresh lookup.
+async fn open_generation_settings(user: &AccountSession, root: &str) -> anyhow::Result<BridgeDb> {
+    Ok(BridgeDb::from_database(
+        user.open_database(&ID::parse(root)?).await?,
+    ))
 }
 
 /// Assemble the runtime on a connection and start one [`MatrixBridge`] per
@@ -509,15 +549,7 @@ async fn build_generation(
     ready: &[ReadyLogin],
 ) -> anyhow::Result<BridgeGeneration> {
     let capabilities = connected.capabilities;
-    // Room modes live in the bridge's own settings DB; open it on this
-    // generation's connection so a service rebuild never reuses a torn-down
-    // handle.
-    let bridge_db = chaz_core::bridge_db::BridgeDb::from_database(
-        connected
-            .user
-            .open_database(&eidetica::entry::ID::parse(bridge_db_id)?)
-            .await?,
-    );
+    let bridge_db = open_generation_settings(&connected.user, bridge_db_id).await?;
     // The explicit execution role decides whether this process runs agents;
     // the bridge binary neither assumes nor forces client mode.
     let built = server::build(

@@ -51,6 +51,12 @@ async fn validate(user: &AccountSession, label: &str, db: Database) -> Result<Br
     Ok(BridgeDb::from_database(db))
 }
 
+fn service_io(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<eidetica::Error>()
+        .is_some_and(eidetica::Error::is_io_error)
+}
+
 async fn referenced(user: &AccountSession, label: &str) -> Result<Option<BridgeDb>> {
     async {
         match user.open_reference(REFERENCE_NAMESPACE, &alias(label)).await? {
@@ -59,7 +65,11 @@ async fn referenced(user: &AccountSession, label: &str) -> Result<Option<BridgeD
         }
     }
     .await
-    .with_context(|| format!("Matrix service settings for label {label:?} are unavailable or invalid; restore access or use `settings repair FULL_ID` with the verified original root"))
+    .map_err(|error| if service_io(&error) {
+        anyhow::anyhow!("Matrix settings service I/O failure; check the service and retry")
+    } else {
+        error.context(format!("Matrix service settings for label {label:?} are unavailable or invalid; restore access or use `settings repair FULL_ID` with the verified original root"))
+    })
 }
 
 async fn discover(user: &AccountSession, label: &str) -> Result<Option<Database>> {
@@ -95,21 +105,29 @@ async fn discover(user: &AccountSession, label: &str) -> Result<Option<Database>
     Ok(found)
 }
 
-fn bridge_identity(user: &AccountSession) -> Result<Option<PublicKey>> {
+fn bridge_identity(user: &AccountSession, cfg: &MatrixBridgeConfig) -> Result<Option<PublicKey>> {
     let keys = user.find_keys_by_display_name(BRIDGE_KEY_NAME);
+    if let Some(pin) = &cfg.matrix_bridge_key {
+        let key = keys
+            .into_iter()
+            .find(|key| key.to_string() == *pin)
+            .context("matrix_bridge_key does not match a bridge identity in this account")?;
+        return Ok(Some(key));
+    }
     ensure!(
         keys.len() <= 1,
-        "multiple Matrix bridge identity keys; resolve the ambiguity in the Eidetica account"
+        "multiple Matrix bridge identity keys; set matrix_bridge_key to the verified original public key"
     );
     Ok(keys.into_iter().next())
 }
 
 /// Read the existing bridge identity without provisioning a key.
-pub fn existing_identity(user: &AccountSession) -> Result<PublicKey> {
-    bridge_identity(user)?.context("Matrix bridge identity is missing; check the Eidetica account or run `settings init` with the bridge stopped")
+pub fn existing_identity(user: &AccountSession, cfg: &MatrixBridgeConfig) -> Result<PublicKey> {
+    bridge_identity(user, cfg)?.context("Matrix bridge identity is missing; check the Eidetica account or run `settings init` with the bridge stopped")
 }
 
 fn resolve_logins(cfg: &MatrixBridgeConfig) -> Result<Vec<(String, MatrixCredentials)>> {
+    crate::config::validate_login_ids(&cfg.logins)?;
     cfg.logins
         .iter()
         .map(|entry| {
@@ -130,9 +148,11 @@ async fn read_credentials(
 ) -> Result<Option<MatrixCredentials>> {
     // Decode errors can include values from the decrypted blob. Do not print
     // the underlying error or a diff between stored and configured values.
-    db.read_credentials(id, unlock).await.map_err(|_| anyhow::anyhow!(
+    db.read_credentials(id, unlock).await.map_err(|error| if service_io(&error) {
+        anyhow::anyhow!("Matrix credential service I/O failure; check the service and retry")
+    } else { anyhow::anyhow!(
         "cannot read Matrix settings credentials for login {id:?}; check the original unlock password and settings database access"
-    ))
+    ) })
 }
 
 /// Run once with an exclusive initializer per service account and label.
@@ -141,7 +161,7 @@ async fn read_credentials(
 pub async fn initialize(user: &mut AccountSession, cfg: &MatrixBridgeConfig) -> Result<ID> {
     let unlock = cfg.resolve_unlock_password()?;
     let logins = resolve_logins(cfg)?;
-    let identity = bridge_identity(user)?;
+    let identity = bridge_identity(user, cfg)?;
     let existing = referenced(user, &cfg.label).await?;
     let publish = existing.is_none();
     let db = match existing {
@@ -149,7 +169,7 @@ pub async fn initialize(user: &mut AccountSession, cfg: &MatrixBridgeConfig) -> 
         None => match discover(user, &cfg.label).await? {
             Some(db) => validate(user, &cfg.label, db)
                 .await
-                .context("invalid legacy Matrix settings database")?,
+                .context("invalid legacy Matrix settings database; for interrupted creation verify the original log before using `settings finish-creation FULL_ID OWNER_KEY`")?,
             None => {
                 let (db, _) = create_bridge_db(user, &cfg.label).await?;
                 validate(user, &cfg.label, user.open_database(&db.id()).await?).await?
@@ -173,9 +193,7 @@ pub async fn initialize(user: &mut AccountSession, cfg: &MatrixBridgeConfig) -> 
     if identity.is_none() {
         ensure_bridge_key(user, BRIDGE_KEY_NAME).await?;
     }
-    for (id, creds) in changed {
-        db.seed_credentials(&id, &creds, &unlock).await?;
-    }
+    db.seed_credentials_batch(&changed, &unlock).await?;
     let id = db.id();
     if publish {
         user.set_reference(REFERENCE_NAMESPACE, &alias(&cfg.label), &id)
@@ -187,6 +205,42 @@ pub async fn initialize(user: &mut AccountSession, cfg: &MatrixBridgeConfig) -> 
             })?;
     }
     Ok(id)
+}
+
+/// Complete the old two-commit creation protocol under exclusive setup.
+/// The operator must verify both values against the original creation log.
+/// Never overwrite metadata or touch an already-used root or its reference.
+pub async fn finish_creation(
+    user: &AccountSession,
+    label: &str,
+    id: &ID,
+    owner: &str,
+) -> Result<()> {
+    let key = user
+        .find_key(id)?
+        .context("no account key for the supplied root")?;
+    let name = bridge_db_name(label);
+    ensure!(
+        key.to_string() == owner && user.key_display_name(&key) == Some(name.as_str()),
+        "expected the original bridge database owner key"
+    );
+    let db = user.open_database(id).await?;
+    let at = db.snapshot().await?;
+    ensure!(
+        at.tips() == std::slice::from_ref(id) && db.current_permission().await?.can_admin(),
+        "expected an admin-owned root with only the genesis entry"
+    );
+    let txn = db.new_transaction_at(&at).await?;
+    let meta = txn
+        .get_store::<eidetica::store::DocStore>(db_kind::META_STORE)
+        .await?;
+    ensure!(
+        txn.get_settings()?.get_name().await? == name && meta.get_all().await?.is_empty(),
+        "expected an unmarked settings root for this label"
+    );
+    db_kind::stage_marker(&txn, db_kind::KIND_BRIDGE, label).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Explicitly bind the verified original root. No discovery, provisioning,
@@ -216,7 +270,7 @@ pub async fn load(
     let db = referenced(user, &cfg.label).await?.with_context(|| {
         format!("Matrix service settings for label {:?} are not initialized; run `settings init` with the bridge stopped", cfg.label)
     })?;
-    let key = existing_identity(user)?;
+    let key = existing_identity(user, cfg)?;
     let unlock = cfg.resolve_unlock_password()?;
     let mut credentials = Vec::new();
     for (id, expected) in resolve_logins(cfg)? {
