@@ -876,7 +876,11 @@ async fn structured_spawn_agent_rejects_invalid_schemas_and_replies_without_fini
     ] {
         args["output_schema"] =
             json!({"type":"object","properties":properties,"required":required});
-        process.child_mock.push_tool_calls([("submit".into(),"finish".into(),artifact.to_string())]);
+        process.child_mock.push_tool_calls([(
+            "submit".into(),
+            "finish".into(),
+            artifact.to_string(),
+        )]);
         let response: Value =
             serde_json::from_str(&tool.execute(args.clone(), &ctx).await.unwrap()).unwrap();
         let status = process
@@ -1030,7 +1034,7 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     )
     .await;
     let mock = Arc::new(MockBackend::new());
-    mock.push_tool_calls([("submit".into(),"finish".into(),ARTIFACT.into())]);
+    mock.push_tool_calls([("submit".into(), "finish".into(), ARTIFACT.into())]);
     mock.push_tool_calls([(
         "status".into(),
         "job_status".into(),
@@ -1063,8 +1067,17 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
         .unwrap();
     assert_eq!(node.artifact.as_ref(), Some(&artifact));
     let calls = mock.recorded_calls();
-    assert!(calls[0].tools.iter().any(|t| t.name == "finish" && &t.parameters == contract.schema()));
-    assert!(calls[1..].iter().all(|call| !call.tools.iter().any(|t| t.name == "finish")));
+    assert!(
+        calls[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "finish" && &t.parameters == contract.schema())
+    );
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|call| !call.tools.iter().any(|t| t.name == "finish"))
+    );
     let session = Session::new(ConversationId(crashed.sid.clone()), crashed.db.clone()).await;
     let rows = session
         .turn_transcript(&crashed.checkpoint.attempt_id)
@@ -2114,7 +2127,7 @@ async fn superseded_structured_replies_match_live_context_after_wait_restart() {
 
     let mock = Arc::new(MockBackend::new());
     mock.push_text("grandchild finished");
-    mock.push_tool_calls([("submit".into(), "finish".into(),r#"{"done":true}"#.into())]);
+    mock.push_tool_calls([("submit".into(), "finish".into(), r#"{"done":true}"#.into())]);
     let b = fx.start_with(mock.clone()).await;
     await_resumed(&b, &crashed.checkpoint.attempt_id).await;
     crashed
@@ -2181,7 +2194,7 @@ async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
     faults.fail_store_reads(None);
     let mock = Arc::new(MockBackend::new());
     mock.push_text("grandchild finished");
-    mock.push_tool_calls([("submit".into(), "finish".into(),r#"{"done":true}"#.into())]);
+    mock.push_tool_calls([("submit".into(), "finish".into(), r#"{"done":true}"#.into())]);
     let recovered = fx.start_with(mock.clone()).await;
     await_branches(&crashed.parent_db, 3).await;
     crashed
@@ -3597,11 +3610,7 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     let mock = Arc::new(MockBackend::new());
     match use_finish {
         Some(true) => {
-            mock.push_tool_calls([(
-                "invalid".into(),
-                "finish".into(),
-                "[]".into(),
-            )]);
+            mock.push_tool_calls([("invalid".into(), "finish".into(), "[]".into())]);
             mock.push_tool_calls([("valid".into(), "finish".into(), artifact.to_string())]);
         }
         Some(false) => mock.push_text("{}"),
