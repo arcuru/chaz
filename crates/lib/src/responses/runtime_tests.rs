@@ -166,6 +166,72 @@ pub(super) fn native_backend(base: &str) -> Backend {
 }
 
 #[tokio::test]
+async fn contracted_finish_retries_invalid_arguments_with_native_replay() {
+    let server = MockServer::start().await;
+    let manager = BackendManager::new(
+        &Some(vec![native_backend(&server.uri())]),
+        empty_secrets().await,
+    );
+    let outputs: Vec<_> = ["[1]", "{", r#"{"n":1}"#]
+        .into_iter()
+        .enumerate()
+        .map(|(i, arguments)| {
+            vec![
+                json!({"type":"reasoning", "id":format!("r{i}"), "encrypted_content":"opaque"}),
+                json!({"type":"function_call", "id":format!("fc{i}"), "call_id":format!("call{i}"),
+                    "status":"completed", "name":"finish", "arguments":arguments}),
+            ]
+        })
+        .collect();
+    for (i, items) in outputs.iter().enumerate() {
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response(items.clone())))
+            .with_priority(i as u8 + 1)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let (_instance, session) = fresh_session().await;
+    let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    ctx.require_final_reply = true;
+    ctx.tools.output_contract = crate::output_contract::parse(Some(&json!({
+        "type":"object", "properties":{"n":{"type":"integer"}}, "required":["n"]
+    })))
+    .unwrap();
+    let result = runtime::execute(
+        Some("test-model"),
+        vec![RuntimeMessage::User("Submit an integer".into())],
+        &manager,
+        &permissive_security(),
+        &ctx,
+        &ToolPolicyRegistry::empty(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.body, r#"{"n":1}"#);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for (i, code) in ["schema_mismatch:", "invalid_json:"]
+        .into_iter()
+        .enumerate()
+    {
+        let body: Value = requests[i + 1].body_json().unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(&input[input.len() - 3..input.len() - 1], outputs[i]);
+        let rejection = input.last().unwrap();
+        assert_eq!(rejection["type"], "function_call_output");
+        assert_eq!(rejection["call_id"], outputs[i][1]["call_id"]);
+        let feedback = rejection["output"].as_str().unwrap();
+        assert!(feedback.contains(code), "{feedback}");
+    }
+}
+
+#[tokio::test]
 async fn native_runtime_persists_full_replay_usage_and_identity_across_reopen() {
     let server = MockServer::start().await;
     let secrets = empty_secrets().await;

@@ -482,9 +482,25 @@ fn refusals_errors_truncation_and_malformed_calls() {
         call.as_object_mut().unwrap().remove(field);
         assert!(parse(response(vec![call])).is_err(), "missing {field}");
     }
+}
+
+#[test]
+fn argument_shape_exception_is_limited_to_contracted_finish_strings() {
+    let parse_contracted =
+        |value| parse_response(serde_json::from_value(value).unwrap(), "test-model", true);
     let mut call = output()[2].clone();
-    call["arguments"] = "[1]".into();
-    assert!(parse(response(vec![call])).is_err());
+    for arguments in ["[1]", "{"] {
+        call["arguments"] = arguments.into();
+        call["name"] = "echo".into();
+        assert!(parse_contracted(response(vec![call.clone()])).is_err());
+        call["name"] = "finish".into();
+        assert!(parse(response(vec![call.clone()])).is_err());
+    }
+    for field in ["arguments", "call_id", "name"] {
+        let mut call = call.clone();
+        call[field] = Value::Null;
+        assert!(parse_contracted(response(vec![call])).is_err(), "{field}");
+    }
 }
 
 #[tokio::test]
