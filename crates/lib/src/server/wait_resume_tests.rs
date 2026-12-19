@@ -1938,6 +1938,7 @@ struct JobParentCrash {
     grandchild: crate::session::PreparedAgentJob,
     checkpoint: JobWaitCheckpoint,
     first_tools: Vec<String>,
+    pre_wait_messages: Vec<runtime::RuntimeMessage>,
     registry: Arc<crate::session::SessionRegistry>,
 }
 
@@ -1950,12 +1951,13 @@ fn tool_names(call: &crate::test_support::RecordedCall) -> Vec<String> {
 /// Process A runs an accepted Agent job J that waits on its own unpublished
 /// child G, then dies with J's checkpoint persisted.
 async fn crash_job_parent_while_waiting(fx: &Fixture) -> JobParentCrash {
-    crash_job_parent_while_waiting_with_contract(fx, None).await
+    crash_job_parent_while_waiting_with_contract(fx, None, vec![]).await
 }
 
 async fn crash_job_parent_while_waiting_with_contract(
     fx: &Fixture,
     contract: Option<&crate::output_contract::Contract>,
+    superseded: Vec<runtime::LLMResponse>,
 ) -> JobParentCrash {
     let a_mock = Arc::new(MockBackend::new());
     let a = fx.start_with(a_mock.clone()).await;
@@ -1979,8 +1981,36 @@ async fn crash_job_parent_while_waiting_with_contract(
         .prepare_agent_job(&parent_job, "default", "grandchild task")
         .await
         .unwrap();
+    let gates: Vec<_> = superseded
+        .into_iter()
+        .map(|response| {
+            a_mock.push_response(Ok(response));
+            a_mock.block_next_call()
+        })
+        .collect();
     a_mock.push_tool_calls([wait_call(&grandchild.db.root_id().to_string(), 240)]);
     registry.publish_agent_job(parent).await.unwrap();
+    for (index, gate) in gates.iter().enumerate() {
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
+            .await
+            .unwrap();
+        let attempt = Session::steering_attempts(&parent_db)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        a.server
+            .submit_job_input(
+                &parent_job,
+                crate::session::steering::JobInputRequest::new(
+                    attempt,
+                    format!("correction {index}"),
+                ),
+            )
+            .await
+            .unwrap();
+        gate.release();
+    }
     let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
         loop {
             if let Some(checkpoint) = checkpoints(&parent_db).await.pop() {
@@ -1991,8 +2021,8 @@ async fn crash_job_parent_while_waiting_with_contract(
     })
     .await
     .expect("the job's wait must checkpoint");
-    let calls = a_mock.recorded_calls();
-    assert_eq!(calls.len(), 1);
+    let mut calls = a_mock.recorded_calls();
+    assert_eq!(calls.len(), gates.len() + 1);
     let first_tools = tool_names(&calls[0]);
     assert!(first_tools.contains(&"job_wait".to_string()));
     assert!(
@@ -2007,6 +2037,7 @@ async fn crash_job_parent_while_waiting_with_contract(
         grandchild,
         checkpoint,
         first_tools,
+        pre_wait_messages: calls.pop().unwrap().messages,
         registry,
     }
 }
@@ -2027,6 +2058,69 @@ async fn await_branches(db: &eidetica::Database, count: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_structured_replies_match_live_context_after_wait_restart() {
+    use runtime::{LLMResponse, RuntimeMessage};
+    use serde_json::json;
+
+    let fx = Fixture::new("structured-steered-wait").await;
+    let contract = crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+    let text = |content: &str, provider_extra| LLMResponse::Text {
+        content: content.into(),
+        provider_extra,
+        metadata: None,
+    };
+    let extra = serde_json::Map::from_iter([("reasoning_content".into(), json!("reconsider"))]);
+    let crashed = crash_job_parent_while_waiting_with_contract(
+        &fx,
+        contract.as_ref(),
+        vec![
+            text(" \n", Default::default()),
+            text("", extra.clone()),
+            text("", Default::default()),
+        ],
+    )
+    .await;
+    let live = &crashed.pre_wait_messages;
+    assert!(live.contains(&RuntimeMessage::Assistant(" \n".into())));
+    assert!(live.contains(&RuntimeMessage::assistant(String::new(), extra)));
+    assert!(!live.contains(&RuntimeMessage::Assistant(String::new())));
+
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text("grandchild finished");
+    mock.push_text(r#"{"done":true}"#);
+    let b = fx.start_with(mock.clone()).await;
+    await_resumed(&b, &crashed.checkpoint.attempt_id).await;
+    crashed
+        .registry
+        .publish_agent_job(crashed.grandchild)
+        .await
+        .unwrap();
+    let status = b
+        .server
+        .wait_job(&crashed.parent_job, ASYNC_TEST_TIMEOUT)
+        .await
+        .unwrap();
+    b.server.shutdown().await;
+    assert_eq!(status.artifact, Some(json!({"done":true})));
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(wait_result(&calls[1]).contains("grandchild finished"));
+    let [
+        prefix @ ..,
+        RuntimeMessage::AssistantToolCalls { .. },
+        RuntimeMessage::ToolResult { .. },
+    ] = calls[1].messages.as_slice()
+    else {
+        panic!("missing paired wait exchange");
+    };
+    assert_eq!(
+        prefix,
+        live.as_slice(),
+        "restart changed the pre-wait context"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
     use crate::session::jobs::read_job_result;
     use serde_json::json;
@@ -2034,7 +2128,8 @@ async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
     let (owner, user, faults) = crate::test_support::counting_backend::counting_eidetica().await;
     let fx = Fixture::with_owner("test", AgentDbConfig::default(), owner, user).await;
     let contract = crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
-    let crashed = crash_job_parent_while_waiting_with_contract(&fx, contract.as_ref()).await;
+    let crashed =
+        crash_job_parent_while_waiting_with_contract(&fx, contract.as_ref(), vec![]).await;
     let session = Session::new(
         ConversationId(crashed.parent_job.clone()),
         crashed.parent_db.clone(),

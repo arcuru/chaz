@@ -2147,8 +2147,10 @@ async fn run_prepared_turn(
                         acc.record(m);
                     }
                     if !pending.is_empty() {
-                        projector.note_exchange(messages.len(), model_sequence);
-                        messages.push(RuntimeMessage::assistant(content, provider_extra));
+                        if !content.is_empty() || !provider_extra.is_empty() {
+                            projector.note_exchange(messages.len(), model_sequence);
+                            messages.push(RuntimeMessage::assistant(content, provider_extra));
+                        }
                         projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
                         model_sequence += 1;
                         continue;
@@ -2426,8 +2428,11 @@ async fn run_prepared_turn(
                     acc.record(m);
                 }
                 if !pending.is_empty() {
-                    projector.note_exchange(messages.len(), model_sequence);
-                    messages.push(RuntimeMessage::assistant(content, provider_extra));
+                    // Match wait replay: omit only wholly empty superseded replies.
+                    if !content.is_empty() || !provider_extra.is_empty() {
+                        projector.note_exchange(messages.len(), model_sequence);
+                        messages.push(RuntimeMessage::assistant(content, provider_extra));
+                    }
                     boundary_input_seen = true;
                     projector.append_boundary_input(&mut messages, model_sequence + 1, pending);
                     model_sequence += 1;
