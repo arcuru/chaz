@@ -125,6 +125,7 @@ fn make_test_server(name: &str) -> McpServer {
         next_id: AtomicU64::new(1),
         default_policy: None,
         tools_changed: AtomicBool::new(false),
+        dispatch: Mutex::new(()),
         tool_metadata: RwLock::new(HashMap::new()),
         capabilities: RwLock::new(McpServerCapabilities::default()),
     }
@@ -136,6 +137,7 @@ fn test_mcp_tool_descriptor_from_metadata() {
     server.tool_metadata.write().unwrap().insert(
         "my_tool".to_string(),
         McpToolMetadata {
+            revision: 0,
             description: "Does things".to_string(),
             input_schema: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
             annotations: None,
@@ -143,6 +145,7 @@ fn test_mcp_tool_descriptor_from_metadata() {
     );
     let server = Arc::new(server);
     let tool = McpTool {
+        pinned: None,
         server: server.clone(),
         raw_name: "my_tool".to_string(),
         namespaced_name: "srv__my_tool".to_string(),
@@ -161,6 +164,7 @@ fn test_mcp_tool_descriptor_missing_metadata() {
     // Tool exists in registry but metadata was removed (e.g., server removed the tool)
     let server = Arc::new(make_test_server("srv"));
     let tool = McpTool {
+        pinned: None,
         server: server.clone(),
         raw_name: "gone_tool".to_string(),
         namespaced_name: "srv__gone_tool".to_string(),
@@ -178,6 +182,7 @@ fn test_mcp_tool_descriptor_updates_after_metadata_change() {
     server.tool_metadata.write().unwrap().insert(
         "evolving".to_string(),
         McpToolMetadata {
+            revision: 0,
             description: "v1".to_string(),
             input_schema: json!({"type": "object", "properties": {}}),
             annotations: None,
@@ -185,6 +190,7 @@ fn test_mcp_tool_descriptor_updates_after_metadata_change() {
     );
     let server = Arc::new(server);
     let tool = McpTool {
+        pinned: None,
         server: server.clone(),
         raw_name: "evolving".to_string(),
         namespaced_name: "srv__evolving".to_string(),
@@ -196,6 +202,7 @@ fn test_mcp_tool_descriptor_updates_after_metadata_change() {
     server.tool_metadata.write().unwrap().insert(
             "evolving".to_string(),
             McpToolMetadata {
+                revision: 0,
                 description: "v2 with new params".to_string(),
                 input_schema: json!({"type": "object", "properties": {"new_param": {"type": "number"}}}),
                 annotations: None,
@@ -211,6 +218,7 @@ fn test_mcp_tool_descriptor_updates_after_metadata_change() {
 fn test_mcp_tool_default_policy_no_override() {
     let server = Arc::new(make_test_server("srv"));
     let tool = McpTool {
+        pinned: None,
         server,
         raw_name: "t".to_string(),
         namespaced_name: "srv__t".to_string(),
@@ -237,6 +245,7 @@ fn test_mcp_tool_default_policy_with_server_override() {
     );
     let server = Arc::new(server);
     let tool = McpTool {
+        pinned: None,
         server,
         raw_name: "t".to_string(),
         namespaced_name: "srv__t".to_string(),
@@ -268,6 +277,7 @@ fn tool_with_annotations(
     server.tool_metadata.write().unwrap().insert(
         raw_name.to_string(),
         McpToolMetadata {
+            revision: 0,
             description: String::new(),
             input_schema: json!({"type": "object", "properties": {}}),
             annotations: Some(ann),
@@ -275,6 +285,7 @@ fn tool_with_annotations(
     );
     let server = Arc::new(server);
     let tool = McpTool {
+        pinned: None,
         server: server.clone(),
         raw_name: raw_name.to_string(),
         namespaced_name: format!("{server_name}__{raw_name}"),
@@ -399,6 +410,7 @@ fn server_yaml_policy_overrides_annotations() {
     server.tool_metadata.write().unwrap().insert(
         "drop_table".to_string(),
         McpToolMetadata {
+            revision: 0,
             description: String::new(),
             input_schema: json!({"type": "object", "properties": {}}),
             annotations: Some(McpToolAnnotations {
@@ -409,6 +421,7 @@ fn server_yaml_policy_overrides_annotations() {
     );
     let server = Arc::new(server);
     let tool = McpTool {
+        pinned: None,
         server,
         raw_name: "drop_table".to_string(),
         namespaced_name: "srv__drop_table".to_string(),
@@ -565,224 +578,12 @@ fn test_list_tools_tool_missing_name() {
     assert!(tool.get("name").and_then(|n| n.as_str()).is_none());
 }
 
-// ================================================================
-// refresh_tools metadata logic (including stale removal)
-// ================================================================
-
-/// Helper: directly apply refresh logic to a metadata map.
-/// Mirrors what refresh_tools does after calling list_tools.
-fn apply_refresh(
-    metadata: &mut HashMap<String, McpToolMetadata>,
-    tools: &[(&str, &str, Value)],
-) -> (usize, usize, usize) {
-    let current_names: std::collections::HashSet<&str> =
-        tools.iter().map(|(name, _, _)| *name).collect();
-
-    let before = metadata.len();
-    metadata.retain(|name, _| current_names.contains(name.as_str()));
-    let removed = before - metadata.len();
-
-    let mut added = 0;
-    let mut updated = 0;
-    for (name, desc, schema) in tools {
-        let new_meta = McpToolMetadata {
-            description: desc.to_string(),
-            input_schema: schema.clone(),
-            annotations: None,
-        };
-        if let Some(existing) = metadata.get_mut(*name) {
-            if existing.description != new_meta.description
-                || existing.input_schema != new_meta.input_schema
-            {
-                *existing = new_meta;
-                updated += 1;
-            }
-        } else {
-            metadata.insert(name.to_string(), new_meta);
-            added += 1;
-        }
-    }
-    (added, updated, removed)
-}
-
-#[test]
-fn test_refresh_no_changes() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "tool_a".to_string(),
-        McpToolMetadata {
-            description: "desc a".to_string(),
-            input_schema: json!({"type": "object"}),
-            annotations: None,
-        },
-    );
-
-    let (added, updated, removed) = apply_refresh(
-        &mut metadata,
-        &[("tool_a", "desc a", json!({"type": "object"}))],
-    );
-
-    assert_eq!(added, 0);
-    assert_eq!(updated, 0);
-    assert_eq!(removed, 0);
-    assert_eq!(metadata.len(), 1);
-}
-
-#[test]
-fn test_refresh_updates_schema() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "tool_a".to_string(),
-        McpToolMetadata {
-            description: "old desc".to_string(),
-            input_schema: json!({"type": "object"}),
-            annotations: None,
-        },
-    );
-
-    let (added, updated, removed) = apply_refresh(
-        &mut metadata,
-        &[(
-            "tool_a",
-            "new desc",
-            json!({"type": "object", "properties": {"x": {}}}),
-        )],
-    );
-
-    assert_eq!(added, 0);
-    assert_eq!(updated, 1);
-    assert_eq!(removed, 0);
-    assert_eq!(metadata["tool_a"].description, "new desc");
-}
-
-#[test]
-fn test_refresh_adds_new_tool() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "tool_a".to_string(),
-        McpToolMetadata {
-            description: "a".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-
-    let (added, updated, removed) = apply_refresh(
-        &mut metadata,
-        &[("tool_a", "a", json!({})), ("tool_b", "b", json!({}))],
-    );
-
-    assert_eq!(added, 1);
-    assert_eq!(updated, 0);
-    assert_eq!(removed, 0);
-    assert_eq!(metadata.len(), 2);
-    assert!(metadata.contains_key("tool_b"));
-}
-
-#[test]
-fn test_refresh_removes_stale_tool() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "tool_a".to_string(),
-        McpToolMetadata {
-            description: "a".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-    metadata.insert(
-        "tool_b".to_string(),
-        McpToolMetadata {
-            description: "b".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-
-    // Server now only reports tool_a — tool_b should be removed
-    let (added, updated, removed) = apply_refresh(&mut metadata, &[("tool_a", "a", json!({}))]);
-
-    assert_eq!(added, 0);
-    assert_eq!(updated, 0);
-    assert_eq!(removed, 1);
-    assert_eq!(metadata.len(), 1);
-    assert!(metadata.contains_key("tool_a"));
-    assert!(!metadata.contains_key("tool_b"));
-}
-
-#[test]
-fn test_refresh_removes_all_tools() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "tool_a".to_string(),
-        McpToolMetadata {
-            description: "a".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-
-    // Server reports empty tools list
-    let (added, updated, removed) = apply_refresh(&mut metadata, &[]);
-
-    assert_eq!(added, 0);
-    assert_eq!(updated, 0);
-    assert_eq!(removed, 1);
-    assert!(metadata.is_empty());
-}
-
-#[test]
-fn test_refresh_add_update_remove_simultaneously() {
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "keep_same".to_string(),
-        McpToolMetadata {
-            description: "same".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-    metadata.insert(
-        "will_update".to_string(),
-        McpToolMetadata {
-            description: "old".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-    metadata.insert(
-        "will_remove".to_string(),
-        McpToolMetadata {
-            description: "doomed".to_string(),
-            input_schema: json!({}),
-            annotations: None,
-        },
-    );
-
-    let (added, updated, removed) = apply_refresh(
-        &mut metadata,
-        &[
-            ("keep_same", "same", json!({})),
-            ("will_update", "updated", json!({})),
-            ("brand_new", "new", json!({})),
-        ],
-    );
-
-    assert_eq!(added, 1);
-    assert_eq!(updated, 1);
-    assert_eq!(removed, 1);
-    assert_eq!(metadata.len(), 3);
-    assert!(metadata.contains_key("keep_same"));
-    assert_eq!(metadata["will_update"].description, "updated");
-    assert!(metadata.contains_key("brand_new"));
-    assert!(!metadata.contains_key("will_remove"));
-}
-
 #[test]
 fn test_descriptor_returns_empty_after_metadata_removal() {
     // Simulate: tool existed, metadata removed by refresh
     let server = Arc::new(make_test_server("srv"));
     let tool = McpTool {
+        pinned: None,
         server: server.clone(),
         raw_name: "removed".to_string(),
         namespaced_name: "srv__removed".to_string(),
@@ -796,6 +597,7 @@ fn test_descriptor_returns_empty_after_metadata_removal() {
     server.tool_metadata.write().unwrap().insert(
         "removed".to_string(),
         McpToolMetadata {
+            revision: 0,
             description: "exists".to_string(),
             input_schema: json!({"type": "object"}),
             annotations: None,
@@ -825,95 +627,78 @@ fn test_next_id_increments() {
 // Subprocess integration tests
 // ================================================================
 
-/// Spawn a real subprocess that speaks minimal MCP JSON-RPC
-/// and test the full lifecycle through McpServer.
 #[tokio::test]
-async fn test_subprocess_full_lifecycle() {
-    // This shell script implements a minimal MCP server:
-    // - Responds to initialize with serverInfo
-    // - Responds to tools/list with one tool
-    // - Responds to tools/call with a text result
-    // - Sends a tools/list_changed notification after tools/list
-    let script = r#"
-import sys, json
+async fn mcp_catalog_changes_gate_checked_stdio_dispatch() {
+    use crate::mcp::test_support::Fixture;
+    use crate::test_support::{fresh_session, tool_context};
+    use crate::tool::ToolRegistry;
 
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method", "")
+    let fixture = Fixture::new("catalog");
+    let root = fixture.dir.path();
+    let server = Arc::new(start_initialized(&fixture.config).await.unwrap());
+    let tools = server.discover_and_wrap_tools("fixture").await.unwrap();
+    let echo = &tools[0];
+    let target = &tools[1];
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let ToolInvocationSnapshot {
+        tool: old,
+        revision,
+    } = target.invocation_snapshot().unwrap().unwrap();
 
-    if method == "initialize":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "test-mcp"}, "protocolVersion": "2025-03-26", "capabilities": {}}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-    elif method.startswith("notifications/"):
-        pass  # notification, no response
-    elif method == "tools/list":
-        # Send a notification BEFORE the response — tests interleaved notification handling
-        notif = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
-        sys.stdout.write(json.dumps(notif) + "\n")
-        sys.stdout.flush()
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo input", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}}]}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-    elif method == "tools/call":
-        args = msg.get("params", {}).get("arguments", {})
-        text = args.get("msg", "no msg")
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"echo: {text}"}]}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-    else:
-        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown method: {method}"}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-"#;
-
-    let config = McpServerConfig {
-        name: "test-subprocess".to_string(),
-        command: "python3".to_string(),
-        args: Some(vec!["-c".to_string(), script.to_string()]),
-        env: None,
-        url: None,
-        default_policy: None,
-        startup_timeout_secs: crate::config::default_mcp_startup_timeout_secs(),
-    };
-
-    // Start the server (runs initialize handshake)
-    let server = start_initialized(&config)
-        .await
-        .expect("Failed to start MCP server");
-
-    // Discover tools
-    let tools = server.list_tools().await.expect("Failed to list tools");
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "echo");
-    assert_eq!(tools[0].description, "Echo input");
-
-    // The server sends a tools/list_changed notification BEFORE the tools/list response.
-    // The stdio read loop processes it while scanning for the matching response id,
-    // so the flag should be set.
-    assert!(
-        server.tools_changed.load(Ordering::Relaxed),
-        "tools_changed flag should be set by interleaved notification"
+    echo.execute(json!({}), &ctx).await.unwrap();
+    assert!(server.tools_changed.load(Ordering::Relaxed));
+    assert_eq!(old.execute(json!({}), &ctx).await.unwrap(), "ok");
+    assert_eq!(
+        target.invocation_snapshot().unwrap().unwrap().revision,
+        revision
     );
 
-    // Call a tool
-    let result = server
-        .call_tool("echo", json!({"msg": "hello"}))
-        .await
-        .expect("Failed to call tool");
-    assert_eq!(result, "echo: hello");
+    // Another catalog refresh can finish while the caller still holds its
+    // snapshot (e.g. while awaiting approval). A clean flag isn't sufficient.
+    std::fs::write(root.join("catalog"), "schema").unwrap();
+    server.discover_and_wrap_tools("fixture").await.unwrap();
+    assert!(!server.tools_changed.load(Ordering::Relaxed));
+    let ToolInvocationSnapshot {
+        tool: new,
+        revision: new_revision,
+    } = target.invocation_snapshot().unwrap().unwrap();
+    assert!(new_revision > revision);
+    assert_ne!(old.descriptor().parameters, new.descriptor().parameters);
+    let error = old.execute(json!({}), &ctx).await.unwrap_err();
+    assert!(!error.is_retryable() && error.to_string().contains("definition changed"));
+    new.execute(json!({}), &ctx).await.unwrap();
 
-    // call_tool checked tools_changed=true, called refresh_tools which called
-    // list_tools. Our script sends another notification during list_tools, so
-    // the flag may be re-set. What matters is the refresh happened (tools were
-    // re-listed). We can verify by checking the result came through correctly.
+    echo.execute(json!({}), &ctx).await.unwrap();
+    for (state, expected) in [
+        ("fail", "Could not refresh"),
+        ("notify", "changed during refresh"),
+        ("removed", "was removed"),
+    ] {
+        std::fs::write(root.join("catalog"), state).unwrap();
+        let error = new.execute(json!({}), &ctx).await.unwrap_err();
+        assert!(
+            !error.is_retryable() && error.to_string().contains(expected),
+            "{error}"
+        );
+        assert_eq!(
+            server.tools_changed.load(Ordering::Relaxed),
+            state != "removed"
+        );
+    }
+    assert!(target.invocation_snapshot().is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        "echo\ntarget\ntarget\necho\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("lists"))
+            .unwrap()
+            .lines()
+            .count(),
+        6
+    );
+    server.shutdown().await.unwrap();
 }
 
 /// Test that call_tool handles tool errors (isError: true).
@@ -975,6 +760,7 @@ while True:
     server.tool_metadata.write().unwrap().insert(
         "fail".to_string(),
         McpToolMetadata {
+            revision: 0,
             description: "Always fails".to_string(),
             input_schema: json!({}),
             annotations: None,
@@ -1125,7 +911,15 @@ async fn http_post_init_carries_mcp_protocol_version_header() {
 }
 
 #[tokio::test]
-async fn http_404_on_tool_call_triggers_reinit_and_retry() {
+async fn mcp_catalog_http_404_revalidates_before_retry() {
+    for changed in [false, true] {
+        checked_http_404(changed).await;
+    }
+}
+
+async fn checked_http_404(changed: bool) {
+    use crate::test_support::{fresh_session, tool_context};
+    use crate::tool::ToolRegistry;
     use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -1153,8 +947,22 @@ async fn http_404_on_tool_call_triggers_reinit_and_retry() {
         .mount(&mock)
         .await;
 
-    // First tools/call → 404 (carries a session ID, mimicking an
-    // expired session). Second tools/call → success.
+    let lists = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(move |_: &Request| {
+            let after_restart = lists.fetch_add(1, AOrd::SeqCst) > 0;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"tools": [{"name": "echo", "description": if changed && after_restart { "new" } else { "old" }}]}
+            }))
+        })
+        .expect(2)
+        .mount(&mock)
+        .await;
+
+    // First tools/call → 404 (carries a session ID). A second call
+    // is permitted only if discovery on the new session agrees.
     struct ToolCallResponder {
         calls: AtomicUsize,
     }
@@ -1184,11 +992,16 @@ async fn http_404_on_tool_call_triggers_reinit_and_retry() {
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method": "tools/call"})))
         .respond_with(responder)
-        .expect(2)
+        .expect(if changed { 1 } else { 2 })
         .mount(&mock)
         .await;
 
-    let server = start_initialized(&http_config(&mock.uri())).await.unwrap();
+    let server = Arc::new(start_initialized(&http_config(&mock.uri())).await.unwrap());
+    let tool = server
+        .discover_and_wrap_tools("fixture")
+        .await
+        .unwrap()
+        .remove(0);
 
     // Seed a session ID so the 404 path triggers (drop-session
     // logic only fires when a session was previously cached;
@@ -1197,9 +1010,15 @@ async fn http_404_on_tool_call_triggers_reinit_and_retry() {
         *h.session_id.lock().await = Some("seeded-session".to_string());
     }
 
-    // call_tool should: try → 404 → re-init → retry → success.
-    let out = server.call_tool("echo", json!({})).await.unwrap();
-    assert_eq!(out, "ok");
+    let (_instance, session) = fresh_session().await;
+    let ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+    let out = tool.execute(json!({}), &ctx).await;
+    if changed {
+        let error = out.unwrap_err();
+        assert!(!error.is_retryable() && error.to_string().contains("definition changed"));
+    } else {
+        assert_eq!(out.unwrap(), "ok");
+    }
     // wiremock Drop verifies the `.expect(N)` counts.
 }
 
@@ -1647,6 +1466,7 @@ fn partial_mcp_policies_preserve_annotations_and_server_controls() {
     server.tool_metadata.write().unwrap().insert(
         "mutate".into(),
         McpToolMetadata {
+            revision: 0,
             description: String::new(),
             input_schema: json!({"type": "object"}),
             annotations: Some(McpToolAnnotations {
@@ -1656,6 +1476,7 @@ fn partial_mcp_policies_preserve_annotations_and_server_controls() {
         },
     );
     let tool = McpTool {
+        pinned: None,
         server: Arc::new(server),
         raw_name: "mutate".into(),
         namespaced_name: "srv__mutate".into(),

@@ -315,6 +315,87 @@ fn line_count(path: &std::path::Path) -> usize {
 }
 
 #[tokio::test]
+async fn mcp_catalog_changes_outgrow_turn_approve_all() {
+    use crate::bridge::ApprovalExchange;
+    use crate::mcp::test_support::Fixture;
+    use crate::tool::RiskLevel;
+
+    for (mode, change, new_risk) in [
+        ("catalog", "schema", RiskLevel::Medium),
+        ("catalog-read-only", "destructive", RiskLevel::High),
+    ] {
+        let fixture = Fixture::new(mode);
+        let server = Arc::new(start_initialized(&fixture.config).await.unwrap());
+        let registry = Arc::new(ToolRegistry::new());
+        for tool in server.discover_and_wrap_tools("fixture").await.unwrap() {
+            registry.register(tool);
+        }
+        let (_instance, session) = fresh_session().await;
+        let ctx = tool_context(session, registry);
+        let mock = Arc::new(MockBackend::new());
+        let call = |id: &str, name: &str| (id.into(), format!("fixture__{name}"), "{}".into());
+        mock.push_tool_calls([call("first", "echo"), call("stale", "target")]);
+        mock.push_tool_calls([call("fresh", "target"), call("unchanged", "echo")]);
+        mock.push_text("done");
+        let backend = BackendManager::with_mock(mock, empty_secrets().await);
+        let policies = ToolPolicyRegistry::empty();
+        let recorder = Arc::new(RecordingRuntime::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ApprovalExchange>(1);
+        let mut security = crate::test_support::permissive_security();
+        security.approval_callback = Some(tx);
+        let root = fixture.dir.path();
+        let approvals = async {
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first.info.name, "fixture__echo");
+            std::fs::write(root.join("catalog"), change).unwrap();
+            first
+                .decision_tx
+                .send(ApprovalDecision::ApproveAll)
+                .unwrap();
+            let fresh = rx.recv().await.unwrap();
+            assert_eq!(fresh.info.name, "fixture__target");
+            assert_eq!(fresh.info.risk_level, new_risk);
+            assert_eq!(
+                std::fs::read_to_string(root.join("calls")).unwrap(),
+                "echo\n"
+            );
+            fresh.decision_tx.send(ApprovalDecision::Approve).unwrap();
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                execute_with_recorder(
+                    None,
+                    vec![RuntimeMessage::User("test".into())],
+                    &backend,
+                    &security,
+                    &ctx,
+                    &policies,
+                    Some(recorder.clone()),
+                    None,
+                    None,
+                    ModelCallScope::default(),
+                ),
+                approvals,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.unwrap().body, "done");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("calls")).unwrap(),
+            "echo\ntarget\necho\n"
+        );
+        assert!(recorder.records.lock().unwrap().iter().any(|record| matches!(
+            record,
+            RuntimeRecord::ToolResult { call_id, outcome: ToolResultOutcome::Error, output, .. }
+                if call_id == "stale" && output.contains("definition changed or was removed")
+        )));
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mcp_stdio_process_death_is_not_replayed_by_either_layer() {
     for before_effect in [false, true] {
         let directory = tempfile::tempdir().unwrap();
