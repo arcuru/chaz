@@ -415,31 +415,58 @@ async fn narrow_approval_clicks_match_painted_labels_with_a_draft() {
 
 #[tokio::test]
 async fn arriving_approval_suspends_completion_without_changing_draft() {
+    use crate::bridge::tui::bridge_impl::{dispatch_mouse, replace_approval};
     use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
     use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
     let (_instance, mut app) = app_with(Vec::new()).await;
     app.input = "/".into();
     app.cursor = app.input.len();
     input::recompute_completion(&mut app);
-    let before = draw(&mut app, 80, 16);
+    let mut before = draw(&mut app, 80, 16);
     assert!(find_fragment(&before, "Tab insert").is_some());
+    let (x, y) = (1, 9);
     let stale = *app
         .click_regions
         .iter()
-        .find(|r| matches!(r.target, ClickTarget::CompletionSelect(_)))
+        .find(|r| r.hit(x, y) && matches!(r.target, ClickTarget::CompletionSelect(_)))
         .unwrap();
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    app.active_mut().pending_approval = Some(ApprovalExchange {
-        info: ToolApprovalInfo {
-            name: "fixture".into(),
-            risk_level: RiskLevel::Medium,
-            arguments_display: "{}".into(),
-        },
-        decision_tx: tx,
-    });
+    let mut displayed_approval = None;
+    let request = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let exchange = ApprovalExchange {
+            info: ToolApprovalInfo {
+                name: "fixture".into(),
+                risk_level: RiskLevel::Medium,
+                arguments_display: "{}".into(),
+            },
+            decision_tx: tx,
+        };
+        (exchange, rx)
+    };
+    let (exchange, mut rx) = request();
+    replace_approval(app.active_mut(), exchange, &mut displayed_approval);
     click(&mut app, stale, false);
-    let during = draw(&mut app, 80, 16);
-    assert!(find_fragment(&during, "Tab insert").is_none());
+    let press = |x, y| mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    let redraw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+        app.click_regions.clear();
+        terminal.draw(|f| ui_chat(f, app, &[])).unwrap();
+        Ok(())
+    };
+    dispatch_mouse(
+        &mut app,
+        press(x, y),
+        true,
+        &mut displayed_approval,
+        |app| redraw(&mut before, app),
+    )
+    .unwrap();
+    assert_eq!(find_fragment(&before, "[y] approve"), Some((x, y)));
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    assert_eq!((&*app.input, app.cursor), ("/", 1));
+    assert!(find_fragment(&before, "Tab insert").is_none());
     assert!(
         !app.click_regions
             .iter()
@@ -449,12 +476,37 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
         assert!(input::handle_chat_key(&mut app, KeyEvent::new(key, KeyModifiers::NONE)).is_none());
         assert_eq!((&*app.input, app.cursor), ("/", 1));
     }
-    let (x, y) = find_fragment(&during, "[n] deny").unwrap();
-    input::handle_mouse(
+
+    // Identical labels and coordinates do not authorize a different exchange.
+    let (exchange, mut replacement_rx) = request();
+    replace_approval(app.active_mut(), exchange, &mut displayed_approval);
+    dispatch_mouse(
         &mut app,
-        mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+        press(x, y),
+        true,
+        &mut displayed_approval,
+        |app| redraw(&mut before, app),
+    )
+    .unwrap();
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     );
-    assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny);
+    assert_eq!(
+        replacement_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+
+    let (x, y) = find_fragment(&before, "[n] deny").unwrap();
+    dispatch_mouse(
+        &mut app,
+        press(x, y),
+        true,
+        &mut displayed_approval,
+        |app| redraw(&mut before, app),
+    )
+    .unwrap();
+    assert_eq!(replacement_rx.try_recv().unwrap(), ApprovalDecision::Deny);
     assert_eq!((&*app.input, app.cursor), ("/", 1));
     let after = draw(&mut app, 80, 16);
     assert!(find_fragment(&after, "Tab insert").is_some());

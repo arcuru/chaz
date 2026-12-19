@@ -514,6 +514,15 @@ pub(super) fn mouse_is_actionable(m: &MouseEvent) -> bool {
     )
 }
 
+pub(super) fn click_target_at(app: &App, col: u16, row: u16) -> Option<ClickTarget> {
+    // Regions are recorded outer-to-inner; prefer the most specific hit.
+    app.click_regions
+        .iter()
+        .rev()
+        .find(|r| r.hit(col, row))
+        .map(|r| r.target)
+}
+
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome> {
     if app.settings_too_small() {
         return None;
@@ -635,17 +644,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         return None;
     }
 
-    // Left-click — find the innermost hit region. `click_regions` is pushed in
-    // outer-to-inner order during render (overlay backdrop first, rows next),
-    // so iterate in reverse to prefer the most specific hit.
-    let (col, row) = (m.column, m.row);
-    let hit = app
-        .click_regions
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| r.hit(col, row));
-    let hit = hit?;
+    let target = click_target_at(app, m.column, m.row)?;
     if matches!(app.mode, TuiMode::Settings(_))
         && app.overlay.is_none()
         && (app.agent_diff.is_some()
@@ -655,7 +654,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             || app.has_pending_approval())
         && !(app.has_pending_approval()
             && matches!(
-                hit.target,
+                target,
                 ClickTarget::ApprovalApprove
                     | ClickTarget::ApprovalDeny
                     | ClickTarget::ApprovalApproveAll
@@ -663,7 +662,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     {
         return None;
     }
-    match hit.target {
+    match target {
         ClickTarget::OverlayDismiss => {
             app.overlay = None;
         }
