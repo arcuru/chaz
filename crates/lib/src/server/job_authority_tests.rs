@@ -261,8 +261,10 @@ async fn job_authority_admission_holds_on_unreadable_parent_and_target() {
                     if warm {
                         fixture.warm(&server).await;
                     }
-                    fixture.payload(index, fault).await;
+                    // Stage while readable: submission must now capture the
+                    // exact binding before the executor independently checks it.
                     let (id, child) = fixture.publish(&server).await;
+                    fixture.payload(index, fault).await;
                     assert_retryable_authority_error(
                         server
                             .register_accepted_job(&child)
@@ -361,6 +363,18 @@ async fn job_authority_healthy_and_absent_payload_defaults() {
 #[tokio::test]
 async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
     use ConfigPayload::*;
+    async fn assert_held(server: &Arc<Server>, child: &eidetica::Database, name: &str) {
+        for result in [
+            server.validate_accepted_job(child).await.map(|_| ()),
+            server.register_accepted_job(child).await.map(|_| ()),
+            server
+                .process_session(&child.root_id().to_string())
+                .await
+                .map(|_| ()),
+        ] {
+            assert_retryable_authority_error(result.unwrap_err(), name);
+        }
+    }
     tokio::time::timeout(
         ASYNC_TEST_TIMEOUT,
         Box::pin(async {
@@ -372,16 +386,12 @@ async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
                 let accepted = read_accepted_job(&child).await.unwrap().unwrap();
                 fixture.warm(&server).await;
                 fixture.payload(index, fault).await;
-                for result in [
-                    server.validate_accepted_job(&child).await.map(|_| ()),
-                    server.register_accepted_job(&child).await.map(|_| ()),
-                    server.process_session(&id).await.map(|_| ()),
-                ] {
-                    assert_retryable_authority_error(
-                        result.unwrap_err(),
-                        &fixture.entries[index].display_name,
-                    );
-                }
+                Box::pin(assert_held(
+                    &server,
+                    &child,
+                    &fixture.entries[index].display_name,
+                ))
+                .await;
                 fixture
                     .assert_inert(&server, &mock, &child, Some(&accepted))
                     .await;
@@ -389,16 +399,12 @@ async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
                 drop(permits);
                 // The service retains storage, but this executor starts from YAML.
                 let (fresh, next_mock, _permits) = fixture.executor().await;
-                for result in [
-                    fresh.validate_accepted_job(&child).await.map(|_| ()),
-                    fresh.register_accepted_job(&child).await.map(|_| ()),
-                    fresh.process_session(&id).await.map(|_| ()),
-                ] {
-                    assert_retryable_authority_error(
-                        result.unwrap_err(),
-                        &fixture.entries[index].display_name,
-                    );
-                }
+                Box::pin(assert_held(
+                    &fresh,
+                    &child,
+                    &fixture.entries[index].display_name,
+                ))
+                .await;
                 let row = fresh
                     .registry()
                     .list_sessions()
@@ -488,8 +494,19 @@ async fn job_authority_open_failure_holds_instead_of_defaulting() {
                     .await
                     .is_err()
             );
-            server.agent_index().register(broken);
             let (_, child) = fixture.publish(&server).await;
+            server.agent_index().register(broken);
+            let parent = crate::session::SessionRegistry::read_job_request(&child)
+                .await
+                .unwrap()
+                .parent_id;
+            assert_retryable_authority_error(
+                server
+                    .submit_agent_job(&parent, "target", "unreadable binding")
+                    .await
+                    .unwrap_err(),
+                "target",
+            );
             assert_retryable_authority_error(
                 server.register_accepted_job(&child).await.unwrap_err(),
                 "target",

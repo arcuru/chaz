@@ -7383,6 +7383,7 @@ async fn published_job_is_adopted_without_creating_another_child() {
                 .set_string(
                     "v1",
                     serde_json::to_string(&crate::session::JobRequest {
+                        pin: None,
                         parent_id: narrow_id.0.clone(),
                         target: "default".into(),
                         task: "linked".into(),

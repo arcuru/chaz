@@ -150,6 +150,13 @@ pub struct AgentMeta {
 /// belonging to this Agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentDbConfig {
+    /// Adopted common instructions, outside the managed folder's editable scope.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::role_db::present_binding"
+    )]
+    pub role_binding: Option<crate::role_db::RoleBinding>,
     /// System prompt string (the LLM's system message).
     #[serde(default)]
     pub system_prompt: String,
@@ -461,6 +468,7 @@ impl AgentDbConfig {
             // the blob.
             system_prompt_ref: None,
             prompt_sources: None,
+            role_binding: None,
             applied_config_hash: None,
             model: cfg.model.clone(),
             tools: cfg.tools.clone(),

@@ -824,7 +824,8 @@ impl Server {
         let agent_name = agent_entry.display_name.as_str();
         let agent = if job_scope.is_some() {
             // A failed read must not fall back to a broader authority.
-            self.read_job_authority(agent_entry).await?
+            let cfg = self.read_job_config(agent_entry).await?;
+            self.execution_agent(agent_entry, &cfg, None).await?
         } else {
             let agent = self.agents.get(agent_name).unwrap_or_else(|| {
                 self.agents

@@ -2838,7 +2838,14 @@ impl Server {
         // on this peer, rebuild its runtime snapshot from the DB's `config`
         // store so edits to the DB (local or synced from origin peer)
         // propagate to the next run without a restart.
-        let agent = match self.session_agent_for_execution(agent, session_db_id).await {
+        let agent = match Box::pin(self.session_agent_for_execution(
+            agent,
+            session_db_id,
+            &spawn_ctx,
+            false,
+        ))
+        .await
+        {
             Ok(Some(agent)) => agent,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -3215,12 +3222,9 @@ impl Server {
                 return Ok(None);
             }
         };
-        let prepared = if suspended {
-            // The existing suspended-wait task isn't the shared wake loop.
-            self.agent_for_execution(agent).await.map(Some)
-        } else {
-            self.session_agent_for_execution(agent, session_db_id).await
-        };
+        let prepared =
+            Box::pin(self.session_agent_for_execution(agent, session_db_id, &spawn_ctx, suspended))
+                .await;
         let agent = match prepared {
             Ok(Some(agent)) => agent,
             Ok(None) => return Ok(Some(None)),
@@ -4557,6 +4561,8 @@ impl Drop for ActivityHeartbeat {
 mod exposed_sessions_tests;
 #[cfg(test)]
 mod hosted_restart_tests;
+#[cfg(test)]
+mod role_job_tests;
 #[cfg(test)]
 mod telemetry_tests;
 #[cfg(test)]

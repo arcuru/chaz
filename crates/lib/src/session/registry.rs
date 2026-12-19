@@ -20,6 +20,7 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use super::jobs::{DirectPin, decode_object, deserialize_present_pin};
 use super::roots::{self, RootSetup};
 use super::{
     BridgeKind, SessionCatalogEntry, SessionIndex, SessionStatus, read_meta_from_db,
@@ -172,10 +173,78 @@ impl SessionCatalogEntry {
 const JOB_REQUEST_STORE: &str = "job_request";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JobRequest {
     pub parent_id: String,
     pub target: String,
     pub task: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_pin"
+    )]
+    pub pin: Option<DirectPin>,
+}
+
+impl JobRequest {
+    fn encode(
+        parent_id: &str,
+        target: &str,
+        task: &str,
+        pin: Option<DirectPin>,
+    ) -> anyhow::Result<(&'static str, Doc)> {
+        let mut record = Doc::atomic();
+        record.set("parent_id", parent_id);
+        record.set("target", target);
+        record.set("task", task);
+        let Some(pin) = pin else {
+            return Ok(("v1", record));
+        };
+        pin.validate_target(target)?;
+        let json = serde_json::to_string(&pin)?;
+        // RolePin has public fields; don't emit values its strict decoder rejects.
+        decode_object::<DirectPin>(&json)?;
+        record.set("pin", json);
+        Ok(("v2", record))
+    }
+
+    fn decode(doc: &Doc) -> anyhow::Result<Self> {
+        anyhow::ensure!(doc.len() == 1, "requires exactly one request record");
+        let (record, bound) = match (doc.get("v1"), doc.get("v2")) {
+            (Some(Value::Text(json)), None) => {
+                let request: Self = decode_object(json)?;
+                anyhow::ensure!(request.pin.is_none(), "v1 request cannot carry a pin");
+                return Ok(request);
+            }
+            (Some(Value::Doc(record)), None) => (record, false),
+            (None, Some(Value::Doc(record))) => (record, true),
+            _ => anyhow::bail!("unsupported job request record"),
+        };
+        anyhow::ensure!(
+            record.is_atomic() && record.len() == if bound { 4 } else { 3 },
+            "malformed native request"
+        );
+        let text = |key: &str| {
+            record
+                .get(key)
+                .and_then(Value::as_text)
+                .context("malformed native request")
+        };
+        let target = text("target")?;
+        let pin = if bound {
+            let pin: DirectPin = decode_object(text("pin")?)?;
+            pin.validate_target(target)?;
+            Some(pin)
+        } else {
+            None
+        };
+        Ok(Self {
+            parent_id: text("parent_id")?.to_owned(),
+            target: target.to_owned(),
+            task: text("task")?.to_owned(),
+            pin,
+        })
+    }
 }
 
 /// Only this completed setup handle can publish the child to the catalog.
@@ -394,16 +463,29 @@ impl SessionRegistry {
         target: &str,
         task: &str,
     ) -> anyhow::Result<PreparedAgentJob> {
-        self.prepare_agent_job_with_contract(parent_id, target, task, None)
+        self.prepare_agent_job_with_options(parent_id, target, task, None, None)
             .await
     }
 
-    /// Prepare a delegated child without adding it to either discoverable index.
+    #[cfg(test)]
     pub(crate) async fn prepare_agent_job_with_contract(
         &self,
         parent_id: &str,
         target: &str,
         task: &str,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<PreparedAgentJob> {
+        self.prepare_agent_job_with_options(parent_id, target, task, None, contract)
+            .await
+    }
+
+    /// Prepare a delegated child without adding it to either discoverable index.
+    pub(crate) async fn prepare_agent_job_with_options(
+        &self,
+        parent_id: &str,
+        target: &str,
+        task: &str,
+        pin: Option<DirectPin>,
         contract: Option<&crate::output_contract::Contract>,
     ) -> anyhow::Result<PreparedAgentJob> {
         anyhow::ensure!(
@@ -414,6 +496,7 @@ impl SessionRegistry {
             super::jobs::input::validate_output_contract(contract)?;
         }
         let parent_root = eidetica::entry::ID::parse(parent_id)?;
+        let (version, request) = JobRequest::encode(parent_id, target, task, pin)?;
         // An adopted same-service parent may postdate this AccountSession's key-map
         // snapshot. Reuse its registry-bound, service-validated identity.
         let (_, parent) = self.open_session(parent_id).await?;
@@ -443,13 +526,9 @@ impl SessionRegistry {
             })
             .await?;
         // Keep the request one whole value, staged with delegation and Directive.
-        let mut request = Doc::atomic();
-        request.set("parent_id", parent_id);
-        request.set("target", target);
-        request.set("task", task);
         txn.get_store::<DocStore>(JOB_REQUEST_STORE)
             .await?
-            .set_node("v1", request)
+            .set_node(version, request)
             .await?;
         let directive_id = txn
             .get_store::<Table<super::SessionEntry>>("entries")
@@ -483,42 +562,7 @@ impl SessionRegistry {
             .await?
             .get_all()
             .await?;
-        anyhow::ensure!(
-            doc.len() == 1,
-            "invalid published job: requires exactly one request record"
-        );
-        let value = doc
-            .get("v1")
-            .ok_or_else(|| anyhow::anyhow!("invalid published job: request is missing"))?;
-        match value {
-            Value::Text(json) => serde_json::from_str(json).map_err(|error| {
-                anyhow::anyhow!("invalid published job: malformed request: {error}")
-            }),
-            Value::Doc(record) => {
-                let (
-                    Some(Value::Text(parent_id)),
-                    Some(Value::Text(target)),
-                    Some(Value::Text(task)),
-                ) = (
-                    record.get("parent_id"),
-                    record.get("target"),
-                    record.get("task"),
-                )
-                else {
-                    anyhow::bail!("invalid published job: malformed native request");
-                };
-                anyhow::ensure!(
-                    record.is_atomic() && record.len() == 3,
-                    "invalid published job: malformed native request"
-                );
-                Ok(JobRequest {
-                    parent_id: parent_id.clone(),
-                    target: target.clone(),
-                    task: task.clone(),
-                })
-            }
-            _ => anyhow::bail!("unsupported job request representation"),
-        }
+        JobRequest::decode(&doc).map_err(|error| anyhow::anyhow!("invalid published job: {error}"))
     }
 
     /// Publish only a fully prepared handle to both existing catalog stores.
@@ -1946,6 +1990,7 @@ mod tests {
                 parent_id,
                 target: "default".into(),
                 task: "requested task".into(),
+                pin: None,
             }
         );
         let entries = txn

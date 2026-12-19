@@ -3,7 +3,9 @@
 use super::Server;
 use crate::grants::Grants;
 use crate::session::JobRequest;
-use crate::session::jobs::{AcceptedAgentJob, JobState, StagedAgentDefinition, read_accepted_job};
+use crate::session::jobs::{
+    AcceptedAgentJob, DirectPin, JobState, StagedAgentDefinition, read_accepted_job,
+};
 use crate::session::{EntryType, Session, SessionCatalogEntry, SessionStatus};
 use crate::tool::ScopedTools;
 use crate::types::ConversationId;
@@ -23,10 +25,10 @@ pub(super) fn job_wait_ready(state: &JobState) -> bool {
 impl Server {
     /// Job authority cannot use the permissive per-turn hydrator: an unreadable
     /// DB must retry, not fall back to YAML or a previously hydrated snapshot.
-    pub(super) async fn read_job_authority(
+    pub(super) async fn read_job_config(
         &self,
         entry: &crate::hosted_index::DbEntry,
-    ) -> anyhow::Result<crate::agent::Agent> {
+    ) -> anyhow::Result<crate::agent_db::AgentDbConfig> {
         let unavailable = || format!("job authority unavailable for Agent {}", entry.display_name);
         let db = self
             .registry
@@ -41,18 +43,54 @@ impl Server {
             self.agent_folders().is_none() || config.prompt_sources.is_some(),
             "job authority unavailable: agent configuration migration blocked"
         );
-        Ok(self
-            .agents
-            .build_from_db_config(&entry.display_name, &config))
+        Ok(config)
+    }
+
+    fn direct_target(&self, reference: &str) -> Option<crate::hosted_index::DbEntry> {
+        ID::parse(reference)
+            .ok()
+            .filter(|id| !id.is_empty())
+            .map_or_else(
+                || self.agent_index.find_by_name(reference),
+                |id| self.agent_index.find_by_id(&id),
+            )
+    }
+
+    fn current_pin(
+        entry: &crate::hosted_index::DbEntry,
+        cfg: &crate::agent_db::AgentDbConfig,
+    ) -> Option<DirectPin> {
+        cfg.role_binding
+            .as_ref()
+            .map(|binding| DirectPin::new(entry.db_id.to_string(), binding.pin().clone()))
+    }
+
+    /// The name-keyed runtime must still represent the exact pinned identity.
+    fn request_target(&self, request: &JobRequest) -> anyhow::Result<crate::hosted_index::DbEntry> {
+        let target = if let Some(pin) = &request.pin {
+            self.agent_index.find_by_id(&ID::parse(&pin.agent_id)?)
+        } else {
+            self.direct_target(&request.target)
+        }
+        .context("target Agent not hosted on executor")?;
+        anyhow::ensure!(
+            request.pin.is_none()
+                || (request.target == target.display_name
+                    && self
+                        .agent_index
+                        .find_by_name(&target.display_name)
+                        .is_some_and(|e| e.db_id == target.db_id)),
+            "invalid published job: direct target differs"
+        );
+        Ok(target)
     }
 
     /// Derive authority from the parent and hosted target. Only the executor validates jobs.
     async fn derive_job_definition(
         &self,
-        parent_id: &str,
-        agent_ref: &str,
-        task: &str,
-    ) -> anyhow::Result<(StagedAgentDefinition, String, crate::hosted_index::DbEntry)> {
+        request: &JobRequest,
+    ) -> anyhow::Result<(StagedAgentDefinition, crate::hosted_index::DbEntry)> {
+        let parent_id = request.parent_id.as_str();
         let parent_row = self
             .registry
             .list_sessions()
@@ -112,7 +150,9 @@ impl Server {
                     == Some(parent_host.pubkey.to_string().as_str()),
             "invalid published job: parent Agent is not home on executor"
         );
-        let parent_agent = self.read_job_authority(&parent_host).await?;
+        let parent_agent = self
+            .agents
+            .build_from_db_config(parent_name, &self.read_job_config(&parent_host).await?);
         let strict_capabilities = strict_session_capabilities(&parent_db).await?;
         anyhow::ensure!(
             meta.capabilities == strict_capabilities
@@ -123,20 +163,14 @@ impl Server {
                 ),
             "narrow or malformed parent scope is not supported by local broad jobs"
         );
-        let target = self
-            .agent_index
-            .find_by_name(agent_ref)
-            .or_else(|| {
-                ID::parse(agent_ref)
-                    .ok()
-                    .and_then(|id| self.agent_index.find_by_id(&id))
-            })
-            .ok_or_else(|| anyhow::anyhow!("target Agent not hosted on executor"))?;
+        let target = self.request_target(request)?;
         let target_name = target.display_name.clone();
         self.agents
             .get(&target_name)
             .ok_or_else(|| anyhow::anyhow!("target Agent runtime unavailable"))?;
-        let target_agent = self.read_job_authority(&target).await?;
+        let target_agent = self
+            .agents
+            .build_from_db_config(&target_name, &self.read_job_config(&target).await?);
         let parent_active = self
             .active_extensions_for_agent(parent_id, parent_name)
             .await;
@@ -170,7 +204,7 @@ impl Server {
         let ceiling = strict_capabilities.attenuate(Some(&parent_agent.capabilities));
         let definition = StagedAgentDefinition {
             target: target_name.clone(),
-            task: task.to_string(),
+            task: request.task.clone(),
             executor_pubkey: target.pubkey.to_string(),
             call_depth: inherited
                 .as_ref()
@@ -189,7 +223,7 @@ impl Server {
             definition.call_depth <= definition.max_call_depth && definition.call_depth <= 128,
             "spawn depth exceeds Agent ceiling"
         );
-        Ok((definition, parent_name.to_string(), target))
+        Ok((definition, target))
     }
 
     /// Prewritten requests are data, not execution authority. A malformed
@@ -338,8 +372,7 @@ impl Server {
         anyhow::ensure!(self.executor_authorized, "client cannot admit agent jobs");
         let (request, directive_id, _) = Box::pin(self.inspect_published_job(db)).await?;
         Box::pin(self.validate_job_parent(&request.parent_id)).await?;
-        let (definition, _, target) = self
-            .derive_job_definition(&request.parent_id, &request.target, &request.task)
+        let (definition, target) = Box::pin(self.derive_job_definition(&request))
             .await
             .map_err(|error| {
                 if error
@@ -359,6 +392,7 @@ impl Server {
         if let Some(existing) = read_accepted_job(db).await? {
             anyhow::ensure!(
                 existing.parent_id == request.parent_id
+                    && existing.pin == request.pin
                     && existing.directive_id == directive_id
                     && existing.definition == definition,
                 "invalid published job: acceptance differs"
@@ -398,16 +432,23 @@ impl Server {
             self.peer_is_home_for(&id, &target.display_name).await,
             "target Agent is hosted on another peer"
         );
+        // Membership matters only at acceptance. Later checks still rederive
+        // live scope and require current native access to the accepted pin.
+        anyhow::ensure!(
+            Self::current_pin(&target, &self.read_job_config(&target).await?) == request.pin,
+            "invalid published job: adopted Role differs from request"
+        );
+        if let Some(pin) = &request.pin {
+            self.read_role(&pin.role).await?;
+        }
         let accepted = AcceptedAgentJob {
+            pin: request.pin,
             parent_id: request.parent_id,
             definition,
             directive_id,
         };
         let txn = db.new_transaction().await?;
-        txn.get_store::<DocStore>("job_acceptance")
-            .await?
-            .set_string("v1", serde_json::to_string(&accepted)?)
-            .await?;
+        accepted.write(&txn).await?;
         txn.commit().await?;
         Ok(())
     }
@@ -433,7 +474,7 @@ impl Server {
             return Ok(false);
         }
         if read_accepted_job(child_db).await?.is_none()
-            && let Err(error) = self.accept_published_job(child_db).await
+            && let Err(error) = Box::pin(self.accept_published_job(child_db)).await
         {
             if error.to_string().starts_with("invalid published job:") {
                 crate::session::jobs::reject_job(child_db, &error.to_string()).await?;
@@ -547,7 +588,9 @@ impl Server {
                 "accepted job has invalid depth"
             );
             anyhow::ensure!(
-                request.parent_id == accepted.parent_id && directive_id == accepted.directive_id,
+                request.parent_id == accepted.parent_id
+                    && directive_id == accepted.directive_id
+                    && request.pin == accepted.pin,
                 "accepted job request differs"
             );
             let (_, parent_db) = self.registry.open_session(&request.parent_id).await?;
@@ -572,9 +615,10 @@ impl Server {
                     "accepted job parent chain has invalid depth"
                 );
             }
-            let (mut expected, _, target) = self
-                .derive_job_definition(&request.parent_id, &request.target, &request.task)
-                .await?;
+            let (mut expected, target) = Box::pin(self.derive_job_definition(&request)).await?;
+            if let Some(pin) = &accepted.pin {
+                self.read_role(&pin.role).await?;
+            }
             // Upgrading the core registry must neither strand older jobs nor
             // add job_reply to their pinned tool scope.
             if !accepted.definition.tool_ceilings.contains_key("job_reply") {
@@ -806,10 +850,24 @@ impl Server {
         task: &str,
         contract: Option<&crate::output_contract::Contract>,
     ) -> anyhow::Result<String> {
-        let prepared = self
-            .registry
-            .prepare_agent_job_with_contract(parent_id, agent_ref, task, contract)
-            .await?;
+        // Unknown names retain the existing executor-side rejection path.
+        // Never treat an unreadable hosted definition as unbound.
+        let target = self.direct_target(agent_ref);
+        let pin = match &target {
+            Some(entry) => Self::current_pin(entry, &Box::pin(self.read_job_config(entry)).await?),
+            None => None,
+        };
+        // Preserve the original reference on v1; converting an explicit DB
+        // ID to a display name could silently retarget a name collision.
+        let name = match (&target, &pin) {
+            (Some(entry), Some(_)) => entry.display_name.as_str(),
+            _ => agent_ref,
+        };
+        let prepared = Box::pin(
+            self.registry
+                .prepare_agent_job_with_options(parent_id, name, task, pin, contract),
+        )
+        .await?;
         self.registry
             .publish_agent_job(prepared)
             .await

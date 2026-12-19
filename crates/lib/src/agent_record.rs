@@ -10,6 +10,17 @@ use serde_json::{Map, Value as Json};
 
 pub(crate) const KEY: &str = "value";
 const VERSION: i64 = 1;
+// Old typed config readers ignore unknown fields. Make them reject a bound
+// config instead of executing without its common instructions.
+const BOUND_VERSION: i64 = 2;
+
+fn record_version(fields: &Map<String, Json>) -> i64 {
+    if fields.contains_key("role_binding") {
+        BOUND_VERSION
+    } else {
+        VERSION
+    }
+}
 
 /// A native record whose envelope this reader does not understand.
 #[derive(Debug, thiserror::Error)]
@@ -102,8 +113,11 @@ impl Stored {
             Ok(Value::Doc(record)) => {
                 let decode_record = || -> anyhow::Result<Self> {
                     ensure!(record.is_atomic(), "record is not atomic");
+                    let version = record.get("version").and_then(Value::as_int);
                     ensure!(
-                        record.get("version") == Some(&Value::Int(VERSION)),
+                        version == Some(VERSION)
+                            || (store_name == crate::agent_db::CONFIG_STORE
+                                && version == Some(BOUND_VERSION)),
                         UnsupportedVersion
                     );
                     ensure!(record.len() == 2, "invalid record envelope");
@@ -111,7 +125,9 @@ impl Stored {
                         .get("fields")
                         .and_then(Value::as_doc)
                         .context("expected a document of record fields")?;
-                    Ok(Self::Native(decode_fields(fields)?))
+                    let fields = decode_fields(fields)?;
+                    ensure!(version == Some(record_version(&fields)), UnsupportedVersion);
+                    Ok(Self::Native(fields))
                 };
                 decode_record()
                     .map(Some)
@@ -151,7 +167,7 @@ impl Stored {
             Self::Text(json) => ("text", json.as_str().into()),
             Self::Native(fields) => (
                 "native",
-                serde_json::json!({"version": VERSION, "fields": fields}),
+                serde_json::json!({"version": record_version(fields), "fields": fields}),
             ),
         };
         let envelope = crate::session::canonical_json(serde_json::json!({
@@ -195,11 +211,11 @@ pub(crate) async fn stage<T: Serialize>(
     value: &T,
 ) -> anyhow::Result<()> {
     let fields = serde_json::to_value(value)?;
-    ensure!(fields.is_object(), "expected record fields");
+    let version = record_version(fields.as_object().context("expected record fields")?);
     // Nothing inside this boundary is merged independently: no stale grant,
     // prompt source, or list member can survive a whole-record replacement.
     let mut record = Doc::atomic();
-    record.set("version", VERSION);
+    record.set("version", version);
     record.set("fields", encode(fields)?);
     txn.get_store::<DocStore>(store_name)
         .await?
