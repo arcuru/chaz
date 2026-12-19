@@ -3826,7 +3826,7 @@ impl Server {
             if job.parent_can_reply() {
                 system_prompt.push_str(r#"
 
-If you need clarification from your parent, send ONLY {"chaz_needs_input":"your question"} as your final text, not as a tool call (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job without submitting any output. Continue from the answer in the next Directive; do not repeat completed work."#);
+If you need clarification from your parent, end this turn with ONLY {"chaz_needs_input":"your question"} (nonblank, at most 4096 UTF-8 bytes; up to 8 questions per job). This pauses the job. Continue from the answer in the next Directive; do not repeat completed work."#);
             }
             for (name, parent_ceiling) in &job.definition.tool_ceilings {
                 let effective = parent_ceiling.attenuate(agent_grants.get(name));
@@ -4348,7 +4348,7 @@ If you need clarification from your parent, send ONLY {"chaz_needs_input":"your 
                 if error.contains(EXECUTION_YIELDED) || error.starts_with(runtime::JOB_EXECUTION_YIELDED));
             let mut reply_preflight_failed = false;
             let result = result.map(|mut outcome| {
-                if spawn.job_authority.is_some() && outcome.body.is_empty()
+                if require_final_reply && spawn.job_authority.is_some() && outcome.body.is_empty()
                     && let Some(question) = recorder.terminal_question()
                 {
                     outcome.body = question;

@@ -335,7 +335,10 @@ fn finish_submission(
     calls: &[ToolCallRequest],
 ) -> Option<Result<String, &'static str>> {
     let contract = contract?;
-    if !calls.iter().any(|call| call.name == crate::output_contract::FINISH) {
+    if !calls
+        .iter()
+        .any(|call| call.name == crate::output_contract::FINISH)
+    {
         return None;
     }
     Some(match calls {
@@ -2437,7 +2440,9 @@ async fn run_prepared_turn(
 
         match response {
             LLMResponse::Text { ref content, .. }
-                if !tool_ctx.require_final_reply && tool_ctx.allow_no_reply && content.trim().is_empty() =>
+                if !tool_ctx.require_final_reply
+                    && tool_ctx.allow_no_reply
+                    && content.trim().is_empty() =>
             {
                 return Err("opted-in turn returned empty text without calling no_reply".into());
             }
@@ -2563,9 +2568,14 @@ async fn run_prepared_turn(
                     // Bound the whole retained exchange, including any native
                     // provider copy and siblings, before cloning or recording it.
                     let mut buffer = vec![0; MAX_REJECTED_BATCH_BYTES];
-                    if rejected_finishes >= MAX_FINISH_REJECTIONS || tool_calls.len() > MAX_REJECTED_BATCH_CALLS || serde_json::to_writer(
-                        buffer.as_mut_slice(), &(&content, &tool_calls, &provider_extra, &metadata),
-                    ).is_err() {
+                    if rejected_finishes >= MAX_FINISH_REJECTIONS
+                        || tool_calls.len() > MAX_REJECTED_BATCH_CALLS
+                        || serde_json::to_writer(
+                            buffer.as_mut_slice(),
+                            &(&content, &tool_calls, &provider_extra, &metadata),
+                        )
+                        .is_err()
+                    {
                         return Err("Rejected finish response exceeds retention limit".into());
                     }
                     rejected_finishes += 1;
@@ -2638,11 +2648,27 @@ async fn run_prepared_turn(
                                 provider_extra,
                             });
                             for (index, call) in tool_calls.iter().enumerate() {
-                                let outcome = if exhausted { ToolResultOutcome::Unavailable } else { ToolResultOutcome::Success };
-                                record_tool_result(&recorder, model_sequence, index, call, output, outcome).await?;
+                                let outcome = if exhausted {
+                                    ToolResultOutcome::Unavailable
+                                } else {
+                                    ToolResultOutcome::Success
+                                };
+                                record_tool_result(
+                                    &recorder,
+                                    model_sequence,
+                                    index,
+                                    call,
+                                    output,
+                                    outcome,
+                                )
+                                .await?;
                                 messages.push(RuntimeMessage::ToolResult {
                                     call_id: call.id.clone(),
-                                    content: if silent { output.into() } else { wrap_tool_output(&call.name, output) },
+                                    content: if silent {
+                                        output.into()
+                                    } else {
+                                        wrap_tool_output(&call.name, output)
+                                    },
                                 });
                             }
                         }
@@ -2704,7 +2730,15 @@ async fn run_prepared_turn(
                         // No sibling entered admission. Unavailable, unlike an
                         // executed tool error, restores no rate usage on replay.
                         let output = format!("Tool error: {error}");
-                        record_tool_result(&recorder, model_sequence, call_index, call, &output, ToolResultOutcome::Unavailable).await?;
+                        record_tool_result(
+                            &recorder,
+                            model_sequence,
+                            call_index,
+                            call,
+                            &output,
+                            ToolResultOutcome::Unavailable,
+                        )
+                        .await?;
                         messages.push(RuntimeMessage::ToolResult {
                             call_id: call.id.clone(),
                             content: wrap_tool_output(&call.name, &output),
