@@ -2633,24 +2633,11 @@ async fn run_prepared_turn(
                         return Err(cancelled_outcome(&recorder, hub, hook_ctx.as_ref(), acc).await);
                     }
                     let result = match tools.get(&call.name) {
-                        Some(_)
-                            if matches!(call.name.as_str(), "spawn_agent" | "spawn_worker")
-                                && crate::output_contract::ambiguous_spawn_arguments(
-                                    &call.arguments,
-                                ) =>
-                        {
-                            "Tool error: structured spawn arguments must be unambiguous JSON"
-                                .to_owned()
-                                .into()
-                        }
                         Some(tool) => {
                             let tool: &dyn crate::tool::Tool = &*tool;
                             let native_history =
                                 tools.permits_matrix_history() && call.name == MATRIX_HISTORY_TOOL;
                             let policy = policies.resolve(tool);
-                            let mut args: serde_json::Value =
-                                serde_json::from_str(&call.arguments).unwrap_or_default();
-
                             // --- Security: rate limit check ---
                             if let Some(limit) = policy.rate_limit
                                 && let Err(msg) = rate_limiter.check(&call.name, limit)
@@ -2669,6 +2656,33 @@ async fn run_prepared_turn(
                                 messages.push(RuntimeMessage::ToolResult {
                                     call_id: call.id.clone(),
                                     content: wrap_tool_output(&call.name, &result),
+                                });
+                                continue;
+                            }
+
+                            let mut args: serde_json::Value =
+                                serde_json::from_str(&call.arguments).unwrap_or_default();
+                            // Charge rejected attempts here, just as checkpoint replay does
+                            // for other admitted calls that settled with an error.
+                            if crate::output_contract::is_spawn_tool(&call.name)
+                                && crate::output_contract::ambiguous_spawn_arguments(
+                                    &call.arguments,
+                                    &args,
+                                )
+                            {
+                                let result = "Tool error: structured spawn arguments must be unambiguous JSON";
+                                record_tool_result(
+                                    &recorder,
+                                    model_sequence,
+                                    call_index,
+                                    call,
+                                    result,
+                                    ToolResultOutcome::Error,
+                                )
+                                .await?;
+                                messages.push(RuntimeMessage::ToolResult {
+                                    call_id: call.id.clone(),
+                                    content: wrap_tool_output(&call.name, result),
                                 });
                                 continue;
                             }

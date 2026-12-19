@@ -165,8 +165,7 @@ impl MessagesResponse {
 /// A content block on a response. `Other` catches blocks chaz doesn't consume
 /// (thinking, redacted_thinking, and any future block types) so they don't
 /// fail the parse.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug)]
 enum RespBlock {
     Text {
         text: String,
@@ -174,10 +173,61 @@ enum RespBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Value,
+        arguments: String,
     },
-    #[serde(other)]
     Other,
+}
+
+impl<'de> Deserialize<'de> for RespBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::value::RawValue;
+
+        #[derive(Deserialize)]
+        struct Tag {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Text {
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct ToolUse<'a> {
+            id: String,
+            name: String,
+            #[serde(borrow)]
+            input: &'a RawValue,
+        }
+
+        // Internally tagged serde enums buffer fields before decoding them,
+        // losing the original bytes needed to validate spawn arguments.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let tag: Tag = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+        match tag.kind.as_str() {
+            "text" => {
+                let Text { text } = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+                Ok(Self::Text { text })
+            }
+            "tool_use" => {
+                let ToolUse { id, name, input } =
+                    serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+                let arguments = if crate::output_contract::is_spawn_tool(&name) {
+                    input.get().to_owned()
+                } else {
+                    serde_json::from_str::<Value>(input.get())
+                        .map_err(D::Error::custom)?
+                        .to_string()
+                };
+                Ok(Self::ToolUse {
+                    id,
+                    name,
+                    arguments,
+                })
+            }
+            _ => Ok(Self::Other),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -435,11 +485,15 @@ impl Anthropic {
             for block in blocks {
                 match block {
                     RespBlock::Text { text } => text_parts.push(text),
-                    RespBlock::ToolUse { id, name, input } => {
+                    RespBlock::ToolUse {
+                        id,
+                        name,
+                        arguments,
+                    } => {
                         tool_calls.push(ToolCallRequest {
                             id,
                             name,
-                            arguments: input.to_string(),
+                            arguments,
                         });
                     }
                     RespBlock::Other => {}
@@ -1153,7 +1207,7 @@ mod tests {
             {"type": "text", "text": "answer"},
             {"type": "tool_use", "id": "t1", "name": "mcp-fs-read", "input": {"path": "x"}}
         ]);
-        let blocks: Vec<RespBlock> = serde_json::from_value(json).unwrap();
+        let blocks: Vec<RespBlock> = serde_json::from_str(&json.to_string()).unwrap();
         assert!(matches!(blocks[0], RespBlock::Other));
         assert!(matches!(blocks[1], RespBlock::Text { .. }));
         assert!(matches!(blocks[2], RespBlock::ToolUse { .. }));
@@ -1168,7 +1222,7 @@ mod tests {
             "content": [{"type": "text", "text": "partial"}],
             "usage": {"input_tokens": 10, "output_tokens": 8192}
         });
-        let resp: MessagesResponse = serde_json::from_value(json).unwrap();
+        let resp: MessagesResponse = serde_json::from_str(&json.to_string()).unwrap();
         assert_eq!(resp.stop_reason.as_deref(), Some("max_tokens"));
         assert!(resp.is_truncated());
         assert!(!resp.has_tool_use());
@@ -1180,7 +1234,7 @@ mod tests {
             "stop_reason": "model_context_window_exceeded",
             "content": []
         });
-        let resp: MessagesResponse = serde_json::from_value(json).unwrap();
+        let resp: MessagesResponse = serde_json::from_str(&json.to_string()).unwrap();
         assert!(resp.is_truncated());
         assert!(!resp.has_tool_use());
     }
@@ -1191,7 +1245,7 @@ mod tests {
             "stop_reason": "tool_use",
             "content": [{"type": "tool_use", "id": "t1", "name": "mcp__fs__read", "input": {"path": "x"}}]
         });
-        let resp: MessagesResponse = serde_json::from_value(json).unwrap();
+        let resp: MessagesResponse = serde_json::from_str(&json.to_string()).unwrap();
         assert!(!resp.is_truncated());
         assert!(resp.has_tool_use());
     }
@@ -1201,7 +1255,7 @@ mod tests {
         let json = serde_json::json!({
             "content": [{"type": "text", "text": "done"}]
         });
-        let resp: MessagesResponse = serde_json::from_value(json).unwrap();
+        let resp: MessagesResponse = serde_json::from_str(&json.to_string()).unwrap();
         assert_eq!(resp.stop_reason, None);
         assert!(!resp.is_truncated());
     }
@@ -1310,6 +1364,55 @@ mod tests {
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             strict: false,
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_wire_preserves_raw_spawn_inputs_for_admission() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        let agent = r#"{"agent_ref":"default","task":"review","output_schema":{"type":"array","ty\u0070e":"object"}}"#;
+        let worker = r#"{"name":"helper","task":"review","output_schema":null,"output\u005fschema":{"type":"object"}}"#;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    r#"{{"stop_reason":"tool_use","content":[
+                      {{"id":"a","name":"spawn_agent","input":{agent},"type":"tool_use"}},
+                      {{"type":"tool_use","id":"w","name":"spawn_worker","input":{worker}}},
+                      {{"type":"tool_use","id":"r","name":"mcp__fs__read","input":{{"path":"x", "path":"y"}}}}
+                    ]}}"#
+                ),
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let anthropic = anthropic_for(&server, None).await;
+        let LLMResponse::ToolCalls { tool_calls, .. } = anthropic
+            .chat_with_tools_impl(
+                &[RuntimeMessage::User("review".into())],
+                &[read_tool()],
+                "claude-5",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected tool calls");
+        };
+        assert_eq!(tool_calls.len(), 3);
+        for (call, (name, raw)) in tool_calls
+            .iter()
+            .zip([("spawn_agent", agent), ("spawn_worker", worker)])
+        {
+            assert_eq!(call.name, name);
+            assert_eq!(call.arguments, raw);
+            assert!(crate::output_contract::ambiguous_spawn_arguments(
+                raw,
+                &serde_json::from_str(raw).unwrap()
+            ));
+        }
+        assert_eq!(tool_calls[2].arguments, r#"{"path":"y"}"#);
     }
 
     /// The `max_tokens` value carried by a `/messages` request body.
