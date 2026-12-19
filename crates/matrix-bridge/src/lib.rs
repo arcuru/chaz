@@ -23,6 +23,7 @@ pub mod credentials;
 pub mod keys;
 pub mod login_state;
 pub mod rooms;
+pub mod service_settings;
 mod store_lock;
 
 pub use bridge::MatrixBridge;

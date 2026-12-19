@@ -166,6 +166,60 @@ or missing owner metadata, check `/agent hosted` and the owning Agent DB ID
 before retrying. Restarting does not move or merge sessions that were previously
 created under the wrong database.
 
+## Matrix service settings: initialize once, restart by ID
+
+These commands apply only to Matrix bridges with a Unix Eidetica service
+connection. Direct Matrix owners and Discord keep their existing setup flow.
+
+| Command (after `chaz-matrix -c FILE`) | What it does                                                                                                                                                                           |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `settings init`                       | Adopt the unique existing settings DB for this label, or create one if none exists, and seed configured logins. Run before first start or after changing credentials or login filters. |
+| `settings repair FULL_ID`             | Bind the verified original settings DB by its full Eidetica root ID. Does not create a DB or change keys or credentials.                                                               |
+| No subcommand                         | Open the recorded settings DB and read credentials for the configured logins. Never searches by name or seeds credentials.                                                             |
+
+The Eidetica account records one exact settings root per Matrix `label`.
+The reference does not grant access: the account still needs its settings DB
+key, and the target must have the right database name and bridge marker. The
+settings DB's owner key is separate from the Matrix bridge identity key.
+Normal startup also checks that the decrypted credentials match the config,
+including the login identity and message filters, before starting any login.
+It does not print credential differences.
+
+Use **one designated initializer per service account and label**. Stop every
+bridge using that pair before running init or repair. Don't overlap setup
+commands on the same account, even across labels: the bridge identity key is
+shared. Use different settings labels for Matrix and Discord on the same
+account. If multiple Matrix runtime configs share a label, use one
+initializer config with all their logins and the same unlock password. Don't put
+`settings init` in `ExecStartPre`; ordinary restarts don't need it and may
+overlap other ordinary restarts.
+
+### Adopt or recover existing service settings
+
+1. Stop the bridges for that account and label. Keep the same Eidetica
+   service login, `label`, unlock password, and login credentials. A bridge
+   upgraded from an older service-client version may report:
+
+   ```text
+   Matrix service settings for label "matrix" are not initialized; run `settings init` with the bridge stopped
+   ```
+
+2. Run `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings init`. If there
+   is one valid legacy settings DB, init keeps its ID. On fresh storage it
+   creates one only after checking all tracked databases. It prints
+   `Matrix service settings initialized:` followed by the full ID and exits
+   without logging into Matrix. Record that ID with the settings backup.
+3. Start the bridges normally. If a reference is stale, invalid, or points
+   at an inaccessible DB, neither startup nor init falls back to creating a
+   replacement. Check the selected service account, restore access and keys
+   from the original account backup if necessary, and retry after transient
+   service errors. If the reference itself is wrong or discovery finds more
+   than one match, verify the original ID from backup or administrative
+   records and run `chaz-matrix -c /etc/chaz/matrix-bridge.yaml settings repair FULL_ID`
+   before restarting. Don't pick a root by name alone. If credentials are
+   missing or changed, rerun exclusive `settings init` with the original
+   unlock password and the intended login config before starting the bridges.
+
 ## Fresh-state service rehearsal (no automatic migration)
 
 1. Back up the old Chaz config and Eidetica/bridge state together; keep an
@@ -180,7 +234,8 @@ created under the wrong database.
    [bookkeeping roots](configuration.md#bookkeeping-roots), which clients only open.
 3. Configure CLI/TUI and each Matrix/Discord bridge with `execution: client`,
    the same service endpoint and login, and **no** `eidetica.sync` or login
-   `ticket`. Provision fresh bridge settings/identities deliberately; old
+   `ticket`. Provision Matrix service settings with `settings init` before
+   starting the bridge, as described above. Old direct-owner
    bridge databases, identities, delivery progress and channel bindings are
    **not** imported into this layout. Reattach channels and verify an inbound
    ordinary final, terminal `no_reply({})`, and one explicit `matrix__send` on a disposable Matrix room before any live cutover.
@@ -476,8 +531,8 @@ Restart=on-failure
 ```
 
 Prefer `systemd` credentials / an `EnvironmentFile` over inline `Environment=`
-for the secrets. A bridge restart is cheap and idempotent: it re-seeds its
-credential store and re-bootstraps access (a no-op once approved).
+for the secrets. Matrix service clients read their provisioned settings on
+restart. Direct owners and Discord still reseed from config on startup.
 
 ## How credentials are stored
 
@@ -486,7 +541,7 @@ encrypted at rest and on the wire. Only ciphertext ever syncs; the
 `unlock_password` comes from the bridge's config or environment and never enters
 any synced database. A wrong password makes the store refuse to open (reads error rather
 than leaking plaintext), and losing it makes the stored credentials
-unrecoverable — re-seed from config. The daemon never holds the unlock password
+unrecoverable. The daemon never holds the unlock password
 and never reads this database; it only ever sees the non-secret `LoginRef`
 pointer.
 
@@ -522,8 +577,11 @@ store. See [Connection settings](#connection-settings).
 the field from that login; the shared login already holds the agent DB.
 
 **Credential reads fail after a restart.** The `unlock_password` changed or isn't
-set in the environment. It must match what the store was first sealed with; if
-it's truly lost, delete the bridge's settings DB and re-seed from config.
+set in the environment. It must match what the store was first sealed with.
+For a Matrix service client, recover the original password or a compatible
+settings backup; init and repair do not reset encryption. Don't delete the
+referenced DB to try to force reseeding. For a direct owner or Discord, if the
+password is truly lost, recreate the settings DB from config.
 
 **A new room's session hasn't reached the daemon yet.** Look for `Retrying
 exposed-session acquisition later` in daemon debug logs. If the peer comes back,
