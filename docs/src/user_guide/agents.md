@@ -521,6 +521,45 @@ Session protected policy is not stored in this catalog.
    alone. A Read-only handle can inspect the catalog and config; its valid
    upsert, default-update, and removal attempts are refused by native auth.
 
+## Role definitions and immutable revisions
+
+A Role stores common instructions. It cannot run, receive messages, grant access or register an Agent. Its identity is the database root, even when two Roles share a display name. Keep the root and the selected native public key together. The display name appears in database metadata; keep instructions out of it.
+
+The operator interface is the `chaz_core::role_db::RoleDb` library API with an authenticated Eidetica account. There is no model tool, automatic creation on lookup, or connection to the legacy `/role` session command. Existing Agents and jobs need no migration. Older readers that skip unknown entity kinds do not discover Roles as Agents.
+
+| Operation                                       | Effect                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `RoleDb::create(account, name, text)`           | Create a fresh root with the first revision and return the handle and native Admin public key.                            |
+| `RoleDb::open(account, root, key)`              | Open exactly this root with this account-held key. Requires current Read or higher.                                       |
+| `role.read(None)` / `role.read(Some(revision))` | Explicitly read current or pinned instructions with Read, plus current revision and retirement status. Missing pins fail. |
+| `role.publish(expected, text)`                  | With Write or Admin, replace the current pointer and append new content atomically. Returns its revision.                 |
+| `role.retire(expected)`                         | With Write or Admin, permanently stop edits without erasing revisions or revoking access.                                 |
+
+### Publish and recover from a stale edit
+
+1. Create a Role and keep the first revision. The example uses an existing operator login.
+2. Publish a second revision. An editor still using the first revision gets `stale Role revision`. Read current again and review the change before retrying.
+3. Retire against the reviewed revision. The original pin still reads the original instructions.
+
+```rust,no_run
+use chaz_core::role_db::RoleDb;
+async fn example(account: &mut eidetica::AccountSession) -> anyhow::Result<()> {
+    let (role, key) = RoleDb::create(account, "Reviewer", "Check examples.").await?;
+    let r1 = role.read(None).await?.revision;
+    let r2 = role.publish(&r1, "Check examples and links.").await?;
+    assert_eq!(role.retire(&r1).await.unwrap_err().to_string(), "stale Role revision");
+    let reopened = RoleDb::open(account, role.id(), &key).await?;
+    assert_eq!(reopened.read(None).await?.current, r2);
+    reopened.retire(&r2).await?;
+    assert_eq!(reopened.read(Some(&r1)).await?.instructions, "Check examples.");
+    Ok(())
+}
+```
+
+Version 1 hashes exact UTF-8 instruction bytes with BLAKE3. Blank or previously published text is rejected. Each operation checks the verified native history back to creation, so the cost grows with history. This avoids a mutable revision index. Serialize edits across peers: local edits are serialized in process, but native commits are not distributed compare-and-swap. A concurrent branch can persist even if publication reports a conflict. Forks, merges, unsupported records and invalid references stop reads and writes; inspect the history rather than automatically retrying or creating a replacement.
+
+**Planned adoption, not active here:** an operator with Agent Write and Role Read will explicitly adopt a revision. Publication will not update Agents. Retirement will block new bindings, adoptions and Role-addressed work, not direct requests to a bound individual. Accepted assignments will retain their pin across changes and restarts. A failed pinned read must not substitute current text. Skills and access checks remain independent.
+
 ## Provider identity and setup intent
 
 A Provider's identity is its database root, not its label or peer address.
