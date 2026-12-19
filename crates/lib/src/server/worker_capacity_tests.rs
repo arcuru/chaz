@@ -1081,6 +1081,13 @@ async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
         ].into_iter().enumerate() {
             rejected.push((format!("{tool}-{index}"), tool.into(), format!(r#"{{{target},"task":"do not run",{schema}}}"#)));
         }
+        let forged = serde_json::json!({"$serde_json::private::RawValue": format!(
+            r#"{{{target},"task":"do not run","output_schema":{{"type":"object"}}}}"#
+        )})
+        .to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&forged).unwrap();
+        assert_eq!(parsed["output_schema"]["type"], "object");
+        rejected.push((format!("{tool}-3"), tool.into(), forged));
         controls.push((
             format!("{tool}-structured"),
             tool.into(),
@@ -1133,7 +1140,7 @@ async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
         .unwrap();
     let calls = mock.recorded_calls();
     for tool in ["spawn_agent", "spawn_worker"] {
-        for index in 0..3 {
+        for index in 0..4 {
             let id = format!("{tool}-{index}");
             let diagnostic = "Tool error: structured spawn arguments must be unambiguous JSON";
             assert!(rows.iter().any(|row| matches!(&row.message,

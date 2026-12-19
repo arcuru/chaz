@@ -50,6 +50,32 @@ impl crate::tool::Tool for Effect {
     }
 }
 
+struct RateLimitedSpawn(crate::tools::SpawnAgent);
+
+impl crate::tool::Tool for RateLimitedSpawn {
+    fn descriptor(&self) -> crate::tool::ToolDescriptor {
+        self.0.descriptor()
+    }
+
+    fn default_policy(&self) -> crate::tool::ToolPolicy {
+        crate::tool::ToolPolicy {
+            rate_limit: Some(1),
+            approval: crate::tool::ApprovalRequirement::Never,
+            ..self.0.default_policy()
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, crate::tool::ToolError>> + Send + 'a>,
+    > {
+        self.0.execute(arguments, ctx)
+    }
+}
+
 #[derive(Clone)]
 struct ResultCounter {
     count: Arc<AtomicUsize>,
@@ -1055,6 +1081,124 @@ async fn structured_spawn_checkpoint_wait_projects_the_stored_schema_after_resta
     assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
     assert_eq!(job_count(&restarted.server).await, 1);
     restarted.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_structured_spawn_charges_live_and_replayed_rate_limit() {
+    use crate::session::TurnTranscriptMessage;
+
+    for restart in [false, true] {
+        let fx = Fixture::new("spawn-rate-limit").await;
+        let mut process = fx.start().await;
+        process
+            .server
+            .tools
+            .register(RateLimitedSpawn(crate::tools::SpawnAgent {
+                server: process._slot.clone(),
+            }));
+        let registry = process.server.registry.clone();
+        let (sid, db) = registry.create_session(Some("wait-parent")).await.unwrap();
+        registry
+            .attach_agent_to_session(&sid.0, &fx.agent)
+            .await
+            .unwrap();
+        let prepared = if restart {
+            Some(
+                registry
+                    .prepare_agent_job(&sid.0, "default", "held child")
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let mock = Arc::new(MockBackend::new());
+        let mut first_calls = vec![(
+            "rejected".into(),
+            "spawn_agent".into(),
+            r#"{"agent_ref":"default","task":"review","output_schema":{"type":"array","type":"object"}}"#.into(),
+        )];
+        if let Some(held) = &prepared {
+            first_calls.push(wait_call(&held.db.root_id().to_string(), 30));
+        }
+        mock.push_tool_calls(first_calls);
+        let continuation = if restart {
+            Arc::new(MockBackend::new())
+        } else {
+            mock.clone()
+        };
+        continuation.push_tool_calls([(
+            "corrected".into(),
+            "spawn_agent".into(),
+            r#"{"agent_ref":"default","task":"review","output_schema":{"type":"object"}}"#.into(),
+        )]);
+        continuation.push_text("parent complete");
+        process.register_parent(&db, &mock).await;
+        Session::new(sid.clone(), db.clone())
+            .await
+            .add_entry(SessionEntry {
+                sender: "user".into(),
+                content: "delegate".into(),
+                timestamp: Utc::now(),
+                entry_type: EntryType::Directive,
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        if let Some(held) = prepared {
+            let checkpoint = tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+                loop {
+                    if let Some(checkpoint) = checkpoints(&db).await.pop() {
+                        break checkpoint;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the pending wait must checkpoint");
+            process.server.shutdown().await;
+            process = fx.start_with(continuation.clone()).await;
+            process
+                .server
+                .tools
+                .register(RateLimitedSpawn(crate::tools::SpawnAgent {
+                    server: process._slot.clone(),
+                }));
+            await_resumed(&process, &checkpoint.attempt_id).await;
+            crate::session::jobs::reject_job(&held.db, "release wait")
+                .await
+                .unwrap();
+        }
+        await_calls(&continuation, if restart { 2 } else { 3 }).await;
+        await_no_processing(&process.server, &sid.0).await;
+        let session = Session::new(sid, db).await;
+        let attempt = session.attempts_for_test().await.pop().unwrap();
+        let rows = session.turn_transcript(&attempt.attempt_id).await.unwrap();
+        let outcomes: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match &row.message {
+                TurnTranscriptMessage::ToolResult {
+                    name,
+                    call_id,
+                    outcome,
+                    ..
+                } if name == "spawn_agent" => Some((call_id.as_str(), outcome.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("rejected", runtime::ToolResultOutcome::Error),
+                ("corrected", runtime::ToolResultOutcome::RateLimited),
+            ],
+            "restart={restart}"
+        );
+        assert_eq!(job_count(&process.server).await, 0);
+        process.server.shutdown().await;
+        process._slot.clear();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -99,11 +99,16 @@ pub(crate) fn parse(schema: Option<&Value>) -> Result<Option<Contract>, String> 
     }))
 }
 
-/// Detect opt-in from raw top-level members without interpreting any value
-/// or relying on a `Value` parse that can collapse duplicate decoded names.
-pub(crate) fn ambiguous_spawn_arguments(arguments: &str) -> bool {
-    serde_json::from_str::<HashMap<String, &RawValue>>(arguments)
-        .is_ok_and(|members| members.contains_key("output_schema"))
+pub(crate) fn is_spawn_tool(name: &str) -> bool {
+    matches!(name, "spawn_agent" | "spawn_worker")
+}
+
+/// Detect both literal opt-in (even if `Value` drops it) and effective opt-in
+/// (even if `Value` discovers it by interpreting a reserved raw-value marker).
+pub(crate) fn ambiguous_spawn_arguments(arguments: &str, parsed: &Value) -> bool {
+    (parsed.get("output_schema").is_some()
+        || serde_json::from_str::<HashMap<String, &RawValue>>(arguments)
+            .is_ok_and(|members| members.contains_key("output_schema")))
         && serde_json::from_str::<StrictJson>(arguments).is_err()
 }
 
