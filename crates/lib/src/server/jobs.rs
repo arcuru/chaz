@@ -295,11 +295,17 @@ impl Server {
             first.entry_type == EntryType::Directive
                 && first.content == request.task
                 && first.sender == "submitter"
-                && (accepted.is_some() || remaining().next().is_none())
-                && !remaining().any(|(_, entry)| entry.entry_type == EntryType::Message
-                    && entry.sender != request.target),
+                && (accepted.is_some() || remaining().next().is_none()),
             "invalid published job: altered or multiple Directives"
         );
+        if let Some(job) = &accepted {
+            // Execution writes the admitted Agent name, not the submitted reference.
+            anyhow::ensure!(
+                !remaining().any(|(_, entry)| entry.entry_type == EntryType::Message
+                    && entry.sender != job.definition.target),
+                "invalid published job: Message sender differs from accepted target"
+            );
+        }
         Ok((request, directive_id.as_str().to_string(), accepted))
     }
 

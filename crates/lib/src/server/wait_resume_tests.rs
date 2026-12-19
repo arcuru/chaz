@@ -3319,6 +3319,138 @@ async fn structured_job_clarification_checks_untrimmed_reply_size() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_clarification_preserves_direct_target_on_reopen() {
+    let fx = Fixture::new("direct-job-question").await;
+    let mock = Arc::new(MockBackend::new());
+    let process = fx.start_with(mock.clone()).await;
+    let server = &process.server;
+    let parent = clarification_parent(&fx, server).await;
+    let name = fx.agent.display_name.as_str();
+    let agent_db_id = fx.agent.db_id.to_string();
+    let question_message = r#"{"chaz_needs_input":"Which?"}"#;
+    let mut paused = Vec::new();
+    for target in [name, agent_db_id.as_str()] {
+        mock.push_text(question_message);
+        let child = server
+            .submit_agent_job(&parent, target, "ask")
+            .await
+            .unwrap();
+        let status = server.wait_job(&child, ASYNC_TEST_TIMEOUT).await;
+        await_no_processing(server, &child).await;
+        let (_, db) = server.registry.open_session(&child).await.unwrap();
+        let session = Session::new(ConversationId(child.clone()), db.clone()).await;
+        let entries: Vec<_> = session
+            .entries_with_ids()
+            .filter_map(|(_, entry)| match entry.entry_type {
+                EntryType::Directive | EntryType::Message => Some((
+                    &entry.entry_type,
+                    entry.sender.as_str(),
+                    entry.content.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (&EntryType::Directive, "submitter", "ask"),
+                (&EntryType::Message, name, question_message),
+            ]
+        );
+        let acceptance = crate::session::jobs::read_accepted_job(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acceptance.definition.target, name);
+        let pending = crate::session::jobs::input::Progress::read(&db, &acceptance)
+            .await
+            .unwrap()
+            .pending
+            .unwrap();
+        assert!(!pending.question_id.is_empty());
+        assert_eq!(pending.question, "Which?");
+        let state = JobState::NeedsInput {
+            question_id: pending.question_id,
+            question: pending.question,
+        };
+        assert_eq!(status.unwrap().state, state);
+        assert_eq!(session.attempts_for_test().await.len(), 1);
+        assert_eq!(
+            server.validate_accepted_job(&db).await.unwrap(),
+            Some(acceptance)
+        );
+        assert_eq!(server.process_session(&child).await.unwrap(), None);
+        paused.push((child, state));
+    }
+    server.shutdown().await;
+    assert_eq!(mock.recorded_calls().len(), 2);
+    let restarted = fx.start().await;
+    for (child, state) in &paused {
+        let (_, db) = restarted.server.registry.open_session(child).await.unwrap();
+        assert!(
+            restarted
+                .server
+                .validate_accepted_job(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(restarted.server.process_session(child).await.unwrap(), None);
+        assert_eq!(
+            restarted.server.job_status(child).await.unwrap().state,
+            *state
+        );
+        let session = Session::new(ConversationId(child.clone()), db).await;
+        assert_eq!(session.attempts_for_test().await.len(), 1);
+    }
+    restarted.server.shutdown().await;
+    assert!(restarted.child_mock.recorded_calls().is_empty());
+
+    // Each control changes a separate disposable DB after the restart checks.
+    // Even the original DB-ID reference is not a valid Message sender.
+    for ((child, _), (entry_type, sender, content, expected_error)) in paused.into_iter().zip([
+        (
+            EntryType::Directive,
+            "submitter",
+            "altered",
+            "invalid published job: unauthorized Directive",
+        ),
+        (
+            EntryType::Message,
+            agent_db_id.as_str(),
+            question_message,
+            "invalid published job: Message sender differs from accepted target",
+        ),
+    ]) {
+        let (_, db) = restarted
+            .server
+            .registry
+            .open_session(&child)
+            .await
+            .unwrap();
+        let txn = db.new_transaction().await.unwrap();
+        txn.get_store::<eidetica::store::Table<SessionEntry>>("entries")
+            .await
+            .unwrap()
+            .insert(SessionEntry {
+                entry_type,
+                sender: sender.into(),
+                content: content.into(),
+                timestamp: Utc::now(),
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let Err(error) = restarted.server.validate_accepted_job(&db).await else {
+            panic!("unexpected admission after transcript change");
+        };
+        assert_eq!(error.to_string(), expected_error);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn structured_job_clarification_unavailable_without_parent_tool_scope() {
     let fx = Fixture::with_config(
         "no-reply-scope",
