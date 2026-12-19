@@ -421,20 +421,48 @@ impl ServiceStartup {
         instance: Instance,
         build: impl Future<Output = anyhow::Result<G>>,
     ) -> anyhow::Result<G> {
-        self.guard(
-            instance,
-            || {},
-            async {
-                // If shutdown won the very first poll, there is no work to drain.
-                anyhow::ensure!(
-                    self.shutdown.peek().is_none(),
-                    "shutdown before construction"
-                );
-                build.await
-            },
-            abandon_late_generation,
-        )
-        .await
+        let mut candidate = self
+            .guard(
+                instance.clone(),
+                || {},
+                async {
+                    // If shutdown won the very first poll, there is no work to drain.
+                    anyhow::ensure!(
+                        self.shutdown.peek().is_none(),
+                        "shutdown before construction"
+                    );
+                    build.await
+                },
+                abandon_late_generation,
+            )
+            .await?;
+        if instance.remote_connection().is_none() {
+            return Ok(candidate);
+        }
+
+        // Best-effort discovery can swallow EOF and finish before the next
+        // periodic probe. Require a fresh answer before handing off ownership;
+        // this is not the post-reconciliation probe that re-arms recovery.
+        let shutdown = self.shutdown();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                if let Some(signal) = signal {
+                    signal.log_accepted("service_startup");
+                }
+                candidate.abandon_complete().await;
+                anyhow::bail!("shutdown requested during service construction");
+            }
+            result = probe_service(&instance) => match result {
+                Ok(()) => Ok(candidate),
+                Err(error) if error.is_transient_service() => {
+                    candidate.abandon_complete().await;
+                    Err(error.into())
+                }
+                Err(error) => fault_until_shutdown(candidate.abandon_complete(), shutdown, error.into()).await,
+            }
+        }
     }
 
     /// Bridge setup can still write login pointers after the server exists.
@@ -2152,6 +2180,52 @@ eidetica:
         task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn startup_eof_during_best_effort_hosted_discovery_rejects_candidate() {
+        use futures::FutureExt;
+
+        let (dir, daemon, task, _owner, url) = service_fixture("discovery").await;
+        let mut config = Config {
+            eidetica: Some(settings(url, "discovery")),
+            execution: Some(ExecutionRole::Executor),
+            ..Config::default()
+        };
+        let startup = ServiceStartup {
+            shutdown: std::future::pending().boxed().shared(),
+        };
+        let connected = startup.connect(&config).await.unwrap();
+        let instance = connected.instance.clone();
+        let build = crate::server::build(
+            &mut config,
+            connected.instance,
+            connected.user,
+            crate::server::BuildOptions::local(
+                dir.path().join("config.yaml"),
+                connected.capabilities,
+                Vec::new(),
+                crate::server::McpReadiness::Deferred,
+            ),
+        );
+        let disconnect = async move {
+            drop(daemon);
+            task.await.unwrap().unwrap();
+        }
+        .boxed();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::hosted_index::AFTER_CATALOG.scope(
+                std::cell::Cell::new(Some(disconnect)),
+                startup.build(instance, Box::pin(build)),
+            ),
+        )
+        .await
+        .expect("construction EOF must not latch");
+        let error = result
+            .err()
+            .expect("must not install a disconnected server");
+        assert!(is_transient_rebuild_error(&error), "{error:#}");
+    }
+
     #[derive(Clone, Copy)]
     enum StartupEof {
         LoginFirst,
@@ -2610,21 +2684,21 @@ eidetica:
     }
 
     #[tokio::test]
-    async fn wedged_cleanup_after_shutdown_signal() {
-        wedged_cleanup(CleanupCause::TerminalShutdown).await;
+    async fn no_hook_cleanup_after_shutdown_signal_keeps_connection() {
+        cleanup_with_stalled_service(CleanupCause::TerminalShutdown).await;
     }
 
     #[tokio::test]
-    async fn wedged_cleanup_after_bridge_finishes() {
-        wedged_cleanup(CleanupCause::GenerationFinished).await;
+    async fn no_hook_cleanup_after_bridge_finishes_keeps_connection() {
+        cleanup_with_stalled_service(CleanupCause::GenerationFinished).await;
     }
 
     #[tokio::test]
     async fn faulted_runtime_cleanup_completes_over_a_wedged_connection() {
-        wedged_cleanup(CleanupCause::ServiceProbeFailed).await;
+        cleanup_with_stalled_service(CleanupCause::ServiceProbeFailed).await;
     }
 
-    async fn wedged_cleanup(cause: CleanupCause) {
+    async fn cleanup_with_stalled_service(cause: CleanupCause) {
         let (dir, shutdown, task, _owner, _url) = service_fixture("wedged").await;
         let (proxy_url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
         let connected = connect_with(
@@ -2652,6 +2726,7 @@ eidetica:
         )
         .await
         .unwrap();
+        assert!(!built.server.extensions().has_session_shutdown_hooks());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !built.server.startup_reconciled() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2685,7 +2760,14 @@ eidetica:
 
         let server = built.server.clone();
         let instance = built.instance();
-        let deadline = std::time::Duration::from_millis(500);
+        let faulted = cause == CleanupCause::ServiceProbeFailed;
+        let deadline = if faulted {
+            std::time::Duration::from_millis(500)
+        } else {
+            // No-hook cleanup must finish within the test timeout, without
+            // relying on probe expiry to unblock a database request.
+            std::time::Duration::from_secs(30)
+        };
         let exit = async {
             if cause == CleanupCause::GenerationFinished {
                 let mut generation = crate::bridge::process::BridgeGeneration::new(
@@ -2717,7 +2799,7 @@ eidetica:
                 );
                 tokio::pin!(supervisor);
                 assert!(futures::poll!(&mut supervisor).is_pending());
-                if cause == CleanupCause::ServiceProbeFailed {
+                if faulted {
                     // Let the probe expire first. Fault cleanup must finish
                     // before the supervisor receives a shutdown signal.
                     tokio::select! {
@@ -2748,10 +2830,187 @@ eidetica:
         assert!(server.registered_session_ids().await.is_empty());
         assert!(
             !stuck_finished.load(std::sync::atomic::Ordering::SeqCst),
-            "cancelled work must not resume on the retired connection's error"
+            "cancelled work must not resume"
         );
+        hold.store(false, std::sync::atomic::Ordering::Release);
+        let probe = probe_service_within(&instance, std::time::Duration::from_secs(5)).await;
+        if faulted {
+            assert!(probe.unwrap_err().is_transient_service());
+        } else {
+            probe.expect("normal cleanup must leave the connection usable");
+        }
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_shutdown_hook_requires_connection_retirement() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use crate::extension::{
+            Extension, ExtensionHub, ExtensionInstance, HookKind, PeerHandles, ScopeCtx,
+            handler::{HandlerFuture, HookHandlerSessionShutdown},
+            instance::InstantiateFuture,
+            manifest::ExtensionManifest,
+        };
+        use crate::hosted_index::HostedIndex;
+        use crate::session::{SessionRegistry, roots::RootSetup};
+
+        #[derive(Clone)]
+        struct ShutdownRead {
+            instance: Instance,
+            hold: Arc<AtomicBool>,
+            read_failed: Arc<AtomicBool>,
+        }
+        impl Extension for ShutdownRead {
+            fn name(&self) -> &'static str {
+                "shutdown_read"
+            }
+            fn supported_hooks(&self) -> &[HookKind] {
+                &[HookKind::SessionShutdown]
+            }
+            fn instantiate<'a>(&'a self, _ctx: ScopeCtx<'a>) -> InstantiateFuture<'a> {
+                Box::pin(async {
+                    let instance = ShutdownInstance(self.manifest(), Arc::new(self.clone()));
+                    Ok(Arc::new(instance) as Arc<dyn ExtensionInstance>)
+                })
+            }
+        }
+        struct ShutdownInstance(ExtensionManifest, Arc<ShutdownRead>);
+        impl ExtensionInstance for ShutdownInstance {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.0
+            }
+            fn session_shutdown_hook(&self) -> Option<Arc<dyn HookHandlerSessionShutdown>> {
+                Some(self.1.clone())
+            }
+        }
+        impl HookHandlerSessionShutdown for ShutdownRead {
+            fn on_session_shutdown(&self) -> HandlerFuture<'_, ()> {
+                Box::pin(async {
+                    // Let the server load the hook context, then withhold the
+                    // hook's own reply until retirement fails the pending RPC.
+                    self.hold.store(true, Ordering::Release);
+                    let connection = self.instance.remote_connection().unwrap();
+                    let read = connection.get_instance_metadata();
+                    tokio::pin!(read);
+                    assert!(futures::poll!(&mut read).is_pending());
+                    self.read_failed.store(
+                        read.await
+                            .is_err_and(|err| ConnectError::Connection(err).is_transient_service()),
+                        Ordering::Release,
+                    );
+                })
+            }
+        }
+
+        struct HookGeneration(Arc<crate::server::Server>, String);
+        impl ServiceGeneration for HookGeneration {
+            fn instance(&self) -> Instance {
+                self.0.registry().instance().clone()
+            }
+            async fn finished(&mut self) -> anyhow::Result<()> {
+                std::future::pending().await
+            }
+            async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+                assert_eq!(cause, CleanupCause::TerminalShutdown);
+                self.0.deregister_session(&self.1).await;
+                self.0.shutdown().await;
+                Ok(())
+            }
+        }
+
+        let (dir, shutdown, task, _owner, _) = service_fixture("shutdown-hook").await;
+        let (url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
+        let connected = connect_with(&settings(url, "shutdown-hook"), ExecutionRole::Executor)
+            .await
+            .unwrap();
+        let agents = Arc::new(crate::agent::AgentRegistry::default());
+        let registry = Arc::new(
+            SessionRegistry::open(
+                connected.instance,
+                connected.user,
+                agents.clone(),
+                RootSetup::Initialize,
+            )
+            .await
+            .unwrap(),
+        );
+        let read_failed = Arc::new(AtomicBool::new(false));
+        let read = ShutdownRead {
+            instance: registry.instance().clone(),
+            hold: hold.clone(),
+            read_failed: read_failed.clone(),
+        };
+        let peer = Arc::new(PeerHandles {
+            registry: registry.clone(),
+            agent_index: HostedIndex::empty("agent"),
+            memory_bank_index: HostedIndex::empty("bank"),
+            skill_bank_index: HostedIndex::empty("skill_bank"),
+            embedder: None,
+            secrets: None,
+            server_slot: Default::default(),
+            mcp_registry: Arc::new(crate::mcp::McpRegistry::new()),
+            agent_state_allowlist: Default::default(),
+            tool_registry: Arc::default(),
+        });
+        let mut hub = ExtensionHub::new();
+        hub.set_peer_handles(peer.clone());
+        hub.install_all(vec![Arc::new(read)]).await.unwrap();
+        let backend = crate::backends::BackendManager::new(
+            &None,
+            crate::security::SecretStore::new(registry.chaz_peer().clone()).await,
+        );
+        let server = crate::server::Server::new(
+            registry.clone(),
+            agents,
+            peer.agent_index.clone(),
+            peer.memory_bank_index.clone(),
+            peer.skill_bank_index.clone(),
+            peer.tool_registry.clone(),
+            Arc::new(crate::tool::ToolPolicyRegistry::empty()),
+            crate::test_support::permissive_security(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::tool_host::NativeToolHost::new()),
+            Arc::new(hub),
+            backend.clone(),
+            peer.mcp_registry.clone(),
+            Some(executor_for_role(ExecutionRole::Executor).unwrap()),
+        );
+        let (id, db) = registry.create_session(Some("room")).await.unwrap();
+        server.extensions().record_active(&db).await.unwrap();
+        server
+            .register_session(&db, backend, None, None)
+            .await
+            .unwrap();
+        let mut generation = HookGeneration(server.clone(), id.0);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise_service_within(
+                &mut generation,
+                || async { panic!("unexpected reconnect") },
+                || std::future::ready(Some(ShutdownSignal::Term)),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("retirement must unblock the shutdown hook")
+        .unwrap();
+        assert!(server.registered_session_ids().await.is_empty());
         assert!(
-            probe_service_within(&instance, std::time::Duration::from_secs(5))
+            read_failed.load(Ordering::Acquire),
+            "the hook's stalled read must fail"
+        );
+        hold.store(false, Ordering::Release);
+        assert!(
+            probe_service_within(registry.instance(), Duration::from_secs(5))
                 .await
                 .unwrap_err()
                 .is_transient_service()

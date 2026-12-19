@@ -196,6 +196,11 @@ pub async fn build_from_user(
     build_excluding_sessions(user, &HashSet::new()).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AFTER_CATALOG: std::cell::Cell<Option<futures::future::BoxFuture<'static, ()>>>;
+}
+
 pub(crate) async fn build_excluding_sessions(
     user: &AccountSession,
     sessions: &HashSet<ID>,
@@ -205,6 +210,11 @@ pub(crate) async fn build_excluding_sessions(
     let skill_banks = HostedIndex::empty("skill_bank");
 
     let tracked = user.databases().await?;
+    #[cfg(test)]
+    if let Ok(Some(after_catalog)) = AFTER_CATALOG.try_with(std::cell::Cell::take) {
+        assert!(tracked.iter().any(|td| !sessions.contains(&td.database_id)));
+        after_catalog.await;
+    }
     for td in tracked {
         if sessions.contains(&td.database_id) {
             continue;
