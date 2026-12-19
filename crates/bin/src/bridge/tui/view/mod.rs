@@ -1275,13 +1275,17 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             theme::warn(),
         ));
     }
+    let compact = !observer && chunks[4].height == 1;
     if !observer {
-        secondary.push_span(Span::styled(
-            format!("{debug_indicator}{expand_indicator}"),
-            theme::accent_bold(),
-        ));
+        let flags = format!("{debug_indicator}{expand_indicator}");
+        if compact {
+            let available = width.saturating_sub(secondary.width() + flags.width() + 1);
+            let name = content::clipped(&session_label, available as u16);
+            secondary.push_span(Span::styled(format!(" {name}"), theme::dim()));
+        }
+        secondary.push_span(Span::styled(flags, theme::accent_bold()));
     }
-    if !observer && !usage_segment.is_empty() {
+    if !observer && !compact && !usage_segment.is_empty() {
         let usage = if secondary.width() + usage_segment.width() < width {
             usage_segment
         } else {
@@ -1289,35 +1293,20 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         };
         secondary.push_span(format!(" {usage}"));
     }
-    secondary.push_span(Span::styled(
-        format!(
-            "  {}",
-            content::clipped(
-                &session_label,
-                width.saturating_sub(secondary.width() + 2) as u16
-            )
-        ),
-        theme::dim(),
-    ));
-    let status_lines = if observer {
+    if !compact {
+        secondary.push_span(Span::styled(
+            format!(
+                "  {}",
+                content::clipped(
+                    &session_label,
+                    width.saturating_sub(secondary.width() + 2) as u16
+                )
+            ),
+            theme::dim(),
+        ));
+    }
+    let status_lines = if observer || compact {
         vec![secondary]
-    } else if chunks[4].height == 1 {
-        let flags = format!("{debug_indicator}{expand_indicator}");
-        let name = content::clipped(
-            &session_label,
-            width.saturating_sub(flags.width() + 1) as u16,
-        );
-        let mut compact = Line::from(vec![
-            Span::styled(format!(" {name}"), theme::dim()),
-            Span::styled(flags, theme::accent_bold()),
-        ]);
-        if !state.is_empty() {
-            compact.push_span(Span::styled(
-                format!(" · {}", content::safe_line(state)),
-                theme::warn(),
-            ));
-        }
-        vec![compact]
     } else {
         vec![primary, secondary]
     };
@@ -3630,6 +3619,14 @@ mod transcript_tests {
             "{screen}"
         );
         assert!(screen.contains("five"), "{screen}");
+
+        let notice = "Action queue full — draft not submitted";
+        app.operations.notice = Some(notice.into());
+        app.active_mut().session_name = Some("long-session-name-".repeat(4));
+        let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains(notice), "{screen}");
     }
 
     #[tokio::test]
