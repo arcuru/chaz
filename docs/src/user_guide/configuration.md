@@ -83,7 +83,9 @@ completed model/tool effect.
 
 At daemon startup or during reconnect, the socket open, handshake and first
 instance metadata read share one 120-second deadline. Shutdown can cancel this
-phase immediately because login and data writes have not started.
+phase immediately because login and data writes have not started. If shutdown
+interrupts service open or runtime construction, the daemon may exit with a
+nonzero status.
 
 After opening the socket, the daemon checks its service connection about once a second with a cheap
 read-only request. All requests share one ordered connection, so one stuck

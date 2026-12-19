@@ -38,12 +38,17 @@ and a non-transient build error is preserved. Startup recognizes socket loss
 from login, native Eidetica errors from catalog reads, and the registry's
 read-only root reference lookup, including calls released by retirement.
 Rejected credentials, unusable root references without socket loss, protocol
-errors, and unrelated I/O failures do not qualify. Root initialization errors
-are not retried: creation or reference writes may already have committed.
-Cold startup returns the error to its caller. During a rebuild, a disconnected
-candidate that was never installed can be retried with bounded backoff.
-Probe timeout still latches a terminal fault. Retirement cannot roll back
-started writes; supervision does not resubmit them.
+errors surfaced as such (for example during handshake), and unrelated I/O
+failures do not qualify. After the handshake, Eidetica reports loss of its
+socket reader, including a frame read or decode failure, as `ConnectionAborted`;
+Chaz treats that as a disconnect. Root initialization errors are not retried:
+creation or reference writes may already have committed. Cold startup returns
+the error to its caller. During a rebuild, a disconnected candidate that was
+never installed can be retried with bounded backoff. A final probe before
+handing off the built candidate catches disconnects hidden by best-effort
+discovery; it does not re-arm recovery. Probe timeout still latches a terminal
+fault. Retirement cannot roll back started writes; supervision does not
+resubmit them.
 
 On an ordinary disconnect, supervision retires the socket first, then runs
 replacement shutdown before trying to reconnect. In contrast, requested
@@ -78,6 +83,10 @@ can suppress its reply but cannot cancel an admitted decision. Shutdown waits
 for those decisions, registrations and delivery progress writes to settle. It cannot
 retract requests already submitted to Discord. An unacknowledged chunk stays
 pending for the replacement, which uses the same nonce.
+
+The offline Discord tests exercise callbacks and the send fence against local
+HTTP, not a live gateway. Their short listener timeout checks for another
+request during that interval, not that no request can ever be sent.
 
 ## System Diagram
 

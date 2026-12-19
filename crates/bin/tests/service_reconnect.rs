@@ -194,11 +194,23 @@ async fn await_replies(registry: &SessionRegistry, sid: &str, expected: usize, d
     }
 }
 
-fn chat_requests(requests: &[wiremock::Request]) -> usize {
+fn chat_requests(requests: &[wiremock::Request]) -> impl Iterator<Item = &wiremock::Request> {
     requests
         .iter()
         .filter(|request| request.url.path() == "/v1/chat/completions")
-        .count()
+}
+
+fn latest_user_input(request: &wiremock::Request) -> String {
+    let body: serde_json::Value = request.body_json().expect("chat request JSON");
+    body["messages"]
+        .as_array()
+        .expect("chat messages array")
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .expect("latest user message text")
+        .to_owned()
 }
 
 async fn provision() -> (Instance, DbEntry) {
@@ -243,7 +255,12 @@ async fn configure(dir: &Path, socket: &Path) -> (MockServer, PathBuf) {
     let model = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"role":"assistant","content":"stub reply"}, "finish_reason":"stop"}]})))
+        .respond_with(|request: &wiremock::Request| {
+            let reply = format!("stub reply to {}", latest_user_input(request));
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]
+            }))
+        })
         .mount(&model)
         .await;
     Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"object":"list", "data":[{"id":"stub", "object":"model", "created":0, "owned_by":"fixture"}]}))).mount(&model).await;
@@ -329,11 +346,22 @@ async fn service_and_executor_restarts_each_still_reply_exactly_once() {
     let status = stop_daemon(daemon).await;
     let logs = diagnostics(dir.path());
     assert!(status.success(), "{status}\n{logs}");
-    assert_eq!(replies, ["stub reply"; 4], "{logs}");
     assert_eq!(
-        chat_requests(&requests),
+        replies,
+        ["first", "second", "third", "fourth"].map(|input| format!("stub reply to {input}")),
+        "one ordered reply per message\n{logs}"
+    );
+    assert_eq!(
+        chat_requests(&requests).count(),
         4,
         "one model call per message\n{logs}"
+    );
+    assert_eq!(
+        chat_requests(&requests)
+            .map(latest_user_input)
+            .collect::<Vec<_>>(),
+        ["first", "second", "third", "fourth"],
+        "model requests must follow the accepted inputs in order\n{logs}"
     );
     assert_eq!(
         logs.matches("Eidetica service reconnected").count(),
@@ -593,7 +621,7 @@ async fn assert_startup_stall(replacement: bool, phase: StallPhase, stop_while_p
         .is_ok();
     relay.shutdown().await;
     timeout(exit_bound, service.stop()).await.unwrap();
-    let chats = chat_requests(&model.received_requests().await.unwrap());
+    let chats = chat_requests(&model.received_requests().await.unwrap()).count();
     assert!(
         !retried,
         "{scenario}: unexpected connection after the stall\n{logs}"
