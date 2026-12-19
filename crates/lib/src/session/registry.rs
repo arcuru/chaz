@@ -387,17 +387,32 @@ impl SessionRegistry {
     // Session creation & opening
     // Unindexed job setup and publication.
 
-    /// Prepare a delegated child without adding it to either discoverable index.
+    #[cfg(test)]
     pub(crate) async fn prepare_agent_job(
         &self,
         parent_id: &str,
         target: &str,
         task: &str,
     ) -> anyhow::Result<PreparedAgentJob> {
+        self.prepare_agent_job_with_contract(parent_id, target, task, None)
+            .await
+    }
+
+    /// Prepare a delegated child without adding it to either discoverable index.
+    pub(crate) async fn prepare_agent_job_with_contract(
+        &self,
+        parent_id: &str,
+        target: &str,
+        task: &str,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<PreparedAgentJob> {
         anyhow::ensure!(
             !target.is_empty() && !task.is_empty(),
             "job target and task are required"
         );
+        if let Some(contract) = contract {
+            super::jobs::input::validate_output_contract(contract)?;
+        }
         let parent_root = eidetica::entry::ID::parse(parent_id)?;
         // An adopted same-service parent may postdate this AccountSession's key-map
         // snapshot. Reuse its registry-bound, service-validated identity.
@@ -436,7 +451,8 @@ impl SessionRegistry {
             .await?
             .set_node("v1", request)
             .await?;
-        txn.get_store::<Table<super::SessionEntry>>("entries")
+        let directive_id = txn
+            .get_store::<Table<super::SessionEntry>>("entries")
             .await?
             .insert(super::SessionEntry {
                 sender: "submitter".into(),
@@ -447,6 +463,7 @@ impl SessionRegistry {
                 routing: None,
             })
             .await?;
+        crate::output_contract::stage(&txn, &directive_id, contract).await?;
         txn.commit().await?;
         Ok(PreparedAgentJob { db, source })
     }

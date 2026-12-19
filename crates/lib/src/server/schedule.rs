@@ -897,6 +897,7 @@ impl Server {
             max_call_depth,
             tools: scoped_tools,
             profile,
+            require_final_reply: false,
             allow_no_reply: attachment
                 .as_ref()
                 .is_some_and(|a| a.conversational_replies),

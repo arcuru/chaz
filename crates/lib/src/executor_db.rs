@@ -1,7 +1,7 @@
 //! Per-Agent, per-peer durable projection of participating Agent jobs.
 //! The session DB remains authoritative for attempt and terminal receipt.
 use crate::agent_db::{AgentDb, ExecutorRef};
-use crate::session::jobs::{AcceptedAgentJob, JobState, status_from_db};
+use crate::session::jobs::{AcceptedAgentJob, JobState, executor_queue_state};
 use eidetica::AccountSession;
 use eidetica::Database;
 use eidetica::auth::SigKey;
@@ -231,7 +231,7 @@ pub(crate) async fn reconcile_job(
     peer: &str,
     live_attempts: &HashSet<String>,
 ) -> anyhow::Result<()> {
-    let state = status_from_db(session, live_attempts, true).await?.state;
+    let state = executor_queue_state(session, live_attempts).await?;
     record(
         db,
         ExecutorJob {

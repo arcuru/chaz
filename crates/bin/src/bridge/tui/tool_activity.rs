@@ -114,7 +114,7 @@ impl CallKey {
 impl ToolItem {
     pub(super) fn status(&self, run: &ToolRun) -> &'static str {
         match self.result.as_ref().map(|result| &result.outcome) {
-            Some(ToolResultOutcome::Success) => "done",
+            Some(outcome) if outcome.is_success() => "done",
             Some(ToolResultOutcome::Cancelled) => "cancelled",
             Some(ToolResultOutcome::Unknown { .. }) => "outcome unknown",
             Some(_) => "failed",

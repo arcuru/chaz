@@ -37,6 +37,7 @@ pub mod memory_bank_db;
 pub mod model_info_store;
 mod native_doc;
 pub mod openai;
+mod output_contract;
 pub mod prompt_store;
 pub mod provider_db;
 pub mod responses;

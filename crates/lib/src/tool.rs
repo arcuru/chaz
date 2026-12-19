@@ -375,6 +375,8 @@ pub struct ToolContext {
     pub profile: ToolProfile,
     /// Stable for every turn in a session attached to Matrix.
     pub allow_no_reply: bool,
+    /// A contracted spawn must observe empty model text, never fall back to tool output.
+    pub require_final_reply: bool,
     /// Handle to the current session (for tools that need to write entries, e.g. compact)
     pub session: std::sync::Arc<tokio::sync::Mutex<crate::session::Session>>,
     /// Per-session active-extension set, used by `HookContext` to filter
@@ -595,6 +597,30 @@ impl ToolError {
     }
 }
 
+/// Tool output with optional provenance from a validated native artifact.
+pub struct ToolOutput {
+    pub(crate) text: String,
+    pub(crate) structured: bool,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            structured: false,
+        }
+    }
+}
+
+impl ToolOutput {
+    pub(crate) fn artifact(text: String) -> Self {
+        Self {
+            text,
+            structured: true,
+        }
+    }
+}
+
 /// A tool that can be invoked by the LLM during a ReAct loop.
 ///
 /// Tools are object-safe via boxed futures. Implement this trait to add
@@ -618,6 +644,20 @@ pub trait Tool: Send + Sync {
         _compact: Option<&'a dyn crate::session::CompactToolScope>,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         self.execute(arguments, ctx)
+    }
+
+    /// Execute for the runtime, retaining native artifact provenance when available.
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+        compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_in_turn(arguments, ctx, compact)
+                .await
+                .map(Into::into)
+        })
     }
 
     /// Default policy for this tool. Config overrides merge into it field by field.

@@ -1,7 +1,8 @@
 //! Parent tools for durable one-shot Agent jobs.
 use crate::instance::ServerSlot;
 use crate::tool::{
-    ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolPolicy,
+    ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolError, ToolOutput,
+    ToolPolicy,
 };
 use serde_json::Value;
 use std::future::Future;
@@ -47,19 +48,25 @@ async fn with_corrections(
     server: &crate::server::Server,
     id: &str,
     status: &crate::session::jobs::JobStatus,
-) -> Result<String, ToolError> {
+) -> Result<ToolOutput, ToolError> {
     let corrections = server
         .job_execution_corrections(id)
         .await
         .map_err(|e| e.to_string())?;
-    if corrections.is_empty() {
-        return serde_json::to_string(status).map_err(|e| e.to_string().into());
+    let text = if corrections.is_empty() {
+        serde_json::to_string(status)
+    } else {
+        serde_json::to_string(&serde_json::json!({
+            "status": status,
+            "execution_corrections": corrections,
+        }))
     }
-    serde_json::to_string(&serde_json::json!({
-        "status": status,
-        "execution_corrections": corrections,
-    }))
-    .map_err(|e| e.to_string().into())
+    .map_err(|e| e.to_string())?;
+    Ok(if status.artifact.is_some() {
+        ToolOutput::artifact(text)
+    } else {
+        text.into()
+    })
 }
 
 impl Tool for JobStatusTool {
@@ -87,8 +94,21 @@ impl Tool for JobStatusTool {
     fn execute<'a>(
         &'a self,
         arguments: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_output(arguments, ctx, None)
+                .await
+                .map(|r| r.text)
+        })
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        _ctx: &'a ToolContext,
+        _compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
         Box::pin(async move {
             let id = session_id(&arguments)?;
             let server = self
@@ -114,6 +134,7 @@ impl Tool for JobStatusTool {
                     "execution_id": execution,
                     "records": records,
                 }))
+                .map(Into::into)
                 .map_err(|e| e.to_string().into());
             }
             let status = server.job_status(id).await.map_err(|e| e.to_string())?;
@@ -151,6 +172,19 @@ impl Tool for JobWaitTool {
         arguments: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_output(arguments, ctx, None)
+                .await
+                .map(|r| r.text)
+        })
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+        _compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
         Box::pin(async move {
             let (id, seconds) = job_wait_arguments(&arguments)?;
             // The runtime fixes an absolute deadline when the call starts; a

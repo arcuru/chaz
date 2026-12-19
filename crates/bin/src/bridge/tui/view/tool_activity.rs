@@ -42,7 +42,7 @@ fn counts(run: &ToolRun, items: &[ToolItem]) -> (char, String) {
     let (mut done, mut failed, mut cancelled, mut pending, mut unknown) = (0, 0, 0, 0, 0);
     for &index in &run.calls {
         match items[index].result.as_ref().map(|r| &r.outcome) {
-            Some(ToolResultOutcome::Success) => done += 1,
+            Some(outcome) if outcome.is_success() => done += 1,
             Some(ToolResultOutcome::Cancelled) => cancelled += 1,
             Some(ToolResultOutcome::Unknown { .. }) => unknown += 1,
             Some(_) => failed += 1,

@@ -1,6 +1,7 @@
 //! A clarification finishes one turn, not the job. Only an answer paired
 //! with that completed turn can authorize the next Directive.
 use super::{AcceptedAgentJob, read_job_result_in_txn};
+use crate::output_contract::{self, MAX_REPLY_BYTES};
 use crate::session::{
     EntryType, Session, SessionEntry, TURN_ATTEMPTS_STORE, TurnAttempt, TurnAttemptStatus,
 };
@@ -16,6 +17,23 @@ const MAX_QUESTIONS: usize = 8;
 #[serde(deny_unknown_fields)]
 struct Ask {
     chaz_needs_input: String,
+}
+
+/// Reject explicitly contracted artifacts that can be mistaken for an `Ask`.
+/// Broad schemas remain valid; the reply parser still gives `Ask` precedence.
+pub(in crate::session) fn validate_output_contract(
+    contract: &output_contract::Contract,
+) -> anyhow::Result<()> {
+    const FIELD: &str = "chaz_needs_input";
+    let schema = contract.schema();
+    let requires_another_field = schema["required"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name.as_str() != Some(FIELD)));
+    ensure!(
+        schema["properties"][FIELD]["type"].as_str() != Some("string") || requires_another_field,
+        "output_schema permits a singleton string '{FIELD}', which is reserved for Agent job clarification; rename it or require another property"
+    );
+    Ok(())
 }
 
 fn bounded(text: &str) -> bool {
@@ -186,10 +204,22 @@ pub(crate) async fn pause_in_txn(
         progress.permits(attempt.request_id.as_str()),
         "job turn no longer current"
     );
-    let Some(ask) = entry
+    let Some(reply) = entry
         .filter(|e| e.entry_type == EntryType::Message)
-        .and_then(|e| serde_json::from_str::<Ask>(&e.content).ok())
+        .map(|e| e.content.as_str())
     else {
+        return Ok(PauseDecision::NotQuestion);
+    };
+    // Serde structs also accept positional arrays. For a contracted reply, only
+    // an in-limit object can bypass contract validation as a clarification.
+    if (reply.len() > MAX_REPLY_BYTES || !reply.trim_start().starts_with('{'))
+        && output_contract::read(txn, &job.directive_id)
+            .await?
+            .is_some()
+    {
+        return Ok(PauseDecision::NotQuestion);
+    }
+    let Ok(ask) = serde_json::from_str::<Ask>(reply) else {
         return Ok(PauseDecision::NotQuestion);
     };
     if !job.parent_can_reply() {

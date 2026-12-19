@@ -59,7 +59,55 @@ pub(super) fn response(items: Vec<Value>) -> Value {
 }
 
 fn parse(value: Value) -> Result<LLMResponse, LlmError> {
-    parse_response(serde_json::from_value(value).unwrap(), "test-model")
+    parse_response(serde_json::from_value(value).unwrap(), "test-model", false)
+}
+
+#[test]
+fn final_reply_requirement_only_admits_explicit_empty_output_text() {
+    let parse_contracted =
+        |value| parse_response(serde_json::from_value(value).unwrap(), "test-model", true);
+    let mut items = final_output();
+    items[1]["content"][0]["text"] = json!("");
+    let empty = response(items.clone());
+    assert!(matches!(
+        parse(empty.clone()),
+        Err(LlmError::EmptyResponse { .. })
+    ));
+    assert!(
+        matches!(parse_contracted(empty.clone()), Ok(LLMResponse::Text { content, .. }) if content.is_empty())
+    );
+
+    items.push(output()[2].clone());
+    assert!(
+        matches!(parse_contracted(response(items)), Ok(LLMResponse::ToolCalls { content: None, tool_calls, .. }) if tool_calls[0].id == "call1")
+    );
+
+    let mut reasoning_only = empty.clone();
+    reasoning_only["output"].as_array_mut().unwrap().pop();
+    for missing in [response(vec![]), reasoning_only] {
+        assert!(matches!(
+            parse_contracted(missing),
+            Err(LlmError::EmptyResponse { .. })
+        ));
+    }
+    let mut malformed = empty.clone();
+    malformed["output"][1]["content"][0]["text"] = Value::Null;
+    assert!(matches!(
+        parse_contracted(malformed),
+        Err(LlmError::InvalidRequest { .. })
+    ));
+    let mut incomplete = empty.clone();
+    incomplete["status"] = json!("incomplete");
+    assert!(matches!(
+        parse_contracted(incomplete),
+        Err(LlmError::TruncatedOutput { .. })
+    ));
+    let mut failed = empty;
+    failed["error"] = json!({"code":"invalid_api_key", "message":"denied"});
+    assert!(matches!(
+        parse_contracted(failed),
+        Err(LlmError::AuthFailed { .. })
+    ));
 }
 
 #[tokio::test]

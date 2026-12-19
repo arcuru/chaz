@@ -781,10 +781,19 @@ fn detail_lines(jobs: &JobsView, node: &JobMonitorNode) -> Vec<Line<'static>> {
             }
             Some(JobState::Succeeded { text }) => {
                 lines.push(Line::styled("Result", theme::accent_bold()));
-                lines
-                    .push(Line::from(text.clone().unwrap_or_else(|| {
-                        "Completed · no result text recorded".into()
-                    })));
+                if let Some(artifact) = &node.artifact {
+                    let json = serde_json::to_string_pretty(artifact)
+                        .expect("serializing a JSON value cannot fail");
+                    lines.extend(
+                        json.lines()
+                            .map(|line| Line::from(view::content::safe_line(line))),
+                    );
+                } else {
+                    lines
+                        .push(Line::from(text.clone().unwrap_or_else(|| {
+                            "Completed · no result text recorded".into()
+                        })));
+                }
             }
             Some(JobState::Failed { message } | JobState::Rejected { message }) => {
                 lines.push(Line::styled("Outcome", theme::error()));
@@ -806,7 +815,8 @@ fn detail_lines(jobs: &JobsView, node: &JobMonitorNode) -> Vec<Line<'static>> {
         if jobs.details {
             lines.push(Line::from(format!(
                 "{} · {}",
-                entry.timestamp, entry.content
+                entry.timestamp,
+                view::content::safe_line(&entry.content)
             )));
             continue;
         }
@@ -834,7 +844,7 @@ fn detail_lines(jobs: &JobsView, node: &JobMonitorNode) -> Vec<Line<'static>> {
             EntryType::Summary => format!("Summary: {}", entry.content),
             _ => "Audit event recorded".into(),
         };
-        lines.push(Line::from(activity));
+        lines.push(Line::from(view::content::safe_line(&activity)));
     }
     lines
 }

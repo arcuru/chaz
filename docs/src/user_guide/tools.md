@@ -338,6 +338,18 @@ Walkthrough: a request queued behind a compacting turn.
 
 ### spawn_agent
 
+For both spawn tools, optional `output_schema` requests a single JSON object instead of an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for examples and failure handling.
+
+| Field or result  | Meaning                                                                                                                          |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `output_schema`  | Optional object schema, validated before creating the child. Maximum 4096 compact JSON bytes and eight levels of schema nodes.   |
+| `artifact`       | Validated final JSON object (up to 16384 reply bytes). Replaces the Worker `result` or leaves Agent `Succeeded.text` null.       |
+| `contract_error` | `empty_reply`, `too_large`, `invalid_json`, or `schema_mismatch`. Returned with failed state and no artifact or offending reply. |
+
+Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact. `number` checks JSON numeric type, not exact decimal precision: fractional and exponent forms can round or underflow when parsed. Use strings if exact decimal digits are required.
+
+For raw model calls that supply `output_schema`, Chaz rejects duplicate decoded member names and the reserved member name `$serde_json::private::RawValue` anywhere in the spawn arguments before submission. This check also rejects a reserved marker that would otherwise introduce a schema during parsing. It does not apply to calls supplied programmatically as already-parsed values. The same member-name rule applies to every object in the final reply, even in unconstrained properties; violations there return `invalid_json`.
+
 Creates one child session DB with its Directive, publishes its ID to the watched catalog, and returns that handle before the executor accepts or runs it; use `job_status` or `job_wait` to observe completion. See [Agents](agents.md).
 
 ```json
@@ -722,7 +734,7 @@ For example, in one session:
 
 ### Output safety
 
-Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`) with angle-bracket escaping, preventing prompt injection through tool output.
+Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`). Angle-bracket escaping keeps the payload from closing the wrapper. Only validated artifact results delivered unchanged by `job_status`, `job_wait`, `spawn_worker`, or `worker_wait` use JSON angle escapes to preserve keys and values. Other results use legacy XML entity escaping. The payload remains untrusted.
 
 ### Timeouts and rate limits
 

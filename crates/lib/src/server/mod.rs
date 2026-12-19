@@ -2290,6 +2290,7 @@ impl Server {
         parent: &eidetica::Database,
         directive: SessionEntry,
         call: Option<crate::session::worker_links::WorkerCallSite>,
+        contract: Option<&crate::output_contract::Contract>,
         agent_name: &str,
         backend: BackendManager,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
@@ -2326,8 +2327,8 @@ impl Server {
             .await?;
         let id = child.root_id().to_string();
         let setup = async {
-            let directive_id = Session::prepare_worker_directive(
-                &child, parent, &spawn_id, directive, call.is_some(),
+            let directive_id = Session::prepare_worker_directive_with_contract(
+                &child, parent, &spawn_id, directive, call.is_some(), contract,
             ).await?;
             if let Some(call) = call {
                 crate::session::worker_links::publish_spawn(parent, &child, &spawn_id, directive_id.clone(), call).await?;
@@ -4053,6 +4054,59 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     }
                 }
             };
+            let make_recorder = |effective_model: Option<&str>, context_snapshot| {
+                Arc::new(Session::turn_recorder(
+                    session.clone(),
+                    &attempt,
+                    TurnCallIdentity {
+                        agent: agent_name.clone(),
+                        requested_model: backend.resolve_model_name(effective_model),
+                        execution_id: branch_id.clone(),
+                    },
+                    TurnRecorderOptions {
+                        // A resumed attempt appends after its own persisted records.
+                        next_sequence: match &resume { Some(ServerWait::Job(plan)) => plan.next_sequence, Some(ServerWait::Matrix(plan)) => plan.next_sequence, None => 0 },
+                        explicit_bridge_send: match &resume { Some(ServerWait::Job(plan)) => plan.runtime.matrix_send_queued, Some(ServerWait::Matrix(plan)) => plan.runtime.matrix_send_queued, None => false },
+                        context_snapshot,
+                        can_suspend: spawn.completion_tx.is_none(),
+                        matrix_history,
+                        #[cfg(test)]
+                        fail_after: Some(transcript_fail_after),
+                    },
+                ))
+            };
+            let recorder;
+            let allow_empty_reply;
+            let require_final_reply;
+            let result = 'dispatch: {
+            require_final_reply = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
+                let contract = async {
+                    let txn = claim_db.new_transaction().await?;
+                    // Linked clarification attempts have their own Directive IDs.
+                    let directive_id = spawn.job_authority.as_ref().map_or(
+                        attempt.request_id.as_str(), |job| job.directive_id.as_str(),
+                    );
+                    crate::output_contract::read(&txn, directive_id).await
+                }.await;
+                match contract {
+                    Ok(contract) => contract.is_some(),
+                    Err(error) => {
+                        if resume.is_some() {
+                            warn!(%error, session_db_id, attempt_id = %attempt.attempt_id, "Cannot load spawn output contract; holding checkpointed attempt");
+                            return;
+                        }
+                        warn!(%error, session_db_id, "Cannot load spawn output contract");
+                        // No model or tool work ran. Settle the claimed attempt
+                        // through the same branch-aware path as execution errors.
+                        recorder = make_recorder(None, None);
+                        allow_empty_reply = false;
+                        require_final_reply = false;
+                        break 'dispatch Err(runtime::TurnError::Failed(crate::output_contract::UNREADABLE.into()));
+                    }
+                }
+            } else {
+                false
+            };
             let tool_ctx = ToolContext {
                 agent_name: agent_name.clone(),
                 agent_identity,
@@ -4068,6 +4122,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 tools: scoped_tools,
                 profile,
                 allow_no_reply: attachment.as_ref().is_some_and(|a| a.conversational_replies),
+                require_final_reply,
                 session: session.clone(),
                 grants: Default::default(),
                 session_capabilities,
@@ -4199,25 +4254,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 );
             }
 
-            let recorder = Arc::new(Session::turn_recorder(
-                session.clone(),
-                &attempt,
-                TurnCallIdentity {
-                    agent: agent_name.clone(),
-                    requested_model: backend.resolve_model_name(effective_model.as_deref()),
-                    execution_id: branch_id.clone(),
-                },
-                TurnRecorderOptions {
-                    // A resumed attempt appends after its own persisted records.
-                    next_sequence: match &resume { Some(ServerWait::Job(plan)) => plan.next_sequence, Some(ServerWait::Matrix(plan)) => plan.next_sequence, None => 0 },
-                    explicit_bridge_send: match &resume { Some(ServerWait::Job(plan)) => plan.runtime.matrix_send_queued, Some(ServerWait::Matrix(plan)) => plan.runtime.matrix_send_queued, None => false },
-                    context_snapshot,
-                    can_suspend: spawn.completion_tx.is_none(),
-                    matrix_history,
-                    #[cfg(test)]
-                    fail_after: Some(transcript_fail_after),
-                },
-            ));
+            recorder = make_recorder(effective_model.as_deref(), context_snapshot);
+            allow_empty_reply = tool_ctx.allow_no_reply || tool_ctx.require_final_reply;
 
             let scope = runtime::ModelCallScope {
                 cache: assembled.cache,
@@ -4233,7 +4271,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 permit,
                 branch_id.clone().map(|id| (claim_db.clone(), id)),
             ));
-            let result = match resume {
+            match resume {
                 Some(ServerWait::Job(plan)) => Box::pin(runtime::resume_cancellable_with_recorder(
                     effective_model.as_deref(),
                     assembled.messages,
@@ -4268,6 +4306,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     scope,
                 ))
                 .await,
+            }
             };
 
             if shutting_down.load(Ordering::Acquire) {
@@ -4302,8 +4341,12 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 if error.contains(EXECUTION_YIELDED) || error.starts_with(runtime::JOB_EXECUTION_YIELDED));
             let mut reply_preflight_failed = false;
             let (final_entry, outbound) = match result {
-                Ok(outcome) if tool_ctx.allow_no_reply && outcome.body.trim().is_empty() => {
-                    // The terminal no_reply was recorded as the turn's model fact.
+                // Keep over-limit structured replies, even whitespace, as evidence
+                // so both durable observers check the byte cap before emptiness.
+                Ok(outcome) if allow_empty_reply
+                    && !(require_final_reply && outcome.body.len() > crate::output_contract::MAX_REPLY_BYTES)
+                    && outcome.body.trim().is_empty() => {
+                    // The terminal empty reply was recorded as the turn's model fact.
                     (None, None)
                 }
                 Ok(outcome) => {
