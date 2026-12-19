@@ -510,6 +510,8 @@ For example:
 
 The TUI catalogs every built-in slash command in its inline completion popup — type `/` to open it, `Tab` / arrow keys to navigate, `Enter` to insert. Submit `/help` to open the scrollable catalog, where clicking a row inserts a template. From an open conversation with a draft, use `F1` → `Tab` → **Read slash command reference** to browse the same catalog without replacing the draft. The list below is grouped the same way.
 
+When a tool approval appears, the completion popup is hidden and the draft stays unchanged. `Tab` and `Enter` won't insert a hidden suggestion or submit the partial command. After you answer the approval, completion resumes. If your click on a suggestion coincides with the approval appearing, click again on the visible approval button to answer it.
+
 ### Session
 
 | Command               | Description                                                                                       |
