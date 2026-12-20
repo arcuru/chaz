@@ -2532,7 +2532,9 @@ impl Server {
             .open_session_with_signer(session_db_id)
             .await?;
         Session::require_legacy_history(&session_db).await?;
-        let job_authority = Box::pin(self.execution_job(&session_db)).await?;
+        // Terminal jobs may have no runtime after restart. Validate their
+        // persisted authority before observing delivery, without dispatching.
+        let job_authority = Box::pin(self.validate_accepted_job(&session_db)).await?;
 
         if job_authority.is_some()
             && crate::session::jobs::read_job_result(&session_db)
@@ -2548,6 +2550,7 @@ impl Server {
             }
             return Ok(None);
         }
+        Box::pin(self.require_execution_registration(&session_db, job_authority.as_ref())).await?;
         let session = Session::new(conversation_id.clone(), session_db.clone())
             .await
             .with_signing_key(signing_key);

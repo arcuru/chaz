@@ -669,27 +669,31 @@ impl Server {
         &self,
         db: &eidetica::Database,
     ) -> anyhow::Result<Option<AcceptedAgentJob>> {
+        let accepted = self.validate_accepted_job(db).await?;
+        self.require_execution_registration(db, accepted.as_ref())
+            .await?;
+        Ok(accepted)
+    }
+
+    pub(super) async fn require_execution_registration(
+        &self,
+        db: &eidetica::Database,
+        accepted: Option<&AcceptedAgentJob>,
+    ) -> anyhow::Result<()> {
         let registered = self
             .sessions
             .lock()
             .await
             .get(&db.root_id().to_string())
-            .map(|runtime| runtime.accepted_job.clone());
-        // On restart, a wake may precede registration because validation is
-        // holding the job. Preserve that retryable authority error, but never
-        // let a persisted acceptance substitute for runtime admission.
-        if !matches!(registered, Some(None)) {
-            let accepted = self.validate_accepted_job(db).await?;
-            anyhow::ensure!(
-                accepted == registered.flatten(),
-                "job acceptance differs from registration"
-            );
-            if accepted.is_some() {
-                return Ok(accepted);
-            }
+            .and_then(|runtime| runtime.accepted_job.clone());
+        anyhow::ensure!(
+            accepted == registered.as_ref(),
+            "job acceptance differs from registration"
+        );
+        if accepted.is_none() {
+            self.registry.require_non_job(db).await?;
         }
-        self.registry.require_non_job(db).await?;
-        Ok(None)
+        Ok(())
     }
 
     /// A marker or Directive alone cannot authorize local execution.
