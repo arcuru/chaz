@@ -7,7 +7,7 @@ use tracing::info;
 
 /// Make precise text replacements in a file.
 ///
-/// Validates that each `old_text` appears exactly once before writing.
+/// Validates that each `old_text` has a unique, non-overlapping target in the original file.
 /// Supports single-edit (`old_text`/`new_text`) and multi-edit (`edits` array).
 pub struct EditFile;
 
@@ -16,8 +16,8 @@ impl Tool for EditFile {
         ToolDescriptor {
             name: "edit_file".to_string(),
             description: "Make precise text replacements in a file. \
-                Validates that old_text appears exactly once before replacing. \
-                Use `edits` array for multiple atomic replacements."
+                Validates that each old_text appears exactly once in the original file. \
+                Use `edits` array for multiple atomic replacements at non-overlapping targets."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -141,35 +141,45 @@ impl Tool for EditFile {
 
             let original_lines = original.lines().count();
 
-            // Validate all uniqueness before making any changes
+            let mut targets = Vec::with_capacity(edits.len());
             for (i, (old_text, _)) in edits.iter().enumerate() {
-                let count = original.matches(old_text.as_str()).count();
-                match count {
-                    0 => {
-                        return Err(ToolError::InvalidArgument(if edits.len() == 1 {
-                            format!("old_text not found in {path}")
-                        } else {
-                            format!("edits[{i}] old_text not found in {path}")
-                        }));
-                    }
-                    1 => {}
-                    n => {
-                        return Err(ToolError::InvalidArgument(if edits.len() == 1 {
-                            format!("old_text appears {n} times in {path} (must be unique)")
-                        } else {
-                            format!(
-                                "edits[{i}] old_text appears {n} times in {path} (must be unique)"
-                            )
-                        }));
-                    }
+                let mut matches = original.match_indices(old_text.as_str());
+                let Some((start, _)) = matches.next() else {
+                    return Err(ToolError::InvalidArgument(if edits.len() == 1 {
+                        format!("old_text not found in {path}")
+                    } else {
+                        format!("edits[{i}] old_text not found in {path}")
+                    }));
+                };
+                let n = 1 + matches.count();
+                if n > 1 {
+                    return Err(ToolError::InvalidArgument(if edits.len() == 1 {
+                        format!("old_text appears {n} times in {path} (must be unique)")
+                    } else {
+                        format!("edits[{i}] old_text appears {n} times in {path} (must be unique)")
+                    }));
+                }
+                targets.push((start..start + old_text.len(), i));
+            }
+
+            targets.sort_unstable_by_key(|(range, i)| (range.start, *i));
+            for ((prev, prev_i), (next, next_i)) in targets.iter().zip(targets.iter().skip(1)) {
+                if prev.end > next.start || prev.start == next.start {
+                    return Err(ToolError::InvalidArgument(format!(
+                        "edits[{next_i}] overlaps edits[{prev_i}] in {path}"
+                    )));
                 }
             }
 
-            // Apply all edits
-            let mut content = original;
-            for (old_text, new_text) in &edits {
-                content = content.replacen(old_text.as_str(), new_text.as_str(), 1);
+            // Copy from the original so replacement text cannot become a later target.
+            let mut content = String::with_capacity(original.len());
+            let mut cursor = 0;
+            for (target, i) in targets {
+                content.push_str(&original[cursor..target.start]);
+                content.push_str(&edits[i].1);
+                cursor = target.end;
             }
+            content.push_str(&original[cursor..]);
 
             let new_lines = content.lines().count();
             let line_delta: i64 = new_lines as i64 - original_lines as i64;
@@ -207,221 +217,12 @@ impl Tool for EditFile {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::grants::Grants;
-    use crate::tool::ToolError;
-    use crate::tool_host::{Capability, CapabilityResult, ToolHost};
-    use std::collections::HashMap;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-
-    /// A mock ToolHost that serves a fixed file and records writes.
-    struct MockHost {
-        files: Mutex<HashMap<String, String>>,
-    }
-
-    impl MockHost {
-        fn new(path: &str, content: &str) -> Self {
-            let mut m = HashMap::new();
-            m.insert(path.to_string(), content.to_string());
-            Self {
-                files: Mutex::new(m),
-            }
-        }
-
-        fn read(&self, path: &str) -> Option<String> {
-            self.files.lock().unwrap().get(path).cloned()
-        }
-    }
-
-    impl ToolHost for MockHost {
-        fn request<'a>(
-            &'a self,
-            capability: &'a Capability,
-            _grants: &'a Grants,
-        ) -> Pin<Box<dyn Future<Output = Result<CapabilityResult, ToolError>> + Send + 'a>>
-        {
-            let result = match capability {
-                Capability::FileRead { path } => {
-                    match self.files.lock().unwrap().get(path).cloned() {
-                        Some(content) => Ok(CapabilityResult::FileRead(content.into_bytes())),
-                        None => Err(ToolError::Execution(format!("File not found: {path}"))),
-                    }
-                }
-                Capability::FileWrite { path, content } => {
-                    self.files
-                        .lock()
-                        .unwrap()
-                        .insert(path.clone(), content.clone());
-                    Ok(CapabilityResult::FileWrite)
-                }
-                _ => Err(ToolError::Execution(
-                    "Unsupported capability in mock".into(),
-                )),
-            };
-            Box::pin(std::future::ready(result))
-        }
-
-        fn name(&self) -> &str {
-            "mock"
-        }
-    }
-
-    fn apply_edits(content: &str, edits: &[(String, String)]) -> Result<String, String> {
-        for (i, (old_text, _)) in edits.iter().enumerate() {
-            let count = content.matches(old_text.as_str()).count();
-            match count {
-                0 => {
-                    return Err(if edits.len() == 1 {
-                        "old_text not found".to_string()
-                    } else {
-                        format!("edits[{i}] old_text not found")
-                    });
-                }
-                1 => {}
-                n => {
-                    return Err(if edits.len() == 1 {
-                        format!("old_text appears {n} times (must be unique)")
-                    } else {
-                        format!("edits[{i}] old_text appears {n} times (must be unique)")
-                    });
-                }
-            }
-        }
-        let mut result = content.to_string();
-        for (old_text, new_text) in edits {
-            result = result.replacen(old_text.as_str(), new_text.as_str(), 1);
-        }
-        Ok(result)
-    }
-
-    #[test]
-    fn single_edit_replaces_unique_text() {
-        let content = "hello world\nfoo bar\n";
-        let edits = vec![("foo bar".to_string(), "baz qux".to_string())];
-        let result = apply_edits(content, &edits).unwrap();
-        assert_eq!(result, "hello world\nbaz qux\n");
-    }
-
-    #[test]
-    fn single_edit_not_found_errors() {
-        let content = "hello world\n";
-        let edits = vec![("missing".to_string(), "x".to_string())];
-        let err = apply_edits(content, &edits).unwrap_err();
-        assert!(err.contains("not found"), "got: {err}");
-    }
-
-    #[test]
-    fn single_edit_non_unique_errors() {
-        let content = "foo\nfoo\n";
-        let edits = vec![("foo".to_string(), "bar".to_string())];
-        let err = apply_edits(content, &edits).unwrap_err();
-        assert!(err.contains("2 times"), "got: {err}");
-    }
-
-    #[test]
-    fn multi_edit_applies_atomically() {
-        let content = "alpha\nbeta\ngamma\n";
-        let edits = vec![
-            ("alpha".to_string(), "A".to_string()),
-            ("beta".to_string(), "B".to_string()),
-        ];
-        let result = apply_edits(content, &edits).unwrap();
-        assert_eq!(result, "A\nB\ngamma\n");
-    }
-
-    #[test]
-    fn multi_edit_validates_all_before_applying() {
-        // second edit is non-unique — whole batch should fail
-        let content = "alpha\nbeta\nbeta\n";
-        let edits = vec![
-            ("alpha".to_string(), "A".to_string()),
-            ("beta".to_string(), "B".to_string()),
-        ];
-        let err = apply_edits(content, &edits).unwrap_err();
-        assert!(err.contains("edits[1]"), "got: {err}");
-        // content must be unchanged — we never wrote it
-    }
-
-    #[test]
-    fn edit_empty_old_text_is_not_found() {
-        // An empty needle matches everywhere; count > 1 for any non-empty file.
-        // For an empty file, it appears once — but we still test the behavior.
-        let content = "abc";
-        let edits = vec![("xyz".to_string(), "".to_string())];
-        let err = apply_edits(content, &edits).unwrap_err();
-        assert!(err.contains("not found"), "got: {err}");
-    }
-
-    /// Integration test: exercises the full Tool::execute path with a MockHost.
-    #[tokio::test]
-    async fn tool_execute_single_edit_via_host() {
-        let path = "/tmp/test_edit_file.txt";
-        let host = Arc::new(MockHost::new(path, "line one\nline two\nline three\n"));
-
-        // Verify via MockHost directly
-        let cap_result = host
-            .request(
-                &Capability::FileRead {
-                    path: path.to_string(),
-                },
-                &Grants::default(),
-            )
-            .await
-            .unwrap();
-
-        let content = match cap_result {
-            CapabilityResult::FileRead(b) => String::from_utf8(b).unwrap(),
-            _ => panic!("unexpected"),
-        };
-        assert_eq!(content, "line one\nline two\nline three\n");
-
-        // Apply edit logic directly
-        let edits = vec![("line two".to_string(), "LINE TWO".to_string())];
-        let new_content = apply_edits(&content, &edits).unwrap();
-        assert_eq!(new_content, "line one\nLINE TWO\nline three\n");
-
-        // Write back via host
-        host.request(
-            &Capability::FileWrite {
-                path: path.to_string(),
-                content: new_content,
-            },
-            &Grants::default(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(host.read(path).unwrap(), "line one\nLINE TWO\nline three\n");
-    }
-
-    #[test]
-    fn multi_edit_first_invalid_stops_at_first() {
-        let content = "only once\nrepeated\nrepeated\n";
-        let edits = vec![
-            ("missing".to_string(), "x".to_string()),
-            ("only once".to_string(), "y".to_string()),
-        ];
-        let err = apply_edits(content, &edits).unwrap_err();
-        assert!(
-            err.contains("edits[0]") && err.contains("not found"),
-            "got: {err}"
-        );
-    }
-
-    // ---- End-to-end tests against EditFile::execute via test_support::MockHost ----
-    //
-    // The block above tests a local apply_edits helper that mirrors EditFile's
-    // validation logic. The tests below actually drive `EditFile::execute()` so
-    // its argument parsing, host-call sequencing, and output formatting are
-    // covered too.
-
     mod execute_path {
         use super::super::EditFile;
         use crate::test_support::{
             MockHost as ScriptedHost, fresh_session, tool_context_with_host,
         };
-        use crate::tool::{Tool, ToolContext, ToolRegistry};
+        use crate::tool::{Tool, ToolContext, ToolError, ToolRegistry};
         use crate::tool_host::Capability;
         use std::sync::Arc;
 
@@ -615,6 +416,35 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn multi_edit_rejects_non_unique_later_target_without_writing() {
+            let host = Arc::new(ScriptedHost::new());
+            host.push_file_read(b"alpha beta beta".to_vec());
+            let (_i, c) = ctx_with(host.clone()).await;
+            let err = EditFile
+                .execute(
+                    serde_json::json!({
+                        "path": "/f",
+                        "edits": [
+                            { "old_text": "alpha", "new_text": "A" },
+                            { "old_text": "beta", "new_text": "B" }
+                        ]
+                    }),
+                    &c,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolError::InvalidArgument(ref msg)
+                if msg.contains("edits[1]") && msg.contains("2 times")),
+                "got: {err}"
+            );
+            assert!(matches!(
+                host.recorded_calls().as_slice(),
+                [Capability::FileRead { .. }]
+            ));
+        }
+
+        #[tokio::test]
         async fn multi_edit_array_applied_atomically() {
             let host = Arc::new(ScriptedHost::new());
             host.push_file_read(b"alpha beta gamma".to_vec());
@@ -625,8 +455,8 @@ mod tests {
                     serde_json::json!({
                         "path": "/f",
                         "edits": [
-                            { "old_text": "alpha", "new_text": "A" },
-                            { "old_text": "gamma", "new_text": "G" }
+                            { "old_text": "gamma", "new_text": "G" },
+                            { "old_text": "alpha", "new_text": "A" }
                         ]
                     }),
                     &c,
@@ -634,12 +464,74 @@ mod tests {
                 .await
                 .unwrap();
             assert!(out.contains("2 replacement(s)"));
-            let written = host.recorded_calls().pop().unwrap();
-            match written {
+            let calls = host.recorded_calls();
+            assert_eq!(calls.len(), 2, "one read + one write");
+            match &calls[1] {
                 Capability::FileWrite { content, .. } => {
                     assert_eq!(content, "A beta G");
                 }
                 other => panic!("expected FileWrite, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn multi_edit_ignores_matches_introduced_by_replacements() {
+            let host = Arc::new(ScriptedHost::new());
+            host.push_file_read(b"a b".to_vec());
+            host.push_file_write();
+            let (_i, c) = ctx_with(host.clone()).await;
+            EditFile
+                .execute(
+                    serde_json::json!({
+                        "path": "/f",
+                        "edits": [
+                            { "old_text": "a", "new_text": "b" },
+                            { "old_text": "b", "new_text": "c" }
+                        ]
+                    }),
+                    &c,
+                )
+                .await
+                .unwrap();
+            let calls = host.recorded_calls();
+            assert_eq!(calls.len(), 2, "one read + one write");
+            match &calls[1] {
+                Capability::FileWrite { content, .. } => assert_eq!(content, "b c"),
+                other => panic!("expected FileWrite, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn multi_edit_rejects_overlapping_or_duplicate_targets_without_writing() {
+            for (original, first, second) in
+                [("abc", "ab", "bc"), ("abc", "ab", "ab"), ("", "", "")]
+            {
+                let host = Arc::new(ScriptedHost::new());
+                host.push_file_read(original.as_bytes().to_vec());
+                host.push_file_write();
+                let (_i, c) = ctx_with(host.clone()).await;
+                let err = EditFile
+                    .execute(
+                        serde_json::json!({
+                            "path": "/f",
+                            "edits": [
+                                { "old_text": first, "new_text": "x" },
+                                { "old_text": second, "new_text": "y" }
+                            ]
+                        }),
+                        &c,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ToolError::InvalidArgument(ref msg)
+                    if msg.contains("edits[1]") && msg.contains("overlap") && msg.contains("edits[0]")),
+                    "got: {err}"
+                );
+                assert!(matches!(
+                    host.recorded_calls().as_slice(),
+                    [Capability::FileRead { .. }]
+                ));
             }
         }
 

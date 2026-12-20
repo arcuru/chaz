@@ -233,7 +233,7 @@ For the output model and examples, see [Paged file reads](#paged-file-reads).
 
 ### edit_file
 
-Replace exact text in a file. The tool validates that each `old_text` appears **exactly once** before writing, which makes diff-style edits safe. Use the `edits` array to apply several replacements atomically (all or nothing).
+Replace exact text in a file. Each `old_text` must appear **exactly once** in the original file. Use the `edits` array to apply several replacements atomically (all or nothing): earlier replacements cannot introduce new targets for later edits. If any targets overlap or refer to the same location, the tool rejects the batch without writing.
 
 ```json
 {"path": "/tmp/notes.txt", "old_text": "TODO: implement", "new_text": "Implemented in PR #42"}
