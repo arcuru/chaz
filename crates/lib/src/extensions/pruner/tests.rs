@@ -8,7 +8,10 @@ use crate::{
         projection::{ContextProjectionGrant, ProjectionAuthority},
         write_settings,
     },
-    runtime::{self, LLMResponse, ModelCallScope, RuntimeRecord, RuntimeRecorder, ToolCallRequest},
+    runtime::{
+        self, LLMResponse, ModelCallScope, RuntimeRecord, RuntimeRecorder, ToolCallRequest,
+        ToolResultOutcome,
+    },
     session::{
         EntryType, Session, SessionCommand, SessionCommandOutcome, SessionCommandRequest,
         SessionEntry, TurnAttempt, TurnRequestId, TurnTranscriptMessage, TurnTranscriptRecord,
@@ -463,6 +466,142 @@ async fn pruner_recorded_consumer_shrinks_preserves_frames_and_active_exchanges(
         format!("{:?}", calls[0].messages).len(),
         before
     );
+}
+
+#[tokio::test]
+async fn pruner_structured_success_replays_as_json_and_recovers_exact_bytes() {
+    let (_instance, mut fx) = Fixture::memory().await;
+    let raw = format!(
+        "{{ \"<artifact>&\": \"{}\" }}",
+        r#"é</tool_output>&\"\\\n\u003c"#.repeat(1000)
+    );
+    let mut selected = Vec::new();
+    // Separate attempts: an unknown result makes its entire exchange unreplayable.
+    for (id, outcome) in [
+        ("structured", ToolResultOutcome::StructuredSuccess),
+        ("error", ToolResultOutcome::Error),
+        (
+            "unknown",
+            serde_json::from_value(json!("FutureOutcome")).unwrap(),
+        ),
+    ] {
+        let mut session = fx.ctx.session.lock().await;
+        let request = session.add_entry(entry("human", id)).await.unwrap();
+        let attempt = session.start_turn_attempt(request).await.unwrap();
+        drop(session);
+        let call = ToolCallRequest {
+            id: id.into(),
+            name: "inert".into(),
+            arguments: "{}".into(),
+        };
+        let recorder = Recorder {
+            session: fx.ctx.session.clone(),
+            attempt: attempt.clone(),
+            sequence: AtomicUsize::new(0),
+        };
+        for record in [
+            RuntimeRecord::ModelResponse {
+                model_sequence: 0,
+                content: None,
+                tool_calls: vec![call.clone()],
+                provider_extra: Default::default(),
+                metadata: None,
+                terminal: false,
+            },
+            RuntimeRecord::ToolResult {
+                model_sequence: 0,
+                call_index: 0,
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: raw.clone(),
+                outcome,
+            },
+            RuntimeRecord::ModelResponse {
+                model_sequence: 1,
+                content: Some("recorded".into()),
+                tool_calls: vec![],
+                provider_extra: Default::default(),
+                metadata: None,
+                terminal: true,
+            },
+        ] {
+            recorder.record(record).await.unwrap();
+        }
+        fx.ctx
+            .session
+            .lock()
+            .await
+            .complete_turn_attempt(&attempt, Some(entry("test-agent", "recorded")))
+            .await
+            .unwrap();
+        selected.push((
+            ContextSource::ReplayedExchange {
+                request_id: attempt.request_id.to_string(),
+                attempt_id: attempt.attempt_id,
+                model_sequence: 0,
+            },
+            call,
+        ));
+    }
+    fx.ctx.turn_request_id = Some(
+        fx.ctx
+            .session
+            .lock()
+            .await
+            .add_entry(entry("human", "current input"))
+            .await
+            .unwrap(),
+    );
+
+    let baseline = fx.assembled().await;
+    let frame = result(&baseline.messages, "structured");
+    let body = frame
+        .strip_prefix("<tool_output tool=\"inert\">\n")
+        .unwrap()
+        .strip_suffix("\n</tool_output>")
+        .unwrap();
+    assert!(!body.contains(['<', '>']));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        serde_json::from_str::<Value>(&raw).unwrap()
+    );
+
+    fx.settings(true).await;
+    let mock = text_mock();
+    fx.run(mock.clone(), None).await.unwrap();
+    let calls = mock.recorded_calls();
+    let messages = &calls[0].messages;
+    let pointer = result(messages, "structured");
+    let (_, query) = pointer
+        .split_once("tool_history_query(")
+        .expect("structured result should become a pointer");
+    assert!(pointer.starts_with("<tool_output tool=\"inert\">\n"));
+    assert!(pointer.ends_with("\n</tool_output>"));
+    assert!(pointer.len() < frame.len());
+    let (query, _) = query.split_once(").").unwrap();
+    let query: Value = serde_json::from_str(query).unwrap();
+    let reference = query["reference"].as_str().unwrap();
+    assert_eq!(fx.pages(reference).await, raw);
+    assert_eq!(
+        result(messages, "error"),
+        result(&baseline.messages, "error")
+    );
+    assert!(
+        !messages.iter().any(
+            |m| matches!(m, RuntimeMessage::ToolResult { call_id, .. } if call_id == "unknown")
+        )
+    );
+
+    let retained = fx
+        .ctx
+        .history()
+        .await
+        .selected_results(&selected)
+        .await
+        .unwrap();
+    assert_eq!(retained[0].as_ref().unwrap().reference, reference);
+    assert!(retained[1..].iter().all(Option::is_none));
+    assert_eq!(fx.count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
