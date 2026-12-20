@@ -2,6 +2,14 @@ use crate::tool::PresentationMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+// Decode through Value to reject duplicate Role keys rather than letting
+// HashMap silently replace the first preference order with the last.
+fn role_routes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<HashMap<String, Vec<String>>, D::Error> {
+    serde_yaml::from_value(serde_yaml::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
 /// Configuration for the chaz bot
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Config {
@@ -47,6 +55,9 @@ pub struct Config {
     /// becomes the routing host. A group named in `/new` replaces
     /// `default_agents` for that session; it is not merged with it.
     pub agent_groups: Option<HashMap<String, Vec<String>>>,
+    /// Local preference only: full Role root to ordered, unique Agent roots.
+    #[serde(default, deserialize_with = "role_routes")]
+    pub role_routes: HashMap<String, Vec<String>>,
     /// Security settings
     pub security: Option<SecurityConfig>,
     /// Tool-approval settings. Shared with the bridge binaries, which read the
@@ -1240,6 +1251,8 @@ fn known_config_keys() -> HashSet<&'static str> {
         "agent_groups",
         // Group names are user-chosen, so the subtree under them is dynamic.
         "agent_groups.",
+        "role_routes",
+        "role_routes.",
         "security",
         "mcp_servers",
         "tool_profiles",
@@ -2293,6 +2306,15 @@ context:
             unknown.is_empty(),
             "expected no unknown keys, got: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn role_routes_preserve_order_and_reject_duplicate_keys() {
+        let yaml = "role_routes:\n  reviewer: [beta, alpha]\n";
+        assert!(check_unknown_config_keys(yaml).is_empty());
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.role_routes["reviewer"], ["beta", "alpha"]);
+        assert!(serde_yaml::from_str::<Config>(&format!("{yaml}  reviewer: [other]\n")).is_err());
     }
 
     #[test]

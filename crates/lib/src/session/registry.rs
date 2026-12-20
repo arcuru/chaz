@@ -20,7 +20,7 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use super::jobs::{DirectPin, decode_object, deserialize_present_pin};
+use super::jobs::{JobPin, PinnedTargetKind, decode_object, deserialize_present_pin};
 use super::roots::{self, RootSetup};
 use super::{
     BridgeKind, SessionCatalogEntry, SessionIndex, SessionStatus, read_meta_from_db,
@@ -183,15 +183,33 @@ pub(crate) struct JobRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present_pin"
     )]
-    pub pin: Option<DirectPin>,
+    pub pin: Option<JobPin>,
 }
 
 impl JobRequest {
+    /// Bind the Role selection to the peer-local publication as well as the
+    /// child. A pending request rewrite (even to a valid direct job) must
+    /// disagree with the catalog. Keep historical direct labels unchanged.
+    pub(crate) fn source(id: &str, pin: Option<&JobPin>) -> anyhow::Result<String> {
+        let mut source = format!("job-stage:submitter:{id}");
+        if let Some(pin) = pin.filter(|p| p.target_kind == PinnedTargetKind::Role) {
+            let selection = serde_json::to_vec(&(
+                &pin.agent_id,
+                &pin.role.role_id,
+                &pin.role.revision,
+                &pin.role.reader_key,
+            ))?;
+            source.push_str(":role:");
+            source.push_str(&blake3::hash(&selection).to_hex());
+        }
+        Ok(source)
+    }
+
     fn encode(
         parent_id: &str,
         target: &str,
         task: &str,
-        pin: Option<DirectPin>,
+        pin: Option<&JobPin>,
     ) -> anyhow::Result<(&'static str, Doc)> {
         let mut record = Doc::atomic();
         record.set("parent_id", parent_id);
@@ -203,7 +221,7 @@ impl JobRequest {
         pin.validate_target(target)?;
         let json = serde_json::to_string(&pin)?;
         // RolePin has public fields; don't emit values its strict decoder rejects.
-        decode_object::<DirectPin>(&json)?;
+        decode_object::<JobPin>(&json)?;
         record.set("pin", json);
         Ok(("v2", record))
     }
@@ -232,7 +250,7 @@ impl JobRequest {
         };
         let target = text("target")?;
         let pin = if bound {
-            let pin: DirectPin = decode_object(text("pin")?)?;
+            let pin: JobPin = decode_object(text("pin")?)?;
             pin.validate_target(target)?;
             Some(pin)
         } else {
@@ -485,7 +503,7 @@ impl SessionRegistry {
         parent_id: &str,
         target: &str,
         task: &str,
-        pin: Option<DirectPin>,
+        pin: Option<JobPin>,
         contract: Option<&crate::output_contract::Contract>,
     ) -> anyhow::Result<PreparedAgentJob> {
         anyhow::ensure!(
@@ -496,7 +514,7 @@ impl SessionRegistry {
             super::jobs::input::validate_output_contract(contract)?;
         }
         let parent_root = eidetica::entry::ID::parse(parent_id)?;
-        let (version, request) = JobRequest::encode(parent_id, target, task, pin)?;
+        let (version, request) = JobRequest::encode(parent_id, target, task, pin.as_ref())?;
         // An adopted same-service parent may postdate this AccountSession's key-map
         // snapshot. Reuse its registry-bound, service-validated identity.
         let (_, parent) = self.open_session(parent_id).await?;
@@ -507,7 +525,7 @@ impl SessionRegistry {
             let key = user.get_default_key()?;
             user.create_database(settings, &key).await?
         };
-        let source = format!("job-stage:submitter:{}", db.root_id());
+        let source = JobRequest::source(&db.root_id().to_string(), pin.as_ref())?;
         // Eidetica commits separately per DB; none of these writes makes the
         // child discoverable through the watched catalog.
         super::Session::initialize_turn_schema(&db).await?;

@@ -645,6 +645,9 @@ pub struct Server {
     /// Each is considered for automatic resume at most once per process.
     considered_wait_checkpoints: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     matrix_history: OnceLock<MatrixHistoryBinding>,
+    role_routes: OnceLock<std::collections::HashMap<String, Vec<String>>>,
+    #[cfg(test)]
+    lose_publication_ack: AtomicBool,
     /// Per-schedule accounting locks. Schedule turns deliberately overlap, but
     /// their lifecycle read-modify-write operations must not lose increments:
     /// `max_fires` admission reserves its slot under these locks, so
@@ -827,6 +830,9 @@ impl Server {
                 crate::bridge::ApprovalsConfig::default().timeout(),
             ),
             matrix_history: OnceLock::new(),
+            role_routes: OnceLock::new(),
+            #[cfg(test)]
+            lose_publication_ack: AtomicBool::new(false),
             routine_engine: OnceLock::new(),
             mcp_registry,
             // Ready by default: only the deferred fast-start path (build)
