@@ -1136,7 +1136,10 @@ impl<M: MatrixOps, S: SessionOps> Workspace<M, S> {
             if matches!(state.op(id).unwrap().steps[&name], Step::Done(_)) {
                 continue;
             }
-            let value = self.run_step(state, id, &kind, &name).await?;
+            // Keep the largest step (including delivery attachment) out of
+            // every enclosing future. Otherwise even session provisioning can
+            // overflow the default Tokio worker stack in debug builds.
+            let value = Box::pin(self.run_step(state, id, &kind, &name)).await?;
             set_step(state, id, &name, Step::Done(value));
             self.after_step(state, &kind, &name);
             self.save(state).await.map_err(StepFailure::failed)?;
