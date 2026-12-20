@@ -309,8 +309,10 @@ async fn attach_response_callback(
     // Startup's JoinSet can abort the attachment even after SDK success.
     // Keep the initial pass alive under the same drain as later callbacks.
     let registration = scope.clone();
+    // Keep the reconciliation future out of the registration state carried
+    // by every attachment caller, including room clear and workspace setup.
     let delivery = registration
-        .register(DeliveryReconciler::attach_scoped(
+        .register(Box::pin(DeliveryReconciler::attach_scoped(
             scope.clone(),
             session_db.clone(),
             DeliveryStore::new(server.registry().chaz_peer().clone()),
@@ -328,7 +330,7 @@ async fn attach_response_callback(
                     send_response_chunk((*target).clone(), route, chunk, scope).await
                 })
             },
-        ))
+        )))
         .await?;
     Ok((delivery, approval))
 }
