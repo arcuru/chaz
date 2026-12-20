@@ -318,7 +318,10 @@ What is automatic and what you control:
 - **Authority is per grant.** `conversation` projectors cannot change the
   system instructions or the tool list the model sees. `full_context`
   projectors can, but they can only hide or re-describe tools the turn
-  already has. Neither affects what tools actually run.
+  already has. Neither affects what tools actually run. For a structured
+  spawn, the final projection must still include `finish` with the stored
+  parameter schema. If it doesn't, the runtime refuses the model call
+  rather than overriding the projector or changing the contract.
 - **The originals are kept.** The session transcript, the stored tool
   results, and the next call's starting point are the unprojected
   originals. A projection never becomes history.

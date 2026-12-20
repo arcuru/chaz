@@ -1515,6 +1515,13 @@ impl<'a> RoundProjector<'a> {
             Some(request) => (request.messages.as_slice(), request.tools.as_slice()),
             None => (messages, tools),
         };
+        if let Some(contract) = &self.tool_ctx.tools.output_contract
+            && !tools.iter().any(|tool| {
+                tool.name == crate::output_contract::FINISH && &tool.parameters == contract.schema()
+            })
+        {
+            return Err("context projection must preserve the contracted finish schema".into());
+        }
         let cache = projected.as_ref().map_or(&self.scope.cache, |r| &r.cache);
         // Fenced requests use signed representation/CallInput coordinates.
         // This legacy observation never changes those bytes or the baseline
@@ -2606,6 +2613,9 @@ async fn run_prepared_turn(
                 let exhausted = rejection.is_some() && rejected_finishes >= MAX_FINISH_REJECTIONS;
                 if terminal.is_some() || exhausted {
                     let pending = input_boundary(&recorder, model_sequence + 1, true).await?;
+                    // Selection isn't dispatch. At exhaustion completion makes
+                    // selected but undispatched steering visibly NotApplied.
+                    let superseded = !exhausted && !pending.is_empty();
                     let native = provider_extra.contains_key(crate::responses::OUTPUT_ITEMS);
                     let keep_call = native || !silent;
                     record_runtime(
@@ -2613,25 +2623,25 @@ async fn run_prepared_turn(
                         RuntimeRecord::ModelResponse {
                             model_sequence,
                             content: if silent { None } else { content.clone() },
-                            tool_calls: if pending.is_empty() || keep_call {
+                            tool_calls: if !superseded || keep_call {
                                 tool_calls.clone()
                             } else {
                                 Vec::new()
                             },
-                            provider_extra: if pending.is_empty() || keep_call {
+                            provider_extra: if !superseded || keep_call {
                                 provider_extra.clone()
                             } else {
                                 Default::default()
                             },
                             metadata: metadata.clone(),
-                            terminal: pending.is_empty(),
+                            terminal: !superseded,
                         },
                     )
                     .await?;
                     if let Some(m) = metadata {
                         acc.record(m);
                     }
-                    if !pending.is_empty() {
+                    if superseded {
                         if keep_call {
                             // A superseded submission needs a paired result for replay.
                             let output = if silent {
@@ -2648,18 +2658,13 @@ async fn run_prepared_turn(
                                 provider_extra,
                             });
                             for (index, call) in tool_calls.iter().enumerate() {
-                                let outcome = if exhausted {
-                                    ToolResultOutcome::Unavailable
-                                } else {
-                                    ToolResultOutcome::Success
-                                };
                                 record_tool_result(
                                     &recorder,
                                     model_sequence,
                                     index,
                                     call,
                                     output,
-                                    outcome,
+                                    ToolResultOutcome::Success,
                                 )
                                 .await?;
                                 messages.push(RuntimeMessage::ToolResult {
