@@ -2553,7 +2553,11 @@ impl Server {
             .await?;
         // A durable Worker transcript (including a committed, unstarted
         // Directive) cannot reconstruct its process-local issuance.
-        let is_worker = crate::session::workers::is_worker_session(&session_db).await?;
+        let marker = crate::db_kind::try_read_marker(&session_db).await?;
+        let source = marker.as_ref().and_then(|(kind, name)| {
+            (kind == crate::db_kind::KIND_SESSION).then_some(name.as_str())
+        });
+        let is_worker = crate::session::workers::is_worker_source(source);
         let worker = if is_worker {
             let Some(worker) = self
                 .sessions
@@ -2569,7 +2573,7 @@ impl Server {
             None
         };
         Session::require_legacy_history(&session_db).await?;
-        let job_authority = if crate::session::jobs::is_job_session(&session_db).await {
+        let job_authority = if source.is_some_and(|name| name.starts_with("job-stage:")) {
             Some(
                 self.validate_accepted_job(&session_db)
                     .await?
