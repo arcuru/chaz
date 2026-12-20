@@ -50,6 +50,12 @@ impl Drop for TerminalGuard {
     }
 }
 
+pub(super) struct TerminalIo {
+    // Fields drop in declaration order, including on cancellation or unwind.
+    pub(super) events: super::TerminalInput,
+    pub(super) _owner: TerminalGuard,
+}
+
 #[derive(Debug)]
 pub(super) struct Task<T>(pub tokio::task::JoinHandle<T>);
 impl<T> Drop for Task<T> {

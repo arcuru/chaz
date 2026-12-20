@@ -5,6 +5,7 @@
 """First-frame and usable-session latency are separate, observable contracts."""
 import json
 from datetime import datetime
+import os
 from pathlib import Path
 import select
 import socket
@@ -184,9 +185,16 @@ eidetica:
         self.assertEqual(self.process.child.wait(timeout=10), code)
         self.restored()
 
-    def quit_while_held(self):
-        self.process.send("\x03")
+    def quit_while_held(self, partial_paste=False):
+        if partial_paste:
+            self.assertIn(b"\x1b[?2004h", self.process.raw)
+            self.process.send_while_stopped("\x03\x1b[200~unfinished")
+        else:
+            self.process.send("\x03")
         self.wait_restored()
+        self.restored()
+        line = "input for the restored terminal\n"
+        self.process.send(line)
         # Give an incorrectly cancelled/detached worker time to exit while
         # the request is still held; polling once at restoration can race it.
         deadline = time.monotonic() + 0.2
@@ -194,6 +202,15 @@ eidetica:
             self.process.drain(0.05)
             self.assertIsNone(self.process.child.poll(), "startup work was detached/cancelled")
             self.assertFalse(self.gate.release.is_set())
+        # Read from a separate open description so nonblocking I/O does not
+        # change the child's stdin flags. The restored line belongs to us.
+        fd = os.open(os.ttyname(self.process.slave), os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            self.assertTrue(select.select([fd], [], [], 0)[0],
+                            "TUI reader consumed input after terminal restoration")
+            self.assertEqual(os.read(fd, 1024), line.encode())
+        finally:
+            os.close(fd)
         self.gate.release.set()
         self.assertEqual(self.process.child.wait(timeout=10), 0)
         self.restored()
@@ -467,7 +484,7 @@ class Startup(ServicePty):
                     "--session", "service-fixture")
         self.held()
         self.process.expect_screen("Loading session", timeout=1)
-        self.quit_while_held()
+        self.quit_while_held(partial_paste=True)
         self.assertEqual(self.control("sessions", "SESSIONS"), "SESSIONS 1")
         self.assertEqual(self.control("entries", "ENTRIES"), "ENTRIES 1")
         print("STARTUP NAMED QUIT CONTRACT: PASS; joined loading, unchanged catalog/transcript")

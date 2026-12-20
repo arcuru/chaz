@@ -275,6 +275,161 @@ async fn last_tab_close_then_preclick_draw_in_same_batch() {
 }
 
 #[tokio::test]
+async fn approval_requires_matching_post_draw_input_fence() {
+    use chaz_core::bridge::ApprovalDecision;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use std::sync::atomic::Ordering;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    fn request(name: &str) -> (ApprovalExchange, oneshot::Receiver<ApprovalDecision>) {
+        let (decision_tx, rx) = oneshot::channel();
+        let exchange = ApprovalExchange {
+            info: chaz_core::tool::ToolApprovalInfo {
+                name: name.into(),
+                arguments_display: "fixture arguments".into(),
+                risk_level: chaz_core::tool::RiskLevel::High,
+            },
+            decision_tx,
+        };
+        (exchange, rx)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let mut server = built.server.clone();
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut bridge = TuiBridge {
+        config: Config::default(),
+        secrets: built.secret_store.clone(),
+    };
+    let (approval_tx, mut approval_rx) = mpsc::channel(4);
+    let (notify_tx, notify_rx) = presentation::channel();
+    let (id, db) = server.registry().create_session(None).await.unwrap();
+    let tab = open_live_tab(
+        server.clone(),
+        backend.clone(),
+        db,
+        approval_tx.clone(),
+        notify_tx.clone(),
+    )
+    .await
+    .unwrap();
+    let observation = tab.live.observation.as_ref().unwrap().id;
+    let mut app = App::new(HashSet::new(), tab);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+
+    // Locate the approve button using the real layout, then start the loop
+    // without the sample request or its hit regions.
+    app.install_approval(0, request("sample").0);
+    terminal
+        .draw(|f| view::ui(f, &mut app, &server, &backend, &bridge.config))
+        .unwrap();
+    let hit = app
+        .click_regions
+        .iter()
+        .find(|r| r.target == ClickTarget::ApprovalApprove)
+        .unwrap();
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.x,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.active_mut().pending_approval = None;
+    app.click_regions.clear();
+    terminal.clear().unwrap();
+
+    let (mut events, tx, requested) = TerminalInput::controlled();
+    let send = |input| tx.try_send(Ok(input)).unwrap();
+    let key =
+        |c, modifiers| TerminalEvent::Event(Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)));
+    let (connection_tx, mut connection_rx) = mpsc::channel(1);
+    let (mut retained, mut probe, mut rebuild) = (None, None, None);
+    let mut components = components::Watches::new();
+    // Poll the real loop to quiescence on this thread between injections.
+    // No timing assumptions about the terminal reader or background tasks.
+    let mut run = Box::pin(tokio::task::unconstrained(bridge.run_terminal(
+        &mut server,
+        &mut retained,
+        dir.path().join("config.yaml"),
+        &connection_tx,
+        &mut connection_rx,
+        &mut probe,
+        &mut rebuild,
+        &mut terminal,
+        &mut events,
+        app,
+        &approval_tx,
+        &mut approval_rx,
+        &notify_tx,
+        &notify_rx,
+        &mut components,
+    )));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(requested.load(Ordering::Acquire), 0);
+
+    let (first, mut first_rx) = request("first");
+    approval_tx
+        .try_send((id.to_string(), observation, first))
+        .unwrap();
+    assert!(futures::poll!(&mut run).is_pending());
+    let first_fence = requested.load(Ordering::Acquire);
+    assert_ne!(first_fence, 0, "visible approval did not request a drain");
+    send(key('y', KeyModifiers::NONE));
+    send(TerminalEvent::Event(click.clone()));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        first_rx.try_recv(),
+        Err(TryRecvError::Empty),
+        "buffered key or click decided the first request"
+    );
+
+    let (replacement, mut replacement_rx) = request("replacement");
+    approval_tx
+        .try_send((id.to_string(), observation, replacement))
+        .unwrap();
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(first_rx.try_recv(), Err(TryRecvError::Closed));
+    let replacement_fence = requested.load(Ordering::Acquire);
+    assert!(replacement_fence > first_fence);
+    send(TerminalEvent::Drained(first_fence));
+    send(key('y', KeyModifiers::NONE));
+    send(TerminalEvent::Event(click.clone()));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        replacement_rx.try_recv(),
+        Err(TryRecvError::Empty),
+        "stale drain armed the replacement"
+    );
+
+    send(TerminalEvent::Drained(replacement_fence));
+    // Completion is suspended during approval. Switch to the session hub
+    // to actually hide the controls, then return to the same tab.
+    send(key('p', KeyModifiers::CONTROL));
+    assert!(futures::poll!(&mut run).is_pending());
+    send(TerminalEvent::Event(click.clone()));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(replacement_rx.try_recv(), Err(TryRecvError::Empty));
+    send(key('p', KeyModifiers::CONTROL));
+    assert!(futures::poll!(&mut run).is_pending());
+    let revealed = requested.load(Ordering::Acquire);
+    assert!(revealed > replacement_fence);
+    send(TerminalEvent::Event(click.clone()));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(replacement_rx.try_recv(), Err(TryRecvError::Empty));
+    send(TerminalEvent::Drained(revealed));
+    // Reuse the exact buffered click to prove that it hit a real control.
+    send(TerminalEvent::Event(click));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(replacement_rx.try_recv(), Ok(ApprovalDecision::Approve));
+    send(key('c', KeyModifiers::CONTROL));
+    run.await.unwrap();
+    components.shutdown().await;
+    notify_tx.drain().await;
+    built.shutdown().await;
+}
+
+#[tokio::test]
 async fn sessionless_jobs_escape_and_pending_exit_preserve_batch_view_contract() {
     let dir = tempfile::tempdir().unwrap();
     let built = runtime(dir.path()).await;

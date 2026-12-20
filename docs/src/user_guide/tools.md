@@ -194,7 +194,7 @@ For the operator's peer-wide view, use the unchanged [usage CLI or `/costs`](usa
 - **UnlessAutoApproved** -- runs automatically if listed in `security.auto_approved_tools`, otherwise asks
 - **Always** -- always asks the user before running
 
-In the TUI, approval is an inline prompt (y/n/a). In Matrix, approval is not yet implemented -- unapproved tools time out.
+In the TUI, [tool approval](tui.md#tool-approval) uses an inline prompt. Select `y` or `a` and type the displayed code, press `n` to deny, or click a button directly. In Matrix, approval is not yet implemented -- unapproved tools time out.
 
 ## Tool Details
 

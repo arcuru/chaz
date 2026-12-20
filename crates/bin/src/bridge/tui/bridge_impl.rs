@@ -11,30 +11,12 @@ use crossterm::event::{MouseButton, MouseEventKind};
 /// still repaints regularly.
 const MAX_ACTIONS_PER_FRAME: usize = 64;
 
-fn focused_approval_tab(app: &App) -> Option<u64> {
-    let tab = app.current()?;
-    tab.pending_approval.as_ref()?;
-    Some(tab.live.incarnation)
-}
-
-pub(super) fn replace_approval(
-    tab: &mut Tab,
-    exchange: ApprovalExchange,
-    displayed_approval: &mut Option<u64>,
-) {
-    if *displayed_approval == Some(tab.live.incarnation) {
-        *displayed_approval = None;
-    }
-    tab.pending_approval = Some(exchange);
-}
-
 pub(super) fn dispatch_mouse(
     app: &mut App,
     event: MouseEvent,
     needs_draw: bool,
-    displayed_approval: &mut Option<u64>,
-    draw: impl FnOnce(&mut App) -> io::Result<()>,
-) -> io::Result<Option<input::MouseOutcome>> {
+    draw: impl FnOnce(&mut App) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<input::MouseOutcome>> {
     let approval_at = |app: &App| match input::click_target_at(app, event.column, event.row) {
         target @ Some(
             ClickTarget::ApprovalApprove
@@ -44,14 +26,13 @@ pub(super) fn dispatch_mouse(
         _ => None,
     };
     let is_click = event.kind == MouseEventKind::Down(MouseButton::Left);
-    let prior_target = if is_click
-        && displayed_approval.is_some()
-        && *displayed_approval == focused_approval_tab(app)
-    {
-        approval_at(app)
-    } else {
-        None
-    };
+    let prior_target =
+        if is_click && app.approval_input.is_some() && app.approval_input == app.approval_context()
+        {
+            approval_at(app)
+        } else {
+            None
+        };
     // Draw first if earlier events in this batch moved the hit regions.
     if needs_draw
         && matches!(
@@ -60,7 +41,6 @@ pub(super) fn dispatch_mouse(
         )
     {
         draw(app)?;
-        *displayed_approval = focused_approval_tab(app);
     }
     // A queued click may now land on an approval that wasn't under the
     // pointer in the previous frame. Never treat that as a decision.
@@ -77,9 +57,8 @@ impl TuiBridge {
         built: chaz_core::server::BuiltServer,
         runtime_path: std::path::PathBuf,
         terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
-        events: &mut EventStream,
+        mut terminal_io: supervised::TerminalIo,
         app: App,
-        terminal_owner: supervised::TerminalGuard,
         approval_tx: mpsc::Sender<TaggedApproval>,
         mut approval_rx: mpsc::Receiver<TaggedApproval>,
         notify_tx: presentation::Sender,
@@ -101,7 +80,7 @@ impl TuiBridge {
                 &mut probe_task,
                 &mut runtime_task,
                 terminal,
-                events,
+                &mut terminal_io.events,
                 app,
                 &approval_tx,
                 &mut approval_rx,
@@ -110,7 +89,7 @@ impl TuiBridge {
                 &mut components,
             )
             .await;
-        drop(terminal_owner);
+        drop(terminal_io);
         if let Ok(Some(report)) = &result {
             eprintln!("{report}");
         }
@@ -153,7 +132,7 @@ impl TuiBridge {
 impl TuiBridge {
     /// Own the live terminal separately from the joined runtime shutdown.
     #[allow(clippy::too_many_arguments)]
-    async fn run_terminal(
+    pub(super) async fn run_terminal<B: ratatui::backend::Backend>(
         &mut self,
         server: &mut Arc<Server>,
         runtime: &mut Option<chaz_core::server::BuiltServer>,
@@ -162,15 +141,18 @@ impl TuiBridge {
         connection_rx: &mut mpsc::Receiver<reconnect::ResultMessage>,
         probe_task: &mut Option<supervised::Task<()>>,
         runtime_task: &mut Option<supervised::Task<()>>,
-        terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
-        events: &mut EventStream,
+        terminal: &mut Terminal<B>,
+        events: &mut TerminalInput,
         app: App,
         approval_tx: &mpsc::Sender<TaggedApproval>,
         approval_rx: &mut mpsc::Receiver<TaggedApproval>,
         notify_tx: &presentation::Sender,
         notify_rx: &tokio::sync::Notify,
         components: &mut components::Watches,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<String>>
+    where
+        B::Error: Into<anyhow::Error>,
+    {
         let mut reconnect_allowed = true;
         let mut reconnect_attempt = 0u32;
         let mut retry_at = None;
@@ -196,9 +178,7 @@ impl TuiBridge {
         activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first_ready_frame = true;
         let mut needs_draw = true;
-        // The frame's approval is identified by its tab incarnation until
-        // a request replaces the exchange in that tab.
-        let mut displayed_approval = None;
+        let mut draining_approval = None;
         'run: loop {
             needs_draw |= components.apply_latest(&mut app, server, &backend);
             needs_draw |= presentation::apply_latest(&mut app, |app, idx| {
@@ -224,11 +204,19 @@ impl TuiBridge {
                 ));
             }
             if needs_draw {
-                terminal.draw(|f| {
-                    theme::paint_canvas(f);
-                    view::ui(f, &mut app, server, &backend, &self.config);
-                })?;
-                displayed_approval = focused_approval_tab(&app);
+                terminal
+                    .draw(|f| {
+                        theme::paint_canvas(f);
+                        view::ui(f, &mut app, server, &backend, &self.config);
+                    })
+                    .map_err(Into::into)?;
+                let visible = app.reconcile_approval_frame();
+                draining_approval = match visible {
+                    Some(context) if app.approval_input.is_none() => draining_approval
+                        .filter(|(previous, _)| *previous == context)
+                        .or_else(|| Some((context, events.fence()))),
+                    _ => None,
+                };
                 if first_ready_frame {
                     tracing::info!("TUI ready frame drawn");
                     first_ready_frame = false;
@@ -251,21 +239,7 @@ impl TuiBridge {
             for batch_slot in 0..MAX_ACTIONS_PER_FRAME {
                 let overdue = presentation::next_overdue(&app);
                 let action = tokio::select! {
-                    event = events.next() => {
-                        let Some(event) = event else { break 'run };
-                        match event? {
-                            Event::Key(key) => Action::Key(key),
-                            Event::Mouse(m) if input::mouse_is_actionable(&m) => Action::Mouse(m),
-                            // Motion and other unhandled mouse reports change
-                            // nothing on screen; drop them before any work.
-                            Event::Mouse(_) => continue,
-                            Event::Resize(..) => {
-                                needs_draw = true;
-                                continue;
-                            }
-                            _ => continue,
-                        }
-                    }
+                    event = events.next() => Action::Terminal(event?),
                     Some(msg) = connection_rx.recv() => Action::Connection(msg),
                     Some(msg) = app.operations.recv() => Action::Operation(msg),
                     _ = notify_rx.notified() => {
@@ -315,8 +289,42 @@ impl TuiBridge {
                     // Nothing else is ready: end the batch and draw.
                     _ = std::future::ready(()), if batch_slot > 0 => break,
                 };
+                let action = match action {
+                    Action::Terminal(TerminalEvent::Drained(fence)) => {
+                        if let Some((context, expected)) = draining_approval
+                            && fence == expected
+                        {
+                            app.approval_input =
+                                (app.visible_approval() == Some(context)).then_some(context);
+                            if app.approval_input.is_some() {
+                                tracing::debug!(fence, "TUI approval input armed");
+                            }
+                            draining_approval = None;
+                        }
+                        continue;
+                    }
+                    Action::Terminal(TerminalEvent::Event(Event::Key(key))) => Action::Key(key),
+                    Action::Terminal(TerminalEvent::Event(Event::Mouse(m)))
+                        if input::mouse_is_actionable(&m) =>
+                    {
+                        Action::Mouse(m)
+                    }
+                    Action::Terminal(TerminalEvent::Event(Event::Resize(..))) => {
+                        app.disarm_approval();
+                        draining_approval = None;
+                        needs_draw = true;
+                        continue;
+                    }
+                    Action::Terminal(TerminalEvent::Event(Event::Paste(text))) => {
+                        Action::Paste(text)
+                    }
+                    Action::Terminal(_) => continue,
+                    action => action,
+                };
                 let redraw_before_mouse = std::mem::replace(&mut needs_draw, true);
 
+                let approval_before = app.approval_context();
+                let confirming = app.approval_code.is_some();
                 let navigation_before = (
                     app.mode,
                     app.focused_incarnation(),
@@ -325,6 +333,8 @@ impl TuiBridge {
                     app.peer_agents_cursor,
                 );
                 match action {
+                    Action::Terminal(_) => unreachable!(),
+                    Action::Paste(text) => input::handle_paste(&mut app, text),
                     Action::Key(key) => {
                         app.selection.clear();
                         if key.code == KeyCode::Char('c')
@@ -553,19 +563,23 @@ impl TuiBridge {
                         }
                     }
                     Action::Mouse(m) => {
-                        if let Some(outcome) = dispatch_mouse(
-                            &mut app,
-                            m,
-                            redraw_before_mouse,
-                            &mut displayed_approval,
-                            |app| {
-                                terminal.draw(|f| {
-                                    theme::paint_canvas(f);
-                                    view::ui(f, app, server, &backend, &self.config);
-                                })?;
+                        if let Some(outcome) =
+                            dispatch_mouse(&mut app, m, redraw_before_mouse, |app| {
+                                terminal
+                                    .draw(|f| {
+                                        theme::paint_canvas(f);
+                                        view::ui(f, app, server, &backend, &self.config);
+                                    })
+                                    .map_err(Into::into)?;
+                                let visible = app.reconcile_approval_frame();
+                                if draining_approval
+                                    .is_some_and(|(context, _)| visible != Some(context))
+                                {
+                                    draining_approval = None;
+                                }
                                 Ok(())
-                            },
-                        )? {
+                            })?
+                        {
                             match outcome {
                                 input::MouseOutcome::Chat(action) => handle_chat_action(
                                     action,
@@ -726,7 +740,10 @@ impl TuiBridge {
                                     .as_ref()
                                     .is_some_and(|o| o.id == observation_id)
                         }) {
-                            replace_approval(&mut app.tabs[idx], exchange, &mut displayed_approval);
+                            if idx == app.active_tab {
+                                draining_approval = None;
+                            }
+                            app.install_approval(idx, exchange);
                         }
                         // Otherwise the exchange drops: no tab can answer it.
                     }
@@ -767,6 +784,12 @@ impl TuiBridge {
                     ) {
                         app.overlay = None;
                     }
+                }
+                if approval_before != app.approval_context() {
+                    app.disarm_approval();
+                    draining_approval = None;
+                } else if confirming != app.approval_code.is_some() {
+                    draining_approval = None;
                 }
 
                 components.retire_picker_if_hidden(&app);

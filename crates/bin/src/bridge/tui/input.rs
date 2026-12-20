@@ -695,9 +695,13 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 accept_completion(app);
             }
         }
-        ClickTarget::ApprovalApprove => apply_approval(app, ApprovalDecision::Approve),
-        ClickTarget::ApprovalDeny => apply_approval(app, ApprovalDecision::Deny),
-        ClickTarget::ApprovalApproveAll => apply_approval(app, ApprovalDecision::ApproveAll),
+        ClickTarget::ApprovalApprove
+        | ClickTarget::ApprovalDeny
+        | ClickTarget::ApprovalApproveAll => {
+            if m.modifiers.is_empty() {
+                answer_visible_approval(app, target);
+            }
+        }
         ClickTarget::PickerSelect(i) => {
             // Session row `i` is picker display index `i + 1` (row 0 is the
             // New session row). First click selects; second click on the
@@ -851,6 +855,7 @@ fn wheel_step(cursor: usize, down: bool, len: usize) -> usize {
 }
 
 fn apply_approval(app: &mut App, decision: ApprovalDecision) {
+    app.disarm_approval();
     if let Some(exchange) = app
         .current_mut()
         .and_then(|tab| tab.pending_approval.take())
@@ -859,29 +864,79 @@ fn apply_approval(app: &mut App, decision: ApprovalDecision) {
     }
 }
 
+fn armed_button(app: &App, target: ClickTarget) -> bool {
+    app.approval_input.is_some()
+        && app.approval_input == app.approval_context()
+        && app.click_regions.iter().any(|r| r.target == target)
+}
+
+fn answer_visible_approval(app: &mut App, target: ClickTarget) {
+    if !armed_button(app, target) {
+        return;
+    }
+    let decision = match target {
+        ClickTarget::ApprovalApprove => ApprovalDecision::Approve,
+        ClickTarget::ApprovalDeny => ApprovalDecision::Deny,
+        ClickTarget::ApprovalApproveAll => ApprovalDecision::ApproveAll,
+        _ => unreachable!(),
+    };
+    apply_approval(app, decision);
+}
+
 fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
-    let Some(exchange) = app
-        .current_mut()
-        .and_then(|tab| tab.pending_approval.take())
-    else {
+    let Some(exchange) = app.current().and_then(|tab| tab.pending_approval.as_ref()) else {
         return false;
     };
     if exchange.decision_tx.is_closed() {
         // The executor already settled this approval (e.g. user stop).
+        app.current_mut().unwrap().pending_approval = None;
+        app.disarm_approval();
         return false;
     }
-    let decision = match key.code {
-        KeyCode::Char('y') => ApprovalDecision::Approve,
-        KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            ApprovalDecision::Deny
+    if key.kind != crossterm::event::KeyEventKind::Press
+        || !key.modifiers.is_empty()
+        || app.approval_input.is_none()
+        || app.approval_input != app.visible_approval()
+    {
+        return true;
+    }
+    if key.code == KeyCode::Char('n') {
+        answer_visible_approval(app, ClickTarget::ApprovalDeny);
+    } else if let Some(code) = &mut app.approval_code {
+        if key.code != KeyCode::Char(code.digits.as_bytes()[code.matched] as char) {
+            app.disarm_approval();
+        } else {
+            code.matched += 1;
+            if code.matched == code.digits.len() {
+                let decision = if code.approve_all {
+                    ApprovalDecision::ApproveAll
+                } else {
+                    ApprovalDecision::Approve
+                };
+                apply_approval(app, decision);
+            }
         }
-        KeyCode::Char('a') => ApprovalDecision::ApproveAll,
-        _ => {
-            app.active_mut().pending_approval = Some(exchange);
-            return true;
+    } else if let KeyCode::Char(c @ ('y' | 'a')) = key.code {
+        let choice = if c == 'y' {
+            ClickTarget::ApprovalApprove
+        } else {
+            ClickTarget::ApprovalApproveAll
+        };
+        if armed_button(app, choice) {
+            // Legacy terminals also report held keys and unmarked paste as
+            // Press. Require a new, choice-specific response after another draw.
+            let Ok(random) = getrandom::u32() else {
+                show_error(app, "Could not generate an approval code".into());
+                return true;
+            };
+            app.approval_input = None;
+            app.approval_code = Some(super::ApprovalCode {
+                approve_all: choice == ClickTarget::ApprovalApproveAll,
+                digits: format!("{:04}", random % 10000),
+                matched: 0,
+            });
         }
-    };
-    let _ = exchange.decision_tx.send(decision);
+    }
     true
 }
 
@@ -975,6 +1030,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     }
     // Slash commands, especially /stop, stay available while approval waits.
     let composing = !app.input.is_empty() || key.code == KeyCode::Char('/');
+    if composing && app.approval_code.is_some() {
+        app.disarm_approval();
+    }
     if !composing && handle_approval_key(app, key) {
         return None;
     }
@@ -1124,6 +1182,97 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
         _ => {}
     }
     None
+}
+
+/// Marked paste is text only. Never route it through keyboard shortcuts or submit handlers.
+pub(super) fn handle_paste(app: &mut App, text: String) {
+    let approval_owns_input = app.has_pending_approval()
+        && match app.mode {
+            TuiMode::Settings(_) => true,
+            TuiMode::ModelPicker => matches!(app.model_picker_caller, TuiMode::Settings(_)),
+            TuiMode::Chat => app.input.is_empty(),
+            _ => false,
+        };
+    if app.settings_too_small() || approval_owns_input {
+        // In chat, filling an empty composer would steal the next approval key.
+        return;
+    }
+    if let Some(overlay) = app.overlay.as_mut() {
+        if let Overlay::RenamePrompt { input, cursor, .. } = overlay {
+            insert_paste(input, cursor, &paste_text(text, false));
+        }
+        return;
+    }
+    match app.mode {
+        TuiMode::Chat if app.current().is_some_and(|tab| !tab.live.worker_observer) => {
+            paste_draft(app, text);
+        }
+        TuiMode::NewSession => {
+            if let Some(view) = app.creation.as_mut() {
+                insert_paste(&mut view.input, &mut view.cursor, &paste_text(text, true));
+            }
+        }
+        TuiMode::ModelPicker => {
+            let text = paste_text(text, false);
+            if !text.is_empty() {
+                app.model_search.push_str(&text);
+                app.recompute_model_filter();
+            }
+        }
+        TuiMode::Settings(_) if app.agent_diff.is_none() => {
+            let text = paste_text(text, false);
+            if text.is_empty() {
+                return;
+            }
+            if let Some(sheet) = app.field_sheet.as_mut() {
+                use super::field_sheet::{Draft, Mode};
+
+                if !sheet.picking() && sheet.pending.is_none() {
+                    match &mut sheet.mode {
+                        Mode::Edit(Draft::Model { input, turn_model }) => {
+                            *turn_model = false;
+                            input.push_str(&text);
+                        }
+                        Mode::Edit(Draft::Number(input)) => input.push_str(&text),
+                        _ => {}
+                    }
+                }
+            } else if let Some(prompt) = app.settings_prompt.as_mut() {
+                insert_paste(&mut prompt.input, &mut prompt.cursor, &text);
+            } else if let Some(picker) = app.settings_picker.as_mut() {
+                insert_paste(&mut picker.filter, &mut picker.cursor, &text);
+                picker.selected = 0;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn paste_text(mut text: String, multiline: bool) -> String {
+    const LINE_WHITESPACE: [char; 4] = ['\n', '\t', '\u{2028}', '\u{2029}'];
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    // In single-line editors, don't concatenate values separated by a line break.
+    if !multiline && text.contains(LINE_WHITESPACE) {
+        text = text.replace(LINE_WHITESPACE, " ");
+    }
+    text
+}
+
+fn insert_paste(input: &mut String, cursor: &mut usize, text: &str) {
+    input.insert_str(*cursor, text);
+    *cursor += text.len();
+}
+
+pub(super) fn paste_draft(app: &mut App, text: String) {
+    let text = paste_text(text, true);
+    if !text.is_empty() {
+        insert_paste(&mut app.input, &mut app.cursor, &text);
+        app.completion_dismissed = false;
+        recompute_completion(app);
+    }
 }
 
 /// Shared local editing before and after the launch has a database handle.
@@ -2130,6 +2279,81 @@ pub(super) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<String> 
 mod tests {
     use super::{command_catalog, command_extends, matching_commands};
     use std::collections::HashSet;
+
+    #[test]
+    fn paste_edits_only_the_visible_new_session_draft() {
+        use super::{App, TuiMode, handle_paste, paste_draft};
+        use crate::bridge::tui::creation;
+
+        let mut app = App::hub(HashSet::new());
+        handle_paste(&mut app, "n\r".into());
+        assert_eq!(app.mode, TuiMode::SessionPicker);
+        assert!(app.creation.is_none());
+
+        paste_draft(&mut app, "startup\r\n界".into());
+        assert_eq!(app.input, "startup\n界");
+        creation::begin(&mut app, 1);
+        let view = app.creation.as_mut().unwrap();
+        view.input = "é!".into();
+        view.cursor = "é".len();
+        handle_paste(&mut app, "界\r\n👍🏽\x03\x1b\u{009b}\0\r".into());
+
+        let view = app.creation.as_ref().unwrap();
+        assert_eq!(view.input, "é界\n👍🏽\n!");
+        assert_eq!(&view.input[view.cursor..], "!");
+        assert_eq!(app.input, "startup\n界");
+        assert!(!app.should_quit);
+    }
+
+    #[tokio::test]
+    async fn approval_owns_paste_in_empty_chat_and_settings() {
+        use super::{
+            App, SettingsPrompt, SettingsPromptIntent, SettingsScope, TuiMode, handle_paste,
+        };
+        use crate::bridge::tui::session_picker_tests::test_tab;
+        use chaz_core::bridge::ApprovalExchange;
+        use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+
+        let mut app = App::new(HashSet::new(), test_tab().await);
+        let (decision_tx, mut decision) = tokio::sync::oneshot::channel();
+        app.active_mut().pending_approval = Some(ApprovalExchange {
+            info: ToolApprovalInfo {
+                name: "test".into(),
+                arguments_display: String::new(),
+                risk_level: RiskLevel::High,
+            },
+            decision_tx,
+        });
+
+        handle_paste(&mut app, "y\nn\na\n".into());
+        assert!(app.input.is_empty());
+        app.input = "draft".into();
+        app.cursor = 2;
+        handle_paste(&mut app, "y\n".into());
+        assert_eq!(app.input, "dry\naft");
+        assert_eq!(app.cursor, 4);
+
+        app.open_settings(SettingsScope::Session, TuiMode::Chat);
+        app.settings_prompt = Some(SettingsPrompt {
+            label: String::new(),
+            input: "kept".into(),
+            cursor: 2,
+            intent: SettingsPromptIntent::AddSessionAgent,
+        });
+        handle_paste(&mut app, "n\n".into());
+        let prompt = app.settings_prompt.as_ref().unwrap();
+        assert_eq!((&*prompt.input, prompt.cursor), ("kept", 2));
+        assert_eq!(app.input, "dry\naft");
+        assert!(matches!(
+            decision.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        app.active_mut().pending_approval = None;
+        handle_paste(&mut app, "界\n\x1b".into());
+        let prompt = app.settings_prompt.as_ref().unwrap();
+        assert_eq!((&*prompt.input, prompt.cursor), ("ke界 pt", "ke界 ".len()));
+    }
 
     /// Only reports `handle_mouse` acts on survive the run loop's filter;
     /// idle pointer motion never reaches a handler or a redraw.

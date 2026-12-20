@@ -41,14 +41,17 @@ fn agent(server: &Arc<Server>, name: &str, workers: usize, long: bool) {
 
 fn approval(app: &mut App) -> tokio::sync::oneshot::Receiver<chaz_core::bridge::ApprovalDecision> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.active_mut().pending_approval = Some(chaz_core::bridge::ApprovalExchange {
-        info: chaz_core::tool::ToolApprovalInfo {
-            name: "review_tool".into(),
-            arguments_display: "fixture arguments".into(),
-            risk_level: chaz_core::tool::RiskLevel::High,
+    app.install_approval(
+        app.active_tab,
+        chaz_core::bridge::ApprovalExchange {
+            info: chaz_core::tool::ToolApprovalInfo {
+                name: "review_tool".into(),
+                arguments_display: "fixture arguments".into(),
+                risk_level: chaz_core::tool::RiskLevel::High,
+            },
+            decision_tx: tx,
         },
-        decision_tx: tx,
-    });
+    );
     rx
 }
 
@@ -57,6 +60,8 @@ async fn deny(
     by_mouse: bool,
     rx: tokio::sync::oneshot::Receiver<chaz_core::bridge::ApprovalDecision>,
 ) {
+    // These reader scenarios dispatch fresh decisions after the input fence.
+    app.approval_input = app.visible_approval();
     if by_mouse {
         let hit = *app
             .click_regions
@@ -78,6 +83,141 @@ async fn deny(
             .unwrap(),
         chaz_core::bridge::ApprovalDecision::Deny
     ));
+}
+
+#[tokio::test]
+async fn approval_ignores_unpresented_and_buffered_input_for_each_request() {
+    use chaz_core::bridge::ApprovalDecision;
+    use crossterm::event::KeyEventKind;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    let (_instance, server, backend, mut app) = fixture().await;
+    open(&mut app, SettingsScope::Session, 0);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut rx = approval(&mut app);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+    draw(&mut terminal, &mut app, &server, &backend);
+    let approve = *app
+        .click_regions
+        .iter()
+        .find(|r| r.target == ClickTarget::ApprovalApprove)
+        .unwrap();
+    // Even after a redraw, events ahead of the fence cannot decide.
+    key(&mut app, KeyCode::Char('a'));
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        approve.x,
+        approve.y,
+    );
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+    app.approval_input = app.visible_approval();
+    input::handle_settings_key(
+        &mut app,
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        SettingsScope::Session,
+    );
+    input::handle_settings_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        SettingsScope::Session,
+    );
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+    // A replacement in the same tab cannot inherit the frame or click regions.
+    let mut next = approval(&mut app);
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        approve.x,
+        approve.y,
+    );
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(next.try_recv(), Err(TryRecvError::Empty));
+
+    draw(&mut terminal, &mut app, &server, &backend);
+    app.approval_input = app.visible_approval();
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(next.try_recv(), Err(TryRecvError::Empty));
+    let code = app.approval_code.as_ref().unwrap().digits.clone();
+    let rows = draw(&mut terminal, &mut app, &server, &backend);
+    assert!(contains(&rows, &format!("Approve: type {code}")));
+    for digit in code.chars() {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(next.try_recv(), Err(TryRecvError::Empty));
+    app.approval_input = app.visible_approval();
+    for digit in code.chars() {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(next.try_recv(), Ok(ApprovalDecision::Approve));
+
+    let mut all = approval(&mut app);
+    draw(&mut terminal, &mut app, &server, &backend);
+    app.approval_input = app.visible_approval();
+    key(&mut app, KeyCode::Char('a'));
+    draw(&mut terminal, &mut app, &server, &backend);
+    app.approval_input = app.visible_approval();
+    // A held key arrives as multiple plain presses on legacy terminals.
+    key(&mut app, KeyCode::Char('a'));
+    assert!(app.approval_code.is_none());
+    assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
+    draw(&mut terminal, &mut app, &server, &backend);
+    app.approval_input = app.visible_approval();
+    key(&mut app, KeyCode::Char('a'));
+    let code = app.approval_code.as_ref().unwrap().digits.clone();
+    let rows = draw(&mut terminal, &mut app, &server, &backend);
+    assert!(contains(&rows, &format!("Approve all: type {code}")));
+    app.approval_input = app.visible_approval();
+    input::handle_paste(&mut app, code.clone());
+    assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
+    for digit in code.chars() {
+        key(&mut app, KeyCode::Char(digit));
+    }
+    assert_eq!(all.try_recv(), Ok(ApprovalDecision::ApproveAll));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_never_offers_clipped_or_covered_controls() {
+    let (_instance, server, backend, mut app) = fixture().await;
+    app.mode = TuiMode::Chat;
+    let _rx = approval(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(24, 24)).unwrap();
+    let rows = draw(&mut terminal, &mut app, &server, &backend);
+    assert!(contains(&rows, "[n] deny"));
+    assert!(!contains(&rows, "approve all"));
+    app.approval_input = app.visible_approval();
+    input::handle_chat_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+    );
+    assert!(app.approval_code.is_none());
+    // A single interior row cannot show the arguments and the choice.
+    let info = app.active().pending_approval.as_ref().unwrap().info.clone();
+    app.click_regions.clear();
+    let mut short = Terminal::new(TestBackend::new(80, 3)).unwrap();
+    short
+        .draw(|f| super::render_approval_panel(f, &mut app, f.area(), &info, Vec::new()))
+        .unwrap();
+    assert!(
+        app.click_regions
+            .iter()
+            .any(|r| r.target == ClickTarget::ApprovalDeny)
+    );
+    assert!(!app.click_regions.iter().any(|r| matches!(
+        r.target,
+        ClickTarget::ApprovalApprove | ClickTarget::ApprovalApproveAll
+    )));
+    app.overlay = Some(Overlay::Help { scroll: 0 });
+    draw(&mut terminal, &mut app, &server, &backend);
+    assert!(app.reconcile_approval_frame().is_none());
+    assert!(app.approval_input.is_none());
+    server.shutdown().await;
 }
 
 fn contains(rows: &[String], text: &str) -> bool {
@@ -657,6 +797,7 @@ async fn settings_modals_keep_reader_position_and_own_background_input() {
         if modal <= 2 {
             key(&mut app, KeyCode::Esc);
         } else if modal == 4 {
+            app.approval_input = app.visible_approval();
             key(&mut app, KeyCode::Char('n'));
         }
         assert!(

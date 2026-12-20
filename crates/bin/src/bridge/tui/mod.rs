@@ -22,8 +22,8 @@ use chaz_core::session::{AgentRef, EntryType, Session, SessionEntry, SessionMeta
 use std::collections::HashMap;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEvent,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyModifiers, MouseEvent,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
@@ -34,13 +34,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tokio_stream::StreamExt;
 
 #[cfg(test)]
 #[path = "../../../../lib/src/test_support/counting_backend.rs"]
 mod activity_backend;
 mod branches;
 mod bridge_impl;
+mod terminal_input;
+use terminal_input::{Input as TerminalEvent, TerminalInput};
 mod components;
 mod creation;
 mod field_sheet;
@@ -77,7 +78,9 @@ pub struct TuiBridge {
 pub(super) type TaggedApproval = (String, u64, ApprovalExchange);
 
 enum Action {
+    Terminal(TerminalEvent),
     Key(KeyEvent),
+    Paste(String),
     Mouse(MouseEvent),
     ApprovalRequest(TaggedApproval),
     /// A background catalog fetch finished. `Ok` carries the live model
@@ -474,7 +477,7 @@ pub(super) struct Completion {
     pub selected: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClickTarget {
     OverlayDismiss,
     HelpCommand(&'static str),
@@ -673,6 +676,12 @@ pub(super) struct ListScroll {
     pub(super) session_models: usize,
 }
 
+struct ApprovalCode {
+    approve_all: bool,
+    digits: String,
+    matched: usize,
+}
+
 pub(super) struct App {
     agent_defaults: HashMap<eidetica::entry::ID, components::Defaults>,
     agent_config_errors: HashMap<eidetica::entry::ID, String>,
@@ -682,6 +691,8 @@ pub(super) struct App {
     pub(super) mode: TuiMode,
     pub(super) overlay: Option<Overlay>,
     pub(super) click_regions: Vec<ClickRegion>,
+    approval_input: Option<(u64, TuiMode)>,
+    approval_code: Option<ApprovalCode>,
     pub(super) input: String,
     command_input: Option<String>,
     creation: Option<creation::View>,
@@ -898,6 +909,8 @@ impl App {
             mode: TuiMode::SessionPicker,
             overlay: None,
             click_regions: Vec::new(),
+            approval_input: None,
+            approval_code: None,
             input: String::new(),
             command_input: None,
             creation: None,
@@ -1137,6 +1150,51 @@ impl App {
     pub(super) fn has_pending_approval(&self) -> bool {
         self.current()
             .is_some_and(|tab| tab.pending_approval.is_some())
+    }
+
+    fn approval_context(&self) -> Option<(u64, TuiMode)> {
+        let tab = self.current()?;
+        (tab.pending_approval.is_some()
+            && matches!(self.mode, TuiMode::Chat | TuiMode::Settings(_))
+            && self.overlay.is_none()
+            && !self.settings_too_small())
+        .then_some((tab.live.incarnation, self.mode))
+    }
+
+    fn visible_approval(&self) -> Option<(u64, TuiMode)> {
+        self.click_regions
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.target,
+                    ClickTarget::ApprovalApprove
+                        | ClickTarget::ApprovalDeny
+                        | ClickTarget::ApprovalApproveAll
+                )
+            })
+            .then(|| self.approval_context())
+            .flatten()
+    }
+
+    // Both normal frames and the mid-batch mouse redraw can hide a prompt.
+    fn reconcile_approval_frame(&mut self) -> Option<(u64, TuiMode)> {
+        let visible = self.visible_approval();
+        if visible.is_none() || (self.approval_input.is_some() && self.approval_input != visible) {
+            self.disarm_approval();
+        }
+        visible
+    }
+
+    fn disarm_approval(&mut self) {
+        self.approval_input = None;
+        self.approval_code = None;
+    }
+
+    fn install_approval(&mut self, idx: usize, exchange: ApprovalExchange) {
+        if idx == self.active_tab {
+            self.disarm_approval();
+        }
+        self.tabs[idx].pending_approval = Some(exchange);
     }
 
     /// Focus tab `i`, parking the outgoing conversation's unsent draft and
@@ -1459,7 +1517,12 @@ impl App {
 fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>> {
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
-    crossterm::execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    crossterm::execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok(terminal)
@@ -1467,7 +1530,12 @@ fn init_terminal() -> anyhow::Result<Terminal<ratatui::backend::CrosstermBackend
 
 fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
 }
 
 pub(super) struct Observation {

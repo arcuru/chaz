@@ -2074,14 +2074,7 @@ fn render_settings_approval(f: &mut ratatui::Frame, app: &mut App) -> bool {
             ..frame
         };
         theme::clear_surface(f, panel);
-        super::render_approval_panel(
-            f,
-            &mut app.click_regions,
-            panel,
-            &info.name,
-            &info.risk_level.to_string(),
-            &info.arguments_display,
-        );
+        super::render_approval_panel(f, app, panel, &info, Vec::new());
         panel
     } else {
         f.area()

@@ -1173,15 +1173,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
 
     if let Some((info, diff)) = approval {
-        tool_activity::render_approval_panel_with_diff(
-            f,
-            &mut app.click_regions,
-            chunks[2],
-            &info.name,
-            &info.risk_level.to_string(),
-            &info.arguments_display,
-            diff,
-        );
+        render_approval_panel(f, app, chunks[2], &info, diff);
     }
 
     let debug_indicator = if app.debug_mode { " | DEBUG" } else { "" };

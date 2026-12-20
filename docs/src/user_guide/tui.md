@@ -693,7 +693,7 @@ Unknown `/<name>` commands route to extension dispatch — see the error you get
 | `Ctrl+S`              | Open Session Settings in chat; Peer Settings in the hub               |
 | `Ctrl+C`              | Quit                                                                  |
 
-Approval prompts accept `y` to approve, `n` to deny, and `a` to approve all remaining tool calls for this turn. `Esc` and slash commands remain available to stop the turn; `Ctrl+C` still quits.
+At a visible [tool approval](#tool-approval), select `y` for this call or `a` for all remaining calls this turn, then type the four digits shown. `n` denies immediately. A click on a visible button acts directly. `Esc` and slash commands remain available to stop the turn; `Ctrl+C` still quits.
 
 ### Open Settings without replacing a draft
 
@@ -1830,18 +1830,21 @@ Matrix acknowledges the command but does not post the local terminal `Error` to 
 
 ## Tool Approval
 
-When the TUI executes an agent turn locally and the agent calls a tool that requires approval, the TUI shows an inline prompt:
+When a local turn needs approval, the TUI waits for the focused prompt to appear and drains queued input before accepting a decision. It does this again when it shows a confirmation code or reveals the prompt after a popup closes. A new request or tab cannot inherit the previous choice. Enlarge the terminal if a button is missing. In chat, existing drafts keep keyboard focus: finish editing or click a visible button.
 
-```text
---- Tool Approval Required ---
-  Tool: shell
-  Risk: High
-  Args: {"command": "ls -la"}
-  [y]es  [n]o  [a]ll
-```
+Some terminals report held keys and unmarked paste as ordinary typing. A fresh code makes accidental keyboard approval less likely; it cannot prove who typed it. Marked (bracketed) paste never answers an approval. Clicks act directly, so check the button before clicking.
 
-Press `y` to approve, `n` to deny, or `a` to approve all remaining tool calls for this turn.
-To stop instead, press `Esc` or send `/stop`; a cancelled approval cannot approve a later tool call.
+1. Ask a local agent to run a tool that requires approval. Wait for the inline prompt, for example:
+
+   ```text
+   Tool approval — shell (high)
+   args: {"command": "ls -la"}
+   [y] approve   [n] deny   [a] approve all
+   ```
+
+2. Review the arguments. Press `y` and look for a line like `Approve: type 4827`. Type the digits on your screen without pressing Enter. For the rest of the turn, `a` instead shows `Approve all: type 6139` with its own code.
+3. If you mistype a digit, the buttons return without approving. Select the action again and use the new code. Press `n` to deny without a code.
+4. To stop instead, press `Esc` in chat (dismiss completion first) or send `/stop`. A cancelled approval cannot answer a later tool call.
 
 ### Approval from a headless session
 
