@@ -2,7 +2,7 @@
 
 Chaz Agents have persistent identity as _Living Agents_ — each Agent is its own eidetica database signed by a per-Agent key. Whoever holds the key hosts the Agent. Sessions declare participating Agents by listing their pubkeys in the session's AuthSettings; routing follows key possession.
 
-An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a configured one-shot LLM call with no keys and no persistent identity, invocable from that Agent only via `spawn_worker`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
+An **Agent** is a first-class entity (Chaz, Scout). A Worker — declared under an Agent's `workers:` list — is something different: a child session with no keys or persistent identity of its own, created by `spawn_worker` and optionally continued with `worker_send`. The four-tier conceptual model (Peer / Agent / Worker / Resource) sits behind the names but isn't load-bearing for day-to-day yaml editing.
 
 Agents are created through administration, not root configuration: `/agent new` creates an Agent DB on this peer and `/agent import` joins one shared from another peer. Root `config.yaml` holds only local runner settings (backends, connections, paths, bridges) plus runner preferences such as `default_agents` that _name_ hosted agents. Worker templates declared under an Agent travel with that Agent's DB as part of its config. See [Startup and the first agent](#startup-and-the-first-agent) and [The Agent DB decides](#the-agent-db-decides).
 
@@ -222,20 +222,20 @@ An agent that still needs its one-time [migration](#migration-and-writer-compati
 
 Reload replaces this complete editable scope, not the whole Agent DB. **Omitting restrictions resets them too**; defaults are not inferred from whether a value looks deliberate.
 
-| Field                                | Default when omitted                                        |
-| ------------------------------------ | ----------------------------------------------------------- |
-| `version`, `agent_id`                | Required format version and full stable identity            |
-| `system_prompt`                      | Empty inline text                                           |
-| `system_prompt_files`                | `[]`; ordered relative source paths inside this folder      |
-| `model`                              | `null`; use normal model resolution                         |
-| `tools`                              | `null`; no agent-specific tool allowlist (`[]` allows none) |
-| `workers`                            | `[]`; remove all templates                                  |
-| `max_spawn_depth`                    | `null`; runtime default 10                                  |
-| `autonomous`                         | `false`                                                     |
-| `presets`                            | `{}`                                                        |
-| `tool_profile`, `max_context_tokens` | `null`; normal defaults                                     |
-| `capabilities`                       | `{}`; no agent-specific capability ceiling                  |
-| `grants`                             | `{}`; no agent-specific per-tool grants                     |
+| Field                                | Default when omitted                                                 |
+| ------------------------------------ | -------------------------------------------------------------------- |
+| `version`, `agent_id`                | Required format version and full stable identity                     |
+| `system_prompt`                      | Empty inline text                                                    |
+| `system_prompt_files`                | `[]`; ordered relative source paths inside this folder               |
+| `model`                              | `null`; use normal model resolution                                  |
+| `tools`                              | `null`; default tool scope excludes `worker_send` (`[]` allows none) |
+| `workers`                            | `[]`; remove all templates                                           |
+| `max_spawn_depth`                    | `null`; runtime default 10                                           |
+| `autonomous`                         | `false`                                                              |
+| `presets`                            | `{}`                                                                 |
+| `tool_profile`, `max_context_tokens` | `null`; normal defaults                                              |
+| `capabilities`                       | `{}`; no agent-specific capability ceiling                           |
+| `grants`                             | `{}`; no agent-specific per-tool grants                              |
 
 `false`, empty lists and values equal to a default are real values. Nullable fields also accept explicit `null`. Existing host/tool/session restrictions and capability attenuation still apply after an agent-specific restriction is removed.
 
@@ -1110,10 +1110,10 @@ use the tool when you need a Fresh target.
 
 Tool access is controlled at two levels:
 
-1. **Agent / Worker definition**: the `tools:` field restricts which tools an Agent (or a Worker template under it) can see. Supports exact names and glob patterns (`"filesystem__*"` matches all tools from that MCP server namespace — the `__` separator matches the namespacing chaz uses for discovered MCP tools). `tools: null` (or omitted) means "inherit from parent" on a Worker; on an Agent it means "all tools".
+1. **Agent / Worker definition**: the `tools:` field restricts which tools an Agent (or a Worker template under it) can see. Supports exact names and glob patterns (`"filesystem__*"` matches all tools from that MCP server namespace — the `__` separator matches the namespacing chaz uses for discovered MCP tools). `tools: null` (or omitted) means "inherit from parent" on a Worker; on an Agent it allows tools from active extensions and registered MCP tools, except `worker_send`.
 2. **Transitive narrowing**: An Agent job pins the parent's effective tool/grant ceiling at admission and intersects it with the target Agent's scope at execution. `spawn_worker` keeps its own synchronous Worker-template scoping.
 
-A child cannot widen its parent's tool authority. Agent jobs exclude `spawn_worker` from their inherited tools.
+A child cannot widen its parent's tool authority. Agent jobs exclude `spawn_worker` and `worker_send` from their inherited tools.
 
 ## Spawn Permissions
 
@@ -1213,7 +1213,7 @@ For a declared `researcher` Worker:
 
 ## Joining background Workers
 
-`worker_wait` observes the exact submitted Directive's outcome, not the latest message in the child transcript. The join belongs to the invocation that created the Worker: either one recorded interactive turn or one schedule fire. Knowing the ID does not let a later turn, another fire, or another Agent join it. Both tools must be available in the Agent's scope. A scheduled fire cannot obtain interactive tool approval and does not take over the routing of a pinned chat.
+`worker_wait` observes the exact submitted Directive's outcome, not the latest message in the child transcript. The join targets the last request for that child submitted by the current invocation (`spawn_worker` or `worker_send`): either one recorded interactive turn or one schedule fire. Knowing the ID does not let a later turn, another fire, or another Agent join it. `worker_wait` and whichever submission tool you use must be available in the Agent's scope. A scheduled fire cannot obtain interactive tool approval and does not take over the routing of a pinned chat.
 
 1. Call `spawn_worker` with `{"name":"researcher","task":"Find the canonical reference","async":true}`. Save the child DB ID and submit any other independent Workers before waiting.
 2. Pass that ID to `worker_wait`, for example `{"session_db_id":"<child DB ID>","timeout_seconds":30}`. The parent yields its slot if it holds one. A successful response is `{"result":"Canonical reference found","state":"completed"}`.
@@ -1228,13 +1228,39 @@ Submit independent Workers first, then pass their handles together. Chaz checks 
 3. If an ID came from another invocation, the join returns `Tool error: Worker result unavailable for this invocation`, not a partial result. Retry with only handles from this invocation.
 4. If the combined results are too large, Chaz returns `Tool error: Worker join output exceeds 100 KiB; split the handles into smaller waits`. Retry with smaller batches; you do not need to spawn the Workers again.
 
+## Following up with a Worker
+
+Follow-ups are off by default. Add `worker_send` to the **parent Agent's** `tools:` list and keep the `core` extension active. An explicit list replaces the default scope, so keep the tools the parent uses and those its Workers need. A Worker can only use tools allowed by both the parent and the Worker's own tool list. For the walkthrough below, configure `researcher` with a tool-capable model. The parent's list includes all five tools from the `researcher` template above:
+
+```yaml
+tools:
+  - spawn_worker
+  - worker_wait
+  - worker_send
+  - web_fetch
+  - calculate
+  - get_time
+  - remember
+  - recall
+```
+
+A Worker template, preset, or inline tool list can narrow access but cannot add `worker_send` if the parent lacks it. One-shot spawns and waits do not need `worker_send`.
+
+Only the original Agent in the original parent session can ask a follow-up, including on a later turn, and only on the same executor. The executor retains only the last 128 completed Worker requests for follow-ups. It keeps the Worker's prompt, model selection, depth, concrete tool list and per-tool grant ceilings in memory. A new turn uses the same child transcript, subject to context limits. Its tools and grants must satisfy both the current parent invocation's restrictions and the original ceilings. A restart or eviction leaves the transcript available for inspection, not execution.
+
+1. Spawn `{"name":"researcher","task":"Check the two references","async":true}` and save the returned child ID as `A`.
+2. If a follow-up arrives before the first outcome commits, it returns `Tool error: Worker unavailable: check ownership, executor and prior completion`. Inspect `/workers` or call `worker_wait` in the spawning invocation before sending the follow-up.
+3. After completion, call `worker_send` with `{"session_db_id":"A","message":"How many were current?","output_schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}`. The Worker submits `finish({"count":2})` and the inline result is `{"artifact":{"count":2},"state":"completed"}`.
+4. For another question, send `{"session_db_id":"A","message":"Which was newer?","async":true}`. The response is `Worker follow-up submitted asynchronously in session A`. Wait in this invocation for the new answer. Without a new schema, this Directive expects ordinary text or no reply. `/workers` lists separate requests that open the same child transcript.
+5. If submission reports `Worker submission uncertain; inspect both transcripts, do not replay`, inspect the parent call and child Directive. A partial publication can leave a reference without a committed Directive; do not resend the message.
+
 ## Structured spawn results
 
-Use `output_schema` when the parent needs data, not a conversational answer. Chaz saves the schema with the child's original Directive and offers [`finish`](tools.md#finish) for contracted child turns, including turns started by a clarification reply. The child needs a tool-capable model, even if it has no ordinary tools. If steering arrives before the turn closes, the child reviews it and submits again. The Jobs overview shows validated Agent artifacts in the Result pane. Treat them as untrusted model output: observation trusts authorized writers of the child's session DB, not an independent copy of the schema held by the parent.
+Use `output_schema` when the parent needs data, not a conversational answer. Chaz saves the schema with the child's Directive and offers [`finish`](tools.md#finish) for the contracted turn. An Agent's clarification reply continues under the original contract; a Worker follow-up has its own contract. The child needs a tool-capable model, even if it has no ordinary tools. If steering arrives before the turn closes, the child reviews it and submits again. The Jobs overview shows validated Agent artifacts in the Result pane. Treat artifacts as untrusted model output: observation trusts authorized writers of the child's session DB, not an independent copy of the schema held by the parent.
 
 In an Agent's final text, `{"chaz_needs_input":"Which?"}` asks a question: `job_wait` reports `NeedsInput` if the parent has `job_reply`, or the job fails if it doesn't. The same object submitted through `finish` is data. Agent submission still rejects schemas that explicitly declare this top-level string and require no other property. Rename the field or require another field. Workers do not pause for clarification.
 
-Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` returns the outcome directly, or use `worker_wait` in the same invocation for a background Worker. Omitting the schema preserves ordinary text and no-reply behavior. Previously recorded outcomes are observed as before. Upgrade executors and observers before relying on `finish`: an older executor can expect a JSON text reply, and an observer that predates output contracts can expose the raw execution outcome.
+Agent jobs use `job_status` or `job_wait` as usual. A checkpointed wait uses the same saved schema after restart. Workers require a recorded invocation: synchronous `spawn_worker` and `worker_send` return the outcome directly, or use `worker_wait` in the same invocation for a background request. Omitting the schema preserves ordinary text and no-reply behavior. Previously recorded outcomes are observed as before. Upgrade executors and observers before relying on `finish`: an older executor can expect a JSON text reply, and an observer that predates output contracts can expose the raw execution outcome.
 
 1. With a tool-capable model configured for `reviewer`, ask the Worker to return a verdict with no ordinary tools: `spawn_worker({"name":"reviewer","task":"Does the heading 'Setup' match a section about installation?","tools":[],"output_schema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}})`.
 2. If the Worker calls `finish({"approved":"yes"})`, it gets `schema_mismatch: check required fields, types and extra properties; retry finish`. This is feedback to the Worker, not a terminal failure for the parent. The Worker retries in the same turn with `finish({"approved":true})` as its sole call. The fields are the call's arguments directly; there is no `artifact` wrapper.

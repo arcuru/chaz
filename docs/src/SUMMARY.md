@@ -49,4 +49,4 @@
 - [Structured Spawn Results](design/spawn_output.md)
 - [Automatic Compaction](design/autocompaction.md)
 - [Nested Tool Activity](design/tool_activity.md)
-- [Inspecting Worker Sessions](design/worker_sessions.md)
+- [Inspecting and Continuing Worker Sessions](design/worker_sessions.md)

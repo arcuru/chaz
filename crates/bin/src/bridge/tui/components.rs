@@ -33,7 +33,7 @@ impl Update {
 #[derive(Clone)]
 enum Source {
     Agent(Box<DbEntry>),
-    Group(GroupView, Arc<presentation::Preparations>),
+    Group(Option<String>),
     Row { id: String, worker: bool },
 }
 
@@ -92,7 +92,7 @@ impl Source {
                 .ok_or_else(|| anyhow::anyhow!("Agent DB key unavailable"))?
                 .database()
                 .clone()),
-            Source::Group(..) => Ok(server.registry().chaz_group().clone()),
+            Source::Group(_) => Ok(server.registry().chaz_group().clone()),
             Source::Row { id, worker: true } => {
                 Ok(server.registry().open_worker_session(id).await?.1)
             }
@@ -129,19 +129,16 @@ impl Source {
                     cap: config.max_context_tokens,
                 }))
             }
-            Source::Group(view, pool) => {
+            Source::Group(parent) => {
                 let indices = server.registry().list_sessions_at(&tips).await?;
-                let (rows, groups) = match view {
-                    GroupView::Picker(Some(parent)) => {
-                        let (rows, groups) =
-                            workers::linked_workers(server, indices, parent, pool.clone())
-                                .await
-                                .map_err(anyhow::Error::msg)?;
-                        (rows, Some(groups))
-                    }
-                    GroupView::Picker(None) | GroupView::SessionSettings => (indices, None),
-                };
-                Ok(Value::Group(rows, groups))
+                if let Some(parent) = parent {
+                    let (rows, groups) = workers::linked_workers(server, indices, parent)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                    Ok(Value::Group(rows, Some(groups)))
+                } else {
+                    Ok(Value::Group(indices, None))
+                }
             }
             Source::Row { .. } => Ok(Value::Row(RowFields::from(
                 &chaz_core::session::try_read_meta_at(&db, &tips).await?,
@@ -175,6 +172,10 @@ impl Watch {
         let latest = Arc::new(Latest::new(wake));
         let output = latest.clone();
         let task = tokio::spawn(async move {
+            if let Source::Group(Some(parent)) = &source {
+                Self::watch_linked(&source, &server, parent, &pool, &output).await;
+                return;
+            }
             let registered = async {
                 // Ordinary historical binding can hold the account mutex and
                 // must be preemptible by New Session. Once subscribed, reads
@@ -222,6 +223,62 @@ impl Watch {
             id,
             latest,
             _task: supervised::Task(task),
+        }
+    }
+
+    /// A follow-up changes the parent Session, not the group catalog. Either
+    /// database invalidates the same serialized read so an older projection
+    /// cannot overtake a newer one from the other watch.
+    async fn watch_linked(
+        source: &Source,
+        server: &Arc<Server>,
+        parent: &str,
+        pool: &presentation::Preparations,
+        output: &Latest<Result<Value, String>>,
+    ) {
+        let invalidated = Arc::new(Notify::new());
+        let group = server.registry().chaz_group().clone();
+        let registered = pool
+            .prepare({
+                let (server, parent) = (server.clone(), parent.to_owned());
+                let (group, invalidated) = (group.clone(), invalidated.clone());
+                async move {
+                    let (_, parent) = server
+                        .registry()
+                        .open_session_for_inspection(&parent)
+                        .await
+                        .map_err(stringify)?;
+                    let mut callbacks = Vec::new();
+                    for db in [group, parent] {
+                        let invalidated = invalidated.clone();
+                        let callback = db.on_write(move |_, _| {
+                            invalidated.notify_one();
+                            async { Ok(()) }
+                        });
+                        callbacks.push(callback.await.map_err(|e| e.to_string())?);
+                    }
+                    Ok(callbacks)
+                }
+            })
+            .await;
+        let _callbacks = match registered {
+            Ok(callbacks) => callbacks,
+            Err(error) => {
+                output.publish(Err(error));
+                return;
+            }
+        };
+        // on_write also delivers the initial snapshot.
+        loop {
+            invalidated.notified().await;
+            let (source, server, group) = (source.clone(), server.clone(), group.clone());
+            let result = pool
+                .prepare(async move {
+                    let tips = group.snapshot().await.map_err(|e| e.to_string())?;
+                    source.read(&server, group, tips).await.map_err(stringify)
+                })
+                .await;
+            output.publish(result);
         }
     }
 
@@ -317,8 +374,12 @@ impl Watches {
         // Anything still current survived the retirement above.
         if self.group.is_none() {
             self.rows.clear();
+            let parent = match &view {
+                GroupView::Picker(parent) => parent.clone(),
+                GroupView::SessionSettings => None,
+            };
             let watch = Watch::start(
-                Source::Group(view.clone(), self.ancestry_pool.clone()),
+                Source::Group(parent),
                 server.clone(),
                 self.pool.clone(),
                 self.wake.clone(),
@@ -489,8 +550,7 @@ impl Watches {
         {
             match (&group.view, update.result) {
                 (GroupView::Picker(_), Ok(Value::Group(indices, Some(groups)))) => {
-                    apply_session_catalog(app, indices);
-                    workers::group(app, groups);
+                    workers::apply_linked_catalog(app, indices, groups);
                 }
                 (GroupView::Picker(_), Ok(Value::Group(indices, None))) => {
                     let ids = workers::worker_ids(&indices);

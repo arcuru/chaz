@@ -186,23 +186,32 @@ impl ToolActivity {
             records.into_iter().map(|(_, record)| record),
             attempts.into_iter().map(|(_, attempt)| attempt),
         );
-        match chaz_core::session::worker_links::worker_spawns_at(db, tips).await {
-            Ok(spawns) => {
-                for item in &mut projection.items {
-                    let matches: Vec<_> = spawns
-                        .iter()
-                        .filter(|s| item.name == "spawn_worker" && item.key.matches_worker(&s.call))
-                        .collect();
-                    if matches.len() == 1 {
-                        item.worker = Some(matches[0].clone());
-                    } else if matches.len() > 1 {
-                        projection.worker_error = Some("conflicting Worker references".into());
-                    }
-                }
-            }
+        match chaz_core::session::worker_links::worker_turns_at(db, tips).await {
+            Ok(turns) => projection.link_worker_turns(&turns),
             Err(error) => projection.worker_error = Some(error.to_string()),
         }
         Ok(projection)
+    }
+
+    pub(super) fn link_worker_turns(
+        &mut self,
+        turns: &[chaz_core::session::worker_links::WorkerSpawn],
+    ) {
+        for item in &mut self.items {
+            if !matches!(item.name.as_str(), "spawn_worker" | "worker_send") {
+                continue;
+            }
+            let mut matches = turns
+                .iter()
+                .filter(|turn| item.key.matches_worker(&turn.call));
+            let turn = matches.next();
+            item.worker = if matches.next().is_some() {
+                self.worker_error = Some("conflicting Worker references".into());
+                None
+            } else {
+                turn.cloned()
+            };
+        }
     }
 
     fn project<'a>(

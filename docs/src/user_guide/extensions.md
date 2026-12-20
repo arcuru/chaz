@@ -19,7 +19,7 @@ declares — `Tool` and `Command` are registrations; the other hook kinds run at
 | ------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_prune`     | Tool, _(context projection)_ | Opt-in historical pointers and `tool_history_query`; see [Pointers instead of old tool payloads](#pointers-instead-of-old-tool-payloads).            |
 | `baseline_context`  | _(context strategy)_         | Required default history/layout selection; see [One required context strategy](#one-required-context-strategy).                                      |
-| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`. Core execution and orchestration tools.                                 |
+| `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`, `worker_wait`, and opt-in [`worker_send`](tools.md#worker_send).        |
 | `system`            | Tool                         | `get_time`, `calculate`, `describe_tool`. Small dependency-free helpers.                                                                             |
 | `fs`                | Tool                         | `read_file`, `write_file`, `edit_file`.                                                                                                              |
 | `web`               | Tool                         | `web_fetch`, `web_search`.                                                                                                                           |
@@ -39,9 +39,11 @@ extensions are practical floors — chaz still runs without them, but
 agents lose `shell`, `spawn_agent`, `get_time`, etc. The configured context
 strategy is different: disabling it stops model dispatch, rather than hiding tools.
 
+Enabling `core` alone does not enable Worker follow-ups. The parent Agent must also name `worker_send` in its `tools:` list. See [Following up with a Worker](agents.md#following-up-with-a-worker) for setup and an example.
+
 ## Runtime terminal actions are not extensions
 
-Like `no_reply`, [`finish`](tools.md#finish) is supplied by the runtime for an eligible turn, not registered by `core` or any other extension. It does not appear in `/extensions` and needs no tool grant or allowlist entry. Disabling ordinary tools in the child does not remove `finish`: the runtime offers it only when the spawned child has a stored `output_schema` contract. For Agent jobs this is the contract on the original accepted Directive, including when a parent reply starts a new turn. The child still needs a tool-capable model, and the parent still needs the appropriate spawn tool to submit it. See the [structured spawn walkthrough](agents.md#structured-spawn-results) for a Worker that uses no ordinary tools.
+Like `no_reply`, [`finish`](tools.md#finish) is supplied by the runtime for an eligible turn, not registered by `core` or any other extension. It does not appear in `/extensions` and needs no tool grant or allowlist entry. Disabling ordinary tools in the child does not remove `finish`: the runtime offers it only when the spawned child has a stored `output_schema` contract. Agent jobs keep the original accepted Directive's contract when a parent reply starts a new turn. Worker follow-ups use the contract on their own Directive. The child still needs a tool-capable model, and the parent still needs the appropriate spawn tool to submit it. See the [structured spawn walkthrough](agents.md#structured-spawn-results) for a Worker that uses no ordinary tools.
 
 ## Listing extensions
 

@@ -1014,7 +1014,7 @@ Settings after opening the session to see or change its model scopes.
 | `ancestry check pending` under a `[spawn]` row          | Its stored parent reference is still being checked; every row is already usable                |
 | Select a row, `/join <name-or-ID>`, or `--session NAME` | Open or focus an inspection-only Worker tab                                                    |
 | **Open workers**, `/workers`, or `Alt+W`                | Parent-filtered list of linked children, including unavailable references                      |
-| **Open child** in an expanded tool run                  | Inspect the exact child's initial Directive and full transcript                                |
+| **Open child** in an expanded tool run                  | Inspect the exact request's Directive in the child transcript                                  |
 | **Parent**, `/parent`, or `Alt+P` in a child            | Return to its exact spawning call when available                                               |
 | `Worker transcript · inspection only`                   | No message composer, stop, retry, approval or session-settings controls                        |
 | `Esc` or **Switch session** in the palette              | Open the session hub                                                                           |
@@ -1025,7 +1025,10 @@ Settings after opening the session to see or change its model scopes.
 
 A Worker template is configuration; its child session is a stored transcript.
 One native `spawn_worker` call links the parent request, attempt and exact tool
-invocation to that child and its submitted Directive.
+invocation to that child and its submitted Directive. A `worker_send` call links
+its own Directive in the same child transcript. `/workers` can show more than
+one request for the same child. The picker follows links from the parent session,
+not just calls from the selected tool run.
 The parent shows the requested name/assignment, child evidence and a short result
 preview. Expand the tool item to retain the original parent-call arguments/result;
 open the child to read its actual assignment and activity.
@@ -1045,7 +1048,9 @@ submits a Directive, even in an executor-capable TUI. Returning to an already op
 parent preserves its draft and expansion. A parent opened by navigation is also
 inspection-only; navigation does not acquire execution authority.
 The inspector accepts only the local `/parent`, `/workers` and `/sessions`
-navigation commands, not messages or execution commands.
+navigation commands, not messages or execution commands. A follow-up is a
+[`worker_send` call by the parent Agent](agents.md#following-up-with-a-worker),
+not a message entered in the inspector.
 
 Separate TUI and daemon processes using the same Eidetica service and login share
 a local catalog. The visible hub refreshes on catalog changes and explicit entry.
@@ -1621,7 +1626,9 @@ Pick a model for a specific scope — the whole session, or one agent in this se
 +-----------------------------------------------------------------+
 ```
 
-The title names the scope you're editing. The picker pulls the live OpenRouter catalog (cached 24 h, refresh with `Ctrl+R`) and merges it with the models declared in your YAML `backends:` so favorites stay pinned at the top. Each row shows input / output / cache-read prices in $/Mtok plus a capability badge: `V`ision (image input), `A`udio (audio input), `M`ovie (video input), `I`mage-gen (image output), `S`peech (audio output).
+The title names the scope you're editing. The picker merges the live catalogs from configured backends with the models declared in YAML. It lists the current effective model first, then YAML favorites, then the remaining catalog models. Live rows are cached in memory for the running TUI, not for a fixed duration or across restarts. `Ctrl+R` fetches a fresh catalog; if the fetch fails, the picker shows the error and keeps the favorites and any last-good rows. Prices, where available, are input / output / cache-read in $/Mtok. Badges show `V`ision (image input), `A`udio (audio input), `M`ovie (video input), `I`mage-gen (image output), or `S`peech (audio output), not tool support.
+
+For a [structured Worker answer](agents.md#structured-spawn-results), use a model that supports tool calls so the child can invoke `finish`. The picker changes the displayed Agent or session scope, not a Worker template or a retained Worker's model selection. To change a Worker's model, configure the template or choose a preset or model on a new spawn.
 
 Typing in the search box does fzf-style fuzzy matching across model ids and capability labels — `vision` filters to vision-capable models without a separate UI; `claude opus` finds Anthropic's top tier across providers.
 
@@ -1634,7 +1641,7 @@ Typing in the search box does fzf-style fuzzy matching across model ids and capa
 | `PageUp` / `PageDown` | Jump 10 rows                                        |
 | `Home` / `End`        | Jump to first / last row                            |
 | `Enter`               | Apply the highlighted model to the picker's scope   |
-| `Ctrl+R`              | Force-refresh the catalog (bypass the 24 h cache)   |
+| `Ctrl+R`              | Force-refresh the in-memory catalog                 |
 | `Ctrl+U`              | Clear the search query                              |
 | `Esc`                 | Dismiss without changing anything; return to Models |
 
@@ -1798,15 +1805,15 @@ all history for each keystroke.
 
 The TUI renders different entry types with distinct styles:
 
-| Type       | Appearance                             | Description                                                    |
-| ---------- | -------------------------------------- | -------------------------------------------------------------- |
-| Message    | **Bold colored sender** + content      | Chat messages from users and agents                            |
-| Directive  | **Bold sender (directive):** + content | Task instructions (from spawn_agent / spawn_worker, scheduler) |
-| Ack        | Dimmed "_agent_ acknowledged turn"     | Historical audit entry; not live activity                      |
-| ToolCall   | Dimmed `> tool_name(args)`             | Agent invoked a tool                                           |
-| ToolResult | Dimmed `< tool_name: output`           | Tool returned a result                                         |
-| Error      | Red `ERROR sender: message`            | An error occurred, or a turn was stopped                       |
-| Cancel     | Dimmed `⏹ stop requested by sender`    | A participant asked the running turn to stop                   |
+| Type       | Appearance                             | Description                                         |
+| ---------- | -------------------------------------- | --------------------------------------------------- |
+| Message    | **Bold colored sender** + content      | Chat messages from users and agents                 |
+| Directive  | **Bold sender (directive):** + content | Task from spawn, Worker follow-up or scheduled turn |
+| Ack        | Dimmed "_agent_ acknowledged turn"     | Historical audit entry; not live activity           |
+| ToolCall   | Dimmed `> tool_name(args)`             | Agent invoked a tool                                |
+| ToolResult | Dimmed `< tool_name: output`           | Tool returned a result                              |
+| Error      | Red `ERROR sender: message`            | An error occurred, or a turn was stopped            |
+| Cancel     | Dimmed `⏹ stop requested by sender`    | A participant asked the running turn to stop        |
 
 Senders are color-coded: agents in magenta, users in cyan, system in yellow. Green is the UI accent, not the agent sender color.
 

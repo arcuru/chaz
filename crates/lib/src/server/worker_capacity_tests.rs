@@ -20,6 +20,13 @@ async fn install_worker_fixture(
     registry: &crate::session::SessionRegistry,
 ) -> (crate::instance::ServerSlot, Arc<MockBackend>) {
     seed_worker_template(server, registry).await;
+    register_worker_tools(server, registry).await
+}
+
+async fn register_worker_tools(
+    server: &Arc<Server>,
+    registry: &crate::session::SessionRegistry,
+) -> (crate::instance::ServerSlot, Arc<MockBackend>) {
     let slot = crate::instance::ServerSlot::default();
     slot.set(server.clone());
     let child = Arc::new(MockBackend::new());
@@ -1419,6 +1426,403 @@ async fn oversized_worker_join_fails_intact_and_smaller_batch_is_retryable() {
     await_no_processing(&server, &sid.0).await;
     server.shutdown().await;
     approval_task.abort();
+    slot.clear();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
+    use crate::grants::Grants;
+    use crate::session::worker_links::{
+        WorkerTerminal, latest_worker_outcome, worker_spawns, worker_turns,
+    };
+    use serde_json::{Value, json};
+
+    struct GrantProbe;
+    impl crate::tool::Tool for GrantProbe {
+        fn descriptor(&self) -> crate::tool::ToolDescriptor {
+            crate::tool::ToolDescriptor {
+                name: "grant_probe".into(),
+                description: "Report effective grants".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _: Value,
+            ctx: &'a ToolContext,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, crate::tool::ToolError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(serde_json::to_string(ctx.grants()).unwrap()) })
+        }
+    }
+
+    fn tool_result(model: &MockBackend, id: &str) -> String {
+        model
+            .recorded_calls()
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .find_map(|msg| match msg {
+                runtime::RuntimeMessage::ToolResult { call_id, content } if call_id == id => Some(
+                    content
+                        .split_once('\n')
+                        .unwrap()
+                        .1
+                        .strip_suffix("\n</tool_output>")
+                        .unwrap()
+                        .to_owned(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing model-visible result for {id}"))
+    }
+
+    let (_owner, server, registry) = server_fixture_backend_with_approvals(
+        Arc::new(crate::tool_host::NativeToolHost::new()),
+        Arc::new(crate::test_support::context_hub().await),
+        None,
+        &["spawn_worker", "worker_send", "worker_wait", "grant_probe"],
+    )
+    .await;
+    let (_, adb) = seed_agent(&server, &registry, "default").await;
+    let mut config = AgentDbConfig {
+        tools: Some(
+            ["spawn_worker", "worker_send", "worker_wait", "grant_probe"]
+                .map(str::to_owned)
+                .to_vec(),
+        ),
+        workers: vec![crate::agent_db::WorkerDbConfig {
+            name: "helper".into(),
+            tools: None,
+            max_spawn_depth: Some(2),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    adb.write_config(&config).await.unwrap();
+    server.tools.register(GrantProbe);
+    let (slot, child) = register_worker_tools(&server, &registry).await;
+    server.tools.register(crate::tools::WorkerSend {
+        server: slot.clone(),
+    });
+
+    let parent = Arc::new(MockBackend::new());
+    let backend =
+        BackendManager::with_mock(parent.clone(), crate::test_support::empty_secrets().await);
+    let (sid, db) = registry
+        .create_session(Some("worker-parent"))
+        .await
+        .unwrap();
+    server
+        .register_session(&db, backend.clone(), Some("default".into()), None)
+        .await
+        .unwrap();
+
+    let (initial, followup, last) = ("remember the color", "report the count", "report the color");
+    let (first_reply, artifact, last_reply) = (
+        "the color is blue",
+        r#"{"count":2,"label":"<blue>"}"#,
+        "blue again",
+    );
+    child.push_tool_calls([("initial-probe".into(), "grant_probe".into(), "{}".into())]);
+    child.push_text(first_reply);
+    child.push_tool_calls([("submit".into(), "finish".into(), artifact.into())]);
+    child.push_tool_calls([("latest-probe".into(), "grant_probe".into(), "{}".into())]);
+    child.push_text(last_reply);
+
+    let original: Grants = serde_json::from_value(json!({
+        "shell":{"allow":["echo ","printf "],"deny":["printf private "]}
+    }))
+    .unwrap();
+    crate::session::update_meta_on_db(&db, |meta| meta.capabilities = original.clone())
+        .await
+        .unwrap();
+    let reserved = tokio::time::timeout(
+        Duration::from_secs(10),
+        server
+            .semaphore
+            .clone()
+            .acquire_many_owned((MAX_CONCURRENT_LLM_CALLS - 1) as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    parent.push_tool_calls([(
+        "spawn".into(),
+        "spawn_worker".into(),
+        json!({"name":"helper","task":initial,"async":true}).to_string(),
+    )]);
+    parent.push_text("first parent request complete");
+    let before_spawn = parent.block_next_call();
+    let after_spawn = parent.block_next_call();
+    let spawn_request = write_user_message_with_content(&db, &sid.0, "start a Worker").await;
+    tokio::time::timeout(Duration::from_secs(10), before_spawn.wait_started())
+        .await
+        .unwrap();
+    assert!(
+        parent.recorded_calls()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "worker_send")
+    );
+    // Capacity gates the model; the startup gate also prevents the child from
+    // hydrating the old Agent config while the parent completes async spawn.
+    server.mark_startup_pending();
+    before_spawn.release();
+    tokio::time::timeout(Duration::from_secs(10), after_spawn.wait_started())
+        .await
+        .expect("async spawn must return without waiting for the child");
+    let spawns = worker_spawns(&db).await.unwrap();
+    let [spawn] = spawns.as_slice() else {
+        panic!("expected one Worker spawn: {spawns:?}")
+    };
+    let child_id = &spawn.child_session_id;
+    assert!(tool_result(&parent, "spawn").contains(child_id));
+    let (_, child_db) = registry.open_worker_session(child_id).await.unwrap();
+    assert!(child.recorded_calls().is_empty());
+    let opted_in = config.tools.take();
+    adb.write_config(&config).await.unwrap();
+    server.mark_startup_ready();
+    after_spawn.release();
+    await_call_count(&child, 2).await;
+    await_no_processing(&server, child_id).await;
+    await_no_processing(&server, &sid.0).await;
+    assert_eq!(
+        serde_json::from_str::<Grants>(&tool_result(&child, "initial-probe")).unwrap(),
+        original
+    );
+
+    config.tools = opted_in;
+    adb.write_config(&config).await.unwrap();
+    // The new request drops the entire printf prefix, so the live ceiling no
+    // longer needs the printf deny. Its presence in the probe proves the child
+    // kept the original ceiling as well as applying the new restrictions.
+    let narrowed: Grants = serde_json::from_value(json!({
+        "shell":{"allow":["echo "]},"fs":{"allow_write":[]}
+    }))
+    .unwrap();
+    crate::session::update_meta_on_db(&db, |meta| meta.capabilities = narrowed.clone())
+        .await
+        .unwrap();
+    let expected: Grants = serde_json::from_value(json!({
+        "shell":{"allow":["echo "],"deny":["printf private "]},"fs":{"allow_write":[]}
+    }))
+    .unwrap();
+
+    // At effective capacity one, both sync send and wait must yield, but async
+    // send must return before its child can acquire the parent's slot.
+    parent.push_tool_calls([(
+        "sync-send".into(),
+        "worker_send".into(),
+        json!({"session_db_id":child_id,"message":followup,"output_schema":{
+            "type":"object","required":["count","label"],"properties":{
+                "count":{"type":"integer"},"label":{"type":"string"}
+            }
+        }})
+        .to_string(),
+    )]);
+    parent.push_tool_calls([(
+        "async-send".into(),
+        "worker_send".into(),
+        json!({"session_db_id":child_id,"message":last,"async":true}).to_string(),
+    )]);
+    parent.push_tool_calls([(
+        "wait".into(),
+        "worker_wait".into(),
+        json!({"session_db_id":child_id}).to_string(),
+    )]);
+    parent.push_text("second parent request complete");
+    let before_sync = parent.block_next_call();
+    let after_sync = parent.block_next_call();
+    let after_async = parent.block_next_call();
+    before_sync.release();
+    let send_request =
+        write_user_message_with_content(&db, &sid.0, "continue the same Worker").await;
+    assert_ne!(send_request, spawn_request);
+    tokio::time::timeout(Duration::from_secs(10), after_sync.wait_started())
+        .await
+        .expect("synchronous worker_send must yield and return the artifact");
+    let result = tool_result(&parent, "sync-send");
+    assert!(!result.contains(['<', '>']), "{result}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap(),
+        json!({"state":"completed","artifact":{"count":2,"label":"<blue>"}})
+    );
+    await_no_processing(&server, child_id).await;
+    after_sync.release();
+    tokio::time::timeout(Duration::from_secs(10), after_async.wait_started())
+        .await
+        .expect("async worker_send must return before the child can run");
+    let submitted = tool_result(&parent, "async-send");
+    assert!(
+        !submitted.starts_with("Tool error: ") && submitted.contains(child_id),
+        "{submitted}"
+    );
+    assert_eq!(child.recorded_calls().len(), 3);
+    assert_eq!(server.semaphore.available_permits(), 0);
+    after_async.release();
+    await_call_count(&parent, 6).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool_result(&parent, "wait")).unwrap(),
+        json!({"state":"completed","result":last_reply})
+    );
+    await_no_processing(&server, &sid.0).await;
+    await_no_processing(&server, child_id).await;
+    drop(reserved);
+    assert_eq!(
+        server.semaphore.available_permits(),
+        MAX_CONCURRENT_LLM_CALLS
+    );
+
+    // Same Agent and tool authorization, but a different parent session.
+    let (other_sid, other_db) = registry.create_session(Some("wrong-parent")).await.unwrap();
+    server
+        .register_session(&other_db, backend, Some("default".into()), None)
+        .await
+        .unwrap();
+    parent.push_tool_calls([(
+        "wrong-parent".into(),
+        "worker_send".into(),
+        json!({"session_db_id":child_id,"message":"unexpected extra turn"}).to_string(),
+    )]);
+    parent.push_text("other parent complete");
+    write_user_message_with_content(&other_db, &other_sid.0, "try a foreign Worker handle").await;
+    await_call_count(&parent, 8).await;
+    let refusal = tool_result(&parent, "wrong-parent");
+    assert!(refusal.starts_with("Tool error: "), "{refusal}");
+    assert!(!refusal.contains(last_reply));
+    await_no_processing(&server, &other_sid.0).await;
+    assert!(worker_turns(&other_db).await.unwrap().is_empty());
+
+    let turns = worker_turns(&db).await.unwrap();
+    assert_eq!(worker_spawns(&db).await.unwrap(), spawns);
+    let [original_turn, sync, background] = turns.as_slice() else {
+        panic!("expected one spawn and two sends: {turns:?}");
+    };
+    assert_eq!(original_turn, spawn);
+    assert_ne!(spawn.call.attempt_id, sync.call.attempt_id);
+    assert_eq!(sync.call.attempt_id, background.call.attempt_id);
+    let parent_session = Session::new(sid.clone(), db.clone()).await;
+    let child_session = Session::new(ConversationId(child_id.clone()), child_db.clone()).await;
+    for (turn, request, call, sequence, reply) in [
+        (spawn, &spawn_request, "spawn", 0, first_reply),
+        (sync, &send_request, "sync-send", 0, artifact),
+        (background, &send_request, "async-send", 1, last_reply),
+    ] {
+        assert_eq!(&turn.child_session_id, child_id);
+        assert_eq!(turn.spawn_id, spawn.spawn_id);
+        assert_eq!(&turn.call.request_id, request);
+        assert_eq!(turn.call.call_id, call);
+        assert_eq!(turn.call.model_sequence, sequence);
+        assert_eq!(turn.call.call_index, 0);
+        let attempt = parent_session
+            .read_turn_attempt(&turn.call.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&attempt.request_id, request);
+        let (outcome, entry) = latest_worker_outcome(&child_db, &turn.directive_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.terminal, WorkerTerminal::Reply);
+        assert_eq!(entry.unwrap().content, reply);
+        let attempt = child_session
+            .read_turn_attempt(&outcome.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.request_id, turn.directive_id);
+    }
+    assert_eq!(child_session.attempts_for_test().await.len(), 3);
+    assert_eq!(
+        child_session
+            .entries()
+            .iter()
+            .filter(|entry| entry.entry_type == EntryType::Directive)
+            .count(),
+        3
+    );
+
+    let calls = child.recorded_calls();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(
+        serde_json::from_str::<Grants>(&tool_result(&child, "latest-probe")).unwrap(),
+        expected
+    );
+    for call in [&calls[0], &calls[2], &calls[3]] {
+        assert!(call.tools.iter().any(|tool| tool.name == "grant_probe"));
+    }
+    assert!(!calls[0].tools.iter().any(|tool| tool.name == "worker_send"));
+    assert!(
+        calls[2].tools.iter().any(|tool| tool.name == "worker_send"),
+        "omitted Worker tools inherit the restored opt-in"
+    );
+    assert!(
+        calls[2].tools.iter().any(|tool| tool.name == "finish"
+            && tool.parameters["properties"]["count"]["type"] == "integer")
+    );
+    assert!(!calls[3].tools.iter().any(|tool| tool.name == "finish"));
+    let history = [initial, first_reply, followup, artifact, last];
+    for (call, expected) in [(2, &history[..3]), (3, &history[..])] {
+        let mut messages = calls[call]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                runtime::RuntimeMessage::User(body) | runtime::RuntimeMessage::Assistant(body) => {
+                    Some(body)
+                }
+                runtime::RuntimeMessage::AssistantWithExtra {
+                    content: Some(body),
+                    ..
+                } => Some(body),
+                _ => None,
+            });
+        for &text in expected {
+            assert!(
+                messages.any(|body| body.contains(text)),
+                "child call {call} missing {text:?} in order: {:?}",
+                calls[call].messages
+            );
+        }
+    }
+    // Fail between parent publication and child commit. No retry, even after
+    // the failing condition is removed, may reuse the old terminal outcome.
+    for (count, call, inject) in [(10, "partial", true), (12, "retry", false)] {
+        server
+            .sessions
+            .lock()
+            .await
+            .get_mut(child_id)
+            .unwrap()
+            .worker_prompt
+            .as_mut()
+            .unwrap()
+            .fail_after_publish = inject;
+        parent.push_tool_calls([(
+            call.into(),
+            "worker_send".into(),
+            json!({"session_db_id":child_id,"message":"must not run"}).to_string(),
+        )]);
+        parent.push_text("inspecting");
+        write_user_message_with_content(&db, &sid.0, call).await;
+        await_call_count(&parent, count).await;
+        await_no_processing(&server, &sid.0).await;
+        assert!(
+            tool_result(&parent, call)
+                .contains("submission uncertain; inspect both transcripts, do not replay")
+        );
+        assert_eq!(worker_turns(&db).await.unwrap().len(), 4);
+        assert_eq!(child.recorded_calls().len(), 5);
+    }
+    server.shutdown().await;
     slot.clear();
 }
 

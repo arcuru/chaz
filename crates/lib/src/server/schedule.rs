@@ -62,7 +62,9 @@ impl crate::runtime::RuntimeRecorder for ScheduleRecorder {
                 metadata,
                 ..
             } = &mut record.message
-                && tool_calls.iter().any(|call| call.name == "spawn_worker")
+                && tool_calls
+                    .iter()
+                    .any(|call| matches!(call.name.as_str(), "spawn_worker" | "worker_send"))
             {
                 *content = None;
                 provider_extra.clear();

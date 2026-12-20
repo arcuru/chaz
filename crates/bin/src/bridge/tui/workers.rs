@@ -1,7 +1,7 @@
 //! Worker inspection uses only read callbacks and snapshots, never registration.
 use super::*;
 use chaz_core::session::{
-    SessionRegistry,
+    SessionRegistry, TurnRequestId,
     worker_links::{self, WorkerEvidence, WorkerSpawn},
 };
 use futures::{StreamExt, stream};
@@ -90,10 +90,14 @@ impl View {
 }
 #[derive(Default)]
 pub(super) struct Data {
-    pub evidence: HashMap<String, Result<WorkerEvidence, String>>,
+    pub evidence: HashMap<(String, TurnRequestId), Result<WorkerEvidence, String>>,
     pub parent: Option<WorkerSpawn>,
     pub parent_error: Option<String>,
 }
+pub(super) fn evidence_key(turn: &WorkerSpawn) -> (String, TurnRequestId) {
+    (turn.child_session_id.clone(), turn.directive_id.clone())
+}
+
 pub(super) struct Loaded {
     id: String,
     incarnation: u64,
@@ -105,10 +109,21 @@ pub(super) struct Loaded {
 /// seconds. Outcomes use canonical row references; unfinished attempts also
 /// inspect the existing Cancel entries. Hub grouping never reads transcript rows.
 pub(super) fn update(app: &mut App, server: &Arc<Server>, tx: &mpsc::Sender<Loaded>) {
-    if !app.backend_available || app.mode != TuiMode::Chat {
+    if !app.backend_available
+        || !(app.mode == TuiMode::Chat
+            || (app.mode == TuiMode::SessionPicker && app.workers_filter.is_some()))
+    {
         return;
     }
-    let Some(tab) = app.current_mut() else {
+    let tab = if app.mode == TuiMode::SessionPicker {
+        app.workers_filter
+            .as_deref()
+            .and_then(|id| app.tab_index_for(id))
+            .map(|i| &mut app.tabs[i])
+    } else {
+        app.current_mut()
+    };
+    let Some(tab) = tab else {
         return;
     };
     let view = &mut tab.live.workers;
@@ -193,7 +208,7 @@ pub(super) fn age(app: &mut App) -> bool {
 }
 
 async fn load(registry: &SessionRegistry, db: &eidetica::Database) -> Result<Data, String> {
-    let spawns = worker_links::worker_spawns(db)
+    let turns = worker_links::worker_turns(db)
         .await
         .map_err(|e| e.to_string())?;
     let parent = async {
@@ -206,20 +221,44 @@ async fn load(registry: &SessionRegistry, db: &eidetica::Database) -> Result<Dat
         worker_links::worker_parent(db, &parent).await
     }
     .await;
-    let evidence = stream::iter(spawns)
-        .map(|spawn| async move {
-            let result = async {
-                let (_, child) = registry
-                    .open_session_for_inspection(&spawn.child_session_id)
-                    .await?;
-                chaz_core::session::jobs::require_observer_write(&child).await?;
-                worker_links::worker_evidence(&child, &db.root_id().to_string(), &spawn).await
+    // Follow-ups share the child binding and snapshot, but not its evidence.
+    let mut by_child = HashMap::<_, Vec<_>>::new();
+    for turn in turns {
+        by_child
+            .entry(turn.child_session_id.clone())
+            .or_default()
+            .push(turn);
+    }
+    let parent_id = db.root_id().to_string();
+    let evidence = stream::iter(by_child)
+        .map(|(id, turns)| {
+            let parent_id = &parent_id;
+            async move {
+                let result = async {
+                    let (_, child) = registry.open_session_for_inspection(&id).await?;
+                    chaz_core::session::jobs::require_observer_write(&child).await?;
+                    worker_links::worker_evidence_batch(&child, parent_id, &turns).await
+                }
+                .await;
+                let results = match result {
+                    Ok(results) => results
+                        .into_iter()
+                        .map(|r| r.map_err(|e| e.to_string()))
+                        .collect(),
+                    Err(error) => {
+                        let error = error.to_string();
+                        turns.iter().map(|_| Err(error.clone())).collect::<Vec<_>>()
+                    }
+                };
+                turns
+                    .iter()
+                    .map(evidence_key)
+                    .zip(results)
+                    .collect::<Vec<_>>()
             }
-            .await
-            .map_err(|e: anyhow::Error| e.to_string());
-            (spawn.spawn_id.clone(), result)
         })
         .buffer_unordered(4)
+        .flat_map(stream::iter)
         .collect()
         .await;
     let (parent, parent_error) = match parent {
@@ -238,6 +277,8 @@ pub(super) struct Groups {
     pub parents: HashMap<String, String>,
     pub notes: HashMap<String, String>,
     pub depths: HashMap<String, usize>,
+    // In the filtered picker only, one reference per rendered row.
+    pub turns: Vec<WorkerSpawn>,
 }
 
 pub(super) fn worker_ids(indices: &[SessionIndex]) -> Vec<String> {
@@ -311,25 +352,24 @@ pub(super) async fn ancestry(
     groups
 }
 
-/// The parent-filtered picker has no ordinary rows to show first, so it still
-/// waits for its linked children and their ancestry together.
+/// The parent-filtered picker is a flat, transcript-ordered list of calls,
+/// not an ancestry forest. Child transcriptions are read only for evidence.
 pub(super) async fn linked_workers(
     server: &Arc<Server>,
     mut indices: Vec<SessionIndex>,
     parent_id: &str,
-    pool: Arc<presentation::Preparations>,
 ) -> Result<(Vec<SessionIndex>, Groups), String> {
-    let mut groups = ancestry(server.clone(), worker_ids(&indices), pool).await;
     let registry = server.registry();
     let (_, parent) = registry
         .open_session_for_inspection(parent_id)
         .await
         .map_err(|e| e.to_string())?;
-    let refs = worker_links::worker_spawns(&parent)
+    let turns = worker_links::worker_turns_in_transcript_order(&parent)
         .await
         .map_err(|e| e.to_string())?;
-    let children: HashSet<_> = refs.iter().map(|s| s.child_session_id.clone()).collect();
+    let children: HashSet<_> = turns.iter().map(|s| s.child_session_id.clone()).collect();
     indices.retain(|i| children.contains(&i.session_db_id));
+    let mut groups = Groups::default();
     for id in children {
         if !indices.iter().any(|i| i.session_db_id == id) {
             indices.push(SessionIndex {
@@ -345,7 +385,40 @@ pub(super) async fn linked_workers(
                 .insert(id, "referenced transcript unavailable locally".into());
         }
     }
+    groups.turns = turns;
     Ok((indices, groups))
+}
+
+pub(super) fn picker_turn(app: &App) -> Option<&WorkerSpawn> {
+    app.worker_groups
+        .turns
+        .get(app.picker_index.checked_sub(1)?)
+}
+
+pub(super) fn apply_linked_catalog(app: &mut App, indices: Vec<SessionIndex>, groups: Groups) {
+    let selected = picker_turn(app).map(evidence_key);
+    apply_session_catalog(app, indices);
+    let rows: HashMap<_, _> = std::mem::take(&mut app.session_list)
+        .into_iter()
+        .map(|row| (row.session_db_id.clone(), row))
+        .collect();
+    // Catalog sorting is for sessions, not parent calls. Keep even repeated
+    // uses of the same child in the parent transcript's order.
+    app.session_list = groups
+        .turns
+        .iter()
+        .map(|turn| rows[&turn.child_session_id].clone())
+        .collect();
+    app.picker_index = groups
+        .turns
+        .iter()
+        .position(|turn| {
+            selected
+                .as_ref()
+                .is_some_and(|key| *key == evidence_key(turn))
+        })
+        .map_or(0, |i| i + 1);
+    app.worker_groups = groups;
 }
 
 /// Worker rows without a settled answer stay navigable roots and say so.
@@ -458,7 +531,16 @@ pub(super) fn navigate(
     tx: &presentation::Sender,
     destination: Destination,
 ) {
-    let Some(source) = app.current().map(|t| t.session_db.clone()) else {
+    let source = if app.mode == TuiMode::SessionPicker {
+        app.workers_filter
+            .as_deref()
+            .and_then(|id| app.tab_index_for(id))
+            .map(|i| &app.tabs[i])
+    } else {
+        app.current()
+    };
+    let Some(source) = source.map(|t| t.session_db.clone()) else {
+        app.hub_notice = Some("Worker navigation source is no longer open".into());
         return;
     };
     let server = server.clone();
@@ -515,7 +597,7 @@ pub(super) fn navigate(
             }))
             .await?;
         if child {
-            tab.scroll_offset = u16::MAX; // The staged Directive is the initial child row.
+            tab.scroll_offset = u16::MAX;
         } else if let Some(call) = call {
             tab.live.jump_call = tab
                 .live
