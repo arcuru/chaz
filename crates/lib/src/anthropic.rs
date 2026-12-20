@@ -17,11 +17,11 @@
 //! `/models` fetch — since there is no official Anthropic Rust SDK.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use std::time::Duration;
 
 use crate::{
-    backends::{ChatContext, LLMBackend, MessageRole, ModelInfo, SendPolicy},
+    backends::{ChatCallOptions, ChatContext, LLMBackend, MessageRole, ModelInfo, SendPolicy},
     cache::{CacheAnchor, CacheControl, CacheOptions},
     config::Backend,
     error::LlmError,
@@ -96,7 +96,7 @@ enum ReqBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Value,
+        input: ToolInput,
     },
     ToolResult {
         tool_use_id: String,
@@ -104,6 +104,30 @@ enum ReqBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ToolInput {
+    Parsed(Value),
+    Raw(Box<RawValue>),
+}
+
+impl ToolInput {
+    fn for_replay(call: &ToolCallRequest, contracted: bool) -> Self {
+        // Preserve the spelling and duplicate members that caused the rejection.
+        if contracted
+            && call.name == crate::output_contract::FINISH
+            && call.arguments.trim_start().starts_with('{')
+            && let Ok(raw) = serde_json::from_str(&call.arguments)
+        {
+            return Self::Raw(raw);
+        }
+        // coding: fall back to an empty object if the arguments are not JSON.
+        Self::Parsed(
+            serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new())),
+        )
+    }
 }
 
 impl ReqBlock {
@@ -181,7 +205,6 @@ enum RespBlock {
 impl<'de> Deserialize<'de> for RespBlock {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        use serde_json::value::RawValue;
 
         #[derive(Deserialize)]
         struct Tag {
@@ -341,7 +364,7 @@ impl Anthropic {
             model,
             &crate::extensions::context::default_cache_options(),
             None,
-            SendPolicy::Ordinary,
+            ChatCallOptions::default(),
         )
         .await
     }
@@ -352,8 +375,9 @@ impl Anthropic {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
-        send_policy: SendPolicy,
+        options: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
+        let send_policy = options.send_policy;
         cache
             .validate(messages)
             .map_err(|e| LlmError::Configuration {
@@ -363,7 +387,8 @@ impl Anthropic {
         let client = self.http_client(send_policy)?;
 
         let mut req_tools = convert_tool_definitions(tools);
-        let (mut system, mut req_messages) = convert_runtime_messages(messages, cache);
+        let (mut system, mut req_messages) =
+            convert_runtime_messages(messages, cache, options.require_final_reply);
         apply_cache_options(&mut system, &mut req_messages, &mut req_tools, cache);
 
         let url = format!("{}/messages", self.api_base().trim_end_matches('/'));
@@ -670,8 +695,15 @@ impl LLMBackend for Anthropic {
         model: &str,
         cache: &CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_cache_impl(messages, tools, model, cache, None, SendPolicy::Ordinary)
-            .await
+        self.chat_with_cache_impl(
+            messages,
+            tools,
+            model,
+            cache,
+            None,
+            ChatCallOptions::default(),
+        )
+        .await
     }
     async fn chat_with_tools(
         &self,
@@ -822,6 +854,7 @@ fn text_block(text: String) -> ReqBlock {
 fn convert_runtime_messages(
     messages: &[RuntimeMessage],
     cache: &CacheOptions,
+    contracted: bool,
 ) -> (Option<Vec<TextBlock>>, Vec<ReqMessage>) {
     let mut system_texts: Vec<String> = Vec::new();
     let mut turns: Vec<ReqMessage> = Vec::new();
@@ -853,10 +886,7 @@ fn convert_runtime_messages(
                     blocks.push(ReqBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
-                        // coding: arguments should be valid JSON from the model;
-                        // fall back to an empty object rather than 400 the turn.
-                        input: serde_json::from_str(&tc.arguments)
-                            .unwrap_or_else(|_| Value::Object(Map::new())),
+                        input: ToolInput::for_replay(tc, contracted),
                     });
                 }
                 ("assistant", blocks)
@@ -1002,7 +1032,7 @@ pub(crate) fn serialize_cache_fixture(
     tools: &[ToolDefinition],
     options: &CacheOptions,
 ) -> Value {
-    let (mut system, mut wire_messages) = convert_runtime_messages(messages, options);
+    let (mut system, mut wire_messages) = convert_runtime_messages(messages, options, false);
     let mut wire_tools = convert_tool_definitions(tools);
     apply_cache_options(&mut system, &mut wire_messages, &mut wire_tools, options);
     serde_json::json!({"system": system, "messages": wire_messages, "tools": wire_tools})
@@ -1068,7 +1098,7 @@ mod tests {
                 content: "r2".into(),
             },
         ];
-        let (system, turns) = convert_runtime_messages(&messages, &CacheOptions::default());
+        let (system, turns) = convert_runtime_messages(&messages, &CacheOptions::default(), false);
 
         // System is top-level, not a message.
         let sys = system.expect("system present");
@@ -1116,6 +1146,7 @@ mod tests {
                 RuntimeMessage::User("latest".into()),
             ],
             &CacheOptions::default(),
+            false,
         );
         let mut tools = convert_tool_definitions(&[
             ToolDefinition {
@@ -1434,6 +1465,98 @@ mod tests {
             assert!(error.starts_with(code), "{error}");
         }
         assert_eq!(tool_calls[4].arguments, r#"{"path":"y"}"#);
+    }
+
+    #[tokio::test]
+    async fn anthropic_wire_replays_rejected_finish_input_verbatim() {
+        use crate::{
+            backends::BackendManager,
+            runtime,
+            test_support::{fresh_session, permissive_security, tool_context},
+            tool::{ToolPolicyRegistry, ToolRegistry},
+        };
+        use std::sync::Arc;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        let mut backend = Backend::new(crate::config::BackendType::Anthropic);
+        backend.api_base = Some(server.uri());
+        backend.api_key = Some("test-key".into());
+        let manager = BackendManager::new(&Some(vec![backend]), test_secrets().await);
+        let attempts = [
+            r#"{"n":1.00000000000000001}"#,
+            r#"{"n": 1,"n":2}"#,
+            r#"{"n":3}"#,
+        ];
+        for (i, raw) in attempts.iter().enumerate() {
+            Mock::given(method("POST"))
+                .and(path("/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    format!(
+                        r#"{{"stop_reason":"tool_use","content":[{{"type":"tool_use","id":"f{i}","name":"finish","input":{raw}}}]}}"#
+                    ),
+                    "application/json",
+                ))
+                .with_priority(i as u8 + 1)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let (_instance, session) = fresh_session().await;
+        let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
+        ctx.require_final_reply = true;
+        ctx.tools.output_contract = crate::output_contract::parse(Some(&serde_json::json!({
+            "type":"object", "properties":{"n":{"type":"integer"}}, "required":["n"]
+        })))
+        .unwrap();
+        let result = runtime::execute(
+            Some("claude-5"),
+            vec![RuntimeMessage::User("Submit an integer".into())],
+            &manager,
+            &permissive_security(),
+            &ctx,
+            &ToolPolicyRegistry::empty(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.body, attempts[2]);
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for (i, code) in ["schema_mismatch:", "invalid_json:"]
+            .into_iter()
+            .enumerate()
+        {
+            let body = &requests[i + 1].body;
+            let parsed: Value = serde_json::from_slice(body).unwrap();
+            let messages = parsed["messages"].as_array().unwrap();
+            let [assistant, user] = &messages[messages.len() - 2..] else {
+                unreachable!();
+            };
+            let id = format!("f{i}");
+            assert_eq!(assistant["role"], "assistant");
+            let call = &assistant["content"][0];
+            assert_eq!(call["type"], "tool_use");
+            assert_eq!(call["name"], "finish");
+            assert_eq!(call["id"], id);
+            assert_eq!(user["role"], "user");
+            let feedback = &user["content"][0];
+            assert_eq!(feedback["type"], "tool_result");
+            assert_eq!(feedback["tool_use_id"], id);
+            assert!(feedback["content"].as_str().unwrap().contains(code));
+            // Inspect the raw HTTP bytes: parsing as Value would hide the loss.
+            let body = std::str::from_utf8(body).unwrap();
+            assert!(
+                body.contains(&format!(r#""input":{}"#, attempts[i])),
+                "{body}"
+            );
+        }
     }
 
     /// The `max_tokens` value carried by a `/messages` request body.

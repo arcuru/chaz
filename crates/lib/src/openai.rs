@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    backends::{ChatContext, LLMBackend, SendPolicy},
+    backends::{ChatCallOptions, ChatContext, LLMBackend, SendPolicy},
     cache::{CacheAnchor, CacheControl, CacheOptions},
     config::{Backend, ChatTokenLimit, ReasoningControl, ReasoningEffort},
     error::LlmError,
@@ -523,7 +523,7 @@ impl OpenAI {
             model,
             &crate::extensions::context::default_cache_options(),
             None,
-            SendPolicy::Ordinary,
+            ChatCallOptions::default(),
         )
         .await
     }
@@ -534,7 +534,7 @@ impl OpenAI {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
-        send_policy: SendPolicy,
+        ChatCallOptions { send_policy, .. }: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         cache
             .validate(messages)
@@ -859,8 +859,15 @@ impl LLMBackend for OpenAI {
         model: &str,
         cache: &CacheOptions,
     ) -> Result<LLMResponse, LlmError> {
-        self.chat_with_cache_impl(messages, tools, model, cache, None, SendPolicy::Ordinary)
-            .await
+        self.chat_with_cache_impl(
+            messages,
+            tools,
+            model,
+            cache,
+            None,
+            ChatCallOptions::default(),
+        )
+        .await
     }
     async fn chat_with_tools(
         &self,

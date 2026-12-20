@@ -144,7 +144,7 @@ impl BackendClient {
         options: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         with_backend!(self,
-            b => b.chat_with_cache_impl(messages, tools, model, cache, None, options.send_policy).await,
+            b => b.chat_with_cache_impl(messages, tools, model, cache, None, options).await,
             responses => b.chat_with_tools_impl(messages, tools, model, prompt_cache_key, None, options).await
         )
     }
@@ -829,7 +829,7 @@ impl BackendManager {
         let cache = crate::extensions::context::default_cache_options();
         let limit = Some(max_output_tokens.min(backend.max_output_tokens()));
         with_backend!(client,
-            b => b.chat_with_cache_impl(messages, &[], &resolved, &cache, limit, SendPolicy::Ordinary).await,
+            b => b.chat_with_cache_impl(messages, &[], &resolved, &cache, limit, ChatCallOptions::default()).await,
             responses => b.chat_with_tools_impl(messages, &[], &resolved, None, limit, ChatCallOptions::default()).await
         )
     }
