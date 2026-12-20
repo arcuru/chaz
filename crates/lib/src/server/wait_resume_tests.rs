@@ -2142,6 +2142,29 @@ async fn superseded_structured_replies_match_live_context_after_wait_restart() {
         .unwrap();
     b.server.shutdown().await;
     assert_eq!(status.artifact, Some(json!({"done":true})));
+    let session = Session::new(ConversationId(crashed.parent_job), crashed.parent_db).await;
+    let rows = session
+        .turn_transcript(&crashed.checkpoint.attempt_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .context_entries()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.entry_type == EntryType::Message
+                && entry.content == r#"{"done":true}"#)
+            .count(),
+        1
+    );
+    let history = crate::context::replay_turn(&rows, 10000).expect("completed finish history");
+    assert!(
+        matches!(history.last(), Some(RuntimeMessage::ToolResult { call_id, .. }) if call_id == "wait")
+    );
+    assert!(
+        matches!(&rows.last().unwrap().message, TurnTranscriptMessage::ModelResponse { terminal: true, tool_calls, .. } if tool_calls[0].id == "submit")
+    );
     let calls = mock.recorded_calls();
     assert_eq!(calls.len(), 2);
     assert!(wait_result(&calls[1]).contains("grandchild finished"));
@@ -2157,6 +2180,87 @@ async fn superseded_structured_replies_match_live_context_after_wait_restart() {
         prefix,
         live.as_slice(),
         "restart changed the pre-wait context"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fourth_finish_rejection_closes_steering_after_restart() {
+    use crate::session::steering::{JobInputRequest, JobInputState};
+    use runtime::{LLMResponse, RuntimeMessage, ToolCallRequest};
+
+    let fx = Fixture::new("finish-exhausted").await;
+    let contract =
+        crate::output_contract::parse(Some(&serde_json::json!({"type":"object"}))).unwrap();
+    let rejected = (0..3)
+        .map(|i| LLMResponse::ToolCalls {
+            content: None,
+            tool_calls: vec![ToolCallRequest {
+                id: format!("bad-{i}"),
+                name: "finish".into(),
+                arguments: "[]".into(),
+            }],
+            provider_extra: Default::default(),
+            metadata: None,
+        })
+        .collect();
+    let crashed =
+        crash_job_parent_while_waiting_with_contract(&fx, contract.as_ref(), rejected).await;
+    let mock = Arc::new(MockBackend::new());
+    mock.push_text("grandchild finished");
+    mock.push_tool_calls([
+        ("fourth".into(), "finish".into(), "{}".into()),
+        ("skipped".into(), "effect".into(), "{}".into()),
+    ]);
+    mock.push_tool_calls([("too-late".into(), "finish".into(), "{}".into())]);
+    let child = mock.block_next_call();
+    let fourth = mock.block_next_call();
+    let b = fx.start_with(mock.clone()).await;
+    let attempt = &crashed.checkpoint.attempt_id;
+    await_resumed(&b, attempt).await;
+    crashed
+        .registry
+        .publish_agent_job(crashed.grandchild)
+        .await
+        .unwrap();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, child.wait_started())
+        .await
+        .unwrap();
+    child.release();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, fourth.wait_started())
+        .await
+        .unwrap();
+    let job = &crashed.parent_job;
+    let late = JobInputRequest::new(attempt.clone(), "one more try".into());
+    b.server.submit_job_input(job, late.clone()).await.unwrap();
+    fourth.release();
+    let status = b.server.wait_job(job, ASYNC_TEST_TIMEOUT).await.unwrap();
+    b.server.shutdown().await;
+    assert_eq!(status.contract_error, Some("empty_reply"), "{status:?}");
+    assert!(status.artifact.is_none());
+    assert_eq!(mock.recorded_calls().len(), 2);
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 0);
+    let session = Session::new(ConversationId(job.clone()), crashed.parent_db).await;
+    let inputs = session.job_inputs().await.unwrap();
+    let input = inputs.iter().find(|i| i.request == late).unwrap();
+    assert!(!input.incorporated);
+    assert!(
+        matches!(input.state, JobInputState::NotApplied { .. }),
+        "{input:?}"
+    );
+    let rows = session.turn_transcript(attempt).await.unwrap();
+    assert!(
+        matches!(&rows.last().unwrap().message, TurnTranscriptMessage::ModelResponse { terminal: true, tool_calls, .. } if tool_calls.len() == 2)
+    );
+    let history = crate::context::replay_turn(&rows, 10000).expect("exhausted finish history");
+    assert!(
+        matches!(history.last(), Some(RuntimeMessage::ToolResult { call_id, .. }) if call_id == "wait")
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|m| matches!(m, RuntimeMessage::ToolResult { .. }))
+            .count(),
+        4
     );
 }
 

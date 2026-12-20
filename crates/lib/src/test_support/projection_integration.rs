@@ -1201,6 +1201,37 @@ async fn conversation_authority_cannot_edit_instructions() {
 }
 
 #[tokio::test]
+async fn projection_must_preserve_the_contracted_finish_schema() {
+    for hide in [true, false] {
+        let p = probe("editor", move |_, mut request| {
+            if hide {
+                request.tools.retain(|t| t.name != "finish");
+            } else {
+                let finish = request
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.name == "finish")
+                    .unwrap();
+                finish.parameters = json!({"type":"object", "additionalProperties":false});
+            }
+            Ok(request)
+        });
+        let mut fx = Fixture::new(
+            &[&p],
+            &[grant("editor", ProjectionAuthority::FullContext, true)],
+            &["editor"],
+        )
+        .await;
+        fx.ctx.tools.output_contract =
+            crate::output_contract::parse(Some(&json!({"type":"object"}))).unwrap();
+        push_call(&fx.mock, "submit", "finish");
+        let (result, _) = fx.run(prompt(), ModelCallScope::default()).await;
+        assert!(result.unwrap_err().contains("finish schema"));
+        assert!(fx.calls().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn declarations_cannot_expose_or_grant_execution() {
     // Exposing a tool outside the turn's scope is refused.
     let expose = |_: &ProjectionCall<'_>, mut request: ProjectedRequest| {

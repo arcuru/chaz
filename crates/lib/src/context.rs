@@ -864,7 +864,14 @@ fn replay_turn_tagged<'a>(
             // Ordinary terminal text is restored from its final entry.
             // no_reply is a completed host action with no visible final.
             let silent = tool_calls.len() == 1 && tool_calls[0].name == NO_REPLY_TOOL;
-            if (!tool_calls.is_empty() && !silent) || i != sorted.len() {
+            // A terminal finish batch is reply evidence only. Success is
+            // restored from the final entry; on exhaustion even mixed batches
+            // end here without executing siblings. Never replay unpaired calls
+            // (including native provider items) or invent results for them.
+            let finish = tool_calls
+                .iter()
+                .any(|call| call.name == crate::output_contract::FINISH);
+            if (!tool_calls.is_empty() && !silent && !finish) || i != sorted.len() {
                 return None;
             }
             if silent && provider_extra.contains_key(crate::responses::OUTPUT_ITEMS) {
