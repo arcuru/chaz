@@ -41,6 +41,12 @@ stub = importlib.util.module_from_spec(spec)
 sys.dont_write_bytecode = True
 spec.loader.exec_module(stub)
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+APPROVAL_LOG = ",chaz::bridge::tui::bridge_impl=debug"
+
+
+def approval_arms(state):
+    return sum(path.read_bytes().count(b"TUI approval input armed")
+               for path in state.glob("chaz-tui*.log"))
 
 
 def create_agent(config, env, home, overrides):
@@ -104,6 +110,22 @@ class PtyProcess:
     def send(self, text):
         os.write(self.master, text.encode("utf-8"))
 
+    def send_while_stopped(self, text):
+        pid = self.child.pid
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            deadline = time.monotonic() + 3
+            while os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG) is None:
+                if self.child.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError("child did not stop before queuing PTY input")
+                time.sleep(0.01)
+            data = text.encode("utf-8")
+            if os.write(self.master, data) != len(data):
+                raise AssertionError("short write while queuing PTY input")
+        finally:
+            if self.child.poll() is None:
+                os.kill(pid, signal.SIGCONT)
+
     def drain(self, timeout):
         if self.master is None:
             return
@@ -129,16 +151,20 @@ class PtyProcess:
                 raise AssertionError(f"deadline waiting for {text!r}")
 
     def expect_screen(self, text, timeout=20):
+        self.expect_screen_match(re.compile(re.escape(text)), timeout)
+
+    def expect_screen_match(self, pattern, timeout=20):
         deadline = time.monotonic() + timeout
         while True:
             self.drain(min(0.05, max(0, deadline - time.monotonic())))
-            if text in "\n".join(self.screen.display):
-                self.checkpoints.append({"screen_seen": text, "time": time.monotonic()})
-                return
+            screen = "\n".join(self.screen.display)
+            if match := pattern.search(screen):
+                self.checkpoints.append({"screen_seen": match[0], "time": time.monotonic()})
+                return match
             if self.child.poll() is not None:
-                raise AssertionError(f"child exited {self.child.returncode} before screen {text!r}")
+                raise AssertionError(f"child exited {self.child.returncode} before screen matched {pattern.pattern!r}")
             if time.monotonic() >= deadline:
-                raise AssertionError(f"deadline waiting for screen {text!r}:\n" + "\n".join(self.screen.display))
+                raise AssertionError(f"deadline waiting for screen to match {pattern.pattern!r}:\n{screen}")
 
     def request(self, received, timeout=20):
         # Keep reading the PTY so failure artifacts show what the TUI drew.
@@ -151,6 +177,28 @@ class PtyProcess:
             if time.monotonic() >= deadline:
                 raise AssertionError("deadline waiting for a stub request")
             self.drain(min(0.05, max(0, deadline - time.monotonic())))
+
+    def expect_approval_armed(self, state, previous, timeout=10):
+        # A visible frame is not the reader's acknowledgement that the terminal
+        # input queue drained. Wait for both before exercising a fresh decision.
+        self.expect_screen("[y]", timeout=timeout)
+        self.wait_for_approval_arm(state, previous, timeout)
+
+    def wait_for_approval_arm(self, state, previous, timeout):
+        deadline = time.monotonic() + timeout
+        while approval_arms(state) <= previous:
+            if self.child.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError("visible approval did not arm input")
+            self.drain(0.05)
+
+    def confirm_approval(self, state, key="y"):
+        label = {"y": "Approve", "a": "Approve all"}[key]
+        previous = approval_arms(state)
+        self.send(key)
+        challenge = self.expect_screen_match(re.compile(rf"{label}: type ([0-9]{{4}})\b"), timeout=10)
+        self.wait_for_approval_arm(state, previous, timeout=10)
+        # A marked paste must not act as a denial or contaminate the code.
+        self.send("\x1b[200~n\x1b[201~" + challenge[1])
 
     def close(self):
         if self.master is None:
@@ -274,7 +322,7 @@ class Lifecycle(unittest.TestCase):
             home = Path(directory)
             # Deliberately do not inherit provider keys, proxy variables or user paths.
             env = {"PATH": str(home / "bin"), "HOME": directory, "TERM": "xterm-256color",
-                   "LANG": "C.UTF-8", "RUST_LOG": "info"}
+                   "LANG": "C.UTF-8", "RUST_LOG": "info" + APPROVAL_LOG}
             for name in ["CONFIG", "DATA", "STATE", "CACHE", "RUNTIME"]:
                 path = home / name.lower()
                 path.mkdir(mode=0o700)
@@ -322,13 +370,31 @@ default_agents: [chaz]
                 process = PtyProcess([BINARY, "--config", config, *args], env, home)
                 return process
 
-            def quit_cleanly():
-                process.send("\x03")
+            def quit_cleanly(partial_paste=False):
+                if partial_paste:
+                    self.assertIn(b"\x1b[?2004h", process.raw, "bracketed paste was not enabled")
+                    # The quit key and the start of an unfinished paste reach
+                    # the production reader together. Never send the terminator:
+                    # restoration cannot depend on the parser completing it.
+                    process.send_while_stopped("\x03\x1b[200~unfinished")
+                    deadline = time.monotonic() + 3
+                    while True:
+                        flags = termios.tcgetattr(process.slave)[3]
+                        if (b"\x1b[?1049l" in process.raw and b"\x1b[?2004l" in process.raw
+                                and flags & termios.ICANON and flags & termios.ECHO):
+                            break
+                        self.assertLess(time.monotonic(), deadline,
+                                        "incomplete paste blocked terminal restoration")
+                        process.drain(0.05)
+                else:
+                    process.send("\x03")
                 self.assertEqual(process.child.wait(timeout=10), 0)
                 process.drain(0.1)
                 self.assertIn(b"\x1b[?1049l", process.raw, "alternate screen was not restored")
                 self.assertEqual(termios.tcgetattr(process.slave)[3] & (termios.ICANON | termios.ECHO),
                                  termios.ICANON | termios.ECHO, "raw mode was not restored")
+                if partial_paste:
+                    self.assertEqual(process.raw.count(b"\x1b[?1049l"), 1)
                 process.close()
 
             def drain_requests():
@@ -369,7 +435,7 @@ default_agents: [chaz]
                 process.expect("Ctrl+P sessions")
                 process.expect(" > ")
                 prompt = "pty-café-界-e\u0301"
-                process.send(prompt)
+                process.send("\x1b[200~" + prompt + "\x1b[201~")
                 process.expect("pty-café")
                 offset = len(process.raw)
                 process.send("\x13")  # Ctrl+S: Session Settings, not Peer Settings.
@@ -443,6 +509,7 @@ default_agents: [chaz]
                                         ("pty-stop-approval", "\x1b"),
                                         ("pty-stop-shell", "\x1b")]:
                     offset = len(process.raw)
+                    previous_arms = approval_arms(home / "state")
                     process.send(prompt + "\r")
                     self.assertIn(prompt, [m.get("content") for m in process.request(received)
                                            if m.get("role") == "user"])
@@ -463,7 +530,8 @@ default_agents: [chaz]
                     if prompt in ("pty-stop-approval", "pty-stop-shell"):
                         process.expect("Tool approval", offset=offset)
                     if prompt == "pty-stop-shell":
-                        process.send("y")
+                        process.expect_approval_armed(home / "state", previous_arms)
+                        process.confirm_approval(home / "state")
                         deadline = time.monotonic() + 5
                         while not ready.exists():
                             self.assertLess(time.monotonic(), deadline, "shell never started")
@@ -575,7 +643,7 @@ default_agents: [chaz]
                 process.expect("Ctrl+P sessions")
                 process.send("pty-quit-busy\r")
                 process.request(received)
-                quit_cleanly()
+                quit_cleanly(partial_paste=True)
                 self.assertEqual(sessions(), named)
 
                 # --print is unchanged: it runs in the named session and exits.

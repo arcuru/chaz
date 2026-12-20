@@ -23,7 +23,7 @@ from http.server import HTTPServer
 
 sys.dont_write_bytecode = True
 
-from test_lifecycle import BINARY, FIXTURE, ROOT, TARGET, PtyProcess, create_agent, stub
+from test_lifecycle import APPROVAL_LOG, BINARY, FIXTURE, ROOT, TARGET, PtyProcess, approval_arms, create_agent, stub
 
 
 def environment(home):
@@ -499,6 +499,7 @@ default_agents: [chaz]
             with tempfile.TemporaryDirectory(prefix="chaz-approval-pty-") as directory:
                 home = Path(directory)
                 env = environment(home)
+                env["RUST_LOG"] += APPROVAL_LOG
                 config = home / "config.yaml"
                 config.write_text(f'''execution: executor
 state_dir: "{home}/state"
@@ -543,10 +544,25 @@ security:
                             if stale:
                                 process.send("\x1b")
                                 process.expect_screen("Ctrl+S settings")
+                        previous_arms = approval_arms(home / "state")
                         process.send(f"approval-turn-{turn}\r")
-                        process.expect_screen("[y]", timeout=15)
+                        process.expect_approval_armed(home / "state", previous_arms, timeout=15)
                         self.assertEqual(len(calls), 2 * turn + 1,
                                          "tool was decided without a user decision")
+                        if turn == 0 and not stale:
+                            process.send("\x10")  # Hide the live approval in the session picker.
+                            process.expect_screen("New session")
+                            # Return to Chat, then deliver more stale denials than
+                            # one frame can dispatch (64 actions). A draw-only
+                            # fence would arm while some of these n's remain queued.
+                            # Jobs is a FIFO witness after the whole burst, not a sleep.
+                            process.send_while_stopped("\x10" + "n" * 256 + "\x07")
+                            process.expect_screen("Tasks")
+                            self.assertEqual(len(calls), 1, "buffered n denied the tool")
+                            previous_arms = approval_arms(home / "state")
+                            process.send("\x07")  # Fresh return to Chat.
+                            process.expect_approval_armed(home / "state", previous_arms)
+                            self.assertEqual(len(calls), 1, "buffered n decided the tool")
                         process.capture(out / f"prompt-{turn}")
                         process.send("n")  # Every real gated request has an explicit denial.
                         process.expect_screen(f"APPROVAL-FINAL-{2 * turn + 2}")

@@ -18,7 +18,7 @@ import unittest
 sys.dont_write_bytecode = True
 
 from test_interactions import environment, evidence
-from test_lifecycle import BINARY, FIXTURE, PtyProcess, create_agent, stub
+from test_lifecycle import APPROVAL_LOG, BINARY, FIXTURE, PtyProcess, approval_arms, create_agent, stub
 
 
 class Forks(unittest.TestCase):
@@ -57,6 +57,7 @@ class Forks(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="chaz-fork-pty-") as directory:
                 home = Path(directory)
                 env = environment(home)
+                env["RUST_LOG"] += APPROVAL_LOG
                 (home / "bin" / "sh").symlink_to(shutil.which("sh"))
                 counter = home / "tool-count"
                 count_command = f"printf 'executed\\n' >> {shlex.quote(str(counter))}; printf '%s\\n' {result}"
@@ -97,10 +98,11 @@ default_agents: [chaz]
                 try:
                     process = open_chat("outing")
                     process.expect_screen("Ctrl+S settings")
+                    previous_arms = approval_arms(home / "state")
                     process.send(park + "\r")
-                    process.expect_screen("[y]")
+                    process.expect_approval_armed(home / "state", previous_arms)
                     self.assertFalse(counter.exists())
-                    process.send("y")
+                    process.confirm_approval(home / "state", key="a")
                     process.expect_screen("Take the bus or walk.")
                     # Positive controls: one actual executed tool and preserved
                     # private provider data in the original provider exchange.

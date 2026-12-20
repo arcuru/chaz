@@ -305,7 +305,7 @@ async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
     use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
     use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
     let (_instance, mut app) = app_with(Vec::new()).await;
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
     app.active_mut().pending_approval = Some(ApprovalExchange {
         info: ToolApprovalInfo {
             name: "edit_file".into(),
@@ -347,8 +347,9 @@ async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
         .find(|r| matches!(r.target, ClickTarget::ApprovalDeny))
         .unwrap();
     assert_eq!(deny.y, find_fragment(&terminal, "[n] deny").unwrap().1);
+    app.approval_input = app.visible_approval();
     click(&mut app, deny, false);
-    assert_eq!(rx.await.unwrap(), ApprovalDecision::Deny);
+    assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny);
 }
 
 #[tokio::test]
@@ -404,6 +405,7 @@ async fn narrow_approval_clicks_match_painted_labels_with_a_draft() {
         }
         assert_eq!(count, labels.len());
         let (x, y) = click_at.unwrap();
+        app.approval_input = app.visible_approval();
         input::handle_mouse(
             &mut app,
             mouse(MouseEventKind::Down(MouseButton::Left), x, y),
@@ -415,7 +417,7 @@ async fn narrow_approval_clicks_match_painted_labels_with_a_draft() {
 
 #[tokio::test]
 async fn arriving_approval_suspends_completion_without_changing_draft() {
-    use crate::bridge::tui::bridge_impl::{dispatch_mouse, replace_approval};
+    use crate::bridge::tui::bridge_impl::dispatch_mouse;
     use chaz_core::bridge::{ApprovalDecision, ApprovalExchange};
     use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
     let (_instance, mut app) = app_with(Vec::new()).await;
@@ -430,7 +432,6 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
         .iter()
         .find(|r| r.hit(x, y) && matches!(r.target, ClickTarget::CompletionSelect(_)))
         .unwrap();
-    let mut displayed_approval = None;
     let request = || {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let exchange = ApprovalExchange {
@@ -444,7 +445,7 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
         (exchange, rx)
     };
     let (exchange, mut rx) = request();
-    replace_approval(app.active_mut(), exchange, &mut displayed_approval);
+    app.install_approval(app.active_tab, exchange);
     click(&mut app, stale, false);
     let press = |x, y| mouse(MouseEventKind::Down(MouseButton::Left), x, y);
     let redraw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
@@ -452,14 +453,7 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
         terminal.draw(|f| ui_chat(f, app, &[])).unwrap();
         Ok(())
     };
-    dispatch_mouse(
-        &mut app,
-        press(x, y),
-        true,
-        &mut displayed_approval,
-        |app| redraw(&mut before, app),
-    )
-    .unwrap();
+    dispatch_mouse(&mut app, press(x, y), true, |app| redraw(&mut before, app)).unwrap();
     assert_eq!(find_fragment(&before, "[y] approve"), Some((x, y)));
     assert_eq!(
         rx.try_recv(),
@@ -479,15 +473,10 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
 
     // Identical labels and coordinates do not authorize a different exchange.
     let (exchange, mut replacement_rx) = request();
-    replace_approval(app.active_mut(), exchange, &mut displayed_approval);
-    dispatch_mouse(
-        &mut app,
-        press(x, y),
-        true,
-        &mut displayed_approval,
-        |app| redraw(&mut before, app),
-    )
-    .unwrap();
+    app.approval_input = app.visible_approval();
+    assert!(app.approval_input.is_some());
+    app.install_approval(app.active_tab, exchange);
+    dispatch_mouse(&mut app, press(x, y), true, |app| redraw(&mut before, app)).unwrap();
     assert_eq!(
         rx.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
@@ -498,14 +487,20 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
     );
 
     let (x, y) = find_fragment(&before, "[n] deny").unwrap();
-    dispatch_mouse(
-        &mut app,
-        press(x, y),
-        true,
-        &mut displayed_approval,
-        |app| redraw(&mut before, app),
-    )
+    app.approval_input = app.visible_approval();
+    // Even an armed click cannot follow a layout change from deny to approve all.
+    dispatch_mouse(&mut app, press(x, y), true, |app| {
+        let compact = draw(app, 26, 16);
+        assert_eq!(find_fragment(&compact, "approve all"), Some((x, y)));
+        Ok(())
+    })
     .unwrap();
+    assert_eq!(
+        replacement_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    redraw(&mut before, &mut app).unwrap();
+    dispatch_mouse(&mut app, press(x, y), true, |app| redraw(&mut before, app)).unwrap();
     assert_eq!(replacement_rx.try_recv().unwrap(), ApprovalDecision::Deny);
     assert_eq!((&*app.input, app.cursor), ("/", 1));
     let after = draw(&mut app, 80, 16);

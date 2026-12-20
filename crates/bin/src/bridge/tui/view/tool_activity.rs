@@ -34,27 +34,17 @@ pub(super) fn approval_diff(name: &str, args: &str, width: u16, rows: u16) -> Ve
         .unwrap_or_default()
 }
 
-/// Compact approval surface used by Settings, which reserves only four rows.
+/// Settings reserves only four rows and passes no diff.
 pub(super) fn render_approval_panel(
     f: &mut ratatui::Frame,
-    click_regions: &mut Vec<ClickRegion>,
+    app: &mut App,
     area: Rect,
-    tool_name: &str,
-    risk: &str,
-    args: &str,
-) {
-    render_approval_panel_with_diff(f, click_regions, area, tool_name, risk, args, Vec::new());
-}
-
-pub(super) fn render_approval_panel_with_diff(
-    f: &mut ratatui::Frame,
-    click_regions: &mut Vec<ClickRegion>,
-    area: Rect,
-    tool_name: &str,
-    risk: &str,
-    args: &str,
+    info: &chaz_core::tool::ToolApprovalInfo,
     diff: Vec<Line<'static>>,
 ) {
+    let tool_name = &info.name;
+    let risk = &info.risk_level;
+    let args = &info.arguments_display;
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::warn())
@@ -120,10 +110,39 @@ pub(super) fn render_approval_panel_with_diff(
     let mut buttons = Vec::new();
     let row_y = inner.y.saturating_add(lines.len() as u16);
     let mut x = inner.x;
-    if row_y < inner.bottom() {
+    if let Some(code) = &app.approval_code {
+        // The deny hit region also signals that the entire code was painted.
+        let label = if code.approve_all {
+            "Approve all"
+        } else {
+            "Approve"
+        };
+        let mut prompt = format!("{label}: type {}  ", code.digits);
+        let mut deny = "[n] deny";
+        if prompt.len() + deny.len() > width {
+            prompt = format!(
+                "{}: {}  ",
+                if code.approve_all { "all" } else { "y" },
+                code.digits
+            );
+            deny = "[n]";
+        }
+        if inner.height >= 2 && prompt.len() + deny.len() <= width {
+            app.click_regions.push(ClickRegion {
+                x: x + prompt.len() as u16,
+                y: row_y,
+                w: deny.len() as u16,
+                h: 1,
+                target: ClickTarget::ApprovalDeny,
+            });
+            buttons.push(Span::styled(prompt, theme::accent()));
+            buttons.push(Span::styled(deny, theme::error()));
+        }
+    } else if row_y < inner.bottom() {
         for (long, short, color, target) in controls {
-            // If even the compact row won't fit, prioritize the safe refusal.
-            if !compact && !matches!(target, ClickTarget::ApprovalDeny) {
+            // Without room for both the argument preview and compact controls,
+            // keep refusal available but never offer blind approval.
+            if (inner.height < 2 || !compact) && !matches!(target, ClickTarget::ApprovalDeny) {
                 continue;
             }
             let label = if full || (!compact && long.len() <= width) {
@@ -142,7 +161,7 @@ pub(super) fn render_approval_panel_with_diff(
             if end > inner.right() {
                 continue;
             }
-            click_regions.push(ClickRegion {
+            app.click_regions.push(ClickRegion {
                 x: start,
                 y: row_y,
                 w: label.len() as u16,

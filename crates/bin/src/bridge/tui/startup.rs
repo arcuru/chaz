@@ -26,7 +26,10 @@ impl TuiBridge {
         supervised::install_panic_hook();
         let terminal_owner = supervised::TerminalGuard;
         let mut terminal = init_terminal()?;
-        let mut events = EventStream::new();
+        let mut terminal_io = supervised::TerminalIo {
+            events: TerminalInput::new()?,
+            _owner: terminal_owner,
+        };
         let mut app = App::hub(HashSet::new());
         app.backend_available = false;
         app.session_catalog_loading = true;
@@ -81,8 +84,9 @@ impl TuiBridge {
                         }
                     }
                     Ok(()) = stage_rx.changed() => {}
-                    Some(event) = events.next() => {
-                        match event? {
+                    event = terminal_io.events.next() => {
+                        let TerminalEvent::Event(event) = event? else { continue };
+                        match event {
                             Event::Key(key) if key.code == KeyCode::Char('c')
                                 && key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 return match &error {
@@ -107,6 +111,10 @@ impl TuiBridge {
                                 } else if label.is_none() && matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 's' | 'r')) {
                                     app.operations.notice = Some("Backend initializing — action not accepted; Ctrl+C quit".into());
                                 }
+                            }
+                            Event::Paste(text) if label.is_some() && app.overlay.is_none() => {
+                                input::paste_draft(&mut app, text);
+                                app.completion = None;
                             }
                             Event::Mouse(_) | Event::Resize(..) => {}
                             _ => continue,
@@ -142,9 +150,8 @@ impl TuiBridge {
                 ready.built,
                 path,
                 &mut terminal,
-                &mut events,
+                terminal_io,
                 app,
-                terminal_owner,
                 approval_tx,
                 approval_rx,
                 notify_tx,
@@ -154,7 +161,7 @@ impl TuiBridge {
         }
         // Restore before joining write-capable work, including on draw/input errors.
         drop(terminal);
-        drop(terminal_owner);
+        drop(terminal_io);
         cancel_tx.send_replace(true);
         if let Some(mut task) = task {
             match (&mut task.0).await {

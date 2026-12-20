@@ -97,7 +97,7 @@ Approval levels:
 
 How you're asked depends on the surface:
 
-- **Local-execution TUI** — an inline y/n/a prompt.
+- **Local-execution TUI** — an [inline prompt](tui.md#tool-approval). Keyboard approvals require the displayed code; denial and mouse clicks act directly.
 - **Client TUI (`execution: client`)** — no approval prompt for a headless session without an approval transport. The tool does not run; the [transcript shows why](tui.md#tool-approval).
 - **Matrix / Discord** — the daemon posts a 🔒 approval prompt into the room/channel; **react** ✅ approve · ❌ deny · ⏭ approve-all, or reply `!chaz approve` / `!chaz deny`. The decision rides back to the daemon over the session DB. This is **fail-closed**: if no one answers in time, or the bridge is down, the tool is **denied**, never run unsupervised. See [Dumb Transport Bridges → Tool approvals over the session DB](../design/transport_bridges.md#tool-approvals-over-the-session-db) for the mechanism.
 
