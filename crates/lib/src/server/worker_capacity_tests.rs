@@ -1184,15 +1184,14 @@ async fn ambiguous_structured_spawn_arguments_do_not_submit_children() {
     assert_eq!(worker_spawns(&db).await.unwrap().len(), 2);
     let child_calls = child.recorded_calls();
     assert_eq!(child_calls.len(), 2);
-    // A Worker inherits its parent's Agent identity, so its Directive
-    // is rendered as an assistant message in the model context.
+    // The spawn retains its Agent identity, but the assignment is model input.
     assert!(child_calls[0].tools.iter().any(|t| t.name == "finish"));
     assert!(!child_calls[1].tools.iter().any(|t| t.name == "finish"));
     assert!(
         child_calls[1]
             .messages
             .iter()
-            .any(|m| matches!(m, runtime::RuntimeMessage::Assistant(text) if text == "legacy"))
+            .any(|m| matches!(m, runtime::RuntimeMessage::User(text) if text == "legacy"))
     );
     approval_task.abort();
     server.shutdown().await;
@@ -1301,6 +1300,48 @@ async fn prepared_worker_reference_and_catalog_are_not_execution_requests() {
             .get(&child.root_id().to_string())
             .is_none()
     );
+    let id = child.root_id().to_string();
+    observer
+        .registry
+        .set_session_name(&id, "stranded-worker".into())
+        .await
+        .unwrap();
+    // Same lookup and registration path as executor-mode CLI named reopen.
+    let (_, reopened) = observer
+        .registry
+        .resolve_session("stranded-worker")
+        .await
+        .unwrap();
+    assert_eq!(reopened.root_id(), child.root_id());
+    let backend =
+        BackendManager::with_mock(model.clone(), crate::test_support::empty_secrets().await);
+    let registration = observer
+        .register_session(&reopened, backend.clone(), Some("default".into()), None)
+        .await;
+    let watch = observer
+        .watch_session(&reopened, backend.clone(), Some("default".into()), None)
+        .await;
+    assert!(observer.process_session(&id).await.unwrap().is_none());
+    assert!(
+        registration.is_err(),
+        "named reopen installed an ordinary runtime"
+    );
+    assert!(
+        watch.is_err(),
+        "generic watch installed an ordinary runtime"
+    );
+    // Dispatch must also reject a stale ordinary runtime, independently of
+    // both registration guards. An ordinary runtime carries no Worker scope.
+    observer
+        .watch_session(&parent, backend, Some("default".into()), None)
+        .await
+        .unwrap();
+    {
+        let mut runtimes = observer.sessions.lock().await;
+        let ordinary = runtimes.remove(&parent.root_id().to_string()).unwrap();
+        runtimes.insert(id.clone(), ordinary);
+    }
+    assert!(observer.process_session(&id).await.unwrap().is_none());
     observer.shutdown().await;
     let session = Session::new(ConversationId(child.root_id().to_string()), child.clone()).await;
     assert_eq!(session.entries().len(), 1);
@@ -1587,6 +1628,13 @@ async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
     assert!(tool_result(&parent, "spawn").contains(child_id));
     let (_, child_db) = registry.open_worker_session(child_id).await.unwrap();
     assert!(child.recorded_calls().is_empty());
+    assert!(
+        server
+            .watch_session(&child_db, backend.clone(), None, None)
+            .await
+            .is_err(),
+        "generic watch must not overwrite the live Worker"
+    );
     let opted_in = config.tools.take();
     adb.write_config(&config).await.unwrap();
     server.mark_startup_ready();
@@ -1711,6 +1759,7 @@ async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
     assert_eq!(sync.call.attempt_id, background.call.attempt_id);
     let parent_session = Session::new(sid.clone(), db.clone()).await;
     let child_session = Session::new(ConversationId(child_id.clone()), child_db.clone()).await;
+    let mut last_terminal = None;
     for (turn, request, call, sequence, reply) in [
         (spawn, &spawn_request, "spawn", 0, first_reply),
         (sync, &send_request, "sync-send", 0, artifact),
@@ -1733,7 +1782,20 @@ async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
             .unwrap()
             .unwrap();
         assert_eq!(outcome.terminal, WorkerTerminal::Reply);
-        assert_eq!(entry.unwrap().content, reply);
+        let entry = entry.unwrap();
+        assert_eq!(entry.content, reply);
+        let (_, directive) = child_session
+            .entries_with_ids()
+            .find(|(id, _)| *id == &turn.directive_id)
+            .unwrap();
+        assert_eq!(
+            directive.sender, "default",
+            "Worker role changes must not rewrite persisted sender"
+        );
+        if let Some(terminal) = last_terminal {
+            assert!(directive.timestamp > terminal);
+        }
+        last_terminal = Some(entry.timestamp);
         let attempt = child_session
             .read_turn_attempt(&outcome.attempt_id)
             .await
@@ -1770,26 +1832,38 @@ async fn worker_send_continues_one_child_and_wait_joins_the_latest_send() {
             && tool.parameters["properties"]["count"]["type"] == "integer")
     );
     assert!(!calls[3].tools.iter().any(|tool| tool.name == "finish"));
-    let history = [initial, first_reply, followup, artifact, last];
-    for (call, expected) in [(2, &history[..3]), (3, &history[..])] {
+    let history = [
+        (true, initial),
+        (false, first_reply),
+        (true, followup),
+        (false, artifact),
+        (true, last),
+    ];
+    for (call, expected) in [(0, &history[..1]), (2, &history[..3]), (3, &history[..])] {
         let mut messages = calls[call]
             .messages
             .iter()
             .filter_map(|message| match message {
-                runtime::RuntimeMessage::User(body) | runtime::RuntimeMessage::Assistant(body) => {
-                    Some(body)
-                }
+                runtime::RuntimeMessage::User(body) => Some((true, body)),
+                runtime::RuntimeMessage::Assistant(body) => Some((false, body)),
                 runtime::RuntimeMessage::AssistantWithExtra {
                     content: Some(body),
                     ..
-                } => Some(body),
+                } => Some((false, body)),
                 _ => None,
             });
-        for &text in expected {
-            assert!(
-                messages.any(|body| body.contains(text)),
-                "child call {call} missing {text:?} in order: {:?}",
-                calls[call].messages
+        for &(user, text) in expected {
+            let (actual_user, _) = messages
+                .find(|(_, body)| body.contains(text))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "child call {call} missing {text:?} in order: {:?}",
+                        calls[call].messages
+                    )
+                });
+            assert_eq!(
+                actual_user, user,
+                "child call {call}: wrong role for {text:?}"
             );
         }
     }

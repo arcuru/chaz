@@ -547,7 +547,7 @@ pub(super) fn navigate(
     let backend = backend.clone();
     let tx = tx.clone();
     operations::submit(app, false, None, async move {
-        let (target, call, child) = match destination {
+        let (target, call, directive) = match destination {
             Destination::Child(spawn) => {
                 let (_, child) = server
                     .registry()
@@ -563,7 +563,7 @@ pub(super) fn navigate(
                 {
                     return Err("referenced transcript is not a Worker".into());
                 }
-                (child, None, true)
+                (child, None, Some(spawn.directive_id.to_string()))
             }
             Destination::Parent(spawn) => {
                 let origin = worker_links::worker_origin(&source)
@@ -586,7 +586,7 @@ pub(super) fn navigate(
                 worker_links::verify_worker_spawn(&parent, &source, &spawn)
                     .await
                     .map_err(|e| e.to_string())?;
-                (parent, Some(spawn.call), false)
+                (parent, Some(spawn.call), None)
             }
         };
         // Both destinations are observers, including ordinary parents.
@@ -596,8 +596,16 @@ pub(super) fn navigate(
                 inspect(&server, &backend, target, tx).await
             }))
             .await?;
-        if child {
-            tab.scroll_offset = u16::MAX;
+        if let Some(directive) = directive {
+            if !tab
+                .live
+                .entry_ids
+                .iter()
+                .any(|id| id.as_ref() == Some(&directive))
+            {
+                return Err("Worker Directive unavailable in the observed transcript".into());
+            }
+            tab.live.jump_worker_directive = Some(directive);
         } else if let Some(call) = call {
             tab.live.jump_call = tab
                 .live

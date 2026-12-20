@@ -934,6 +934,34 @@ pub async fn latest_worker_outcome(
     latest_worker_outcome_in_txn(&db.new_transaction().await?, directive).await
 }
 
+/// Admission reads both exact child links and the prior completion from the
+/// same snapshot as the next Directive. A no-reply outcome still has a floor.
+pub(crate) async fn worker_completion_floor(
+    parent: &Database,
+    child: &Database,
+    txn: &Transaction,
+    original: &WorkerSpawn,
+    previous: &WorkerSpawn,
+) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let original_entry = verify_worker_child_in_txn(parent, child, txn, original).await?;
+    let previous_entry = if previous == original {
+        original_entry
+    } else {
+        verify_worker_child_in_txn(parent, child, txn, previous).await?
+    };
+    let Some((attempt, _, final_entry)) =
+        latest_worker_completion(txn, &previous.directive_id).await?
+    else {
+        return Ok(None);
+    };
+    let completed_at = attempt
+        .completed_at
+        .ok_or_else(|| anyhow::anyhow!("Worker completion has no timestamp"))?;
+    Ok(Some(completed_at.max(previous_entry.timestamp).max(
+        final_entry.map_or(completed_at, |entry| entry.timestamp),
+    )))
+}
+
 pub(crate) struct WorkerResult {
     pub outcome: WorkerOutcome,
     pub entry: Option<SessionEntry>,
@@ -967,18 +995,25 @@ async fn latest_worker_outcome_in_txn(
     txn: &Transaction,
     directive: &TurnRequestId,
 ) -> anyhow::Result<Option<(WorkerOutcome, Option<SessionEntry>)>> {
+    Ok(latest_worker_completion(txn, directive)
+        .await?
+        .map(|(_, outcome, entry)| (outcome, entry)))
+}
+
+async fn latest_worker_completion(
+    txn: &Transaction,
+    directive: &TurnRequestId,
+) -> anyhow::Result<Option<(TurnAttempt, WorkerOutcome, Option<SessionEntry>)>> {
     let Some(attempt) = latest_attempt_in_txn(txn, directive).await? else {
         return Ok(None);
     };
     if attempt.status != super::TurnAttemptStatus::Completed {
         return Ok(None);
     }
-    let outcome = completed_outcome_in_txn(txn, &attempt).await?;
-    anyhow::ensure!(
-        outcome.is_some(),
-        "completed Worker has no committed outcome"
-    );
-    Ok(outcome)
+    let (outcome, entry) = completed_outcome_in_txn(txn, &attempt)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("completed Worker has no committed outcome"))?;
+    Ok(Some((attempt, outcome, entry)))
 }
 
 async fn latest_attempt_in_txn(

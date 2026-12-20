@@ -69,6 +69,10 @@ impl CompletedWorkers {
 }
 
 impl WorkerPrompt {
+    pub(super) async fn permits(&self, id: &TurnRequestId) -> bool {
+        matches!(&*self.current.lock().await, State::Live(request) if request.id == *id)
+    }
+
     pub(super) async fn scope_for(
         &self,
         id: &TurnRequestId,
@@ -156,7 +160,7 @@ impl Server {
         &self,
         ctx: &ToolContext,
         id: &str,
-        directive: SessionEntry,
+        content: String,
         contract: Option<&output_contract::Contract>,
     ) -> anyhow::Result<WorkerSpawn> {
         let call = ctx
@@ -211,17 +215,21 @@ impl Server {
             "Worker writer does not match parent signer"
         );
         session::jobs::require_observer_write(&child).await?;
-        worker_links::verify_worker_child(&parent, &child, &original).await?;
-        if previous != &original {
-            worker_links::verify_worker_child(&parent, &child, previous).await?;
-        }
-        if worker_links::latest_worker_outcome(&child, &previous.directive_id)
-            .await?
-            .is_none()
-        {
-            return Err(SendFailure::Busy.into());
-        }
         let txn = child.new_transaction().await?;
+        let after =
+            worker_links::worker_completion_floor(&parent, &child, &txn, &original, previous)
+                .await?
+                .ok_or(SendFailure::Busy)?;
+        // Sample the clock under admission, after observing the exact prior
+        // outcome. History uses timestamps before row IDs, so a tie is unsafe.
+        let directive = SessionEntry {
+            sender: ctx.agent_name.clone(),
+            content,
+            timestamp: followup_timestamp(chrono::Utc::now(), after)?,
+            entry_type: crate::session::EntryType::Directive,
+            metadata: None,
+            routing: None,
+        };
         let directive_id = TurnRequestId::parse(
             txn.get_store::<eidetica::store::Table<SessionEntry>>("entries")
                 .await?
@@ -268,6 +276,32 @@ impl Server {
         }));
         Ok(send)
     }
+}
+
+fn followup_timestamp(
+    now: chrono::DateTime<chrono::Utc>,
+    after: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    if now > after {
+        return Ok(now);
+    }
+    after
+        .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
+        .ok_or_else(|| anyhow::anyhow!("Worker history timestamp cannot advance"))
+}
+
+#[cfg(test)]
+#[test]
+fn worker_followup_sorts_after_terminal_with_a_stale_or_tied_clock() {
+    use chrono::{DateTime, TimeDelta};
+    let terminal = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later = terminal + TimeDelta::seconds(1);
+    for now in [terminal - TimeDelta::seconds(1), terminal] {
+        let next = followup_timestamp(now, terminal).unwrap();
+        // The new row key would sort first if the timestamps tied.
+        assert!((next, "a-followup") > (terminal, "z-terminal"));
+    }
+    assert_eq!(followup_timestamp(later, terminal).unwrap(), later);
 }
 
 #[cfg(test)]

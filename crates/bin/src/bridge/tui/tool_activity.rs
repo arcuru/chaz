@@ -97,6 +97,20 @@ impl ToolRun {
 }
 
 impl CallKey {
+    fn from_worker(call: &chaz_core::session::worker_links::WorkerCallSite) -> Self {
+        Self {
+            run: RunKey {
+                request: call.request_id.to_string(),
+                attempt: call.attempt_id.clone(),
+                execution: call.execution_id.clone(),
+                agent: call.agent.clone(),
+            },
+            model_sequence: call.model_sequence,
+            index: call.call_index,
+            id: call.call_id.clone(),
+        }
+    }
+
     pub(super) fn matches_worker(
         &self,
         call: &chaz_core::session::worker_links::WorkerCallSite,
@@ -197,19 +211,24 @@ impl ToolActivity {
         &mut self,
         turns: &[chaz_core::session::worker_links::WorkerSpawn],
     ) {
+        let mut by_call = HashMap::with_capacity(turns.len());
+        for turn in turns {
+            by_call
+                .entry(CallKey::from_worker(&turn.call))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(turn));
+        }
         for item in &mut self.items {
             if !matches!(item.name.as_str(), "spawn_worker" | "worker_send") {
                 continue;
             }
-            let mut matches = turns
-                .iter()
-                .filter(|turn| item.key.matches_worker(&turn.call));
-            let turn = matches.next();
-            item.worker = if matches.next().is_some() {
-                self.worker_error = Some("conflicting Worker references".into());
-                None
-            } else {
-                turn.cloned()
+            item.worker = match by_call.get(&item.key) {
+                Some(Some(turn)) => Some((*turn).clone()),
+                Some(None) => {
+                    self.worker_error = Some("conflicting Worker references".into());
+                    None
+                }
+                None => None,
             };
         }
     }

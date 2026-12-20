@@ -1639,6 +1639,155 @@ async fn open_workers_picker_refreshes_on_parent_only_write_in_transcript_order(
 }
 
 #[tokio::test]
+async fn worker_navigation_focuses_the_selected_followup_in_new_and_existing_tabs() {
+    use crate::bridge::tui::{operations, presentation, workers};
+    use chaz_core::session::worker_links::{WorkerCallSite, WorkerOrigin, WorkerSpawn};
+
+    let (_instance, server, backend, mut app) = super::list_tests::fixture().await;
+    let parent = app.active().session_db.clone();
+    let parent_id = parent.root_id().to_string();
+    let (child_id, child) = server
+        .registry()
+        .create_child_session(&parent_id, Some("spawn:fixture"))
+        .await
+        .unwrap();
+    let mut child_session = Session::new(child_id, child.clone()).await;
+    let parent_session = Session::new(
+        chaz_core::types::ConversationId(parent_id.clone()),
+        parent.clone(),
+    )
+    .await;
+    let attempt = parent_session
+        .start_turn_attempt(TurnRequestId::parse("parent"))
+        .await
+        .unwrap();
+    let txn = child.new_transaction().await.unwrap();
+    txn.get_store::<Table<WorkerOrigin>>("worker_origin_v1")
+        .await
+        .unwrap()
+        .set(
+            "origin",
+            WorkerOrigin {
+                version: 1,
+                parent_session_id: parent_id,
+                spawn_id: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let mut turns = Vec::new();
+    for (i, assignment) in [
+        "Initial assignment",
+        "First selected follow-up",
+        "Second selected follow-up",
+        "Missing assignment",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = i as u64;
+        let mut response = model(sequence, 1, "Parent prose");
+        let TurnTranscriptMessage::ModelResponse { tool_calls, .. } = &mut response else {
+            unreachable!()
+        };
+        tool_calls[0].name = if i == 0 {
+            "spawn_worker"
+        } else {
+            "worker_send"
+        }
+        .into();
+        let call = WorkerCallSite {
+            request_id: attempt.request_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            execution_id: None,
+            agent: "chaz".into(),
+            model_sequence: sequence,
+            call_index: 0,
+            call_id: tool_calls[0].id.clone(),
+        };
+        append(&parent_session, record(&attempt, sequence, response)).await;
+        let directive_id = if i < 3 {
+            let mut directive = entry("chaz", assignment, EntryType::Directive);
+            directive.timestamp = attempt.started_at + chrono::Duration::seconds(sequence as i64);
+            let id = child_session.add_entry(directive).await.unwrap();
+            let mut padding = entry(
+                "chaz",
+                &"Transcript padding\n".repeat(40),
+                EntryType::Message,
+            );
+            padding.timestamp =
+                attempt.started_at + chrono::Duration::milliseconds(sequence as i64 * 1_000 + 500);
+            child_session.add_entry(padding).await.unwrap();
+            id
+        } else {
+            TurnRequestId::parse("uncommitted")
+        };
+        let turn = WorkerSpawn {
+            version: 1,
+            spawn_id: "fixture".into(),
+            child_session_id: child.root_id().to_string(),
+            directive_id,
+            call,
+        };
+        let txn = parent.new_transaction().await.unwrap();
+        let (table, key) = if i == 0 {
+            ("worker_spawns_v1", "fixture".into())
+        } else {
+            ("worker_sends_v1", format!("fixture:{i:020}"))
+        };
+        txn.get_store::<Table<WorkerSpawn>>(table)
+            .await
+            .unwrap()
+            .set(key, turn.clone())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        turns.push(turn);
+    }
+    let (notify, _) = presentation::channel();
+    for (i, text) in [
+        (1, "First selected follow-up"),
+        (2, "Second selected follow-up"),
+        (3, "Missing assignment"),
+    ] {
+        app.set_active_tab(0);
+        workers::navigate(
+            &mut app,
+            &server,
+            &backend,
+            &notify,
+            workers::Destination::Child(turns[i].clone()),
+        );
+        let completion =
+            tokio::time::timeout(std::time::Duration::from_secs(5), app.operations.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        operations::apply(&mut app, completion);
+        if i == 3 {
+            assert_eq!(
+                app.active_tab, 0,
+                "an uncommitted Directive must not navigate"
+            );
+            assert!(
+                !app.operations.indicator().is_empty(),
+                "keep the missing reference diagnostic"
+            );
+            break;
+        }
+        assert_eq!(app.tabs.len(), 2, "reuse the existing Worker tab");
+        assert!(app.active().live.worker_observer);
+        let terminal = draw(&mut app, 85, 16);
+        assert!(
+            find_fragment(&terminal, text).is_some(),
+            "{text} is outside the rendered viewport"
+        );
+        assert!(find_fragment(&terminal, "Initial assignment").is_none());
+    }
+}
+
+#[tokio::test]
 async fn worker_followups_keep_chronology_and_directive_scoped_evidence() {
     use crate::bridge::tui::workers;
     use chaz_core::session::{
@@ -1886,4 +2035,15 @@ async fn worker_followups_keep_chronology_and_directive_scoped_evidence() {
         .find("child evidence not loaded · Worker follow-up (async) · requested: follow-up 1")
         .unwrap();
     assert!(first_line < second_line);
+    app.tabs[0]
+        .live
+        .tool_activity
+        .link_worker_turns(&[first.clone(), second.clone(), first]);
+    let projection = &app.tabs[0].live.tool_activity;
+    assert!(projection.items[2].worker.is_none());
+    assert_eq!(projection.items[3].worker.as_ref(), Some(&second));
+    assert_eq!(
+        projection.worker_error.as_deref(),
+        Some("conflicting Worker references")
+    );
 }

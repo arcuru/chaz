@@ -403,19 +403,7 @@ impl Tool for WorkerSend {
             }
             let server = self.server.get().ok_or("Server not initialized")?;
             let send = server
-                .send_worker(
-                    ctx,
-                    &id,
-                    SessionEntry {
-                        sender: ctx.agent_name.clone(),
-                        content,
-                        timestamp: chrono::Utc::now(),
-                        entry_type: EntryType::Directive,
-                        metadata: None,
-                        routing: None,
-                    },
-                    contract.as_ref(),
-                )
+                .send_worker(ctx, &id, content, contract.as_ref())
                 .await
                 .map_err(|error| {
                     tracing::debug!(%error, "Worker follow-up unavailable");

@@ -1899,8 +1899,15 @@ impl Server {
     ) -> anyhow::Result<()> {
         let session_db_id = session_db.root_id().to_string();
 
+        Self::require_ordinary_session(session_db).await?;
         {
             let mut sessions = self.sessions.lock().await;
+            anyhow::ensure!(
+                sessions
+                    .get(&session_db_id)
+                    .is_none_or(|runtime| runtime.worker_prompt.is_none()),
+                "cannot replace a live Worker runtime"
+            );
             sessions.insert(
                 session_db_id.clone(),
                 SessionRuntime {
@@ -2033,7 +2040,16 @@ impl Server {
         if crate::session::jobs::is_job_session(session_db).await {
             anyhow::bail!("job session requires executor admission");
         }
+        Self::require_ordinary_session(session_db).await?;
         Session::ensure_turn_schema_baseline_from(session_db, None).await
+    }
+
+    async fn require_ordinary_session(session_db: &eidetica::Database) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !crate::session::workers::is_worker_session(session_db).await?,
+            "Worker session requires live executor admission; inspect its transcript instead"
+        );
+        Ok(())
     }
 
     /// Called with the per-session registration lock, after preparation and
@@ -2535,6 +2551,23 @@ impl Server {
             .registry
             .open_session_with_signer(session_db_id)
             .await?;
+        // A durable Worker transcript (including a committed, unstarted
+        // Directive) cannot reconstruct its process-local issuance.
+        let is_worker = crate::session::workers::is_worker_session(&session_db).await?;
+        let worker = if is_worker {
+            let Some(worker) = self
+                .sessions
+                .lock()
+                .await
+                .get(session_db_id)
+                .and_then(|runtime| runtime.worker_prompt.clone())
+            else {
+                return Ok(None);
+            };
+            Some(worker)
+        } else {
+            None
+        };
         Session::require_legacy_history(&session_db).await?;
         let job_authority = if crate::session::jobs::is_job_session(&session_db).await {
             Some(
@@ -2590,7 +2623,11 @@ impl Server {
             return Ok(None); // the lightweight waiter owns this reservation
         }
         let live_attempts = self.live_attempts.lock().await.clone();
-        let command = session.next_command_request(&live_attempts).await?;
+        let command = if is_worker {
+            None
+        } else {
+            session.next_command_request(&live_attempts).await?
+        };
         let queued = session
             .next_turn_request(|name| self.agents.get(name).is_some(), &live_attempts)
             .await?;
@@ -2599,7 +2636,8 @@ impl Server {
             .map(|(id, entry)| (id.clone(), entry.clone()));
         let agent_mention = match latest_session_entry {
             Some((entry_id, entry))
-                if entry.entry_type == EntryType::Message
+                if !is_worker
+                    && entry.entry_type == EntryType::Message
                     && self.agents.get(&entry.sender).is_some() =>
             {
                 match session
@@ -2655,7 +2693,8 @@ impl Server {
         }
         // An exact checkpointed wait from a previous process resumes before
         // newer work, just as its live turn would have kept the session busy.
-        if let Some((request, plan)) = self.find_resumable_wait(&session, &live_attempts).await
+        if !is_worker
+            && let Some((request, plan)) = self.find_resumable_wait(&session, &live_attempts).await
             && let Some(outcome) = self
                 .resume_checkpointed_wait(
                     session_db_id,
@@ -2673,6 +2712,12 @@ impl Server {
         let Some((request, existing_attempt_id)) = queued.or(agent_mention) else {
             return Ok(None);
         };
+        if let Some(worker) = &worker
+            && (request.entry.entry_type != EntryType::Directive
+                || !worker.permits(&request.id).await)
+        {
+            return Ok(None);
+        }
         if let Some(job) = &job_authority {
             let progress = crate::session::jobs::input::Progress::read(&session_db, job).await?;
             if progress.pending.is_some() {
@@ -2775,7 +2820,7 @@ impl Server {
         let (backend, agent_override, approval_tx, spawn_ctx) = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_db_id) {
-                Some(m) => (
+                Some(m) if !is_worker || m.worker_prompt.is_some() => (
                     m.backend.clone(),
                     m.agent_override.clone(),
                     m.approval_tx.clone(),
@@ -2797,7 +2842,7 @@ impl Server {
                         turns: self.turns.clone(),
                     },
                 ),
-                None => {
+                _ => {
                     // Session not registered for processing — clear lock and bail.
                     self.processing.lock().await.remove(session_db_id);
                     return Ok(None);
@@ -4244,6 +4289,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     max_context_tokens,
                 );
                 let mut builder = ContextBuilder::from_history(&view, &agent_name, &system_prompt, &context_config);
+                if spawn.worker_prompt.is_some() {
+                    builder = builder.with_worker_directives();
+                }
                 if let Some(attachment) = &attachment {
                     builder = builder.with_attachment(attachment);
                 }
@@ -4491,7 +4539,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 );
             } else {
                 let late = branch_id.as_ref().and_then(|_| crate::session::jobs::job_terminal_for(final_entry.as_ref()));
-                if let Err(error) = recorder.complete(&mut s, final_entry, outbound).await {
+                // Settlement reads and writes job/Worker evidence through
+                // nested storage futures. Keep it off the executor poll stack.
+                if let Err(error) = Box::pin(recorder.complete(&mut s, final_entry, outbound)).await {
                     error!("Failed to complete turn attempt for {session_db_id}: {error}");
                     if let Some(terminal) = late
                         && let Err(error) = recorder.preserve_undelivered(&claim_db, terminal).await
