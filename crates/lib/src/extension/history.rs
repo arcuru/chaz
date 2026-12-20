@@ -3,7 +3,7 @@
 //! membership, source-tool visibility, and a completed coherent transcript.
 use crate::{
     extension::projection::ContextSource,
-    runtime::{ToolCallRequest, ToolResultOutcome},
+    runtime::ToolCallRequest,
     session::{Session, TurnTranscriptMessage, TurnTranscriptRecord},
     tool::ScopedTools,
 };
@@ -162,12 +162,15 @@ impl ScopedHistory {
                             model_sequence,
                             call_id,
                             name,
-                            outcome: ToolResultOutcome::Success,
+                            outcome,
                             ..
                         } = &r.message
                         else {
                             return None;
                         };
+                        if !outcome.is_success() {
+                            return None;
+                        }
                         visible.get(name)?;
                         let (_, call) = calls
                             .iter()
