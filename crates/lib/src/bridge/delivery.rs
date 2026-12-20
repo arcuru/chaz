@@ -32,6 +32,7 @@
 //! trigger a pass, so whichever arrives first resumes delivery.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -286,6 +287,8 @@ pub struct DeliveryReconciler {
     send: Box<SendFn>,
     backoff: Box<BackoffFn>,
     state: Mutex<ReconcileState>,
+    // None is idle; Some holds the dirty bit for the active callback task.
+    callback_work: StdMutex<Option<bool>>,
     scope: Option<OutboundScope>,
     stop: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
@@ -412,6 +415,7 @@ impl DeliveryReconciler {
                 retry_attempt: 0,
                 retry_scheduled: false,
             }),
+            callback_work: StdMutex::new(None),
             scope,
             stop,
             shutdown: watch::channel(false).0,
@@ -425,17 +429,8 @@ impl DeliveryReconciler {
             .on_write(move |latest, _| {
                 if latest != &baseline
                     && let Some(reconciler) = weak.upgrade()
-                    && !reconciler.is_stopped()
                 {
-                    // Reconciliation can itself write a receipt. For scoped
-                    // delivery, that work also outlives an isolated runtime.
-                    let runtime = reconciler
-                        .scope
-                        .as_ref()
-                        .map_or_else(tokio::runtime::Handle::current, |scope| {
-                            scope.runtime().clone()
-                        });
-                    runtime.spawn(async move { reconciler.run_pass().await });
+                    reconciler.wake_callback();
                 }
                 std::future::ready(Ok(()))
             })
@@ -443,6 +438,42 @@ impl DeliveryReconciler {
             .detach();
         this.run_pass().await;
         Ok(this)
+    }
+
+    fn wake_callback(self: Arc<Self>) {
+        if self.is_stopped() {
+            return;
+        }
+        {
+            let mut work = self.callback_work.lock().unwrap();
+            if work.is_some() {
+                *work = Some(true);
+                return;
+            }
+            *work = Some(false);
+        }
+        // Reconciliation can itself write a receipt. For scoped delivery,
+        // this work also outlives the isolated runtime.
+        let runtime = self
+            .scope
+            .as_ref()
+            .map_or_else(tokio::runtime::Handle::current, |scope| {
+                scope.runtime().clone()
+            });
+        runtime.spawn(async move {
+            loop {
+                self.run_pass().await;
+                let mut work = self.callback_work.lock().unwrap();
+                if *work == Some(true) {
+                    *work = Some(false);
+                } else {
+                    // Decide and relinquish under the same lock: the next
+                    // notification either dirties this task or starts a new one.
+                    *work = None;
+                    break;
+                }
+            }
+        });
     }
 
     pub fn binding(&self) -> &DeliveryBinding {
@@ -1212,6 +1243,69 @@ mod tests {
             DeliveryProgress::default(),
             "a cancelled send must not be acknowledged"
         );
+    }
+
+    #[tokio::test]
+    async fn callback_burst_while_send_is_blocked_coalesces_and_delivers_tail() {
+        let fx = fixture().await;
+        let wire = Arc::new(Transport::default());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reconciler = DeliveryReconciler::attach(
+            fx.session_db.clone(),
+            fx.store.clone(),
+            binding("room", &fx.session_db),
+            fx.agents.clone(),
+            "default".into(),
+            one_chunk,
+            {
+                let (started, release) = (started.clone(), release.clone());
+                let send = wire.send_fn();
+                move |chunk| {
+                    let (started, release) = (started.clone(), release.clone());
+                    let block = chunk.body == "head";
+                    let send = send(chunk);
+                    Box::pin(async move {
+                        if block {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        send.await
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        write(&fx.session_db, "default", "head").await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        write(&fx.session_db, "default", "tail").await;
+        wait_until("tail notification while blocked", async || {
+            *reconciler.callback_work.lock().unwrap() == Some(true)
+        })
+        .await;
+
+        // Drive the same entry point as on_write so upstream notification
+        // coalescing cannot hide a regression in our own task admission.
+        for _ in 0..32 {
+            reconciler.clone().wake_callback();
+        }
+        assert_eq!(
+            Arc::strong_count(&reconciler),
+            2,
+            "only the test and one callback task retain the reconciler"
+        );
+
+        release.notify_one();
+        wait_until("callback backlog to drain", async || {
+            reconciler.callback_work.lock().unwrap().is_none()
+        })
+        .await;
+        assert_eq!(wire.bodies().await, ["head", "tail"]);
+        reconciler.stop();
     }
 
     #[tokio::test]

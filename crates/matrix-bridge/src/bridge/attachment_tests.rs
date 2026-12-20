@@ -17,6 +17,17 @@ const LOGIN: &str = "@bot:example.com";
 const ROOM: &str = "!one:example.com";
 const OTHER_ROOM: &str = "!two:example.com";
 
+fn channels(stopped: tokio::sync::watch::Receiver<bool>) -> Channels {
+    Channels {
+        outbound: OutboundScope::new(stopped.clone()),
+        ack_gate: Default::default(),
+        bindings: Mutex::new(Some(HashMap::new())),
+        stopped,
+        observer_tasks: Default::default(),
+        feedback: Default::default(),
+    }
+}
+
 struct Fixture {
     _instance: Instance,
     registry: Arc<SessionRegistry>,
@@ -149,12 +160,7 @@ async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
         .await
         .unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let attached = Arc::new(Channels {
-        bindings: Mutex::new(Some(HashMap::new())),
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
-    });
+    let attached = Arc::new(channels(stopped));
     let startup = Arc::new(HashMap::from([(
         ROOM.into(),
         Arc::new(bootstrap::StartupRoom::default()),
@@ -806,9 +812,7 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let attached = Arc::new(Channels {
         bindings: Mutex::new(None), // fail at install, after the durable replacement
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
+        ..channels(stopped)
     });
     let approvals = Arc::new(ApprovalRelay {
         slots: Mutex::default(),
@@ -957,12 +961,7 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
         };
         let server = fx.server().await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let attached = Arc::new(Channels {
-            bindings: Mutex::new(Some(HashMap::new())),
-            stopped,
-            observer_tasks: Default::default(),
-            feedback: Default::default(),
-        });
+        let attached = Arc::new(channels(stopped));
         let pending = Arc::new(ApprovalRelay {
             slots: Mutex::new(HashMap::new()),
         });
@@ -1088,12 +1087,7 @@ async fn reattach_waits_for_the_old_observers_to_finish() {
     let server = fx.server().await;
     let (http, room) = mock_room().await;
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    let attached = Arc::new(Channels {
-        bindings: Mutex::new(Some(HashMap::new())),
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
-    });
+    let attached = Arc::new(channels(stopped));
     let pending = Arc::new(ApprovalRelay {
         slots: Mutex::new(HashMap::new()),
     });
@@ -1285,12 +1279,7 @@ async fn matrix_response_stop_drains_only_acknowledged_chunks() {
         }
         let attach = async || {
             let (stop, stopped) = tokio::sync::watch::channel(false);
-            let attached = Arc::new(Channels {
-                bindings: Mutex::new(Some(HashMap::new())),
-                stopped,
-                observer_tasks: Default::default(),
-                feedback: Default::default(),
-            });
+            let attached = Arc::new(channels(stopped));
             attach_once(
                 &attached,
                 &db,
@@ -1376,6 +1365,133 @@ async fn matrix_response_stop_drains_only_acknowledged_chunks() {
 }
 
 #[tokio::test]
+async fn forced_matrix_stop_drains_startup_ack() {
+    force_stop_after_ack(true).await;
+}
+
+#[tokio::test]
+async fn forced_matrix_stop_drains_subscription_ack() {
+    force_stop_after_ack(false).await;
+}
+
+async fn force_stop_after_ack(startup_send: bool) {
+    use tokio::time::{Duration, timeout};
+    const LIMIT: Duration = Duration::from_secs(5);
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    let (fence, receiver) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(Channels {
+        outbound: OutboundScope::new(receiver),
+        ..channels(stopped)
+    });
+    let generation = attached.outbound.clone();
+    let ack = attached.ack_gate.clone();
+    let held = ack.1.lock().await;
+    let lifetime = ChannelLifetime {
+        stop,
+        tasks: attached.observer_tasks.clone(),
+    };
+    let install = {
+        let server = server.clone();
+        let client = room.client();
+        move |attached: AttachedChannels| async move {
+            attach_registered_channels(
+                &server,
+                &client,
+                &attached,
+                LOGIN,
+                "default",
+                Arc::new(ApprovalRelay {
+                    slots: Mutex::default(),
+                }),
+                &workspace::RoomIndex::default(),
+                &StartupRooms::default(),
+                true,
+            )
+            .await;
+        }
+    };
+    if startup_send {
+        outbound(&db, ROOM, "response").await;
+    }
+    let (retired, startup_stopped) = tokio::sync::oneshot::channel();
+    let transport = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let mut startup = JoinSet::new();
+            startup.spawn(install(attached.clone()));
+            if startup_send {
+                attached.outbound.stopped().await;
+                lifetime.stop.send_replace(true);
+                startup.shutdown().await;
+                retired.send(()).unwrap();
+            } else {
+                startup.join_next().await.unwrap().unwrap();
+                outbound(&db, ROOM, "response").await;
+            }
+            // Forced teardown drops these without AttachedChannel::finish.
+            std::future::pending::<()>().await;
+            drop((lifetime, attached));
+        }
+    });
+    timeout(LIMIT, ack.0.notified())
+        .await
+        .expect("SDK acknowledged the send");
+    fence.send_replace(true);
+    if startup_send {
+        timeout(LIMIT, startup_stopped).await.unwrap().unwrap();
+    }
+    transport.abort();
+    assert!(transport.await.unwrap_err().is_cancelled());
+    let drain = generation.drain();
+    tokio::pin!(drain);
+    assert!(
+        futures::poll!(drain.as_mut()).is_pending(),
+        "replacement must wait for persistence"
+    );
+    drop(held);
+    timeout(LIMIT, drain).await.unwrap();
+    let session = Session::new(ConversationId(db.root_id().to_string()), db.clone()).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.bridge_role() == Some(BridgeEventRole::Receipt)
+                    && entry.routing.as_ref().and_then(|r| r.reply_to.as_deref())
+                        == Some("response")
+            })
+            .count(),
+        1
+    );
+
+    // Fresh attachment must find the progress, not just the shared receipt.
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let next = Arc::new(channels(stopped));
+    attach_once(
+        &next,
+        &db,
+        RoomTarget::timeline(room),
+        &server,
+        LOGIN,
+        "default",
+        Arc::new(ApprovalRelay {
+            slots: Mutex::default(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent(&http).await.len(), 1);
+    for binding in next.bindings.lock().await.take().unwrap().into_values() {
+        binding.finish().await;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn forced_matrix_abort_releases_pending_delivery_retry() {
     let fx = Fixture::new().await;
     let db = fx.bound().await;
@@ -1393,12 +1509,7 @@ async fn forced_matrix_abort_releases_pending_delivery_retry() {
         .await;
     outbound(&db, ROOM, "pending").await;
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let attached = Arc::new(Channels {
-        bindings: Mutex::new(Some(HashMap::new())),
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
-    });
+    let attached = Arc::new(channels(stopped));
     let lifetime = ChannelLifetime {
         stop,
         tasks: attached.observer_tasks.clone(),
@@ -1469,12 +1580,7 @@ async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
             .mount(&http)
             .await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let attached = Arc::new(Channels {
-            bindings: Mutex::new(Some(HashMap::new())),
-            stopped,
-            observer_tasks: Default::default(),
-            feedback: Default::default(),
-        });
+        let attached = Arc::new(channels(stopped));
         attach_once(
             &attached,
             &db,

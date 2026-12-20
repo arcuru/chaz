@@ -289,6 +289,7 @@ pub async fn publish_service_login(
 #[derive(Clone)]
 pub struct OutboundScope {
     fenced: watch::Receiver<bool>,
+    lifetime: Option<watch::Receiver<bool>>,
     parent: Handle,
     active: Arc<RwLock<()>>,
 }
@@ -298,22 +299,42 @@ impl OutboundScope {
     pub fn new(fenced: watch::Receiver<bool>) -> Self {
         Self {
             fenced,
+            lifetime: None,
             parent: Handle::current(),
             active: Arc::new(RwLock::new(())),
         }
     }
 
-    /// Wait for the fence, including one already raised or closed.
-    pub async fn stopped(&self) {
-        let _ = self.receiver().wait_for(|stopped| *stopped).await;
+    /// Restrict this generation to one transport's lifetime without creating
+    /// a separate drain. A transport can retire before its generation does.
+    pub fn with_lifetime(&self, lifetime: watch::Receiver<bool>) -> Self {
+        Self {
+            lifetime: Some(lifetime),
+            ..self.clone()
+        }
     }
 
+    /// Wait for either fence, including one already raised or closed.
+    pub async fn stopped(&self) {
+        let mut generation = self.receiver();
+        if let Some(mut lifetime) = self.lifetime.clone() {
+            tokio::select! {
+                _ = generation.wait_for(|stop| *stop) => {},
+                _ = lifetime.wait_for(|stop| *stop) => {},
+            }
+        } else {
+            let _ = generation.wait_for(|stop| *stop).await;
+        }
+    }
+
+    /// The generation fence alone, independent of transport lifetime.
     pub fn receiver(&self) -> watch::Receiver<bool> {
         self.fenced.clone()
     }
 
     pub(super) fn is_stopped(&self) -> bool {
-        *self.fenced.borrow() || self.fenced.has_changed().is_err()
+        let stopped = |gate: &watch::Receiver<bool>| *gate.borrow() || gate.has_changed().is_err();
+        stopped(&self.fenced) || self.lifetime.as_ref().is_some_and(stopped)
     }
 
     pub(super) fn runtime(&self) -> &Handle {
@@ -334,7 +355,7 @@ impl OutboundScope {
 
     /// After the fence, wait for all admitted work to release its permits.
     pub async fn drain(&self) {
-        self.stopped().await;
+        let _ = self.receiver().wait_for(|stop| *stop).await;
         drop(self.active.write().await);
     }
 

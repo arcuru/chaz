@@ -102,6 +102,7 @@ pub struct MatrixBridge {
     /// the TUI exits) calls `notify_waiters`, the sync loop returns `Ok(())`
     /// instead of looping on the client sync.
     shutdown: Arc<Notify>,
+    outbound: OutboundScope,
 }
 
 impl MatrixBridge {
@@ -115,6 +116,7 @@ impl MatrixBridge {
         secrets: SecretStore,
         bridge_db: BridgeDb,
         shutdown: Arc<Notify>,
+        outbound: OutboundScope,
     ) -> anyhow::Result<Self> {
         if creds.homeserver_url.is_empty() {
             anyhow::bail!("homeserver_url is required for Matrix bridge");
@@ -132,6 +134,7 @@ impl MatrixBridge {
             bridge_db,
             history: None,
             shutdown,
+            outbound,
         })
     }
 
@@ -198,7 +201,7 @@ struct ChannelRoute {
     stop: tokio::sync::watch::Sender<bool>,
     feedback: std::sync::Weak<Mutex<feedback::Feedback>>,
     #[cfg(test)]
-    ack_gate: (tokio::sync::Notify, Mutex<()>),
+    ack_gate: Arc<(Notify, Mutex<()>)>,
 }
 impl ChannelRoute {
     async fn guard(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, bool>> {
@@ -245,6 +248,9 @@ impl AttachedChannel {
     }
 }
 struct Channels {
+    outbound: OutboundScope,
+    #[cfg(test)]
+    ack_gate: Arc<(Notify, Mutex<()>)>,
     bindings: Mutex<Option<HashMap<(String, String), AttachedChannel>>>,
     stopped: tokio::sync::watch::Receiver<bool>,
     observer_tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
@@ -300,25 +306,30 @@ async fn attach_response_callback(
         session_db.root_id().to_string(),
     );
     let weak_target = Arc::downgrade(&target);
-    let delivery = DeliveryReconciler::attach_scoped(
-        scope.clone(),
-        session_db.clone(),
-        DeliveryStore::new(server.registry().chaz_peer().clone()),
-        binding,
-        server.agents_arc(),
-        owning_agent,
-        |body| chunk_message_bytes(body, MATRIX_MESSAGE_LIMIT),
-        move |chunk| {
-            let target = weak_target.upgrade();
-            let route = route.clone();
-            let scope = scope.clone();
-            Box::pin(async move {
-                let target = target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
-                send_response_chunk((*target).clone(), route, chunk, scope).await
-            })
-        },
-    )
-    .await?;
+    // Startup's JoinSet can abort the attachment even after SDK success.
+    // Keep the initial pass alive under the same drain as later callbacks.
+    let registration = scope.clone();
+    let delivery = registration
+        .register(DeliveryReconciler::attach_scoped(
+            scope.clone(),
+            session_db.clone(),
+            DeliveryStore::new(server.registry().chaz_peer().clone()),
+            binding,
+            server.agents_arc(),
+            owning_agent,
+            |body| chunk_message_bytes(body, MATRIX_MESSAGE_LIMIT),
+            move |chunk| {
+                let target = weak_target.upgrade();
+                let route = route.clone();
+                let scope = scope.clone();
+                Box::pin(async move {
+                    let target =
+                        target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
+                    send_response_chunk((*target).clone(), route, chunk, scope).await
+                })
+            },
+        ))
+        .await?;
     Ok((delivery, approval))
 }
 
@@ -1124,6 +1135,9 @@ impl Bridge for MatrixBridge {
             tasks: observer_tasks.clone(),
         };
         let attached_channels: AttachedChannels = Arc::new(Channels {
+            outbound: self.outbound,
+            #[cfg(test)]
+            ack_gate: Default::default(),
             bindings: Mutex::new(Some(HashMap::new())),
             stopped,
             observer_tasks,
@@ -2395,7 +2409,7 @@ async fn attach_once(
         stop,
         feedback: Arc::downgrade(&attached.feedback),
         #[cfg(test)]
-        ack_gate: Default::default(),
+        ack_gate: attached.ack_gate.clone(),
     });
     drop(route.guard().await?);
     let typing = typing::attach(session_db, target.room().clone(), stopped).await?;
@@ -2412,7 +2426,7 @@ async fn attach_once(
         target.clone(),
         server,
         // ChannelLifetime fences retries even if abort skips AttachedChannel::finish.
-        OutboundScope::new(attached.stopped.clone()),
+        attached.outbound.with_lifetime(attached.stopped.clone()),
         owning_agent.to_string(),
         pending,
         route.clone(),

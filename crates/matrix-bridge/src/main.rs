@@ -612,6 +612,7 @@ async fn build_generation(
                     secret_store.clone(),
                     bridge_db.clone(),
                     shutdown.clone(),
+                    generation.outbound_scope(),
                 )?;
                 if let Some(history) = &login.history {
                     let user = server.registry().user_lock().await;
