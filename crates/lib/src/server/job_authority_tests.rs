@@ -97,10 +97,14 @@ impl AuthorityFixture {
     async fn payload(&self, index: usize, mode: ConfigPayload) {
         use ConfigPayload::*;
         if matches!(mode, Healthy) {
-            self.dbs[index]
-                .write_config(&self.healthy[index])
-                .await
-                .unwrap();
+            // Restore the injected storage fault below the guarded config API.
+            crate::agent_record::write(
+                self.dbs[index].database(),
+                crate::agent_db::CONFIG_STORE,
+                &self.healthy[index],
+            )
+            .await
+            .unwrap();
         } else {
             let txn = self.dbs[index].database().new_transaction().await.unwrap();
             let store = txn.get_store::<DocStore>("config").await.unwrap();
@@ -234,6 +238,43 @@ impl AuthorityFixture {
         drop(self.shutdown);
         self.service.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn registered_job_never_dispatches_as_ordinary_on_bad_marker() {
+    tokio::time::timeout(
+        ASYNC_TEST_TIMEOUT,
+        Box::pin(async {
+            let fixture = AuthorityFixture::new().await;
+            let (server, mock, permits) = fixture.executor().await;
+            let (id, child) = fixture.publish(&server).await;
+            assert!(server.register_accepted_job(&child).await.unwrap());
+            let accepted = read_accepted_job(&child).await.unwrap().unwrap();
+            for fault in ["missing", "malformed", "conflicting"] {
+                let txn = child.new_transaction().await.unwrap();
+                let meta = txn.get_store::<DocStore>("meta").await.unwrap();
+                match fault {
+                    "missing" => assert!(meta.delete("display_name").await.unwrap()),
+                    "malformed" => meta.set("display_name", 42i64).await.unwrap(),
+                    _ => meta.set_string("display_name", "cli").await.unwrap(),
+                }
+                txn.commit().await.unwrap();
+                assert!(server.process_session(&id).await.is_err(), "{fault}");
+                assert!(
+                    server.prepare_session_registration(&child).await.is_err(),
+                    "{fault}"
+                );
+            }
+            drop(permits);
+            server.shutdown().await;
+            fixture
+                .assert_inert(&server, &mock, &child, Some(&accepted))
+                .await;
+            fixture.finish().await;
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 fn assert_retryable_authority_error(error: anyhow::Error, agent: &str) {

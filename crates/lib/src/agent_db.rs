@@ -26,7 +26,7 @@ use crate::grants::Grants;
 use crate::routine::Trigger;
 use crate::routine::types::next_interval_fire;
 use crate::session::RecordRef;
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use eidetica::AccountSession;
 use eidetica::Database;
@@ -822,9 +822,29 @@ impl AgentDb {
             })
     }
 
+    /// Replace the config without changing its adopted Role or routing consent.
     pub async fn write_config(&self, cfg: &AgentDbConfig) -> anyhow::Result<()> {
+        self.write_config_with_expected_binding(cfg, cfg.role_binding.as_ref())
+            .await
+    }
+
+    /// Check the binding at the same frontier used to stage the write. Only
+    /// the server's authorized operator path may supply a different binding.
+    pub(crate) async fn write_config_with_expected_binding(
+        &self,
+        cfg: &AgentDbConfig,
+        expected: Option<&crate::role_db::RoleBinding>,
+    ) -> anyhow::Result<()> {
         crate::agent_bundle::validate(cfg)?;
-        crate::agent_record::write(&self.database, CONFIG_STORE, cfg).await
+        let txn = self.database.new_transaction().await?;
+        let current: AgentDbConfig = crate::agent_record::read_in(&txn, CONFIG_STORE).await?;
+        ensure!(
+            current.role_binding.as_ref() == expected,
+            "Role binding differs from the current config; reread the config and use the Role binding operations to change it"
+        );
+        crate::agent_record::stage(&txn, CONFIG_STORE, cfg).await?;
+        txn.commit().await?;
+        Ok(())
     }
 
     pub async fn read_meta(&self) -> anyhow::Result<AgentMeta> {
@@ -1396,6 +1416,10 @@ async fn create_agent_db_inner(
     meta: &AgentMeta,
     legacy: bool,
 ) -> anyhow::Result<(AgentDb, PublicKey)> {
+    ensure!(
+        agent_cfg.role_binding.is_none(),
+        "use the Role binding operations after creating the Agent"
+    );
     crate::agent_bundle::validate(agent_cfg)?;
     let key = user
         .add_private_key(Some(&format!("agent:{display_name}")))
@@ -1578,6 +1602,68 @@ mod tests {
         assert!(!store.get_string("value").await.unwrap_err().is_not_found());
         // Returned pubkey is an actual key the user holds for this DB.
         assert_eq!(user.find_key(&db.id()).unwrap(), Some(pubkey));
+    }
+
+    #[tokio::test]
+    async fn generic_config_creation_and_writes_cannot_change_role_binding() {
+        use crate::role_db::{RoleBinding, RoleDb, RolePin};
+
+        let (mut user, db) = peer_with_agent_db().await;
+        let (role, key) = RoleDb::create(&mut user, "reviewer", "Review changes.")
+            .await
+            .unwrap();
+        let unbound = db.read_config().await.unwrap();
+        let mut bound = unbound.clone();
+        bound.role_binding = Some(RoleBinding::V1 {
+            pin: RolePin {
+                role_id: role.id().to_string(),
+                revision: role.read(None).await.unwrap().revision,
+                reader_key: key.to_string(),
+            },
+            routing: false,
+        });
+
+        let key_count = user.list_keys().unwrap().len();
+        let db_count = user.databases().await.unwrap().len();
+        assert!(
+            create_agent_db(&mut user, "refused", &bound, &AgentMeta::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(user.list_keys().unwrap().len(), key_count);
+        assert_eq!(user.databases().await.unwrap().len(), db_count);
+
+        let at = db.database().snapshot().await.unwrap();
+        assert!(db.write_config(&bound).await.is_err());
+        assert_eq!(db.database().snapshot().await.unwrap(), at);
+        db.write_config_with_expected_binding(&bound, None)
+            .await
+            .unwrap();
+
+        let mut consent = bound.clone();
+        let Some(RoleBinding::V1 { routing, .. }) = consent.role_binding.as_mut() else {
+            unreachable!();
+        };
+        *routing = true;
+        let at = db.database().snapshot().await.unwrap();
+        assert!(db.write_config(&unbound).await.is_err());
+        assert!(db.write_config(&consent).await.is_err());
+        assert_eq!(db.database().snapshot().await.unwrap(), at);
+        db.write_config_with_expected_binding(&consent, bound.role_binding.as_ref())
+            .await
+            .unwrap();
+
+        let at = db.database().snapshot().await.unwrap();
+        assert!(db.write_config(&bound).await.is_err());
+        assert!(
+            db.write_config_with_expected_binding(&unbound, bound.role_binding.as_ref())
+                .await
+                .is_err()
+        );
+        assert_eq!(db.database().snapshot().await.unwrap(), at);
+        consent.model = Some("new-model".into());
+        db.write_config(&consent).await.unwrap();
+        assert_eq!(db.read_config().await.unwrap(), consent);
     }
 
     #[tokio::test]

@@ -307,6 +307,8 @@ pub(crate) fn bridge_home_to_migrate(
 /// Per-session runtime state needed for agent processing.
 /// Keyed by `session_db_id` in `Server::sessions`.
 struct SessionRuntime {
+    /// A registered job cannot switch to ordinary dispatch on metadata loss.
+    accepted_job: Option<crate::session::jobs::AcceptedAgentJob>,
     backend: BackendManager,
     agent_override: Option<String>,
     worker_prompt: Option<String>,
@@ -1881,6 +1883,7 @@ impl Server {
             .registration_lock(&session_db.root_id().to_string())
             .await;
         let _registration = registration.lock().await;
+        self.registry.require_non_job(session_db).await?;
         self.watch_session_locked(session_db, backend, agent_override, approval_tx)
             .await
     }
@@ -1899,6 +1902,7 @@ impl Server {
             sessions.insert(
                 session_db_id.clone(),
                 SessionRuntime {
+                    accepted_job: None,
                     backend,
                     agent_override,
                     worker_prompt: None,
@@ -2025,9 +2029,7 @@ impl Server {
         if !self.executor_authorized {
             anyhow::bail!("server has no executor loop");
         }
-        if crate::session::jobs::is_job_session(session_db).await {
-            anyhow::bail!("job session requires executor admission");
-        }
+        self.registry.require_non_job(session_db).await?;
         Session::ensure_turn_schema_baseline_from(session_db, None).await
     }
 
@@ -2369,6 +2371,7 @@ impl Server {
             sessions.insert(
                 session_db_id.clone(),
                 SessionRuntime {
+                    accepted_job: None,
                     backend,
                     agent_override: Some(agent_name.to_string()),
                     worker_prompt,
@@ -2529,15 +2532,7 @@ impl Server {
             .open_session_with_signer(session_db_id)
             .await?;
         Session::require_legacy_history(&session_db).await?;
-        let job_authority = if crate::session::jobs::is_job_session(&session_db).await {
-            Some(
-                self.validate_accepted_job(&session_db)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("job session has no executor acceptance"))?,
-            )
-        } else {
-            None
-        };
+        let job_authority = Box::pin(self.execution_job(&session_db)).await?;
 
         if job_authority.is_some()
             && crate::session::jobs::read_job_result(&session_db)
@@ -2834,23 +2829,32 @@ impl Server {
             },
         };
 
-        // Live hydration: if the resolved agent has a Living Agent DB
-        // on this peer, rebuild its runtime snapshot from the DB's `config`
-        // store so edits to the DB (local or synced from origin peer)
-        // propagate to the next run without a restart.
-        let agent = match Box::pin(self.session_agent_for_execution(
-            agent,
-            session_db_id,
-            &spawn_ctx,
-            false,
-        ))
-        .await
-        {
-            Ok(Some(agent)) => agent,
-            Ok(None) => return Ok(None),
-            Err(error) => {
+        // A queued job must not capture a pre-permit Agent snapshot. Check
+        // resolution here, but hydrate it only in start_queued_job below.
+        let queued_job = job_authority
+            .as_ref()
+            .filter(|_| existing_attempt_id.is_none());
+        let agent = if let Some(job) = queued_job {
+            if agent.name != job.definition.target {
                 self.processing.lock().await.remove(session_db_id);
-                return Err(error);
+                anyhow::bail!("accepted job target differs from resolved Agent");
+            }
+            agent
+        } else {
+            match Box::pin(self.session_agent_for_execution(
+                agent,
+                session_db_id,
+                &spawn_ctx,
+                false,
+            ))
+            .await
+            {
+                Ok(Some(agent)) => agent,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    self.processing.lock().await.remove(session_db_id);
+                    return Err(error);
+                }
             }
         };
 
@@ -2883,10 +2887,7 @@ impl Server {
         // An accepted job does not start its durable attempt until it owns a
         // runtime slot. Keep its processing reservation while waiting so DB
         // notifications cannot install a second capacity waiter for this job.
-        if let Some(job) = job_authority
-            .as_ref()
-            .filter(|_| existing_attempt_id.is_none())
-        {
+        if let Some(job) = queued_job {
             let sid = session_db_id.to_string();
             let job = job.clone();
             match self.semaphore.clone().try_acquire_owned() {
@@ -2896,7 +2897,6 @@ impl Server {
                             sid,
                             session,
                             job,
-                            agent,
                             approval_tx,
                             backend,
                             request.id,
@@ -2920,7 +2920,6 @@ impl Server {
                                 sid,
                                 session,
                                 job,
-                                agent,
                                 approval_tx,
                                 backend,
                                 request.id,
@@ -3355,7 +3354,6 @@ impl Server {
         sid: String,
         session: Session,
         job: crate::session::jobs::AcceptedAgentJob,
-        agent: crate::agent::Agent,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
         backend: BackendManager,
         request_id: TurnRequestId,
@@ -3364,10 +3362,9 @@ impl Server {
     ) -> anyhow::Result<bool> {
         let db = session.database();
         if self.shutting_down.load(Ordering::Acquire)
-            || self.validate_accepted_job(db).await?.as_ref() != Some(&job)
+            || Box::pin(self.execution_job(db)).await?.as_ref() != Some(&job)
             || crate::session::jobs::read_job_result(db).await?.is_some()
             || !self.peer_is_home_for(&sid, &job.definition.target).await
-            || agent.name != job.definition.target
             || !crate::session::jobs::input::Progress::read(db, &job)
                 .await?
                 .permits(request_id.as_str())
@@ -3385,6 +3382,12 @@ impl Server {
         {
             return Ok(false);
         }
+        let target = self
+            .agent_index
+            .find_by_name(&job.definition.target)
+            .ok_or_else(|| anyhow::anyhow!("job Agent unavailable"))?;
+        let cfg = Box::pin(self.read_job_config(&target)).await?;
+        let agent = Box::pin(self.execution_agent(&target, &cfg, Some(&spawn))).await?;
         let attempt = self.start_live_attempt(&fresh, request_id).await?;
         self.spawn_agent_task(
             sid,
@@ -3427,7 +3430,6 @@ impl Server {
         sid: String,
         session: Session,
         job: crate::session::jobs::AcceptedAgentJob,
-        agent: crate::agent::Agent,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
         backend: BackendManager,
         request_id: TurnRequestId,
@@ -3439,7 +3441,6 @@ impl Server {
                 sid.clone(),
                 session,
                 job,
-                agent,
                 approval_tx,
                 backend,
                 request_id,

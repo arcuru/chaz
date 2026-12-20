@@ -1,4 +1,4 @@
-//! Direct jobs pin their target's Role instructions at acceptance, not its live skills.
+//! Direct jobs pin their target's Role instructions, not its individual configuration.
 
 use super::{MAX_CONCURRENT_LLM_CALLS, Server};
 use crate::agent::AgentRegistry;
@@ -8,7 +8,7 @@ use crate::extension::{
     Extension, HookKind, Scope, ScopeCtx, instance::InstantiateFuture, manifest::ExtensionManifest,
 };
 use crate::extensions::skills::SkillsExtension;
-use crate::role_db::RoleDb;
+use crate::role_db::{RoleBinding, RoleDb};
 use crate::runtime::RuntimeMessage;
 use crate::session::jobs::{JobState, read_accepted_job};
 use crate::session::{Session, SessionRegistry};
@@ -224,6 +224,131 @@ async fn assert_dispatch(
             );
         }
     }
+}
+
+#[tokio::test]
+async fn queued_bound_direct_job_refreshes_individual_config_after_capacity() -> anyhow::Result<()>
+{
+    const OLD_MODEL: &str = "alpha-original-model";
+    const NEW_MODEL: &str = "alpha-updated-model";
+    const TASK: &str = "Review using the accepted Role";
+
+    let dir = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("queued.db").display()
+    );
+    let (instance, mut user) = Box::pin(Instance::create_backend(
+        Box::new(Sqlite::connect(&url).await?),
+        NewAccount::with_password("queued-role-job", PASSWORD),
+    ))
+    .await?;
+    for (name, addendum) in [(A, ADDENDUM_A), (B, ADDENDUM_B)] {
+        Box::pin(create_agent_db(
+            &mut user,
+            name,
+            &AgentDbConfig {
+                system_prompt: addendum.into(),
+                model: Some(if name == A { OLD_MODEL } else { "beta-model" }.into()),
+                tools: Some(vec!["calculate".into(), "get_time".into()]),
+                max_spawn_depth: Some(2),
+                ..Default::default()
+            },
+            &AgentMeta::default(),
+        ))
+        .await?;
+    }
+    let (role, key) = Box::pin(RoleDb::create(&mut user, "reviewer", R1)).await?;
+    let first = role.read(None).await?.revision;
+    let (server, mock) = Box::pin(boot(instance, user)).await?;
+    server.tools.register(crate::tools::Calculate);
+    server.tools.register(crate::tools::GetTime);
+    let target = server.agent_index().find_by_name(A).unwrap();
+    Box::pin(server.bind_role(&target.db_id, role.id(), &first, &key)).await?;
+    let target_db = server
+        .registry()
+        .open_agent_db(&target.db_id, Some(&target.pubkey))
+        .await?
+        .unwrap();
+    let parent_b = parent(&server, B).await;
+    let held = server
+        .semaphore
+        .clone()
+        .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)?;
+    let before = server.owned_tasks.lock().unwrap().len();
+    let id = Box::pin(server.submit_agent_job(&parent_b, A, TASK)).await?;
+    assert!(Box::pin(server.adopt_indexed_job(&id)).await?);
+
+    // This fixture has no other runnable turns or task producers. The server
+    // tracks the capacity waiter after resolving the target for dispatch.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while server.owned_tasks.lock().unwrap().len() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("server did not install the job capacity waiter");
+    assert_eq!(server.owned_tasks.lock().unwrap().len(), before + 1);
+    assert!(server.processing.lock().await.contains(&id));
+    assert_eq!(server.job_status(&id).await?.state, JobState::Queued);
+    assert!(mock.recorded_calls().is_empty());
+
+    let (_, child) = server.registry().open_session(&id).await?;
+    let accepted = read_accepted_job(&child)
+        .await?
+        .expect("accepted bound job");
+    assert_eq!(accepted.parent_id, parent_b);
+    assert_eq!(accepted.definition.target, A);
+    assert_eq!(accepted.definition.allowed_tools, ["calculate", "get_time"]);
+    assert_eq!(accepted.pin.as_ref().unwrap().role.revision, first);
+
+    let mut cfg = target_db.read_config().await?;
+    cfg.model = Some(NEW_MODEL.into());
+    cfg.tools = Some(vec!["calculate".into()]);
+    let RoleBinding::V1 { pin, .. } = cfg.role_binding.as_ref().expect("target bound to Role");
+    assert_eq!(pin.revision, first);
+    target_db.write_config(&cfg).await?;
+    let second = role.publish(&first, R2).await?;
+    Box::pin(server.bind_role(&target.db_id, role.id(), &second, &key)).await?;
+
+    mock.push_text(DONE);
+    drop(held);
+    assert_eq!(
+        server.wait_job(&id, Duration::from_secs(15)).await?.state,
+        JobState::Succeeded {
+            text: Some(DONE.into())
+        }
+    );
+    server.shutdown().await;
+    assert_eq!(read_accepted_job(&child).await?, Some(accepted));
+    let calls = mock.recorded_calls();
+    let [call] = calls.as_slice() else {
+        panic!("expected one backend request: {calls:?}");
+    };
+    let tools: Vec<_> = call.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(
+        (call.model.as_str(), tools.as_slice()),
+        (NEW_MODEL, &["calculate"][..])
+    );
+    assert!(
+        call.messages.iter().any(|msg| matches!(msg,
+            RuntimeMessage::System(text) if text.contains(R1) && text.contains(ADDENDUM_A)
+        )),
+        "missing the accepted Role or target addendum: {call:?}"
+    );
+    assert!(
+        !call.messages.iter().any(|msg| matches!(msg,
+            RuntimeMessage::System(text) if text.contains(R2) || text.contains(ADDENDUM_B)
+        )),
+        "unexpected current Role or parent addendum: {call:?}"
+    );
+    assert!(
+        call.messages.iter().any(|msg| matches!(msg,
+            RuntimeMessage::User(text) if text.contains(TASK)
+        )),
+        "missing job directive: {call:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

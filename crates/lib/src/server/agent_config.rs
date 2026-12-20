@@ -34,6 +34,7 @@ enum ProjectionMode {
     Changed,
     Force,
     Import,
+    BindingChange,
 }
 
 enum BindingChange {
@@ -433,7 +434,12 @@ impl Server {
         }
         let changed = cfg != old;
         if changed {
-            db.write_config(cfg).await?;
+            if mode == ProjectionMode::BindingChange {
+                db.write_config_with_expected_binding(cfg, old.role_binding.as_ref())
+                    .await?;
+            } else {
+                db.write_config(cfg).await?;
+            }
         }
         let mut runtime = self.agents.build_from_db_config(name, cfg);
         runtime.system_prompt = self.resolve_db_prompt(cfg).await;
@@ -509,7 +515,7 @@ impl Server {
             cfg.role_binding == old.role_binding,
             "use the Role binding operations"
         );
-        if let Some(change) = change {
+        let mode = if let Some(change) = change {
             ensure!(
                 db.database().current_permission().await?.can_write(),
                 "Agent Write required"
@@ -529,7 +535,10 @@ impl Server {
                 }
                 BindingChange::Unbind => cfg.role_binding = None,
             }
-        }
+            ProjectionMode::BindingChange
+        } else {
+            ProjectionMode::Changed
+        };
         if cfg.prompt_sources.is_some() {
             if import_parent_files {
                 crate::agent_bundle::import_parent_sources(
@@ -543,16 +552,8 @@ impl Server {
         } else if prompt_edit {
             self.refresh_prompt_ref(&mut cfg).await?;
         }
-        self.commit_and_project(
-            &entry,
-            &db,
-            &old,
-            &cfg,
-            folders.as_deref(),
-            flattened,
-            ProjectionMode::Changed,
-        )
-        .await
+        self.commit_and_project(&entry, &db, &old, &cfg, folders.as_deref(), flattened, mode)
+            .await
     }
 
     pub async fn reload_agent_folder(&self, db_id: &ID) -> anyhow::Result<AgentConfigOutcome> {
@@ -725,5 +726,66 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::{seed_agent, server_fixture_backend};
+
+    #[tokio::test]
+    async fn operator_role_transitions_and_binding_preserving_edits_still_work() {
+        let (_instance, server, registry) = Box::pin(server_fixture_backend(
+            Arc::new(crate::tool_host::NativeToolHost::new()),
+            Arc::new(crate::test_support::context_hub().await),
+            None,
+        ))
+        .await;
+        let (entry, db) = Box::pin(seed_agent(&server, &registry, "alpha")).await;
+        let (role, key) = {
+            let mut user = registry.user_for_tests().await;
+            Box::pin(RoleDb::create(&mut user, "reviewer", "Review changes."))
+                .await
+                .unwrap()
+        };
+        let revision = role.read(None).await.unwrap().revision;
+        let id = &entry.db_id;
+        Box::pin(server.bind_role(id, role.id(), &revision, &key))
+            .await
+            .unwrap();
+        server.set_role_routing(id, true).await.unwrap();
+        let before = db.read_config().await.unwrap();
+        assert!(matches!(
+            &before.role_binding,
+            Some(RoleBinding::V1 { pin, routing: true }) if pin.revision == revision
+        ));
+        assert!(!server.set_role_routing(id, true).await.unwrap().changed);
+
+        assert!(
+            server
+                .update_agent_config(id, false, false, |cfg| {
+                    cfg.role_binding = None;
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(db.read_config().await.unwrap(), before);
+        server
+            .update_agent_config(id, false, false, |cfg| {
+                cfg.model = Some("new-model".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let edited = db.read_config().await.unwrap();
+        assert_eq!(edited.model.as_deref(), Some("new-model"));
+        assert_eq!(edited.role_binding, before.role_binding);
+
+        server.unbind_role(id).await.unwrap();
+        assert!(db.read_config().await.unwrap().role_binding.is_none());
+        assert!(db.write_config(&edited).await.is_err());
+        server.shutdown().await;
     }
 }

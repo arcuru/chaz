@@ -974,6 +974,59 @@ impl SessionRegistry {
             .collect())
     }
 
+    /// No single missing marker may turn a job into a normal session. Legacy
+    /// sessions may lack both marker fields, a catalog row, or both.
+    pub(crate) async fn require_non_job(&self, db: &Database) -> anyhow::Result<()> {
+        let id = db.root_id().to_string();
+        let is_job = |source: &str| source.starts_with("job-stage:");
+        let txn = db.new_transaction().await?;
+        let meta = txn
+            .get_store::<DocStore>(crate::db_kind::META_STORE)
+            .await?
+            .get_all()
+            .await?;
+        match (
+            meta.get(crate::db_kind::KIND_KEY),
+            meta.get(crate::db_kind::DISPLAY_NAME_KEY),
+        ) {
+            (None, None) => {}
+            (Some(Value::Text(kind)), Some(Value::Text(name)))
+                if kind == crate::db_kind::KIND_SESSION && !is_job(name) => {}
+            _ => anyhow::bail!("invalid session marker or job session requires executor admission"),
+        }
+        anyhow::ensure!(
+            txn.get_store::<DocStore>(JOB_REQUEST_STORE)
+                .await?
+                .get_all()
+                .await?
+                .is_empty()
+                && super::jobs::read_accepted_job_in_txn(&txn).await?.is_none(),
+            "job session requires executor admission"
+        );
+        let group = self.chaz_group.new_transaction().await?;
+        for store in [STORE_SESSIONS, STORE_SESSION_CATALOG] {
+            let value = match group
+                .get_store::<DocStore>(store)
+                .await?
+                .get_literal(&id)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let job = if store == STORE_SESSIONS {
+                is_job(value.as_text().context("invalid session route")?)
+            } else {
+                let row = SessionCatalogEntry::decode_stored(&value)?;
+                anyhow::ensure!(row.session_db_id == id, "session catalog row ID differs");
+                row.source.as_deref().is_some_and(is_job)
+            };
+            anyhow::ensure!(!job, "job session requires executor admission");
+        }
+        Ok(())
+    }
+
     /// Execution must not use the display-only fallback for a malformed row.
     pub(crate) async fn resident_session_rows(&self) -> anyhow::Result<Vec<SessionIndex>> {
         let txn = self.chaz_group.new_transaction().await?;

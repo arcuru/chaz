@@ -152,7 +152,17 @@ impl Stored {
 
     pub(crate) fn decode<T: DeserializeOwned>(self, store_name: &str) -> anyhow::Result<T> {
         match self {
-            Self::Text(json) => Ok(serde_json::from_str(&json)?),
+            Self::Text(json) => {
+                if store_name == crate::agent_db::CONFIG_STORE {
+                    let raw: Json = serde_json::from_str(&json)?;
+                    ensure!(
+                        raw.is_object() && raw.get("role_binding").is_none(),
+                        "Role binding requires a native version 2 config record"
+                    );
+                }
+                // Deserialize the original text so duplicate fields still fail.
+                Ok(serde_json::from_str(&json)?)
+            }
             Self::Native(fields) => serde_json::from_value(Json::Object(fields))
                 .with_context(|| invalid_native(store_name)),
         }
@@ -296,6 +306,66 @@ mod tests {
             };
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn role_binding_requires_native_config_even_when_legacy_field_is_null() {
+        use crate::role_db::{RoleBinding, RolePin};
+
+        let (_instance, user, db) = crate::session::test_helpers::test_session_db().await;
+        let agent = AgentDb::from_database(db.clone());
+        let binding = RoleBinding::V1 {
+            pin: RolePin {
+                role_id: db.root_id().to_string(),
+                revision: "a".repeat(64),
+                reader_key: user.get_default_key().unwrap().to_string(),
+            },
+            routing: false,
+        };
+        for (fields, accepted) in [
+            (serde_json::json!({"system_prompt": "legacy"}), true),
+            (serde_json::json!({"role_binding": &binding}), false),
+            (serde_json::json!({"role_binding": null}), false),
+        ] {
+            let txn = db.new_transaction().await.unwrap();
+            txn.get_store::<DocStore>(CONFIG_STORE)
+                .await
+                .unwrap()
+                .set_string(KEY, fields.to_string())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            let result = agent.read_config().await;
+            if accepted {
+                let cfg = result.unwrap();
+                assert_eq!(cfg.system_prompt, "legacy");
+                assert!(cfg.role_binding.is_none());
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires a native version 2 config record")
+                );
+                let at = db.snapshot().await.unwrap();
+                assert!(matches!(
+                    agent.read_config_bound(&at).await,
+                    Err(crate::agent_db::BoundConfigError::Integrity(_))
+                ));
+            }
+        }
+        let cfg = AgentDbConfig {
+            role_binding: Some(binding),
+            ..Default::default()
+        };
+        write(&db, CONFIG_STORE, &cfg).await.unwrap();
+        let txn = db.new_transaction().await.unwrap();
+        let store = txn.get_store::<DocStore>(CONFIG_STORE).await.unwrap();
+        assert_eq!(
+            store.get_node(KEY).await.unwrap().get_as::<i64>("version"),
+            Some(2)
+        );
+        assert_eq!(agent.read_config().await.unwrap(), cfg);
     }
 
     async fn stored(db: &Database) -> Stored {

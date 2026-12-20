@@ -515,6 +515,7 @@ impl Server {
         self.sessions.lock().await.insert(
             session_db_id.clone(),
             super::SessionRuntime {
+                accepted_job: Some(accepted.clone()),
                 backend: self.default_backend.clone(),
                 agent_override: Some(accepted.definition.target.clone()),
                 worker_prompt: None,
@@ -660,6 +661,35 @@ impl Server {
             current = parent_db;
         }
         anyhow::bail!("accepted job parent chain exceeds depth limit")
+    }
+
+    /// Use the runtime installed by admission, not a best-effort marker read,
+    /// to choose the dispatch path. Recheck persisted evidence on every wake.
+    pub(super) async fn execution_job(
+        &self,
+        db: &eidetica::Database,
+    ) -> anyhow::Result<Option<AcceptedAgentJob>> {
+        let registered = self
+            .sessions
+            .lock()
+            .await
+            .get(&db.root_id().to_string())
+            .map(|runtime| runtime.accepted_job.clone());
+        // On restart, a wake may precede registration because validation is
+        // holding the job. Preserve that retryable authority error, but never
+        // let a persisted acceptance substitute for runtime admission.
+        if !matches!(registered, Some(None)) {
+            let accepted = self.validate_accepted_job(db).await?;
+            anyhow::ensure!(
+                accepted == registered.flatten(),
+                "job acceptance differs from registration"
+            );
+            if accepted.is_some() {
+                return Ok(accepted);
+            }
+        }
+        self.registry.require_non_job(db).await?;
+        Ok(None)
     }
 
     /// A marker or Directive alone cannot authorize local execution.

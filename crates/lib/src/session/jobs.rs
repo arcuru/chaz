@@ -761,12 +761,24 @@ mod tests {
         let pin = direct_pin(&parent, key.to_string());
         assert!(
             registry
-                .prepare_agent_job_with_options(&parent_id.0, &pin.agent_id, "task", Some(pin.clone()), None)
+                .prepare_agent_job_with_options(
+                    &parent_id.0,
+                    &pin.agent_id,
+                    "task",
+                    Some(pin.clone()),
+                    None
+                )
                 .await
                 .is_err()
         );
         let child = registry
-            .prepare_agent_job_with_options(&parent_id.0, "default", "a.b\n雪", Some(pin.clone()), None)
+            .prepare_agent_job_with_options(
+                &parent_id.0,
+                "default",
+                "a.b\n雪",
+                Some(pin.clone()),
+                None,
+            )
             .await
             .unwrap();
         let request = SessionRegistry::read_job_request(&child.db).await.unwrap();
