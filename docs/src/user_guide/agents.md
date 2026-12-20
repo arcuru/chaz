@@ -87,21 +87,60 @@ The Agent must be unambiguously recorded in the session roster. The report doesn
 3. If the command exits with `Error: Session unavailable to this login`, check the full ID and use a config whose login already holds the session locally. `Error: Session read denied` means the selected login's access was refused. Retry only after authorized access is restored; the command won't create a replacement or fall back to a different credential.
 4. To follow a job, open the existing [Jobs monitor](tui.md#jobs-observe-without-taking-over). Use the Agent and session DB IDs to match visible work; `d` or `F2` shows technical IDs. Jobs has its own access requirements. A successful model comparison doesn't imply that a job exists, is visible, or is still running.
 
-### Reading Agent and assignment evidence
+## Compare accepted Agents and recorded assignments
 
-The library's `inspect_agents` report distinguishes three questions. It adds no CLI command; use `inspect-model` above for model names and `/jobs` for job status.
+| CLI                                | What it shows                                                                          |
+| ---------------------------------- | -------------------------------------------------------------------------------------- |
+| `chaz inspect-agent --agent-db ID` | Accepted metadata for one Agent.                                                       |
+| Add `--compare-agent-db ID`        | A second labeled Agent section and differences in reported metadata.                   |
+| Add `--session-db ID`              | An existing session or job for the **primary** Agent only. Use the full session DB ID. |
+
+Use full Agent DB IDs, not names. The report separates accepted settings, local access and recorded assignment evidence. Equal counts or model sources do not establish equal tools, grants, prompts or model routes. Use [`inspect-model`](#compare-an-agents-default-with-a-sessions-model) for actual model names and the existing [Jobs monitor](tui.md#jobs-observe-without-taking-over) for job status.
 
 | Evidence         | Interpretation                                                                                                                                                                                                                                                          |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Accepted Agent   | Individual prompt sources, model source, configured tools, capability limits and bank references. A changed managed file is a draft, not an override. Unknown draft status does not mean clean.                                                                         |
 | Local access     | Visible members of an adopted Role and direct grants on readable banks. The scan checks up to 64 local database roots per Role and 32 references per bank kind. Incomplete counts are lower bounds. Neither the member list nor a grant implies routing consent or use. |
-| Existing session | The primary Agent's session model source and limits. For jobs, the recorded direct or Role selection, exact pin and any matching acceptance ceiling. Actual resource use is unknown.                                                                                    |
+| Existing session | The primary Agent's session model source and limits, when a roster attachment can be verified. For jobs, the recorded direct or Role selection, exact pin and any matching acceptance ceiling. Actual resource use is unknown.                                          |
 
-For example, consider two Agents that adopted the same revision:
+The configured login must be able to read each source locally. A job handle is printed only if the report can verify the pairing and the login has the existing observer's Write authority. A denied comparison or unverifiable session does not suppress readable Agent metadata or make the command fail; an unreadable primary Agent exits nonzero. The report omits inaccessible IDs, prompt and skill bodies, personal skill counts, and transcript content. It does not reload drafts, fetch missing DBs, start a turn or write to the clipboard. The `/jobs` hint is a manual handoff, not an open or poll action. Jobs applies its own access checks; a recorded selection or acceptance does not prove current execution.
 
-1. A job selects the first Agent through the Role. Its request and acceptance both pin revision 1.
-2. Publish revision 2 and adopt it only on the first Agent. Comparing the two now shows current revision 2 for both, adopted revisions 2 and 1 respectively, and revision 1 for the job. A pending edit to either addendum does not change those results.
-3. Revoke the job's Role reader. The pin now reports `Denied`, not revision 2. A stale roster pairing reports `Stale` rather than borrowing another Agent's override. Check the original IDs and existing access before comparing again. Inspection never repairs access or resubmits the job.
+### Walkthrough: match two Agents to the jobs that selected them
+
+1. From a source checkout, run the disposable fixture. It creates two Agents, Alpha and Beta, at revision 1 of a shared Role, with Alpha first in the local preference order. It publishes a Role job that selects Alpha and a direct job addressed to Beta. Then it publishes revision 2, adopts it only on Alpha, and edits Alpha's managed draft without reloading. The fixture runs no executor loop and uses an isolated SQLite store, Unix service and loopback model stub.
+
+   ```sh
+   nix develop .# -c cargo test -p chaz --test inspect_model inspect_agent_walkthrough -- --nocapture
+   ```
+
+2. The fixture runs the following commands with the full Agent and job IDs it created. With your own already-authorized IDs, the same commands can inspect existing records without making any new assignments.
+
+   ```sh
+   chaz --config operator.yaml inspect-agent --agent-db "$alpha" \
+     --compare-agent-db "$beta" --session-db "$role_job"
+   chaz --config operator.yaml inspect-agent --agent-db "$beta" --session-db "$direct_job"
+   ```
+
+   In the first report, check that both Agents list the same two visible members. The **Primary Agent** (Alpha) has `Adopted revision` equal to `Current revision`. The **Comparison Agent** (Beta) and `Job-pinned revision` still show revision 1. Look for these lines in their respective sections:
+
+   ```text
+     Managed draft: changed (not accepted)
+       Recorded target: Role-selected Agent
+       Acceptance: no record found
+   ```
+
+   The second report shows `Recorded target: direct Agent` with Beta as the primary Agent. To match a visible assignment in the existing Jobs view, use its `Session DB` ID (`d` or `F2` for details). A job without a verified roster has no effective session settings, and a missing acceptance is not a job status.
+
+3. The fixture repeats the comparison as a login with read-only access to the job and a revoked key for Beta. Alpha's metadata is still visible, but the job and comparison IDs are withheld. These lines appear:
+
+   ```text
+     Session: Denied
+
+   Comparison Agent
+     Agent: Denied
+   ```
+
+   Pairing Alpha with Beta's job instead returns `Session: Stale (record does not match the primary Agent)` and withholds the job ID. Recheck which Agent the existing job selected and use that ID with a login already authorized to inspect it. Do not resubmit the job or widen access to make the comparison work. The fixture checks that private markers stay out of both output streams and ends with `Inspection left the store, sessions, and draft unchanged; backend requests: 0.`
 
 ## Startup and the first agent
 

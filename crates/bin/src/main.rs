@@ -1,4 +1,5 @@
 mod bridge;
+mod inspect_agent;
 mod inspect_model;
 
 use chaz_core::bridge::Bridge;
@@ -65,6 +66,10 @@ enum Subcommand {
     /// Compare one Agent's default and its effective model in an existing session.
     /// Reads local metadata only; does not create a session or run an Agent.
     InspectModel(inspect_model::Args),
+
+    /// Inspect or compare accepted Agents and a recorded assignment, without running a turn.
+    /// Shows authorized local metadata only; no prompt, skill, or transcript content.
+    InspectAgent(inspect_agent::Args),
 
     /// Show or explicitly record this login's bookkeeping-root references.
     ///
@@ -189,6 +194,10 @@ fn resolve_state_dir(config: &Config) -> Option<PathBuf> {
         .or_else(|| dirs::state_dir().map(|d| d.join("chaz")))
 }
 
+fn default_agent_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("chaz/agents"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = ChazArgs::parse();
@@ -201,21 +210,26 @@ async fn main() -> anyhow::Result<()> {
     file.read_to_string(&mut contents)?;
 
     let parsed = serde_yaml::from_str::<Config>(&contents);
-    // Inspection needs neither a runtime nor managed paths. Withhold parser
-    // details here: they can quote values from the supplied config.
-    if let Some(Subcommand::InspectModel(inspect)) = &args.subcommand {
+    // Inspection must not initialize the runtime or create managed files.
+    // Withhold parser details here: they can quote supplied config values.
+    if let Some(sub @ (Subcommand::InspectModel(_) | Subcommand::InspectAgent(_))) =
+        &args.subcommand
+    {
         let config = parsed.map_err(|_| anyhow::anyhow!("Invalid Chaz configuration"))?;
         config::reject_legacy_agents(&config).map_err(|_| {
             anyhow::anyhow!("Invalid Chaz configuration: legacy agents are not supported")
         })?;
-        return inspect_model::run(inspect, &config).await;
+        return match sub {
+            Subcommand::InspectModel(inspect) => inspect_model::run(inspect, &config).await,
+            Subcommand::InspectAgent(inspect) => inspect_agent::run(inspect, &config).await,
+            _ => unreachable!(),
+        };
     }
     let mut config = parsed?;
     if config.agent_config_dir.is_none() {
         config.agent_config_dir = Some(
-            dirs::config_dir()
+            default_agent_config_dir()
                 .ok_or_else(|| anyhow::anyhow!("no user config directory; set agent_config_dir"))?
-                .join("chaz/agents")
                 .display()
                 .to_string(),
         );
@@ -277,7 +291,9 @@ async fn main() -> anyhow::Result<()> {
                 return run_roots_subcommand(roots_args, &config).await;
             }
             Subcommand::Cmd(a) => cmd_args = Some(a),
-            Subcommand::InspectModel(_) => unreachable!("handled before runtime startup"),
+            Subcommand::InspectModel(_) | Subcommand::InspectAgent(_) => {
+                unreachable!("handled before runtime startup")
+            }
         }
     }
 
