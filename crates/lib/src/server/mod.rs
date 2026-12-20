@@ -2582,6 +2582,12 @@ impl Server {
         }
         let live_attempts = self.live_attempts.lock().await.clone();
         let command = session.next_command_request(&live_attempts).await?;
+        // A running turn already owns the processing slot. After observing
+        // controls, skip queue and checkpoint scans on its heartbeat writes;
+        // completion wakes the session again after releasing the slot.
+        if command.is_none() && self.turns.lock().await.contains_key(session_db_id) {
+            return Ok(None);
+        }
         let queued = session
             .next_turn_request(|name| self.agents.get(name).is_some(), &live_attempts)
             .await?;
