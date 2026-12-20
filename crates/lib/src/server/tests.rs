@@ -3218,7 +3218,7 @@ async fn watcher_registers_exposed_sessions_only() {
     // The daemon's agent-registry watcher must register sessions a bridge
     // exposed (so the agent answers them) and leave attached-but-unexposed
     // sessions alone. Single-peer stand-in for the cross-peer flow.
-    let (_instance, server, registry) = server_fixture().await;
+    let (instance, server, registry) = server_fixture().await;
     let agent = crate::session::test_helpers::make_agent_entry(&registry, "alpha").await;
     server.agent_index().register(agent.clone());
 
@@ -3235,6 +3235,23 @@ async fn watcher_registers_exposed_sessions_only() {
         .unwrap()
         .unwrap();
     adb.expose_session_on(&exposed, "matrix").await.unwrap();
+
+    // A known device with a published login, but no operator-approved route.
+    // Having a peer record makes the old login-hint adoption path actionable.
+    instance.enable_sync().await.unwrap();
+    let sync = instance.sync().unwrap();
+    let peer = registry.new_ephemeral_key("matrix-device").await.unwrap();
+    sync.register_peer(&peer, None).await.unwrap();
+    adb.register_login(crate::agent_db::LoginRef {
+        kind: "matrix".into(),
+        identifier: "@bridge:example.org".into(),
+        bridge_db_id: "credentials".into(),
+        peer_pubkey: Some(peer.to_string()),
+        agent_pubkey: None,
+        sync_addresses: vec![("http".into(), "127.0.0.1:8766".into())],
+    })
+    .await
+    .unwrap();
 
     // Attached but never exposed → must be skipped.
     let (_c2, sdb2) = registry.create_session(Some("private")).await.unwrap();
@@ -3255,6 +3272,18 @@ async fn watcher_registers_exposed_sessions_only() {
     assert!(
         !server.is_watching_session(&private).await,
         "attached-but-unexposed session must be skipped"
+    );
+    assert!(
+        sync.get_peer_addresses(&peer, Some("http"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !sync
+            .is_tree_synced_with_peer(&peer, adb.database().root_id())
+            .await
+            .unwrap()
     );
 }
 

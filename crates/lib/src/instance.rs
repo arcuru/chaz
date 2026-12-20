@@ -886,6 +886,212 @@ eidetica:
     }
 
     #[tokio::test]
+    async fn http_peers_persist_across_restart_without_granting_database_access() {
+        use eidetica::account::types::SyncSettings;
+        use eidetica::auth::{AuthKey, Permission};
+        use eidetica::sync::{Address, SyncError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("daemon.db").display()
+        );
+        let (daemon, user) =
+            Instance::connect_or_create(&url, NewAccount::with_password("daemon", "test-password"))
+                .await
+                .unwrap();
+        let daemon_key = daemon.id();
+        let daemon_account_key = user.unwrap().get_default_key().unwrap();
+        drop(daemon);
+
+        let (bridge, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("bridge", "test-password"),
+        )
+        .await
+        .unwrap();
+        let bridge_key = bridge.id();
+        let owner = user.get_default_key().unwrap();
+        let mut trees = Vec::new();
+        for (name, shared) in [("agent", true), ("other-shared", true), ("private", false)] {
+            let mut settings = Doc::new();
+            settings.set("name", name);
+            let db = user.create_database(settings, &owner).await.unwrap();
+            if shared {
+                let tx = db.new_transaction().await.unwrap();
+                tx.get_settings()
+                    .unwrap()
+                    .set_auth_key(
+                        &daemon_account_key,
+                        AuthKey::active(Some("daemon"), Permission::Read),
+                    )
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+            user.track_database(db.root_id().clone(), &owner, SyncSettings::enabled())
+                .await
+                .unwrap();
+            trees.push(db);
+        }
+        let [agent, other, private] = trees.as_slice() else {
+            unreachable!();
+        };
+        let before = private.snapshot().await.unwrap();
+        let listener = EideticaSyncConfig {
+            http_listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        };
+        configure_sync(&bridge, &listener).await.unwrap();
+        let bridge_sync = bridge.sync().unwrap();
+        let bridge_address = bridge_sync.get_server_address_for("http").await.unwrap();
+
+        let mut config = settings(url, "daemon");
+        config.sync = Some(listener);
+        let daemon = connect_with(&config, ExecutionRole::Executor)
+            .await
+            .unwrap();
+        let sync = daemon.instance.sync().unwrap();
+        let daemon_address = sync.get_server_address_for("http").await.unwrap();
+        // The bridge advertises a real listening endpoint, but an inbound
+        // HTTP handshake does not authorize that endpoint as a return route.
+        assert_eq!(
+            bridge_sync
+                .connect_to_peer(&Address::http(&daemon_address))
+                .await
+                .unwrap(),
+            daemon_key
+        );
+        assert!(
+            sync.get_peer_addresses(&bridge_key, Some("http"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            sync.get_tree_peers(agent.root_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sync.stop_server().await.unwrap();
+        drop(sync);
+        drop(daemon);
+
+        // A valid device key is required, and the HTTP listener must answer
+        // as that device. The bridge's account key is deliberately the wrong identity.
+        config.sync.as_mut().unwrap().http_peers = [&bridge_key, &owner]
+            .map(|key| crate::config::HttpPeer {
+                device_key: key.to_string(),
+                database: agent.root_id().to_string(),
+                address: bridge_address.clone(),
+            })
+            .into();
+        let daemon = connect_with(&config, ExecutionRole::Executor)
+            .await
+            .unwrap();
+        let sync = daemon.instance.sync().unwrap();
+        let signer = daemon.user.get_signing_key(&daemon_account_key).unwrap();
+        let denied = sync
+            .sync_tree_with_peer_auth(
+                &owner,
+                agent.root_id(),
+                Some(&signer),
+                Some("daemon"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&denied, eidetica::Error::Sync(e) if matches!(e.as_ref(), SyncError::HandshakeFailed(s) if s.contains("answered as"))),
+            "{denied}"
+        );
+        assert!(!daemon.instance.has_entry(agent.root_id()).await);
+        assert!(
+            sync.is_tree_synced_with_peer(&bridge_key, agent.root_id())
+                .await
+                .unwrap()
+        );
+        assert!(
+            sync.get_tree_peers(other.root_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            sync.get_tree_peers(private.root_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sync.sync_tree_with_peer_auth(
+            &bridge_key,
+            agent.root_id(),
+            Some(&signer),
+            Some("daemon"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(daemon.instance.has_entry(agent.root_id()).await);
+        sync.stop_server().await.unwrap();
+        drop(sync);
+        drop(daemon);
+
+        config.sync.as_mut().unwrap().http_peers.clear();
+        let daemon = connect_with(&config, ExecutionRole::Executor)
+            .await
+            .unwrap();
+        let sync = daemon.instance.sync().unwrap();
+        assert_eq!(daemon.instance.id(), daemon_key);
+        assert!(
+            sync.is_tree_synced_with_peer(&bridge_key, agent.root_id())
+                .await
+                .unwrap()
+        );
+        assert!(!daemon.instance.has_entry(other.root_id()).await);
+        sync.sync_tree_with_peer_auth(
+            &bridge_key,
+            other.root_id(),
+            Some(&signer),
+            Some("daemon"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(daemon.instance.has_entry(other.root_id()).await);
+
+        let denied = sync
+            .sync_tree_with_peer_auth(
+                &bridge_key,
+                private.root_id(),
+                Some(&signer),
+                Some("daemon"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&denied, eidetica::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(s) if s.contains("provided key is not authorized"))),
+            "{denied}"
+        );
+        assert!(!daemon.instance.has_entry(private.root_id()).await);
+        assert_eq!(private.snapshot().await.unwrap(), before);
+        assert!(
+            sync.get_tree_peers(private.root_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sync.stop_server().await.unwrap();
+        bridge_sync.stop_server().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bad_direct_login_is_actionable() {
         let (_dir, _, _) = populated_snapshot("real-user").await;
         let path = _dir.path().join("eidetica.json");
