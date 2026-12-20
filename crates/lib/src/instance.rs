@@ -170,6 +170,12 @@ pub enum ConnectError {
     },
 }
 
+/// A read-only Eidetica operation during startup of an installed transport.
+/// Never wrap writes: a disconnect does not tell us whether they committed.
+#[derive(Debug, thiserror::Error)]
+#[error("transport startup read failed: {0}")]
+pub struct TransportStartupReadError(#[source] pub eidetica::Error);
+
 // Eidetica releases pending RPCs on EOF or retirement with ConnectionAborted.
 // A frame write can instead report the socket error directly. Do not treat
 // backend I/O, protocol errors, or arbitrary std::io errors as disconnects.
@@ -561,7 +567,8 @@ impl ServiceStartup {
                 }
             }
             Some(error) => {
-                let error = anyhow::anyhow!("Eidetica service construction failed: {error}");
+                let error =
+                    anyhow::Error::from(error).context("Eidetica service construction failed");
                 return fault_until_shutdown(async { drop(cleanup.await) }, shutdown, error).await;
             }
             None => {
@@ -639,6 +646,11 @@ where
     Shutdown: Fn() -> ShutdownFuture,
     ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
 {
+    enum Exit {
+        Stop(CleanupCause, anyhow::Result<()>),
+        Disconnected(anyhow::Error),
+    }
+
     let mut reconnect_attempt = 0u32;
     let mut awaiting_confirmation = false;
     let shutdown = shutdown();
@@ -655,7 +667,9 @@ where
         };
         let current = probe();
         tokio::pin!(current);
-        let (cause, result) = tokio::select! {
+        // Only proven disconnects enter recovery. In particular, an arbitrary
+        // transport failure may wrap a socket error from an uncertain write.
+        let exit = tokio::select! {
             // Arm the listener even if the first probe is already faulted.
             biased;
             signal = &mut shutdown => {
@@ -665,9 +679,13 @@ where
                 } else {
                     CleanupCause::ShutdownListenerEnded
                 };
-                (cause, Ok(()))
+                Exit::Stop(cause, Ok(()))
             }
-            result = generation.finished() => (CleanupCause::GenerationFinished, result),
+            result = generation.finished() => match result {
+                Err(error) if error.downcast_ref::<TransportStartupReadError>()
+                    .is_some_and(|read| service_disconnected(&read.0)) => Exit::Disconnected(error),
+                other => Exit::Stop(CleanupCause::GenerationFinished, other),
+            },
             result = &mut current => match result {
                 Ok(()) => {
                     if reconciled_before_probe {
@@ -679,49 +697,53 @@ where
                     }
                     continue;
                 }
-                Err(error) if error.is_transient_service() && !awaiting_confirmation => {
-                    tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
-                    retire_service_connection(&instance);
-                    replace_service_generation(generation, || async {
-                        loop {
-                            let delay = service_reconnect_delay(reconnect_attempt);
-                            reconnect_attempt = reconnect_attempt.saturating_add(1);
-                            tokio::select! {
-                                signal = &mut shutdown => {
-                                    if let Some(signal) = signal {
-                                        signal.log_accepted("reconnect_backoff");
-                                    }
-                                    anyhow::bail!("shutdown requested");
-                                }
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                            match rebuild().await {
-                                Ok(replacement) => {
-                                    tracing::info!("Eidetica service reconnected; runtime reopened, awaiting startup reconciliation");
-                                    return Ok(replacement);
-                                }
-                                Err(next) if is_transient_rebuild_error(&next) => {
-                                    tracing::warn!(error = %next, "Eidetica service reconnect failed");
-                                }
-                                Err(next) => return Err(next),
-                            }
-                        }
-                    }).await?;
-                    awaiting_confirmation = true;
-                    continue;
-                }
+                Err(error) if error.is_transient_service() => Exit::Disconnected(error.into()),
                 Err(error @ ConnectError::Unresponsive { .. }) => {
                     return fault_until_shutdown(generation.abandon_complete(), shutdown, error.into()).await;
                 }
-                Err(error) if error.is_transient_service() => {
-                    let error = anyhow::Error::from(error)
-                        .context("Eidetica service failed again before a successful post-reconciliation probe; not rebuilding");
-                    return fault_until_shutdown(generation.abandon_complete(), shutdown, error).await;
-                }
                 Err(error) => {
                     current.set(probe());
-                    (CleanupCause::ServiceProbeFailed, Err(error.into()))
+                    Exit::Stop(CleanupCause::ServiceProbeFailed, Err(error.into()))
                 }
+            }
+        };
+        let (cause, result) = match exit {
+            Exit::Stop(cause, result) => (cause, result),
+            Exit::Disconnected(error) if awaiting_confirmation => {
+                let error = error.context("Eidetica service failed again before a successful post-reconciliation probe; not rebuilding");
+                return fault_until_shutdown(generation.abandon_complete(), shutdown, error).await;
+            }
+            Exit::Disconnected(error) => {
+                tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
+                retire_service_connection(&instance);
+                replace_service_generation(generation, || async {
+                    loop {
+                        let delay = service_reconnect_delay(reconnect_attempt);
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        tokio::select! {
+                            biased;
+                            signal = &mut shutdown => {
+                                if let Some(signal) = signal {
+                                    signal.log_accepted("reconnect_backoff");
+                                }
+                                anyhow::bail!("shutdown requested");
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        match rebuild().await {
+                            Ok(replacement) => {
+                                tracing::info!("Eidetica service reconnected; runtime reopened, awaiting startup reconciliation");
+                                return Ok(replacement);
+                            }
+                            Err(next) if is_transient_rebuild_error(&next) => {
+                                tracing::warn!(error = %next, "Eidetica service reconnect failed");
+                            }
+                            Err(next) => return Err(next),
+                        }
+                    }
+                }).await?;
+                awaiting_confirmation = true;
+                continue;
             }
         };
 

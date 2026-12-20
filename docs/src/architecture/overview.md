@@ -57,15 +57,21 @@ database-backed shutdown hooks and continues to probe while cleanup runs. If
 the service fails during that cleanup, supervision fences and retires the
 connection, then drains the same cleanup without restarting it. For an
 installed-generation fault, supervision instead fences first (stops admission
-and aborts owned tasks without awaiting them), then calls Eidetica's
+and requests cancellation of owned tasks), then calls Eidetica's
 `RemoteConnection::retire` so every clone is closed and pending callers settle
-with native errors. Abort precedes retirement so no task resumes on a failed
-read. `ServiceGeneration::abandon` then joins that work and deregisters
-sessions locally, skipping database-backed shutdown hooks. A second disconnect
-of an installed generation is terminal until a successful probe started after
-`ServiceGeneration::reconciled` (startup gate open and first resident
-adoption scan settled) re-arms recovery. A fault leaves supervision
-quiescent until an explicit stop rather than restart cycling.
+with native errors. Cancellation is cooperative: an already running poll can
+continue until it yields. `ServiceGeneration::abandon` then joins that work
+and deregisters sessions locally, skipping database-backed shutdown hooks.
+
+A second disconnect of an installed generation is terminal until a successful
+probe started after `ServiceGeneration::reconciled` re-arms recovery. For a
+bridge this means the server's startup gate is open and its first resident
+adoption scan has settled, not that every transport has finished starting.
+If a Matrix workspace startup read reports socket loss before the probe does,
+it counts against the same recovery limit. Malformed records, identity
+mismatches and unrelated transport errors still end the bridge without a
+rebuild. A terminal service fault leaves supervision quiescent until an
+explicit stop rather than restart cycling.
 
 Discord hands ordinary messages to the parent runtime after filtering and
 quota checks. One admission covers channel creation, binding, host registration,
