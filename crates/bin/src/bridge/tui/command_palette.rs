@@ -184,6 +184,10 @@ fn open(app: &mut App) {
 }
 
 impl Palette {
+    pub(super) fn invalidate_layout(&mut self) {
+        self.rows = Rect::default();
+    }
+
     fn filter(&mut self) {
         let pattern = Pattern::new(
             &self.query,
