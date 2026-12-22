@@ -327,10 +327,10 @@ async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
     info.name = "write_file".into();
     info.arguments_display = r#"{"path":"fixture","content":"proposed\u202e\u001b[31m\n"}"#.into();
     let narrow = draw(&mut app, 44, 24);
-    assert!(find_fragment(&narrow, "@@").is_none());
-    assert!(find_fragment(&narrow, "[31m").is_none());
-    let short = draw(&mut app, 100, 10);
+    assert!(find_fragment(&narrow, "Preview escaped for display").is_some());
+    let short = draw(&mut app, 100, 5);
     assert!(find_fragment(&short, "@@").is_none());
+    assert!(app.visible_approval().is_none());
     let terminal = draw(&mut app, 100, 24);
     assert!(
         find_fragment(
@@ -350,6 +350,42 @@ async fn approval_diff_uses_only_visible_arguments_and_keeps_button_hit_rows() {
     app.approval_input = app.visible_approval();
     click(&mut app, deny, false);
     assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny);
+}
+
+#[tokio::test]
+async fn approval_scrolls_wrapped_command_without_moving_chat() {
+    use chaz_core::bridge::ApprovalExchange;
+    use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+    let (_instance, mut app) = app_with(Vec::new()).await;
+    let (decision_tx, mut rx) = tokio::sync::oneshot::channel();
+    let command = format!("BEGIN {} END-MARKER", "wrapped text ".repeat(130));
+    app.install_approval(
+        0,
+        ApprovalExchange {
+            info: ToolApprovalInfo {
+                name: "shell".into(),
+                risk_level: RiskLevel::High,
+                arguments_display: serde_json::json!({ "command": command }).to_string(),
+            },
+            decision_tx,
+        },
+    );
+    let terminal = draw(&mut app, 70, 18);
+    assert!(find_fragment(&terminal, "BEGIN").is_some());
+    assert!(find_fragment(&terminal, "END-MARKER").is_none());
+    let history = app.active().scroll_offset;
+    input::handle_chat_key(
+        &mut app,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+    );
+    let terminal = draw(&mut app, 70, 18);
+    assert!(find_fragment(&terminal, "END-MARKER").is_some());
+    assert!(find_fragment(&terminal, "[n] deny").is_some());
+    assert_eq!(app.active().scroll_offset, history);
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

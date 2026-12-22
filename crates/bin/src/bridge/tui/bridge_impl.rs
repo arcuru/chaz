@@ -313,6 +313,7 @@ impl TuiBridge {
                     }
                     Action::Terminal(TerminalEvent::Event(Event::Resize(..))) => {
                         app.disarm_approval();
+                        app.approval_scroll = Default::default();
                         draining_approval = None;
                         needs_draw = true;
                         continue;
@@ -769,6 +770,7 @@ impl TuiBridge {
                 }
                 if approval_before != app.approval_context() {
                     app.disarm_approval();
+                    app.approval_scroll = Default::default();
                     draining_approval = None;
                 } else if confirming != app.approval_code.is_some() {
                     draining_approval = None;
