@@ -418,10 +418,10 @@ mod tests {
 
     #[test]
     fn light_markdown_uses_palette_colors_in_rendered_cells() {
-        static LIGHT: theme::Palette =
+        static LIGHT: &theme::Palette =
             theme::Palette::for_theme(chaz_core::config::TuiTheme::Light);
         let input = "---\ntitle: Demo\n---\n\n> [!WARNING]\n> Warning body\n\nMath $x$ and `code`.";
-        let (terminal, _) = draw_with_palette(input, 80, &LIGHT);
+        let (terminal, _) = draw_with_palette(input, 80, LIGHT);
         let buffer = terminal.backend().buffer();
         for (symbol, fg, bg) in [
             ("t", LIGHT.subtle, LIGHT.canvas),
