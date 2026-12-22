@@ -1657,6 +1657,7 @@ impl std::fmt::Debug for TranscriptCache {
 struct TranscriptKey {
     rev: u64,
     width: u16,
+    theme: chaz_core::config::TuiTheme,
     debug_mode: bool,
     expand_all: bool,
     expand_thinking: bool,
@@ -1689,6 +1690,7 @@ fn refresh_transcript(
     let key = TranscriptKey {
         rev: tab.live.transcript_rev,
         width,
+        theme: theme::current(),
         debug_mode,
         expand_all,
         expand_thinking: tab.live.expand_thinking,
@@ -1696,10 +1698,15 @@ fn refresh_transcript(
     if tab.live.render.key == Some(key) {
         return;
     }
-    // Palette is immutable for the lifetime of the TUI. Width is the other
-    // input to Markdown projection besides exact source text.
+    // Markdown rows can be reused across transcript revisions, but their
+    // layout and painted styles depend on the width and selected theme.
     let mut previous = std::mem::take(&mut tab.live.render.markdown).entries;
-    if !tab.live.render.key.is_some_and(|old| old.width == width) {
+    if !tab
+        .live
+        .render
+        .key
+        .is_some_and(|old| old.width == width && old.theme == key.theme)
+    {
         previous = HashMap::new();
     }
     let mut markdown = MarkdownCache::default();
@@ -3827,6 +3834,47 @@ mod transcript_tests {
         assert_eq!(buffer[(x as u16, y as u16)].bg, theme::palette().surface);
         assert_eq!(buffer[(x as u16, y as u16)].fg, theme::palette().accent);
         assert!(drawn.iter().any(|row| row.contains(r"C:\new\file")));
+    }
+
+    #[tokio::test]
+    async fn theme_change_repaints_cached_transcripts_in_both_tabs() {
+        use chaz_core::config::TuiTheme::{Dark, Light};
+
+        let (_first, mut app) =
+            app_with(vec![entry("chaz", "# Alpha\n\n`code`", EntryType::Message)]).await;
+        let (_second, mut other) =
+            app_with(vec![entry("chaz", "# Beta\n\n`code`", EntryType::Message)]).await;
+        app.tabs.push(other.tabs.remove(0));
+        let mut terminal = Terminal::new(TestBackend::new(64, 24)).unwrap();
+        let mut assert_painted = |app: &mut App, preset, heading| {
+            theme::with_test_theme(preset, || {
+                terminal.draw(|f| ui_chat(f, app, &[])).unwrap();
+            });
+            let palette = theme::Palette::for_theme(preset);
+            let drawn = rows(&terminal, 0, 24);
+            let buffer = terminal.backend().buffer();
+            let cell = |text| {
+                let (y, x) = drawn
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, row)| row.find(text).map(|x| (y, row[..x].width())))
+                    .unwrap();
+                &buffer[(x as u16, y as u16)]
+            };
+            assert_eq!(cell("◆ chaz:").fg, palette.assistant_gutter);
+            assert_eq!(cell(heading).fg, palette.accent);
+            assert_eq!(
+                (cell("code").fg, cell("code").bg),
+                (palette.accent, palette.surface)
+            );
+        };
+
+        assert_painted(&mut app, Dark, "Alpha");
+        app.set_active_tab(1);
+        assert_painted(&mut app, Dark, "Beta");
+        assert_painted(&mut app, Light, "Beta");
+        app.set_active_tab(0);
+        assert_painted(&mut app, Light, "Alpha");
     }
 
     #[tokio::test]
