@@ -299,26 +299,26 @@ pub(super) fn send(app: &mut App, text: String) {
             app.cursor = app.input.len();
         }
         app.operations.notice = Some(notice.into());
-        return;
-    }
-    #[cfg(test)]
-    if let Some(tab) = app.current()
-        && let Some(view) = &tab.live.branch
-        && let Some(writer) = matching_writer(app, tab).cloned()
-    {
-        let client = view.client.clone();
-        let at = view.displayed_at.clone();
-        let point = view.selected.clone();
-        operations::submit(app, true, Some(text.clone()), async move {
-            let db = writer.database();
-            let point = writer
-                .send(at, point, text)
-                .await
-                .map_err(|error| format!("{error:#}"))?;
-            select_at(db, client, &point, None)
-                .await
-                .map_err(|error| format!("{error:#}"))
-        });
+    } else {
+        #[cfg(test)]
+        if let Some(tab) = app.current()
+            && let Some(view) = &tab.live.branch
+            && let Some(writer) = matching_writer(app, tab).cloned()
+        {
+            let client = view.client.clone();
+            let at = view.displayed_at.clone();
+            let point = view.selected.clone();
+            operations::submit(app, true, Some(text.clone()), async move {
+                let db = writer.database();
+                let point = writer
+                    .send(at, point, text)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                select_at(db, client, &point, None)
+                    .await
+                    .map_err(|error| format!("{error:#}"))
+            });
+        }
     }
 }
 
