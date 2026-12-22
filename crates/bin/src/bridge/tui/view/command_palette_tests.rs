@@ -122,3 +122,46 @@ async fn command_palette_mouse_selection_and_cancel_do_not_reach_chat() {
     assert!(app.overlay.is_none() && !app.should_quit);
     assert_eq!((&*app.input, app.cursor), ("/mo", 3));
 }
+
+#[tokio::test]
+async fn command_palette_respects_file_completion_and_late_approval() {
+    use chaz_core::bridge::ApprovalExchange;
+    use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+    let (_instance, server, backend, mut app) = fixture().await;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    app.input = "@draft".into();
+    app.cursor = app.input.len();
+    app.files.update(&app.input, app.cursor, &app.paste, false);
+    command_palette::handle_shortcut(&mut app, ctrl('p'));
+    assert!(app.overlay.is_none());
+    app.files.dismiss();
+    command_palette::handle_shortcut(&mut app, ctrl('k'));
+    draw(&mut terminal, &mut app, &server, &backend);
+    let (decision_tx, mut rx) = tokio::sync::oneshot::channel();
+    app.install_approval(
+        0,
+        ApprovalExchange {
+            info: ToolApprovalInfo {
+                name: "fixture".into(),
+                arguments_display: "{}".into(),
+                risk_level: RiskLevel::Low,
+            },
+            decision_tx,
+        },
+    );
+    query(&mut app, "n");
+    assert!(matches!(
+        input::handle_overlay_key(&mut app, key(KeyCode::Enter)),
+        input::OverlayKey::Consumed
+    ));
+    assert!(app.overlay.is_some());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.input, "@draft");
+    input::handle_overlay_key(&mut app, key(KeyCode::Esc));
+    draw(&mut terminal, &mut app, &server, &backend);
+    assert!(app.visible_approval().is_some());
+    assert!(
+        app.approval_input.is_none(),
+        "leaving the palette does not arm consent"
+    );
+}

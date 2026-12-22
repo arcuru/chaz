@@ -153,3 +153,37 @@ impl Paste {
         Some((display, cursor))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn backspace_expands_only_the_adjacent_badge_before_editing() {
+        let mut paste = Paste::default();
+        let mut draft = String::new();
+        let mut cursor = 0;
+        let pasted = "界\n2\n3\n4\n5\n6";
+        paste.insert(&mut draft, &mut cursor, pasted);
+        paste.insert(&mut draft, &mut cursor, pasted);
+        let (display, _) = paste.project(&draft, cursor).unwrap();
+        assert_eq!(display.matches("[Pasted 6 lines").count(), 2);
+        paste.edit(
+            &mut draft,
+            &mut cursor,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(draft, pasted.repeat(2));
+        let (display, _) = paste.project(&draft, cursor).unwrap();
+        assert_eq!(display.matches("[Pasted 6 lines").count(), 1);
+        assert!(display.ends_with(pasted));
+        paste.edit(
+            &mut draft,
+            &mut cursor,
+            KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+        );
+        assert!(paste.project(&draft, cursor).is_none());
+        assert_eq!(draft, pasted.repeat(2));
+    }
+}
