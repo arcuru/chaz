@@ -1436,8 +1436,9 @@ impl Session {
             signing_key: None,
             store_name: self.store_name.clone(),
         };
-        let attempts = historical.read_turn_attempts_at(&snapshot).await?;
-        let baseline = historical.read_turn_baseline_at(&snapshot).await?;
+        let attempts = Self::read_turn_attempts_from(&txn).await?;
+        let baseline =
+            read_turn_baseline_from(&txn.get_store::<DocStore>(META_STORE).await?).await?;
         historical.turn_requests_with_attempts(is_agent, live_attempts, attempts, baseline)
     }
 
@@ -1543,7 +1544,7 @@ impl Session {
                 .then_with(|| left_id.cmp(right_id))
         });
         let states =
-            index_attempt_states(self.read_turn_attempts_at(snapshot).await?, live_attempts);
+            index_attempt_states(Self::read_turn_attempts_from(&txn).await?, live_attempts);
         Ok(requests
             .into_iter()
             .map(|(_, request)| SessionCommandWork {
@@ -2142,6 +2143,12 @@ impl Session {
         snapshot: &eidetica::Snapshot,
     ) -> anyhow::Result<Vec<(String, TurnAttempt)>> {
         let txn = self.database.new_transaction_at(snapshot).await?;
+        Self::read_turn_attempts_from(&txn).await
+    }
+
+    async fn read_turn_attempts_from(
+        txn: &eidetica::Transaction,
+    ) -> anyhow::Result<Vec<(String, TurnAttempt)>> {
         Ok(txn
             .get_store::<Table<TurnAttempt>>(TURN_ATTEMPTS_STORE)
             .await?
@@ -3450,6 +3457,208 @@ mod tests {
             Some(Some(&summary_id))
         );
         assert_eq!(ids.collect::<Vec<_>>(), [Some(&new_id)]);
+    }
+
+    #[tokio::test]
+    async fn turn_requests_at_pins_entries_baseline_and_attempts() -> anyhow::Result<()> {
+        let (_instance, _user, db) = test_session_db().await;
+        let mut session = Session::new(ConversationId("pinned-turns".into()), db.clone()).await;
+        let history = session.add_entry(entry_at("user", 3, None)).await?;
+        session.ensure_turn_schema_baseline().await?;
+        let active = session.add_entry(entry_at("user", 2, None)).await?;
+        let queued = session.add_entry(entry_at("user", 1, None)).await?;
+        let attempt = session.start_turn_attempt(active.clone()).await?;
+        let pinned = db.snapshot().await?;
+
+        session.complete_turn_attempt(&attempt, None).await?;
+        let later = session.add_entry(entry_at("user", 0, None)).await?;
+        let txn = db.new_transaction().await?;
+        txn.get_store::<DocStore>(META_STORE)
+            .await?
+            .set_string(
+                TURN_BASELINE_KEY,
+                serde_json::to_string(&[history, queued.clone()])?,
+            )
+            .await?;
+        txn.commit().await?;
+
+        let interrupted = TurnRequestState::Interrupted {
+            attempt_id: attempt.attempt_id.clone(),
+        };
+        let completed = TurnRequestState::Completed {
+            attempt_id: attempt.attempt_id,
+        };
+        for (snapshot, expected) in [
+            (
+                pinned,
+                [
+                    (active.clone(), interrupted),
+                    (queued, TurnRequestState::Queued),
+                ],
+            ),
+            (
+                db.snapshot().await?,
+                [(active, completed), (later, TurnRequestState::Queued)],
+            ),
+        ] {
+            let requests = session
+                .turn_requests_at(snapshot, |_| false, &HashSet::new())
+                .await?;
+            assert_eq!(
+                requests
+                    .into_iter()
+                    .map(|r| (r.id, r.state))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn command_requests_at_pins_requests_results_and_attempt_priority() -> anyhow::Result<()>
+    {
+        let (_instance, _user, db) = test_session_db().await;
+        let session = Session::new(ConversationId("pinned-commands".into()), db.clone()).await;
+        let source_snapshot = db.snapshot().await?;
+        let request = |id, minutes_ago| SessionCommandRequest {
+            command_id: TurnRequestId::parse(id),
+            sender: "user".into(),
+            created_at: Utc::now() - chrono::Duration::minutes(minutes_ago),
+            command: SessionCommand::Compact {
+                source_snapshot: source_snapshot.clone(),
+            },
+        };
+        let active = request("active", 2);
+        let filtered = request("filtered", 1);
+        session.submit_command(active.clone()).await?;
+        session.submit_command(filtered.clone()).await?;
+        let start = |id: &TurnRequestId| session.start_turn_attempt(id.clone());
+        let done = start(&active.command_id).await?;
+        let live = start(&active.command_id).await?;
+        let interrupted = start(&active.command_id).await?;
+        let pinned = db.snapshot().await?;
+
+        session
+            .complete_command_attempt(
+                &done,
+                SessionCommandOutcome::Compact {
+                    summary: "done".into(),
+                },
+            )
+            .await?;
+        let unsupported = start(&filtered.command_id).await?;
+        session
+            .complete_command_attempt(
+                &unsupported,
+                serde_json::from_value(serde_json::json!("FutureOutcome"))?,
+            )
+            .await?;
+        let later = request("later", 0);
+        session.submit_command(later.clone()).await?;
+        let fresh = db.snapshot().await?;
+
+        let live_attempts = HashSet::from([live.attempt_id.clone()]);
+        let interrupted = TurnRequestState::Interrupted {
+            attempt_id: interrupted.attempt_id,
+        };
+        let in_flight = TurnRequestState::InFlight {
+            attempt_id: live.attempt_id,
+        };
+        let completed = TurnRequestState::Completed {
+            attempt_id: done.attempt_id,
+        };
+        for (snapshot, live_attempts, state, queued) in [
+            (&pinned, &HashSet::new(), interrupted, &filtered),
+            (&pinned, &live_attempts, in_flight, &filtered),
+            (&fresh, &live_attempts, completed, &later),
+        ] {
+            let requests = session.command_requests_at(snapshot, live_attempts).await?;
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| (&r.request, &r.state))
+                    .collect::<Vec<_>>(),
+                [(&active, &state), (queued, &TurnRequestState::Queued)]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_snapshots_distinguish_absent_registration_from_wrong_type()
+    -> anyhow::Result<()> {
+        let (_instance, _user, db) = test_session_db().await;
+        let session = Session::new(ConversationId("attempt-registration".into()), db.clone()).await;
+        let absent = db.snapshot().await?;
+        let txn = db.new_transaction().await?;
+        // First registration is incompatible, but only at the later snapshot.
+        txn.get_store::<DocStore>(TURN_ATTEMPTS_STORE).await?;
+        txn.commit().await?;
+        let wrong_type = db.snapshot().await?;
+        let live = HashSet::new();
+
+        assert!(
+            session
+                .turn_requests_at(absent.clone(), |_| false, &live)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            session
+                .command_requests_at(&absent, &live)
+                .await?
+                .is_empty()
+        );
+        for error in [
+            session
+                .turn_requests_at(wrong_type.clone(), |_| false, &live)
+                .await
+                .unwrap_err(),
+            session
+                .command_requests_at(&wrong_type, &live)
+                .await
+                .unwrap_err(),
+        ] {
+            let eidetica::Error::Store(inner) = error.downcast::<eidetica::Error>()? else {
+                panic!("expected a store error");
+            };
+            assert!(
+                matches!(inner.as_ref(), eidetica::store::StoreError::TypeMismatch { store, .. }
+                if store == TURN_ATTEMPTS_STORE)
+            );
+        }
+        assert_eq!(db.snapshot().await?, wrong_type);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_requests_at_defaults_missing_baseline_but_rejects_malformed_json()
+    -> anyhow::Result<()> {
+        let (_instance, _user, db) = test_session_db().await;
+        let mut session = Session::new(ConversationId("baseline-json".into()), db.clone()).await;
+        let id = session.add_entry(entry_at("user", 0, None)).await?;
+        let missing = db.snapshot().await?;
+
+        let txn = db.new_transaction().await?;
+        txn.get_store::<DocStore>(META_STORE)
+            .await?
+            .set_string(TURN_BASELINE_KEY, "not-json")
+            .await?;
+        txn.commit().await?;
+
+        let live = HashSet::new();
+        let requests = session.turn_requests_at(missing, |_| false, &live).await?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, id);
+        assert_eq!(requests[0].state, TurnRequestState::Queued);
+        let malformed = db.snapshot().await?;
+        let error = session
+            .turn_requests_at(malformed, |_| false, &live)
+            .await
+            .unwrap_err();
+        assert!(error.is::<serde_json::Error>(), "{error:#}");
+        Ok(())
     }
 
     #[tokio::test]
