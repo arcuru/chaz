@@ -2028,12 +2028,7 @@ impl Server {
         if crate::session::jobs::is_job_session(session_db).await {
             anyhow::bail!("job session requires executor admission");
         }
-        let session = Session::new(
-            ConversationId(session_db.root_id().to_string()),
-            session_db.clone(),
-        )
-        .await;
-        session.ensure_turn_schema_baseline().await
+        Session::ensure_turn_schema_baseline_from(session_db, None).await
     }
 
     /// Called with the per-session registration lock, after preparation and
