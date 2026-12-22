@@ -3675,6 +3675,9 @@ mod transcript_tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
             app.click_regions.clear();
+            // TestBackend retains overlay symbols underneath wide graphemes'
+            // continuation cells. Compare whole frames, not those stale cells.
+            *terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             terminal.draw(|f| ui_chat(f, app, &[])).unwrap();
             rows(terminal, 2, 8)
         };
