@@ -2359,6 +2359,7 @@ async fn run_prepared_turn(
                             .map_or(remaining, |limit| remaining.min(limit)),
                     );
                     invoke_tool(
+                        backend,
                         tool,
                         args,
                         &call_ctx,
@@ -3121,6 +3122,7 @@ async fn run_prepared_turn(
                                 }
                             }
                             let Some(result) = invoke_tool(
+                                backend,
                                 tool,
                                 args,
                                 &call_ctx,
@@ -3235,6 +3237,7 @@ const STRUCTURED_OUTPUT_ERROR: &str =
 /// checkpoint retirement, result hooks or any later effect.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_tool(
+    backend: &BackendManager,
     tool: &dyn crate::tool::Tool,
     args: serde_json::Value,
     call_ctx: &ToolContext,
@@ -3280,10 +3283,13 @@ async fn invoke_tool(
             .flatten()
             .and_then(|(recorder, _, _)| recorder.context_compaction())
             .map(crate::session::ContextCompaction::tool_scope);
-        let execute = tool.execute_with_output(args, &call_ctx, compaction);
-        let result = match outer_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, execute).await,
-            None => Ok(execute.await),
+        let result = {
+            let _active_tool = backend.show_active_tool(name, call_ctx.call_depth);
+            let execute = tool.execute_with_output(args, &call_ctx, compaction);
+            match outer_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, execute).await,
+                None => Ok(execute.await),
+            }
         };
         // Outside the tool timeout: success, error and timeout
         // all regain capacity before hooks, another tool in

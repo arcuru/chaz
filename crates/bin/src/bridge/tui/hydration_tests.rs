@@ -457,6 +457,7 @@ async fn hydration_equal_frontier_is_not_cached_authority() {
             .unwrap();
         app.active_mut().session_db = observed;
         app.active_mut().live.observation = Some(Observation {
+            active_tool: None,
             id: presentation::next_id(),
             watch,
             _forwarder: None,

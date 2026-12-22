@@ -1557,8 +1557,28 @@ fn restore_terminal() {
 
 pub(super) struct Observation {
     pub id: u64,
+    active_tool: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
     watch: presentation::SessionWatch,
     _forwarder: Option<supervised::Task<()>>,
+}
+
+impl Tab {
+    fn active_tool(&self) -> Option<Arc<str>> {
+        if self.job.is_some()
+            || self.live.worker_observer
+            || self.live.branch.is_some()
+            || self.live.unbound
+        {
+            return None;
+        }
+        self.live
+            .observation
+            .as_ref()?
+            .active_tool
+            .as_ref()?
+            .borrow()
+            .clone()
+    }
 }
 
 /// Register a session DB with the server and wire up per-tab notify and
@@ -1568,7 +1588,7 @@ pub(super) struct Observation {
 async fn setup_session(
     server: &Server,
     session_db: &eidetica::Database,
-    backend: BackendManager,
+    mut backend: BackendManager,
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
 ) -> anyhow::Result<Observation> {
@@ -1595,6 +1615,7 @@ async fn setup_session(
         let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
         return Ok(Observation {
             id: presentation::next_id(),
+            active_tool: None,
             watch,
             _forwarder: None,
         });
@@ -1608,6 +1629,7 @@ async fn setup_session(
             .await?;
     }
     let observation_id = presentation::next_id();
+    let active_tool = executor.then(|| backend.observe_active_tool(session_db_id.clone()));
     let forwarder = if executor {
         // Per-session raw approval channel → tagged forward to shared channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<ApprovalExchange>(8);
@@ -1638,6 +1660,7 @@ async fn setup_session(
     let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
     Ok(Observation {
         id: observation_id,
+        active_tool,
         watch,
         _forwarder: forwarder,
     })
@@ -2711,6 +2734,45 @@ mod session_picker_tests {
             input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Some(ChatAction::SendMessage(text)) if text == "/quit"
         ));
+    }
+
+    #[tokio::test]
+    async fn early_tool_status_makes_escape_stop_before_activity_hydration() {
+        let mut app = App::new(HashSet::new(), test_tab().await);
+        let (notify, _) = presentation::channel();
+        let watch = presentation::SessionWatch::open(&app.active().session_db, notify, false)
+            .await
+            .unwrap();
+        let (tool, active_tool) = tokio::sync::watch::channel(Some(Arc::from("fixture-tool")));
+        app.active_mut().live.observation = Some(Observation {
+            id: presentation::next_id(),
+            active_tool: Some(active_tool),
+            watch,
+            _forwarder: None,
+        });
+        assert_eq!(app.active().active_turns, 0);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| view::ui_chat(f, &mut app, &[])).unwrap();
+        let painted = |terminal: &Terminal<ratatui::backend::TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(painted(&terminal).contains("running fixture-tool · Esc stop"));
+        assert!(app.active().entries.is_empty());
+        assert!(matches!(
+            input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(ChatAction::Dispatch(Command::Stop))
+        ));
+        assert!(!app.should_quit);
+        tool.send(None).unwrap();
+        assert!(app.active().active_tool().is_none());
+        terminal.draw(|f| view::ui_chat(f, &mut app, &[])).unwrap();
+        assert!(!painted(&terminal).contains("fixture-tool"));
     }
 
     #[tokio::test]
