@@ -21,6 +21,12 @@ impl Paste {
         self.literal_slashes.contains(&0)
     }
 
+    pub fn intersects(&self, range: &Range<usize>) -> bool {
+        self.folds
+            .iter()
+            .any(|f| f.range.start < range.end && range.start < f.range.end)
+    }
+
     pub fn insert(&mut self, input: &mut String, cursor: &mut usize, text: &str) {
         if text.is_empty() {
             return;

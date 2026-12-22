@@ -29,6 +29,10 @@ pub(super) async fn work<T>(future: impl Future<Output = Result<T, String>>) -> 
         .await
 }
 
+pub(super) fn blocking<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+    BACKGROUND.sync_scope((), || std::panic::catch_unwind(AssertUnwindSafe(run)))
+}
+
 pub(super) async fn read<T: Send + 'static>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {

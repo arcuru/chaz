@@ -190,6 +190,7 @@ impl TuiBridge {
             app.ensure_view();
             peer_pages::update(&mut app, server, &peer_pages_tx);
             session_pages::update(&mut app, server, &backend, &session_pages_tx);
+            input::sync_files(&mut app, false);
             if !app.backend_available
                 && reconnect_allowed
                 && retry_at.is_none()
@@ -248,6 +249,7 @@ impl TuiBridge {
                     },
                     _ = components.changed() => break,
                     Some(msg) = approval_rx.recv() => Action::ApprovalRequest(msg),
+                    result = app.files.receive() => Action::FilesIndexed(result),
                     Some(res) = models_rx.recv() => Action::ModelsFetched(res),
                     Some(loaded) = peer_pages_rx.recv() => Action::PeerPage(loaded),
                     Some(loaded) = session_pages_rx.recv() => Action::SessionPage(loaded),
@@ -335,6 +337,7 @@ impl TuiBridge {
                 match action {
                     Action::Terminal(_) => unreachable!(),
                     Action::Paste(text) => input::handle_paste(&mut app, text),
+                    Action::FilesIndexed(result) => app.files.finish(result),
                     Action::Key(key) => {
                         app.selection.clear();
                         if key.code == KeyCode::Char('c')
@@ -793,6 +796,7 @@ impl TuiBridge {
                 }
 
                 components.retire_picker_if_hidden(&app);
+                input::sync_files(&mut app, false);
 
                 if app.should_quit {
                     break 'run;

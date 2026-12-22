@@ -45,6 +45,7 @@ use terminal_input::{Input as TerminalEvent, TerminalInput};
 mod components;
 mod creation;
 mod field_sheet;
+mod file_completion;
 mod forks;
 mod input;
 mod jobs;
@@ -84,6 +85,7 @@ enum Action {
     Paste(String),
     Mouse(MouseEvent),
     ApprovalRequest(TaggedApproval),
+    FilesIndexed(file_completion::Result),
     /// A background catalog fetch finished. `Ok` carries the live model
     /// list (already merged with cache); `Err` carries a display message.
     ModelsFetched(ModelCatalog),
@@ -484,6 +486,7 @@ pub(super) enum ClickTarget {
     HelpCommand(&'static str),
     /// Accept completion row `i` into the input box.
     CompletionSelect(usize),
+    FileSelect(usize),
     ApprovalApprove,
     ApprovalDeny,
     ApprovalApproveAll,
@@ -699,6 +702,7 @@ pub(super) struct App {
     creation: Option<creation::View>,
     pub(super) cursor: usize,
     pub(super) paste: paste::Paste,
+    pub(super) files: file_completion::Files,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
     pub(super) completion: Option<Completion>,
@@ -918,6 +922,7 @@ impl App {
             creation: None,
             cursor: 0,
             paste: paste::Paste::default(),
+            files: file_completion::Files::default(),
             completion: None,
             completion_dismissed: false,
             tabs: Vec::new(),
@@ -1224,6 +1229,7 @@ impl App {
     }
 
     fn restore_draft(&mut self) {
+        self.files.reset();
         let draft = self
             .current()
             .map(|tab| tab.session_db_id.clone())
