@@ -1147,7 +1147,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     } else {
         ""
     };
-    let operation_indicator = app.operations.indicator();
+    let operation_indicator = app.operations.indicator_with_status(refresh_indicator);
     let _ = tab;
     app.tabs[active_tab].scroll_offset = scroll_offset;
     app.click_regions.extend(clicks);
@@ -1254,7 +1254,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     } else {
         ""
     };
-    let state = format!("{operation_indicator} {feedback}{refresh_indicator}{startup_indicator}");
+    let state = format!("{operation_indicator} {feedback}{startup_indicator}");
     let state = state.trim_start_matches([' ', '|']);
     let mut secondary = Line::default();
     if !state.is_empty() {
