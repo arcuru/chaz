@@ -902,7 +902,9 @@ eidetica:
                 process.expect_screen("> Overview", timeout=1)
                 offset = len(process.raw); process.send("\x1b")
                 process.expect_screen("SERVICE-CACHED-TRANSCRIPT", timeout=1)
-                process.open_session_hub()
+                # An armed quit deliberately blocks the palette. The explicit
+                # local slash navigation still cannot abandon accepted writes.
+                process.send("/sessions\r")
                 process.expect_screen("+ New session", timeout=1)
                 process.send("n")  # queues create/open behind the accepted write
                 process.expect_screen("Draft not submitted", timeout=1)
