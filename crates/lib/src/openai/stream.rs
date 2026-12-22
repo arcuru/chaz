@@ -97,9 +97,18 @@ pub(super) async fn complete(
             {
                 return Err(error);
             }
+            // Diagnostics enter session history. Never excerpt a raw body:
+            // even an HTTP failure can contain a partial completion.
+            let message = json
+                .as_ref()
+                .ok()
+                .and_then(|body| body.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .map(crate::error::provider_excerpt)
+                .unwrap_or_else(|| status.to_string());
             return Err(LlmError::from_http_status_with_retry_after(
                 status.as_u16(),
-                crate::error::provider_excerpt(&String::from_utf8_lossy(&bytes)),
+                message,
                 retry_after,
             ));
         }
@@ -724,6 +733,20 @@ mod tests {
             matches!(result, Err(LlmError::RateLimited { retry_after_duration: Some(delay), .. })
             if delay == Duration::from_secs(2))
         );
+    }
+
+    #[tokio::test]
+    async fn http_errors_do_not_expose_partial_prose() {
+        let partial = chunk(json!({"content": "private draft"}), None);
+        for response in [
+            ResponseTemplate::new(503).set_body_json(&partial),
+            ResponseTemplate::new(503)
+                .set_body_raw(format!("data: {partial}\n\n"), "text/event-stream"),
+        ] {
+            let error = mock_completion(response).await.unwrap_err();
+            assert!(matches!(error, LlmError::ServerError { status: 503, .. }));
+            assert!(!error.to_string().contains("private draft"));
+        }
     }
 
     #[tokio::test]
