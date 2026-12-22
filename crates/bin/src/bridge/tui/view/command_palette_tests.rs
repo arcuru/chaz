@@ -84,6 +84,43 @@ async fn command_palette_no_match_recovers_and_dispatches_fuzzy_selection() {
 }
 
 #[tokio::test]
+async fn command_palette_models_jump_from_settings_content_keeps_enter_actionable() {
+    let (_instance, server, backend, mut app) = fixture().await;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let scope = SettingsScope::Session;
+    app.open_settings(scope, TuiMode::Chat);
+    draw(&mut terminal, &mut app, &server, &backend);
+    input::handle_settings_key(&mut app, key(KeyCode::Right), scope);
+    assert_eq!(app.settings_focus, SettingsFocus::Content);
+
+    assert!(command_palette::handle_shortcut(&mut app, ctrl('k')));
+    query(&mut app, "session settings models");
+    let screen = draw(&mut terminal, &mut app, &server, &backend).join("\n");
+    assert!(screen.contains("> Session Settings: Models"), "{screen}");
+    let input::OverlayKey::Palette(action) =
+        input::handle_overlay_key(&mut app, key(KeyCode::Enter))
+    else {
+        panic!("Models page was not selectable");
+    };
+    let secrets = SecretStore::new(server.registry().chaz_peer().clone()).await;
+    command_palette::dispatch(
+        action,
+        &mut app,
+        &server,
+        &backend,
+        &secrets,
+        &mpsc::channel(1).0,
+        &presentation::channel().0,
+        &mpsc::channel(1).0,
+    );
+    draw(&mut terminal, &mut app, &server, &backend);
+    assert!(matches!(
+        input::handle_settings_key(&mut app, key(KeyCode::Enter), scope),
+        input::SettingsKey::OpenModelPicker(None)
+    ));
+}
+
+#[tokio::test]
 async fn command_palette_mouse_selection_and_cancel_do_not_reach_chat() {
     let (_instance, server, backend, mut app) = fixture().await;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
