@@ -182,9 +182,6 @@ async fn command_palette_respects_file_completion_and_late_approval() {
     app.files.update(&app.input, app.cursor, &app.paste, false);
     command_palette::handle_shortcut(&mut app, ctrl('p'));
     assert!(app.overlay.is_none());
-    app.files.dismiss();
-    command_palette::handle_shortcut(&mut app, ctrl('k'));
-    draw(&mut terminal, &mut app, &server, &backend);
     let (decision_tx, mut rx) = tokio::sync::oneshot::channel();
     app.install_approval(
         0,
@@ -197,6 +194,18 @@ async fn command_palette_respects_file_completion_and_late_approval() {
             decision_tx,
         },
     );
+    // The approval can arrive in the same input batch as completion Enter.
+    input::sync_files(&mut app, false);
+    assert!(input::handle_chat_key(&mut app, key(KeyCode::Enter)).is_none());
+    assert_eq!(app.input, "@draft");
+    assert!(rx.try_recv().is_err());
+
+    let exchange = app.active_mut().pending_approval.take().unwrap();
+    assert!(app.files.is_open());
+    app.files.dismiss();
+    command_palette::handle_shortcut(&mut app, ctrl('k'));
+    draw(&mut terminal, &mut app, &server, &backend);
+    app.install_approval(0, exchange);
     query(&mut app, "n");
     assert!(matches!(
         input::handle_overlay_key(&mut app, key(KeyCode::Enter)),

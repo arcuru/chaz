@@ -1117,6 +1117,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     if edit_draft(app, key) {
         return None;
     }
+    // A late approval can hide the popup between the last draw and Enter.
+    // Never turn that completion keystroke into a message submission.
+    if app.files.is_open() && app.has_pending_approval() && key.code == KeyCode::Enter {
+        return None;
+    }
     if files_eligible(app) && app.files.is_open() {
         match key.code {
             KeyCode::Enter | KeyCode::Tab => {
@@ -1395,6 +1400,10 @@ pub(super) fn sync_files(app: &mut App, edited: bool) {
     if files_eligible(app) {
         app.files.update(&app.input, app.cursor, &app.paste, edited);
         app.files.drive();
+    } else if app.mode == TuiMode::Chat && app.has_pending_approval() && app.files.is_open() {
+        // Cancel discovery and discard results, retaining only token ownership.
+        app.files.close();
+        app.files.update(&app.input, app.cursor, &app.paste, edited);
     } else {
         app.files.reset();
     }
