@@ -49,6 +49,7 @@ mod forks;
 mod input;
 mod jobs;
 mod operations;
+mod paste;
 mod peer_pages;
 mod presentation;
 #[cfg(test)]
@@ -697,6 +698,7 @@ pub(super) struct App {
     command_input: Option<String>,
     creation: Option<creation::View>,
     pub(super) cursor: usize,
+    pub(super) paste: paste::Paste,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
     pub(super) completion: Option<Completion>,
@@ -730,7 +732,7 @@ pub(super) struct App {
     pub(super) hub_notice: Option<String>,
     /// Unsent composer text and cursor of each open conversation that is not
     /// focused. The focused one lives in `input`/`cursor`.
-    pub(super) drafts: HashMap<String, (String, usize)>,
+    pub(super) drafts: HashMap<String, (String, usize, paste::Paste)>,
     session_row_errors: HashMap<String, String>,
     pub(super) picker_index: usize,
     /// Session rows actually visible in the last drawn picker frame. Requests
@@ -915,6 +917,7 @@ impl App {
             command_input: None,
             creation: None,
             cursor: 0,
+            paste: paste::Paste::default(),
             completion: None,
             completion_dismissed: false,
             tabs: Vec::new(),
@@ -1204,7 +1207,11 @@ impl App {
             return;
         }
         if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            let draft = (std::mem::take(&mut self.input), self.cursor);
+            let draft = (
+                std::mem::take(&mut self.input),
+                self.cursor,
+                std::mem::take(&mut self.paste),
+            );
             if draft.0.is_empty() {
                 self.drafts.remove(&id);
             } else {
@@ -1219,11 +1226,9 @@ impl App {
     fn restore_draft(&mut self) {
         let draft = self
             .current()
-            .and_then(|tab| self.drafts.get(&tab.session_db_id).cloned());
-        if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
-            self.drafts.remove(&id);
-        }
-        (self.input, self.cursor) = draft.unwrap_or_default();
+            .map(|tab| tab.session_db_id.clone())
+            .and_then(|id| self.drafts.remove(&id));
+        (self.input, self.cursor, self.paste) = draft.unwrap_or_default();
         self.completion = None;
         self.completion_dismissed = false;
         input::recompute_completion(self);
@@ -2672,6 +2677,28 @@ mod session_picker_tests {
             .count();
         assert_eq!(tab.active_turns, 0);
         assert!(view::turn_activity_line(tab.active_turns).is_none());
+    }
+
+    #[tokio::test]
+    async fn pasted_slash_survives_overlapping_paste_and_draft_switch() {
+        let mut app = App::new(HashSet::new(), test_tab().await);
+        input::handle_paste(&mut app, "/quit".into());
+        input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        input::handle_paste(&mut app, "/".into());
+        input::handle_chat_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        let mut other = test_tab().await;
+        other.session_db_id = "another-tab".into();
+        app.push_tab(other);
+        assert!(app.input.is_empty());
+        app.set_active_tab(0);
+        assert!(app.completion.is_none());
+        assert!(matches!(
+            input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(ChatAction::SendMessage(text)) if text == "/quit"
+        ));
     }
 
     #[tokio::test]
