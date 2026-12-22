@@ -73,48 +73,6 @@ fn layout(input: &str, cursor: usize, width: u16) -> Composer {
         cursor_col: cursor_col.min(width - 1) as u16,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn long_line_and_resize() {
-        let input = "abcdefghij";
-        let at_ten = layout(input, 7, 4);
-        assert_eq!(at_ten.lines, ["abcd", "efgh", "ij"]);
-        assert_eq!((at_ten.cursor_row, at_ten.cursor_col), (1, 3));
-        let resized = layout(input, input.len(), 5);
-        assert_eq!(resized.lines, ["abcde", "fghij", ""]);
-        assert_eq!((resized.cursor_row, resized.cursor_col), (2, 0));
-    }
-
-    #[test]
-    fn multiline_and_edit_boundary() {
-        let input = "abcd\néf";
-        let before_newline = layout(input, 4, 4);
-        assert_eq!(before_newline.lines, ["abcd", "éf"]);
-        assert_eq!(
-            (before_newline.cursor_row, before_newline.cursor_col),
-            (0, 3)
-        );
-        let after_newline = layout(input, 5, 4);
-        assert_eq!((after_newline.cursor_row, after_newline.cursor_col), (1, 0));
-        assert_eq!(layout("abc\néf", 3, 4).lines, ["abc", "éf"]);
-    }
-
-    #[test]
-    fn unicode_cells_and_grapheme_cursor() {
-        let input = "a界e\u{301}👍🏽z";
-        let before_emoji = input.find('👍').unwrap();
-        let at_emoji = layout(input, before_emoji, 4);
-        assert_eq!(at_emoji.lines, ["a界e\u{301}", "👍🏽z"]);
-        assert_eq!((at_emoji.cursor_row, at_emoji.cursor_col), (1, 0));
-        let after_emoji = before_emoji + "👍🏽".len();
-        let at_z = layout(input, after_emoji, 4);
-        assert_eq!((at_z.cursor_row, at_z.cursor_col), (1, 2));
-    }
-}
 pub(super) fn file_popup(
     f: &mut ratatui::Frame,
     app: &mut super::super::App,
@@ -195,5 +153,47 @@ pub(super) fn file_popup(
             h: 1,
             target: ClickTarget::FileSelect(start + row),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_line_and_resize() {
+        let input = "abcdefghij";
+        let at_ten = layout(input, 7, 4);
+        assert_eq!(at_ten.lines, ["abcd", "efgh", "ij"]);
+        assert_eq!((at_ten.cursor_row, at_ten.cursor_col), (1, 3));
+        let resized = layout(input, input.len(), 5);
+        assert_eq!(resized.lines, ["abcde", "fghij", ""]);
+        assert_eq!((resized.cursor_row, resized.cursor_col), (2, 0));
+    }
+
+    #[test]
+    fn multiline_and_edit_boundary() {
+        let input = "abcd\néf";
+        let before_newline = layout(input, 4, 4);
+        assert_eq!(before_newline.lines, ["abcd", "éf"]);
+        assert_eq!(
+            (before_newline.cursor_row, before_newline.cursor_col),
+            (0, 3)
+        );
+        let after_newline = layout(input, 5, 4);
+        assert_eq!((after_newline.cursor_row, after_newline.cursor_col), (1, 0));
+        assert_eq!(layout("abc\néf", 3, 4).lines, ["abc", "éf"]);
+    }
+
+    #[test]
+    fn unicode_cells_and_grapheme_cursor() {
+        let input = "a界e\u{301}👍🏽z";
+        let before_emoji = input.find('👍').unwrap();
+        let at_emoji = layout(input, before_emoji, 4);
+        assert_eq!(at_emoji.lines, ["a界e\u{301}", "👍🏽z"]);
+        assert_eq!((at_emoji.cursor_row, at_emoji.cursor_col), (1, 0));
+        let after_emoji = before_emoji + "👍🏽".len();
+        let at_z = layout(input, after_emoji, 4);
+        assert_eq!((at_z.cursor_row, at_z.cursor_col), (1, 2));
     }
 }

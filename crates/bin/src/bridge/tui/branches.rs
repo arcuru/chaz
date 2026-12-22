@@ -293,45 +293,58 @@ async fn select_at(
 }
 
 pub(super) fn send(app: &mut App, text: String) {
-    let Some(tab) = app.current() else {
-        return;
-    };
-    let Some(view) = &tab.live.branch else {
-        return;
-    };
-    let notice = if view.stale || view.selected.is_none() {
-        "Reselect a reply with /branch — draft not submitted"
-    } else {
-        // No production path writer is admitted. Never fall through to linear
-        // send, steering, approval or automatic retry.
-        #[cfg(test)]
-        if let Some(writer) = app
-            .branch_fixture
-            .clone()
-            .filter(|writer| writer.database().root_id() == tab.session_db.root_id())
-        {
-            let client = view.client.clone();
-            let at = view.displayed_at.clone();
-            let point = view.selected.clone();
-            operations::submit(app, true, Some(text.clone()), async move {
-                let db = writer.database();
-                let point = writer
-                    .send(at, point, text)
-                    .await
-                    .map_err(|error| format!("{error:#}"))?;
-                select_at(db, client, &point, None)
-                    .await
-                    .map_err(|error| format!("{error:#}"))
-            });
-            return;
+    if let Some(notice) = send_rejection(app) {
+        if app.input.is_empty() {
+            app.input = text;
+            app.cursor = app.input.len();
         }
-        "Path writing is disabled — draft not submitted"
-    };
-    if app.input.is_empty() {
-        app.input = text;
-        app.cursor = app.input.len();
+        app.operations.notice = Some(notice.into());
+        return;
     }
-    app.operations.notice = Some(notice.into());
+    #[cfg(test)]
+    if let Some(tab) = app.current()
+        && let Some(view) = &tab.live.branch
+        && let Some(writer) = matching_writer(app, tab).cloned()
+    {
+        let client = view.client.clone();
+        let at = view.displayed_at.clone();
+        let point = view.selected.clone();
+        operations::submit(app, true, Some(text.clone()), async move {
+            let db = writer.database();
+            let point = writer
+                .send(at, point, text)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            select_at(db, client, &point, None)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        });
+    }
+}
+
+/// Allow the composer to preserve the entire draft on synchronous rejection.
+pub(super) fn send_rejection(app: &App) -> Option<&'static str> {
+    let tab = app.current()?;
+    let view = tab.live.branch.as_ref()?;
+    if view.stale || view.selected.is_none() {
+        return Some("Reselect a reply with /branch — draft not submitted");
+    }
+    #[cfg(test)]
+    if matching_writer(app, tab).is_some() {
+        return None;
+    }
+    // No production path writer is admitted. Never fall through to linear send.
+    Some("Path writing is disabled — draft not submitted")
+}
+
+#[cfg(test)]
+fn matching_writer<'a>(
+    app: &'a App,
+    tab: &Tab,
+) -> Option<&'a Arc<chaz_core::session::PathFixture>> {
+    app.branch_fixture
+        .as_ref()
+        .filter(|writer| writer.database().root_id() == tab.session_db.root_id())
 }
 
 #[cfg(test)]

@@ -1072,7 +1072,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
             app.completion = None;
             app.completion_dismissed = true;
         } else if app.active().job.is_none()
-            && (app.active().active_turns > 0 || app.active().active_tool().is_some())
+            && (app.active().active_turns > 0
+                || app.active().active_tool().is_some()
+                || app.has_pending_approval())
         {
             return Some(ChatAction::Dispatch(chaz_core::commands::Command::Stop));
         } else {
@@ -1167,8 +1169,14 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                         chaz_core::commands::Command::NewSession(_)
                     ))
                 ) && app.creation.is_some();
+                let branch_rejection = matches!(action, Some(ChatAction::SendMessage(_)))
+                    .then(|| super::branches::send_rejection(app))
+                    .flatten();
                 if backend_action
-                    && (!app.backend_ready() || !app.operations.has_capacity() || creation_pending)
+                    && (!app.backend_ready()
+                        || !app.operations.has_capacity()
+                        || creation_pending
+                        || branch_rejection.is_some())
                 {
                     app.input = text;
                     app.cursor = cursor;
@@ -1180,8 +1188,10 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                             "Session creation already pending or failed — draft not submitted"
                         } else if !app.backend_ready() {
                             "Backend unavailable — draft not submitted"
-                        } else {
+                        } else if !app.operations.has_capacity() {
                             "Action queue full — draft not submitted"
+                        } else {
+                            branch_rejection.expect("admission rejected by branch gate")
                         }
                         .into(),
                     );

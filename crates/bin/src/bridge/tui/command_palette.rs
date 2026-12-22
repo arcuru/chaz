@@ -28,7 +28,7 @@ struct Item {
     hint: &'static str,
 }
 
-pub(super) struct Palette {
+pub(in crate::bridge) struct Palette {
     items: Vec<Item>,
     matches: Vec<usize>,
     matcher: Box<Matcher>,
@@ -145,7 +145,12 @@ fn catalog(app: &App) -> Vec<Item> {
             );
         }
     }
-    if !matches!(app.mode, TuiMode::Settings(SettingsScope::Session)) {
+    if (chat && writable_view)
+        || matches!(
+            app.mode,
+            TuiMode::SessionPicker | TuiMode::Settings(SettingsScope::Peer)
+        )
+    {
         add(
             Action::Settings(SettingsScope::Peer, None),
             "Peer Settings",

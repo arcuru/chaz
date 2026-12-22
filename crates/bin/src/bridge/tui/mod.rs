@@ -704,8 +704,8 @@ pub(super) struct App {
     command_input: Option<String>,
     creation: Option<creation::View>,
     pub(super) cursor: usize,
-    pub(super) paste: paste::Paste,
-    pub(super) files: file_completion::Files,
+    paste: paste::Paste,
+    files: file_completion::Files,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
     pub(super) completion: Option<Completion>,
@@ -739,7 +739,7 @@ pub(super) struct App {
     pub(super) hub_notice: Option<String>,
     /// Unsent composer text and cursor of each open conversation that is not
     /// focused. The focused one lives in `input`/`cursor`.
-    pub(super) drafts: HashMap<String, (String, usize, paste::Paste)>,
+    drafts: HashMap<String, (String, usize, paste::Paste)>,
     session_row_errors: HashMap<String, String>,
     pub(super) picker_index: usize,
     /// Session rows actually visible in the last drawn picker frame. Requests
