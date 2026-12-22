@@ -403,14 +403,14 @@ async fn approval_requires_matching_post_draw_input_fence() {
     );
 
     send(TerminalEvent::Drained(replacement_fence));
-    // Completion is suspended during approval. Switch to the session hub
-    // to actually hide the controls, then return to the same tab.
-    send(key('p', KeyModifiers::CONTROL));
+    // The palette never interrupts an approval. Use Jobs to hide the live
+    // controls, then return to the same tab with a new fence.
+    send(key('g', KeyModifiers::CONTROL));
     assert!(futures::poll!(&mut run).is_pending());
     send(TerminalEvent::Event(click.clone()));
     assert!(futures::poll!(&mut run).is_pending());
     assert_eq!(replacement_rx.try_recv(), Err(TryRecvError::Empty));
-    send(key('p', KeyModifiers::CONTROL));
+    send(key('g', KeyModifiers::CONTROL));
     assert!(futures::poll!(&mut run).is_pending());
     let revealed = requested.load(Ordering::Acquire);
     assert!(revealed > replacement_fence);
