@@ -275,6 +275,73 @@ async fn last_tab_close_then_preclick_draw_in_same_batch() {
 }
 
 #[tokio::test]
+async fn queued_palette_enter_opens_session_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let mut server = built.server.clone();
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut bridge = TuiBridge {
+        config: Config::default(),
+        secrets: built.secret_store.clone(),
+    };
+    let (approval_tx, mut approval_rx) = mpsc::channel(4);
+    let (notify_tx, notify_rx) = presentation::channel();
+    let (_, db) = server.registry().create_session(None).await.unwrap();
+    let tab = open_live_tab(
+        server.clone(),
+        backend,
+        db,
+        approval_tx.clone(),
+        notify_tx.clone(),
+    )
+    .await
+    .unwrap();
+    let app = App::new(HashSet::new(), tab);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let (mut events, tx, _) = TerminalInput::controlled();
+    let send = |code, modifiers| {
+        tx.try_send(Ok(TerminalEvent::Event(Event::Key(KeyEvent::new(
+            code, modifiers,
+        )))))
+        .unwrap();
+    };
+    send(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    send(KeyCode::Enter, KeyModifiers::NONE);
+    let (connection_tx, mut connection_rx) = mpsc::channel(1);
+    let (mut retained, mut probe, mut rebuild) = (None, None, None);
+    let mut components = components::Watches::new();
+    {
+        let mut run = Box::pin(tokio::task::unconstrained(bridge.run_terminal(
+            &mut server,
+            &mut retained,
+            dir.path().join("config.yaml"),
+            &connection_tx,
+            &mut connection_rx,
+            &mut probe,
+            &mut rebuild,
+            &mut terminal,
+            &mut events,
+            app,
+            &approval_tx,
+            &mut approval_rx,
+            &notify_tx,
+            &notify_rx,
+            &mut components,
+        )));
+        assert!(futures::poll!(&mut run).is_pending());
+        // Quit after the loop has drawn the resulting view.
+        send(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        run.await.unwrap();
+    }
+    components.shutdown().await;
+    notify_tx.drain().await;
+    built.shutdown().await;
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("+ New session"), "{screen}");
+    assert!(!screen.contains("Command palette"), "{screen}");
+}
+
+#[tokio::test]
 async fn approval_requires_matching_post_draw_input_fence() {
     use chaz_core::bridge::ApprovalDecision;
     use crossterm::event::{MouseButton, MouseEventKind};
