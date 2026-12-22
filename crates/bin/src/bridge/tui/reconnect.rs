@@ -364,7 +364,11 @@ pub(super) fn apply_retry(app: &mut App, ticket: u64, reopened: Reopened) -> Opt
             && app.tabs[i].live.rebind_ticket == Some(ticket)
             && app.tabs[i].live.rebind_task.is_some()
     })?;
+    let was_unbound = app.tabs[i].live.unbound;
     let bound = apply_tab(app, reopened);
+    if was_unbound && let Some(id) = &bound {
+        tracing::debug!(session = %id, "TUI session tab rebound");
+    }
     if app.tabs[i].live.rebind_needed {
         app.tabs[i].live.rebind_ticket = Some(ticket);
     }

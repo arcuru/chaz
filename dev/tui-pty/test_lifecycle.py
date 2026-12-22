@@ -852,7 +852,10 @@ backends:
                 path = home / "bin" / cli
                 path.write_text("#!/bin/sh\necho unexpected-model-CLI >&2\nexit 97\n")
                 path.chmod(0o700)
-            env = {"HOME": directory, "PATH": str(home / "bin"), "TERM": "xterm-256color", "LANG": "C.UTF-8", "RUST_LOG": "warn"}
+            env = {
+                "HOME": directory, "PATH": str(home / "bin"), "TERM": "xterm-256color",
+                "LANG": "C.UTF-8", "RUST_LOG": "warn,chaz::bridge::tui::reconnect=debug",
+            }
             for name in ["CONFIG", "DATA", "STATE", "CACHE", "RUNTIME"]:
                 path = home / name.lower(); path.mkdir(mode=0o700)
                 env[f"XDG_{name}_HOME" if name != "RUNTIME" else "XDG_RUNTIME_DIR"] = str(path)
@@ -872,15 +875,18 @@ eidetica:
                 self.assertTrue(select.select([owner.stdout], [], [], 15)[0], "fixture control deadline")
                 line = owner.stdout.readline().strip()
                 self.assertTrue(line.startswith(expected), (expected, line))
+                return line
             def control(command, expected):
                 owner.stdin.write(command + "\n"); owner.stdin.flush(); owner_reply(expected)
+            def tui_logs():
+                return "".join(path.read_text() for path in (home / "state").glob("chaz-tui*.log*"))
             def visible_input(text, limit=1.0):
                 offset = len(process.raw); started = time.monotonic()
                 process.send(text); process.expect_screen(text, timeout=limit)
                 latency = (time.monotonic() - started) * 1000
                 print(f"STALLED IPC visible input {text!r}: {latency:.3f}ms")
             try:
-                owner_reply("READY")
+                session_id = owner_reply("READY ").split()[1]
                 process = PtyProcess([BINARY, "--config", config, "--session", "service-fixture"], env, home)
                 process.resize(120, 40)
                 process.expect("SERVICE-CACHED-TRANSCRIPT")
@@ -923,20 +929,19 @@ eidetica:
                 deadline = time.monotonic() + 15
                 while True:
                     process.drain(0.05)
-                    logs = "".join(path.read_text() for path in (home / "state").glob("chaz-tui*.log*"))
-                    if "Service reconnect timed out" in logs:
+                    if "Service reconnect timed out" in tui_logs():
                         break
                     self.assertLess(time.monotonic(), deadline, "wedged reconnect did not time out")
                 self.assertNotIn(b"\x1b[?1049l", process.raw)
                 visible_input("éAFTER-TIMEOUT")
                 os.kill(owner.pid, signal.SIGCONT)
-                # Wait for the existing tab (not just the global runtime) to
-                # be available before testing ordinary ordered writes.
+                # Global recovery precedes this tab's rebind. The warning
+                # can be clipped behind the previous write's uncertainty.
+                rebound = f"TUI session tab rebound session={session_id}\n"
                 deadline = time.monotonic() + 20
-                while any(word in "\n".join(process.screen.display)
-                          for word in ("Backend unresponsive", "cached tab · reopening")):
+                while rebound not in tui_logs():
                     process.drain(0.05)
-                    self.assertLess(time.monotonic(), deadline, "unpaused service did not rebind")
+                    self.assertLess(time.monotonic(), deadline, "original session tab did not rebind")
                 process.expect_screen("éAFTER-TIMEOUT", timeout=2)
                 print("PAUSED SERVICE: reconnect handshake timed out, then the same TUI recovered with its draft")
                 process.send("\x7f" * 100)
@@ -959,8 +964,7 @@ eidetica:
                 deadline = time.monotonic() + 15
                 while True:
                     process.drain(0.05)
-                    logs = "".join(path.read_text() for path in (home / "state").glob("chaz-tui*.log*"))
-                    if "TUI service disconnected" in logs: break
+                    if "TUI service disconnected" in tui_logs(): break
                     self.assertLess(time.monotonic(), deadline, "health supervision did not observe actual service loss")
                 # Force a complete local redraw while service is absent:
                 # cached transcript/status remain present, not empty defaults.
