@@ -698,6 +698,7 @@ pub(super) struct App {
     pub(super) overlay: Option<Overlay>,
     pub(super) click_regions: Vec<ClickRegion>,
     approval_input: Option<(u64, TuiMode)>,
+    approval_scroll: view::approval::Scroll,
     approval_code: Option<ApprovalCode>,
     pub(super) input: String,
     command_input: Option<String>,
@@ -918,6 +919,7 @@ impl App {
             overlay: None,
             click_regions: Vec::new(),
             approval_input: None,
+            approval_scroll: view::approval::Scroll::default(),
             approval_code: None,
             input: String::new(),
             command_input: None,
@@ -1203,6 +1205,7 @@ impl App {
     fn install_approval(&mut self, idx: usize, exchange: ApprovalExchange) {
         if idx == self.active_tab {
             self.disarm_approval();
+            self.approval_scroll = Default::default();
         }
         self.tabs[idx].pending_approval = Some(exchange);
     }
@@ -1231,6 +1234,7 @@ impl App {
     }
 
     fn restore_draft(&mut self) {
+        self.approval_scroll = Default::default();
         self.files.reset();
         let draft = self
             .current()

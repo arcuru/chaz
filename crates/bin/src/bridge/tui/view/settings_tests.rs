@@ -197,21 +197,13 @@ async fn approval_never_offers_clipped_or_covered_controls() {
         KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
     );
     assert!(app.approval_code.is_none());
-    // A single interior row cannot show the arguments and the choice.
-    let info = app.active().pending_approval.as_ref().unwrap().info.clone();
+    // A single interior row cannot support a review or a decision.
     app.click_regions.clear();
     let mut short = Terminal::new(TestBackend::new(80, 3)).unwrap();
-    short
-        .draw(|f| super::render_approval_panel(f, &mut app, f.area(), &info, Vec::new()))
-        .unwrap();
-    assert!(
-        app.click_regions
-            .iter()
-            .any(|r| r.target == ClickTarget::ApprovalDeny)
-    );
+    short.draw(|f| super::approval::draw(f, &mut app)).unwrap();
     assert!(!app.click_regions.iter().any(|r| matches!(
         r.target,
-        ClickTarget::ApprovalApprove | ClickTarget::ApprovalApproveAll
+        ClickTarget::ApprovalApprove | ClickTarget::ApprovalDeny | ClickTarget::ApprovalApproveAll
     )));
     app.overlay = Some(Overlay::Help { scroll: 0 });
     draw(&mut terminal, &mut app, &server, &backend);

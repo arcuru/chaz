@@ -599,7 +599,11 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             } else if app.overlay.is_some() {
                 // Modal overlays own the wheel even when they have no scroll.
             } else if app.has_pending_approval() {
-                // Approval owns input; no wheel reaches the background.
+                if app.approval_context().is_some()
+                    && app.approval_scroll.body.contains((m.column, m.row).into())
+                {
+                    app.approval_scroll.wheel(down);
+                }
             } else if files_eligible(app) && app.files.is_open() {
                 app.files.step(down);
             } else if let Some(picker) = app.settings_picker.as_mut() {
@@ -927,6 +931,9 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
         app.disarm_approval();
         return false;
     }
+    if scroll_approval(app, key, false) {
+        return true;
+    }
     if key.kind != crossterm::event::KeyEventKind::Press
         || !key.modifiers.is_empty()
         || app.approval_input.is_none()
@@ -972,6 +979,13 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) -> bool {
         }
     }
     true
+}
+
+fn scroll_approval(app: &mut App, key: KeyEvent, composing: bool) -> bool {
+    key.modifiers.is_empty()
+        && app.approval_code.is_none()
+        && app.approval_context().is_some()
+        && app.approval_scroll.key(key.code, composing)
 }
 
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
@@ -1066,6 +1080,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     }
     // Slash commands, especially /stop, stay available while approval waits.
     let composing = !app.input.is_empty() || key.code == KeyCode::Char('/');
+    if composing && scroll_approval(app, key, true) {
+        return None;
+    }
     if composing && app.approval_code.is_some() {
         app.disarm_approval();
     }

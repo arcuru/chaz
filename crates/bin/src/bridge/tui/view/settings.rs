@@ -2062,30 +2062,6 @@ fn render_field_sheet(f: &mut ratatui::Frame, area: Rect, app: &App, scope: Sett
 }
 
 fn render_settings_approval(f: &mut ratatui::Frame, app: &mut App) -> bool {
-    // Approval keys must never act on an unseen request. Reuse the chat panel
-    // over the bottom rows without discarding the underlying reader or draft.
-    let pending = app.current().and_then(|tab| tab.pending_approval.as_ref());
-    let hit_area = if let Some(exchange) = pending {
-        let info = exchange.info.clone();
-        let frame = f.area();
-        let panel = Rect {
-            y: frame.bottom().saturating_sub(frame.height.min(4)),
-            height: frame.height.min(4),
-            ..frame
-        };
-        theme::clear_surface(f, panel);
-        super::render_approval_panel(f, app, panel, &info, Vec::new());
-        panel
-    } else {
-        f.area()
-    };
-    app.click_regions.retain(|r| {
-        r.w > 0
-            && r.h > 0
-            && r.x >= hit_area.x
-            && r.y >= hit_area.y
-            && r.x.saturating_add(r.w) <= hit_area.right()
-            && r.y.saturating_add(r.h) <= hit_area.bottom()
-    });
+    super::approval::draw(f, app);
     app.has_pending_approval()
 }

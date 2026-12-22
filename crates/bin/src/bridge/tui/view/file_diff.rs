@@ -8,6 +8,19 @@ const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_LINES: usize = 128;
 
 pub(super) fn preview(name: &str, raw: &str, indent: &str) -> Option<Vec<Line<'static>>> {
+    project(name, raw, indent, false).map(|(lines, _)| lines)
+}
+
+pub(super) fn approval_preview(name: &str, raw: &str) -> Option<(Vec<Line<'static>>, bool)> {
+    project(name, raw, "", true)
+}
+
+fn project(
+    name: &str,
+    raw: &str,
+    indent: &str,
+    approval: bool,
+) -> Option<(Vec<Line<'static>>, bool)> {
     if !matches!(name, "edit_file" | "write_file") || raw.len() > MAX_ARGUMENT_BYTES {
         return None;
     }
@@ -63,7 +76,17 @@ pub(super) fn preview(name: &str, raw: &str, indent: &str) -> Option<Vec<Line<'s
             hunk(&mut lines, indent, old, new);
         }
     }
-    Some(lines)
+    let escaped = approval
+        && std::iter::once(path)
+            .chain(
+                changes
+                    .iter()
+                    .flat_map(|(old, new)| old.lines().chain(new.lines())),
+            )
+            .any(|line| {
+                chaz_core::security::approval_display::quarantine_capped(line, usize::MAX).altered
+            });
+    Some((lines, escaped))
 }
 
 fn field<'a>(args: &'a Value, key: &str) -> Option<&'a str> {

@@ -35,6 +35,7 @@ use super::theme;
 use super::widgets;
 use super::{HelpAction, HelpPage, SettingsFocus};
 
+pub(super) mod approval;
 #[cfg(test)]
 mod command_palette_tests;
 mod composer;
@@ -49,7 +50,6 @@ mod settings;
 #[cfg(test)]
 mod settings_tests;
 mod tool_activity;
-use tool_activity::render_approval_panel;
 #[cfg(test)]
 mod tool_activity_tests;
 
@@ -840,18 +840,7 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[String]) {
-    let approval = app.active().pending_approval.as_ref().map(|ex| {
-        let info = &ex.info;
-        let width = f.area().width.saturating_sub(2);
-        let extra_rows = f.area().height.saturating_sub(12).min(8);
-        let diff =
-            tool_activity::approval_diff(&info.name, &info.arguments_display, width, extra_rows);
-        (info.clone(), diff)
-    });
-    let has_approval = approval.is_some();
-    let approval_h = approval
-        .as_ref()
-        .map_or(0, |(_, diff)| 4 + diff.len() as u16);
+    let has_approval = app.has_pending_approval();
     // Dedicated 1-line strip for extension-contributed status segments,
     // sitting just above the core status bar so it never fights the
     // `agent | model | messages` line. Hidden (height 0) when no
@@ -873,16 +862,15 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + approval_h + ext_status_h + backend_status_h)
+                .saturating_sub(3 + ext_status_h + backend_status_h)
                 .max(3),
         );
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(approval_h),
         Constraint::Length(ext_status_h),
         Constraint::Length(
-            if composer_h + 4 + approval_h + ext_status_h + backend_status_h > f.area().height {
+            if composer_h + 4 + ext_status_h + backend_status_h > f.area().height {
                 1
             } else {
                 2
@@ -899,7 +887,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     render_tab_bar(f, app, chunks[0]);
     if let Some(status) = backend_status {
-        widgets::status_strip(f, chunks[5], &status);
+        widgets::status_strip(f, chunks[4], &status);
     }
 
     let messages_area = if app.active().live.worker_observer {
@@ -987,8 +975,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .then(|| turn_activity_line(tab.active_turns))
         .flatten();
 
-    // Snapshot what we need from `tab` before releasing the borrow so the
-    // approval panel can take a &mut borrow of app.click_regions.
     let mut scroll_offset = tab.scroll_offset;
     // Never surface the full session DB id here — it's long and noisy. Show
     // the alias if set, otherwise a short id prefix; the full id is available
@@ -1186,10 +1172,6 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     app.selection
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
 
-    if let Some((info, diff)) = approval {
-        render_approval_panel(f, app, chunks[2], &info, diff);
-    }
-
     let debug_indicator = if app.debug_mode { " | DEBUG" } else { "" };
     let expand_indicator = if app.active().expand_all {
         " | EXP"
@@ -1230,7 +1212,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         format!("agent: {current_agent} · model: {model}")
     };
 
-    let width = chunks[4].width as usize;
+    let width = chunks[3].width as usize;
     let mut primary = Line::default();
     if let Some(r) = ratio.filter(|_| width >= ctx_segment.width() + 10) {
         let filled = (r.min(1.0) * 8.0).ceil() as usize;
@@ -1281,7 +1263,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             theme::warn(),
         ));
     }
-    let compact = !observer && chunks[4].height == 1;
+    let compact = !observer && chunks[3].height == 1;
     if !observer {
         let flags = format!("{debug_indicator}{expand_indicator}");
         if compact {
@@ -1317,19 +1299,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         vec![primary, secondary]
     };
     // Extension status strip — only drawn when an extension contributed a
-    // segment (otherwise `ext_status_h` is 0 and `chunks[3]` is empty).
+    // segment (otherwise `ext_status_h` is 0 and `chunks[2]` is empty).
     // Segments are already ordered alphabetically by key (BTreeMap on the
     // hub side); join with a separator, width-truncate, and render dim on
     // the same dark background as the core status bar below it.
     if !ext_segments.is_empty() {
         let joined = format!(" {}", ext_segments.join(" │ "));
-        let ext_text = truncate_chars(&joined, chunks[3].width as usize);
+        let ext_text = truncate_chars(&joined, chunks[2].width as usize);
         let ext_status = Paragraph::new(content::safe_line(ext_text)).style(theme::dim_on_bar());
-        f.render_widget(ext_status, chunks[3]);
+        f.render_widget(ext_status, chunks[2]);
     }
 
     let status = Paragraph::new(status_lines).style(theme::text_on_bar());
-    f.render_widget(status, chunks[4]);
+    f.render_widget(status, chunks[3]);
 
     if app.active().live.worker_observer {
         f.render_widget(
@@ -1340,8 +1322,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
                     .into()
             })
             .style(theme::dim()),
-            chunks[6],
+            chunks[5],
         );
+        approval::draw(f, app);
         return;
     }
     let branch_prompt = app
@@ -1352,7 +1335,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .map(super::branches::View::prompt);
     render_composer(
         f,
-        chunks[6],
+        chunks[5],
         &composer,
         if let Some(prompt) = &branch_prompt {
             prompt
@@ -1369,10 +1352,11 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // Keep the draft and completion state, but don't cover an approval with
     // the popup or publish completion hit regions while it is hidden.
     if super::input::files_eligible(app) && app.files.is_open() {
-        composer::file_popup(f, app, chunks[1].y, chunks[6]);
+        composer::file_popup(f, app, chunks[1].y, chunks[5]);
     } else if !has_approval && app.overlay.is_none() {
-        render_completion_popup(f, app, chunks[1], chunks[6]);
+        render_completion_popup(f, app, chunks[1], chunks[5]);
     }
+    approval::draw(f, app);
 }
 
 fn render_composer(
