@@ -97,6 +97,7 @@ pub(super) fn draw(f: &mut ratatui::Frame, app: &mut App) {
         return;
     };
     let (lines, altered, truncated) = preview(&exchange.info);
+    let risk = exchange.info.risk_level.to_string();
     app.click_regions.clear();
     let screen = f.area();
     if screen.width < 16 || screen.height < 6 {
@@ -119,7 +120,6 @@ pub(super) fn draw(f: &mut ratatui::Frame, app: &mut App) {
         height,
     );
     theme::clear_surface(f, area);
-    let risk = exchange.info.risk_level.to_string();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::warn())

@@ -1735,31 +1735,7 @@ pub(super) fn handle_settings_key(
     {
         match key.code {
             KeyCode::Char('a') => {
-                // Source candidates from the peer-registry list — already
-                // refreshed at the top of every Settings frame in
-                // `view::ui`. Filter out anything attached to this session
-                // so the picker only shows actionable adds.
-                let attached: std::collections::HashSet<String> = app
-                    .session_settings_snapshot
-                    .as_ref()
-                    .map(|s| s.agents.iter().map(|a| a.display_name.clone()).collect())
-                    .unwrap_or_default();
-                let candidates: Vec<String> = app
-                    .peer_agents_names
-                    .iter()
-                    .filter(|n| !attached.contains(*n))
-                    .cloned()
-                    .collect();
-                app.settings_prompt = None;
-                app.settings_picker = Some(SettingsPicker {
-                    label: "add agent".to_string(),
-                    filter: String::new(),
-                    cursor: 0,
-                    candidates,
-                    selected: 0,
-                    intent: SettingsPickerIntent::AddSessionAgent,
-                    viewport: ratatui::layout::Rect::default(),
-                });
+                open_add_session_agent(app);
                 return SettingsKey::None;
             }
             KeyCode::Char('d') => {
@@ -2053,6 +2029,32 @@ pub(super) fn handle_settings_key(
         }
         _ => SettingsKey::None,
     }
+}
+
+pub(super) fn open_add_session_agent(app: &mut App) {
+    // Use the same peer roster and attachment exclusion for Settings and the palette.
+    let attached: std::collections::HashSet<&str> = app
+        .session_settings_snapshot
+        .as_ref()
+        .into_iter()
+        .flat_map(|s| s.agents.iter().map(|a| a.display_name.as_str()))
+        .collect();
+    let candidates = app
+        .peer_agents_names
+        .iter()
+        .filter(|n| !attached.contains(n.as_str()))
+        .cloned()
+        .collect();
+    app.settings_prompt = None;
+    app.settings_picker = Some(SettingsPicker {
+        label: "add agent".into(),
+        filter: String::new(),
+        cursor: 0,
+        candidates,
+        selected: 0,
+        intent: SettingsPickerIntent::AddSessionAgent,
+        viewport: ratatui::layout::Rect::default(),
+    });
 }
 
 /// Inspecting a folder never writes. R arms an explicit whole-scope reload;
