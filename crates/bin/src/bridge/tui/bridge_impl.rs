@@ -328,6 +328,9 @@ impl TuiBridge {
                     Action::Terminal(TerminalEvent::Event(Event::Resize(..))) => {
                         app.disarm_approval();
                         app.approval_scroll = Default::default();
+                        if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+                            palette.invalidate_layout();
+                        }
                         draining_approval = None;
                         needs_draw = true;
                         continue;

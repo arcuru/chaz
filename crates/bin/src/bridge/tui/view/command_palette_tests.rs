@@ -115,6 +115,17 @@ async fn command_palette_mouse_selection_and_cancel_do_not_reach_chat() {
         TuiMode::Chat,
         "click selects but does not run the action"
     );
+    if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+        palette.invalidate_layout();
+    }
+    assert!(matches!(
+        input::handle_overlay_key(&mut app, key(KeyCode::Enter)),
+        input::OverlayKey::Consumed
+    ));
+    assert!(
+        app.overlay.is_some(),
+        "an invalidated frame cannot dispatch"
+    );
     assert!(matches!(
         input::handle_overlay_key(&mut app, key(KeyCode::Esc)),
         input::OverlayKey::Consumed
