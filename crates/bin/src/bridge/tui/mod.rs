@@ -10,7 +10,7 @@
 //! - `input` — KeyEvent / MouseEvent handling, slash-command parsing
 //! - `view`  — ratatui rendering
 
-use chaz_core::backends::{BackendManager, ModelInfo};
+use chaz_core::backends::{BackendManager, ModelInfo, TurnStatus};
 use chaz_core::bridge::ApprovalExchange;
 use chaz_core::commands::{self, Command, CommandContext, CommandOutcome, SessionInfo};
 use chaz_core::config::Config;
@@ -1557,13 +1557,13 @@ fn restore_terminal() {
 
 pub(super) struct Observation {
     pub id: u64,
-    active_tool: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
+    turn_status: Option<tokio::sync::watch::Receiver<Option<Arc<TurnStatus>>>>,
     watch: presentation::SessionWatch,
     _forwarder: Option<supervised::Task<()>>,
 }
 
 impl Tab {
-    fn active_tool(&self) -> Option<Arc<str>> {
+    fn turn_status(&self) -> Option<Arc<TurnStatus>> {
         if self.job.is_some()
             || self.live.worker_observer
             || self.live.branch.is_some()
@@ -1571,13 +1571,11 @@ impl Tab {
         {
             return None;
         }
-        self.live
-            .observation
-            .as_ref()?
-            .active_tool
-            .as_ref()?
-            .borrow()
-            .clone()
+        let rx = self.live.observation.as_ref()?.turn_status.as_ref()?;
+        // A dropped registration is no longer live, even if its last value
+        // was published before it could clear the feed.
+        rx.has_changed().ok()?;
+        rx.borrow().clone()
     }
 }
 
@@ -1615,7 +1613,7 @@ async fn setup_session(
         let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
         return Ok(Observation {
             id: presentation::next_id(),
-            active_tool: None,
+            turn_status: None,
             watch,
             _forwarder: None,
         });
@@ -1629,7 +1627,7 @@ async fn setup_session(
             .await?;
     }
     let observation_id = presentation::next_id();
-    let active_tool = executor.then(|| backend.observe_active_tool(session_db_id.clone()));
+    let turn_status = executor.then(|| backend.observe_turns(session_db_id.clone()));
     let forwarder = if executor {
         // Per-session raw approval channel → tagged forward to shared channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<ApprovalExchange>(8);
@@ -1660,7 +1658,7 @@ async fn setup_session(
     let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
     Ok(Observation {
         id: observation_id,
-        active_tool,
+        turn_status,
         watch,
         _forwarder: forwarder,
     })
@@ -2749,10 +2747,11 @@ mod session_picker_tests {
         let watch = presentation::SessionWatch::open(&app.active().session_db, notify, false)
             .await
             .unwrap();
-        let (tool, active_tool) = tokio::sync::watch::channel(Some(Arc::from("fixture-tool")));
+        let (tool, turn_status) =
+            tokio::sync::watch::channel(Some(Arc::new(TurnStatus::Tool("fixture-tool".into()))));
         app.active_mut().live.observation = Some(Observation {
             id: presentation::next_id(),
-            active_tool: Some(active_tool),
+            turn_status: Some(turn_status),
             watch,
             _forwarder: None,
         });
@@ -2776,7 +2775,7 @@ mod session_picker_tests {
         ));
         assert!(!app.should_quit);
         tool.send(None).unwrap();
-        assert!(app.active().active_tool().is_none());
+        assert!(app.active().turn_status().is_none());
         terminal.draw(|f| view::ui_chat(f, &mut app, &[])).unwrap();
         assert!(!painted(&terminal).contains("fixture-tool"));
     }

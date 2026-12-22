@@ -54,6 +54,8 @@ pub(super) struct TabLive {
     /// Bumped whenever `entries` or `expanded_entries` change, so the
     /// transcript render cache knows when its wrapped lines are stale.
     pub(super) transcript_rev: u64,
+    /// Rows reserved by the previous frame's ephemeral turn preview.
+    pub(super) draft_rows: u16,
     /// Wrapped transcript reused across frames until `transcript_rev`, the
     /// width or a display toggle changes.
     pub(super) render: view::TranscriptCache,

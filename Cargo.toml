@@ -43,6 +43,7 @@ chrono = { version = "0.4", features = ["serde"] }
 cron = "0.15"
 meval = "0.2"
 reqwest = "0.12"
+eventsource-stream = "0.2"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache", "unstable-rendered-line-info"] }

@@ -469,6 +469,18 @@ The setting applies only to the named model; models on the same backend may use 
 Live-discovered or unlisted models send no reasoning control.
 See [Reasoning controls are requests, not guarantees](#reasoning-controls-are-requests-not-guarantees) for what a provider does with them.
 
+## Live drafts in the embedded TUI
+
+| Field                      | Default | Meaning                                                                                                        |
+| -------------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
+| `backends[].stream_drafts` | `false` | Request streaming Chat Completions for [live drafts](tui.md#watching-a-reply-take-shape) in the executing tab. |
+
+Enable this only on a backend that accepts `stream: true` and
+`stream_options: {include_usage: true}`. Use the final API URL: streamed
+attempts do not follow redirects or retry, even when `max_retries` is set.
+Responses, Anthropic Messages, auxiliary calls, child calls and turns carrying
+Matrix history admitted for a single send keep their normal request format.
+
 ## Auxiliary output limits use an explicit Chat dialect
 
 | Field                         | Default                 | Meaning                                                                                              |

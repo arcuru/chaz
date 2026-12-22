@@ -1073,7 +1073,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
             app.completion_dismissed = true;
         } else if app.active().job.is_none()
             && (app.active().active_turns > 0
-                || app.active().active_tool().is_some()
+                || app.active().turn_status().is_some()
                 || app.has_pending_approval())
         {
             return Some(ChatAction::Dispatch(chaz_core::commands::Command::Stop));

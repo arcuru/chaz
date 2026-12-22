@@ -797,10 +797,24 @@ async fn llm_call_with_retry(
     cache: &crate::cache::CacheOptions,
     options: ChatCallOptions,
 ) -> Result<LLMResponse, LlmError> {
+    // A streamed attempt may already have displayed part of the answer.
+    // Never replay it, even for an otherwise retryable transport error.
+    let max_retries = if options.draft.is_some() {
+        0
+    } else {
+        max_retries
+    };
     let mut last_error = None;
     for attempt in 0..=max_retries {
         match backend
-            .chat_with_options(model, messages, tools, resolved_model, cache, options)
+            .chat_with_options(
+                model,
+                messages,
+                tools,
+                resolved_model,
+                cache,
+                options.clone(),
+            )
             .await
         {
             Ok(response) => return Ok(response),
@@ -1614,6 +1628,12 @@ impl<'a> RoundProjector<'a> {
             max_retries,
             cache,
             ChatCallOptions {
+                draft: backend.draft_feed(
+                    model,
+                    self.resolved_model,
+                    self.tool_ctx.call_depth,
+                    send_policy,
+                ),
                 send_policy,
                 require_final_reply: self.tool_ctx.require_final_reply,
             },
@@ -3649,6 +3669,50 @@ mod tool_failure_tests;
 mod tests {
     use super::*;
     use crate::error::LlmError;
+
+    #[tokio::test]
+    async fn draft_stream_failure_is_not_replayed_by_runtime() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = crate::config::Backend::new(crate::config::BackendType::OpenAICompatible);
+        config.stream_drafts = true;
+        config.api_key = Some("test".into());
+        config.api_base = Some(server.uri());
+        let mut backend = BackendManager::new(
+            &Some(vec![config]),
+            crate::test_support::empty_secrets().await,
+        );
+        let feed = backend.observe_turns("local".into());
+        let backend = backend.for_session("local", "agent");
+        let result = llm_call_with_retry(
+            &backend,
+            None,
+            &[RuntimeMessage::User("question".into())],
+            &[],
+            "model",
+            3,
+            &crate::extensions::context::default_cache_options(),
+            ChatCallOptions {
+                draft: backend.draft_feed(None, "model", 0, SendPolicy::Ordinary),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(LlmError::ServerError { status: 503, .. })
+        ));
+        assert!(feed.borrow().is_none());
+        let requests = server.received_requests().await.unwrap();
+        let body = requests[0].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
 
     #[test]
     fn matrix_feedback_never_resurrects_a_pruned_final_or_edit_native_items() {

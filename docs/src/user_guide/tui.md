@@ -1646,6 +1646,7 @@ There is no global key binding for `/models` — terminals without the keyboard-
 | ---------------------------------- | --------------------------------- | ----------------------------------------------------------------- |
 | `thinking...` in the messages area | Unexpired executor per-turn start | The attempt completes (including errors) or its heartbeat expires |
 | `running <tool> · Esc stop`        | Local tool execution name         | The call returns, fails, times out, or is cancelled               |
+| `draft · Esc stop`                 | Local Chat Completions prose      | The request finishes, fails, times out, or is cancelled           |
 | `_agent_ acknowledged turn`        | Historical Ack entry              | Never a live indicator; remains in history                        |
 
 The TUI watches the shared session database, not its own submitted-message state.
@@ -1677,6 +1678,47 @@ For example, after sending `@chaz:example` a question in a shared Matrix room:
 3. If the executor exits before completion, `thinking...` clears after the
    heartbeat expires. `/interrupted` then lists the interrupted request;
    `/retry <request_id>` starts a new claim after you decide retrying is safe.
+
+## Watching a reply take shape
+
+Only the embedded TUI tab executing the turn can show a draft. The panel
+shows up to three lines from the last 4 KiB of assistant prose. Tool arguments,
+tool output and reasoning fields stay out of the panel. The draft never enters
+the transcript, clipboard selection or synced session. Other tabs and remote
+clients see the settled reply through the usual session update.
+
+1. Add `stream_drafts: true` to the desired backend in the executor's YAML,
+   then restart the embedded TUI. For example:
+
+   ```yaml
+   backends:
+     - name: compatible
+       type: openaicompatible
+       api_base: http://127.0.0.1:8080/v1
+       api_key: "${COMPATIBLE_API_KEY}"
+       stream_drafts: true
+   ```
+
+2. Select a Chat Completions model on that backend and ask for a long story.
+   As prose arrives you might see:
+
+   ```text
+   draft · Esc stop
+   The boat left at dawn.
+   ```
+
+   Press `Esc` to stop, or let the draft disappear as the request finishes.
+   A server that answers with ordinary JSON on the same request gives you
+   the final answer without a preview.
+
+3. A stream must include a finish reason and `[DONE]`. Usage is requested
+   but can be absent. Chaz rejects responses over 8 MiB, including event
+   framing. A broken stream can leave you with an error such as
+   `Invalid request: Invalid chat stream: malformed event` instead of a reply.
+   Chaz discards the draft and does not resend the request. If the provider
+   rejects the streaming options or sends incompatible events, set
+   `stream_drafts: false`, restart, check for any completed tool actions,
+   then send the question again if it is safe to do so.
 
 ## Responsiveness and background refresh
 
