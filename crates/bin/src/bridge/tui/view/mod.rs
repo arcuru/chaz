@@ -852,7 +852,12 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let backend_status_h = u16::from(backend_status.is_some());
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
-    let composer = composer::layout(&app.input, app.cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(
+        &app.input,
+        app.cursor,
+        &app.paste,
+        f.area().width.saturating_sub(2),
+    );
     // Reserve a transcript row even when the draft is taller than the screen.
     let composer_h = (composer.lines.len().min(u16::MAX as usize) as u16)
         .saturating_add(2)
@@ -1394,6 +1399,7 @@ pub(super) fn ui_loading(f: &mut ratatui::Frame, app: &App, label: &str, status:
         f,
         &app.input,
         app.cursor,
+        &app.paste,
         label,
         status,
         "Draft not submitted · Ctrl+C quit",
@@ -1404,11 +1410,12 @@ pub(super) fn ui_loading_draft(
     f: &mut ratatui::Frame,
     input: &str,
     cursor: usize,
+    paste: &super::paste::Paste,
     label: &str,
     status: &str,
     footer: &str,
 ) {
-    let composer = composer::layout(input, cursor, f.area().width.saturating_sub(2));
+    let composer = composer::draft(input, cursor, paste, f.area().width.saturating_sub(2));
     let height = (composer
         .lines
         .len()

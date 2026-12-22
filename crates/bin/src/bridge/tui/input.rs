@@ -231,7 +231,7 @@ pub(super) fn matching_commands(input: &str) -> Vec<(&'static str, &'static str)
 /// is preserved across recomputes when the highlighted template still matches,
 /// otherwise it resets to the top.
 pub(super) fn recompute_completion(app: &mut App) {
-    if app.completion_dismissed {
+    if app.completion_dismissed || app.paste.literal() {
         app.completion = None;
         return;
     }
@@ -270,6 +270,7 @@ fn accept_completion(app: &mut App) {
         return;
     }
     app.input = tpl.to_string();
+    app.paste = Default::default();
     app.cursor = app.input.len();
     recompute_completion(app);
 }
@@ -672,12 +673,14 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             if app.mode == TuiMode::NewSession {
                 if let Some(view) = app.creation.as_mut() {
                     view.input = template.to_string();
+                    view.paste = Default::default();
                     view.cursor = view.input.len();
                 }
                 app.overlay = None;
                 return None;
             }
             app.input = template.to_string();
+            app.paste = Default::default();
             app.cursor = app.input.len();
             app.overlay = None;
             app.completion_dismissed = false;
@@ -1081,7 +1084,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 let cursor = std::mem::take(&mut app.cursor);
                 let completion = app.completion.take();
                 let dismissed = std::mem::take(&mut app.completion_dismissed);
-                let action = parse_chat_line(app, &text);
+                let action = if app.paste.literal() {
+                    Some(ChatAction::SendMessage(text.clone()))
+                } else {
+                    parse_chat_line(app, &text)
+                };
                 // Admission governs backend effects, not local navigation,
                 // help/display commands or an explicit quit.
                 let backend_action = match &action {
@@ -1115,6 +1122,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                     );
                     return None;
                 }
+                app.paste = Default::default();
                 app.command_input = matches!(action, Some(ChatAction::Dispatch(_))).then_some(text);
                 return action;
             }
@@ -1209,7 +1217,8 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
         }
         TuiMode::NewSession => {
             if let Some(view) = app.creation.as_mut() {
-                insert_paste(&mut view.input, &mut view.cursor, &paste_text(text, true));
+                view.paste
+                    .insert(&mut view.input, &mut view.cursor, &paste_text(text, true));
             }
         }
         TuiMode::ModelPicker => {
@@ -1269,7 +1278,7 @@ fn insert_paste(input: &mut String, cursor: &mut usize, text: &str) {
 pub(super) fn paste_draft(app: &mut App, text: String) {
     let text = paste_text(text, true);
     if !text.is_empty() {
-        insert_paste(&mut app.input, &mut app.cursor, &text);
+        app.paste.insert(&mut app.input, &mut app.cursor, &text);
         app.completion_dismissed = false;
         recompute_completion(app);
     }
@@ -1283,7 +1292,7 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
             && key
                 .modifiers
                 .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT));
-    let edited = edit_text(&mut app.input, &mut app.cursor, key);
+    let edited = app.paste.edit(&mut app.input, &mut app.cursor, key);
     if changes_text {
         app.completion_dismissed = false;
         recompute_completion(app);

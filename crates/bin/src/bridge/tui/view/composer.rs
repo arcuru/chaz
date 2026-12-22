@@ -10,13 +10,25 @@ pub(super) struct Composer {
     pub cursor_col: u16,
 }
 
-pub(super) fn layout(input: &str, cursor: usize, width: u16) -> Composer {
+pub(super) fn draft(
+    input: &str,
+    cursor: usize,
+    paste: &super::super::paste::Paste,
+    width: u16,
+) -> Composer {
+    match paste.project(input, cursor) {
+        Some((display, cursor)) => layout(&display, cursor, width),
+        None => layout(input, cursor, width),
+    }
+}
+
+fn layout(input: &str, cursor: usize, width: u16) -> Composer {
     let width = width.max(1) as usize;
     let mut lines = vec![String::new()];
     let (mut row, mut col) = (0, 0);
     let mut position = None;
     for (offset, grapheme) in input.grapheme_indices(true) {
-        if grapheme == "\n" {
+        if matches!(grapheme, "\n" | "\r\n") {
             if offset == cursor {
                 position = Some((row, col));
             }
@@ -25,6 +37,15 @@ pub(super) fn layout(input: &str, cursor: usize, width: u16) -> Composer {
             col = 0;
             continue;
         }
+        // Terminal control bytes are never rendered verbatim. Keep the draft
+        // unchanged so the display projection cannot change what is sent.
+        let escaped;
+        let grapheme = if grapheme.chars().any(char::is_control) {
+            escaped = super::content::safe_line(grapheme);
+            escaped.as_str()
+        } else {
+            grapheme
+        };
         let cells = UnicodeWidthStr::width(grapheme);
         if col > 0 && col + cells > width {
             lines.push(String::new());
