@@ -451,8 +451,15 @@ default_agents: [chaz]
 
                 # Two conversation views: real legacy control bytes must cycle
                 # in both directions, wrap, and retain each unsent draft.
-                process.open_session_hub()
-                process.expect_screen("+ New session")
+                # Queue Ctrl+P and Enter together; Enter must select the
+                # default hub action, not be dropped or submit the draft.
+                for attempt in range(4):
+                    if attempt:
+                        process.send("\x1b")
+                        process.expect_screen("pty-café")
+                    process.send_while_stopped("\x10\r")
+                    process.expect_screen("+ New session")
+                assert_no_request()
                 offset = len(process.raw)
                 process.send("n")
                 process.expect(" > ", offset=offset)

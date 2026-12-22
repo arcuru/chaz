@@ -352,6 +352,7 @@ impl TuiBridge {
                     app.session_settings_index,
                     app.peer_agents_cursor,
                 );
+                let mut palette_opened = false;
                 match action {
                     Action::Terminal(_) => unreachable!(),
                     Action::Paste(text) => input::handle_paste(&mut app, text),
@@ -473,6 +474,8 @@ impl TuiBridge {
                                 | TuiMode::Settings(_) => {}
                             }
                         } else if command_palette::handle_shortcut(&mut app, key) {
+                            palette_opened =
+                                matches!(app.overlay, Some(Overlay::CommandPalette(_)));
                         } else if key.code == KeyCode::Char('h')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -798,6 +801,11 @@ impl TuiBridge {
 
                 if app.should_quit {
                     break 'run;
+                }
+                // Enter requires laid-out palette rows. Paint the newly opened
+                // overlay before consuming the next key in a buffered chord.
+                if palette_opened {
+                    break;
                 }
             }
 
