@@ -40,6 +40,7 @@ use tokio::task::JoinSet;
 mod activity_backend;
 mod branches;
 mod bridge_impl;
+mod command_palette;
 mod terminal_input;
 use terminal_input::{Input as TerminalEvent, TerminalInput};
 mod components;
@@ -417,6 +418,7 @@ pub(super) enum ChatAction {
 }
 
 pub(super) enum Overlay {
+    CommandPalette(Box<command_palette::Palette>),
     Fork(Box<forks::Picker>),
     Branches {
         cursor: usize,

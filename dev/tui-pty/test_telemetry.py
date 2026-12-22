@@ -212,7 +212,7 @@ agent_groups:
                 process = PtyProcess([BINARY, "--config", config, "--session", "context"], env, home)
                 process.resize(180, 40)
                 process.expect_screen("Ctrl+S settings")
-                process.send("\x10")
+                process.open_session_hub()
                 process.expect_screen("Sessions")
                 process.send("s")
                 process.expect_screen("Peer Settings")

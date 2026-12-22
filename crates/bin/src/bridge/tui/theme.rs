@@ -1,6 +1,6 @@
-//! Startup-selected, process-local colors. Rendering only reads the palette.
+//! Configured at startup; the native palette can cycle this process-local selection.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use chaz_core::config::TuiTheme;
 use ratatui::{
@@ -84,11 +84,11 @@ const ANSI: Palette = Palette {
 };
 
 impl Palette {
-    pub(super) const fn for_theme(theme: TuiTheme) -> Self {
+    pub(super) const fn for_theme(theme: TuiTheme) -> &'static Self {
         match theme {
-            TuiTheme::Dark => DARK,
-            TuiTheme::Light => LIGHT,
-            TuiTheme::Ansi => ANSI,
+            TuiTheme::Dark => &DARK,
+            TuiTheme::Light => &LIGHT,
+            TuiTheme::Ansi => &ANSI,
         }
     }
 
@@ -116,23 +116,36 @@ impl Palette {
     }
 }
 
-static PALETTE: OnceLock<Palette> = OnceLock::new();
+const THEMES: [TuiTheme; 3] = [TuiTheme::Dark, TuiTheme::Light, TuiTheme::Ansi];
+static THEME: AtomicU8 = AtomicU8::new(u8::MAX);
 
 pub(super) fn initialize(theme: TuiTheme) -> anyhow::Result<()> {
-    PALETTE
-        .set(Palette::for_theme(theme))
+    THEME
+        .compare_exchange(
+            u8::MAX,
+            THEMES
+                .iter()
+                .position(|&candidate| candidate == theme)
+                .expect("configured theme has a palette") as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
+        .map(|_| ())
         .map_err(|_| anyhow::anyhow!("TUI theme is already initialized"))
 }
 
 pub(super) fn palette() -> &'static Palette {
-    // Unit tests render without starting a terminal or mutating global state.
-    #[cfg(test)]
-    {
-        static TEST_DEFAULT: Palette = DARK;
-        PALETTE.get().unwrap_or(&TEST_DEFAULT)
-    }
-    #[cfg(not(test))]
-    PALETTE.get().expect("TUI theme initialized before startup")
+    Palette::for_theme(
+        THEMES
+            .get(usize::from(THEME.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) fn cycle() {
+    let current = usize::from(THEME.load(Ordering::Relaxed));
+    THEME.store(((current + 1) % THEMES.len()) as u8, Ordering::Relaxed);
 }
 
 pub(super) fn paint_canvas(f: &mut Frame) {

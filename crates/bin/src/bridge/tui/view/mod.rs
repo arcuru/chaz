@@ -35,6 +35,8 @@ use super::theme;
 use super::widgets;
 use super::{HelpAction, HelpPage, SettingsFocus};
 
+#[cfg(test)]
+mod command_palette_tests;
 mod composer;
 pub(super) mod content;
 pub(super) use content::plain_command_text;
@@ -410,7 +412,14 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 }
 
 pub(super) fn ui_overlay(f: &mut ratatui::Frame, app: &mut App) {
+    let approval_pending = app.has_pending_approval();
     match &app.overlay {
+        Some(Overlay::CommandPalette(_)) => {
+            app.click_regions.clear();
+            if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+                palette.draw(f, approval_pending);
+            }
+        }
         Some(Overlay::Branches { cursor, at }) => {
             let (cursor, at) = (*cursor, at.clone());
             app.click_regions.clear();
@@ -662,7 +671,7 @@ fn render_context_help(f: &mut ratatui::Frame, app: &App, page: &HelpPage) {
             lines.push(Line::from("[Keys here]   Actions"));
             lines.push(Line::from("Enter     Submit composer"));
             lines.push(Line::from("Ctrl+S    Open Session Settings"));
-            lines.push(Line::from("Ctrl+P    Open session hub"));
+            lines.push(Line::from("Ctrl+P/K  Command palette · /sessions hub"));
             lines.push(Line::from(if app.completion.is_some() {
                 "Esc       Dismiss completion"
             } else if app.current().is_some_and(|tab| tab.active_turns > 0) {
@@ -2200,13 +2209,13 @@ fn render_tab_bar(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let used = x.saturating_sub(area.x);
     let remaining = area.width.saturating_sub(used) as usize;
     if let Some(hint) = [
-        " Ctrl+N new · Ctrl+T thinking · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+P sessions · Ctrl+S settings · Ctrl+W close",
-        " Ctrl+N new · Ctrl+P sessions",
-        " Ctrl+P sessions",
+        " Ctrl+N new · Ctrl+T thinking · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+H/L tabs · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+P palette · Ctrl+S settings · Ctrl+W close",
+        " Ctrl+N new · Ctrl+P palette",
+        " Ctrl+P palette",
     ]
     .into_iter()
     .find(|hint| hint.chars().count() <= remaining)
@@ -2485,7 +2494,7 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(list, chunks[0]);
 
     // Footer: a one-shot notice (failed open/create), else the keys the hub
-    // actually owns. Esc/Ctrl+P lead back only when a conversation is open.
+    // actually owns. Esc leads back only when a conversation is open.
     let bar = Style::default()
         .bg(theme::palette().surface)
         .fg(theme::palette().text);
@@ -2522,10 +2531,10 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             " · i inspect"
         };
-        let width = chunks[1].width as usize;
+        let width = (chunks[1].width as usize).saturating_sub(operation.chars().count());
         let hint = [
             format!(
-                " ↑↓ select · Enter open{inspect} · n new / Ctrl+N · r rename · s peer settings{back} · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
             ),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
             format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
