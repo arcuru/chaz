@@ -406,8 +406,18 @@ default_agents: [chaz]
                 results = []
                 def drag(start, end, expected):
                     offset = len(process.raw)
+                    def background():
+                        return process.screen.buffer[start[1] - 1][start[0] - 1].bg
+
+                    unselected = background()
                     process.send(f"\x1b[<0;{start[0]};{start[1]}M")
                     process.send(f"\x1b[<32;{end[0]};{end[1]}M")
+                    # The configured palette determines the highlight. Observe
+                    # it during the drag, before release clears the selection.
+                    deadline = time.monotonic() + 5
+                    while background() == unselected and time.monotonic() < deadline:
+                        process.drain(0.05)
+                    self.assertNotEqual(background(), unselected)
                     process.send(f"\x1b[<0;{end[0]};{end[1]}m")
                     deadline = time.monotonic() + 5
                     clipboard = None
@@ -423,11 +433,9 @@ default_agents: [chaz]
                                                  process.raw[offset:])
                             if matches:
                                 clipboard = base64.b64decode(matches[-1]).decode()
-                        highlighted = process.screen.buffer[start[1] - 1][start[0] - 1].bg in ("blue", "0000ee")
-                        if clipboard == expected and highlighted:
+                        if clipboard == expected:
                             break
                     self.assertEqual(clipboard, expected)
-                    self.assertIn(process.screen.buffer[start[1] - 1][start[0] - 1].bg, ("blue", "0000ee"))
                     results.append({"expected": expected, "clipboard": clipboard,
                                     "clipboard_kind": "tmux paste buffer" if multiplexed else "OSC 52 decoded request"})
 
