@@ -282,6 +282,7 @@ pub(super) enum OverlayKey {
     /// Overlay handled the key; nothing further to do.
     Consumed,
     Chat(ChatAction),
+    Palette(super::command_palette::Action),
     /// The rename overlay was submitted. The main loop persists the change
     /// (passing `None` clears the alias) and refreshes the picker list.
     RenameSubmit {
@@ -307,6 +308,8 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
         return OverlayKey::Consumed;
     }
     let backend_ready = app.backend_ready();
+    let palette_eligible = super::command_palette::eligible(app);
+    let generation = app.navigation_generation;
     let chat_actions = app.mode == TuiMode::Chat
         && !app.has_pending_approval()
         && app
@@ -321,6 +324,21 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
         return OverlayKey::Consumed;
     }
     match overlay {
+        Overlay::CommandPalette(palette) => {
+            if key.code == KeyCode::Esc || super::command_palette::shortcut(key) {
+                app.overlay = None;
+            } else if palette_eligible
+                && palette.generation == generation
+                && let Some(action) = palette.key(key)
+            {
+                app.overlay = None;
+                return OverlayKey::Palette(action);
+            } else if !palette_eligible && key.code != KeyCode::Enter {
+                // An approval that arrives while typing must not reinterpret
+                // those keys as decisions. Esc explicitly leaves the palette.
+                palette.key(key);
+            }
+        }
         Overlay::Fork(picker) => {
             if key.code == KeyCode::Esc {
                 app.overlay = None;
@@ -526,6 +544,10 @@ pub(super) fn click_target_at(app: &App, col: u16, row: u16) -> Option<ClickTarg
 
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome> {
     if app.settings_too_small() {
+        return None;
+    }
+    if let Some(Overlay::CommandPalette(palette)) = app.overlay.as_mut() {
+        palette.mouse(m);
         return None;
     }
     let selectable = app.mode == TuiMode::Chat
@@ -1230,8 +1252,12 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
         return;
     }
     if let Some(overlay) = app.overlay.as_mut() {
-        if let Overlay::RenamePrompt { input, cursor, .. } = overlay {
-            insert_paste(input, cursor, &paste_text(text, false));
+        match overlay {
+            Overlay::RenamePrompt { input, cursor, .. } => {
+                insert_paste(input, cursor, &paste_text(text, false))
+            }
+            Overlay::CommandPalette(palette) => palette.paste(&paste_text(text, false)),
+            _ => {}
         }
         return;
     }

@@ -354,6 +354,21 @@ impl TuiBridge {
                             continue;
                         } else if app.overlay.is_some() {
                             match input::handle_overlay_key(&mut app, key) {
+                                input::OverlayKey::Palette(action) => {
+                                    command_palette::dispatch(
+                                        action,
+                                        &mut app,
+                                        server,
+                                        &backend,
+                                        &self.secrets,
+                                        approval_tx,
+                                        notify_tx,
+                                        &models_tx,
+                                    );
+                                    if app.mode == TuiMode::Jobs {
+                                        jobs::refresh(&mut app, server, &jobs_tx);
+                                    }
+                                }
                                 input::OverlayKey::Chat(action) => {
                                     handle_chat_action(
                                         action,
@@ -439,44 +454,7 @@ impl TuiBridge {
                                 | TuiMode::ModelPicker
                                 | TuiMode::Settings(_) => {}
                             }
-                        } else if key.code == KeyCode::Char('p')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            // Ctrl+P toggles the session hub. In chat mode it
-                            // opens it; in the hub it returns to the open
-                            // conversation, or reloads a hub that has none (or
-                            // whose catalog failed to load).
-                            match app.mode {
-                                TuiMode::NewSession | TuiMode::Jobs => {
-                                    open_session_picker(&mut app)
-                                }
-                                TuiMode::Chat => {
-                                    handle_chat_action(
-                                        ChatAction::OpenPicker,
-                                        &mut app,
-                                        server,
-                                        &backend,
-                                        &self.secrets,
-                                        approval_tx,
-                                        notify_tx,
-                                        &models_tx,
-                                    );
-                                }
-                                TuiMode::SessionPicker => {
-                                    if app.tabs.is_empty() || app.session_picker_error.is_some() {
-                                        open_session_picker(&mut app);
-                                    } else {
-                                        app.mode = TuiMode::Chat;
-                                    }
-                                }
-                                TuiMode::ModelPicker => {
-                                    app.mode = app.model_picker_caller;
-                                }
-                                // Settings users get out via Esc; Ctrl+P is a
-                                // no-op here so it doesn't compete with the
-                                // category navigation flow.
-                                TuiMode::Settings(_) => {}
-                            }
+                        } else if command_palette::handle_shortcut(&mut app, key) {
                         } else if key.code == KeyCode::Char('h')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -783,6 +761,7 @@ impl TuiBridge {
                             Overlay::ContextHelp(_)
                                 | Overlay::SessionPreview(_)
                                 | Overlay::Branches { .. }
+                                | Overlay::CommandPalette(_)
                         )
                     ) {
                         app.overlay = None;
