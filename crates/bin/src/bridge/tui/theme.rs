@@ -134,13 +134,37 @@ pub(super) fn initialize(theme: TuiTheme) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("TUI theme is already initialized"))
 }
 
+pub(super) fn current() -> TuiTheme {
+    #[cfg(test)]
+    if let Some(theme) = TEST_THEME.get() {
+        return theme;
+    }
+    THEMES
+        .get(usize::from(THEME.load(Ordering::Relaxed)))
+        .copied()
+        .unwrap_or_default()
+}
+
 pub(super) fn palette() -> &'static Palette {
-    Palette::for_theme(
-        THEMES
-            .get(usize::from(THEME.load(Ordering::Relaxed)))
-            .copied()
-            .unwrap_or_default(),
-    )
+    Palette::for_theme(current())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_THEME: std::cell::Cell<Option<TuiTheme>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override the palette only for a synchronous test draw on this thread.
+#[cfg(test)]
+pub(super) fn with_test_theme(theme: TuiTheme, draw: impl FnOnce()) {
+    struct Reset(Option<TuiTheme>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_THEME.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_THEME.replace(Some(theme)));
+    draw();
 }
 
 pub(super) fn cycle() {
