@@ -460,14 +460,6 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
     app.input = "/".into();
     app.cursor = app.input.len();
     input::recompute_completion(&mut app);
-    let mut before = draw(&mut app, 80, 16);
-    assert!(find_fragment(&before, "Tab insert").is_some());
-    let (x, y) = (1, 9);
-    let stale = *app
-        .click_regions
-        .iter()
-        .find(|r| r.hit(x, y) && matches!(r.target, ClickTarget::CompletionSelect(_)))
-        .unwrap();
     let request = || {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let exchange = ApprovalExchange {
@@ -480,6 +472,19 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
         };
         (exchange, rx)
     };
+    // Choose a pane where a completion row and the centered approval buttons
+    // overlap. Discover the decision coordinates from the actual panel.
+    app.install_approval(0, request().0);
+    let sample = draw(&mut app, 80, 20);
+    let (x, y) = find_fragment(&sample, "[y] approve").unwrap();
+    app.active_mut().pending_approval = None;
+    let mut before = draw(&mut app, 80, 20);
+    assert!(find_fragment(&before, "Tab insert").is_some());
+    let stale = *app
+        .click_regions
+        .iter()
+        .find(|r| r.hit(x, y) && matches!(r.target, ClickTarget::CompletionSelect(_)))
+        .unwrap();
     let (exchange, mut rx) = request();
     app.install_approval(app.active_tab, exchange);
     click(&mut app, stale, false);
@@ -526,8 +531,10 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
     app.approval_input = app.visible_approval();
     // Even an armed click cannot follow a layout change from deny to approve all.
     dispatch_mouse(&mut app, press(x, y), true, |app| {
-        let compact = draw(app, 26, 16);
-        assert_eq!(find_fragment(&compact, "approve all"), Some((x, y)));
+        draw(app, 26, 20);
+        assert!(app.click_regions.iter().any(|region| {
+            region.target == ClickTarget::ApprovalApproveAll && region.hit(x, y)
+        }));
         Ok(())
     })
     .unwrap();
@@ -539,7 +546,7 @@ async fn arriving_approval_suspends_completion_without_changing_draft() {
     dispatch_mouse(&mut app, press(x, y), true, |app| redraw(&mut before, app)).unwrap();
     assert_eq!(replacement_rx.try_recv().unwrap(), ApprovalDecision::Deny);
     assert_eq!((&*app.input, app.cursor), ("/", 1));
-    let after = draw(&mut app, 80, 16);
+    let after = draw(&mut app, 80, 20);
     assert!(find_fragment(&after, "Tab insert").is_some());
 }
 

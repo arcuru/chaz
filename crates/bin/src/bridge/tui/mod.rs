@@ -2593,7 +2593,11 @@ mod session_picker_tests {
     use eidetica::{Instance, NewAccount};
 
     pub(super) async fn test_tab() -> Tab {
-        let (_instance, mut user) = Instance::create_backend(
+        test_tab_with_instance().await.1
+    }
+
+    async fn test_tab_with_instance() -> (Instance, Tab) {
+        let (instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password("lazy-picker", "test-password"),
         )
@@ -2604,7 +2608,7 @@ mod session_picker_tests {
             .create_database(eidetica::crdt::Doc::new(), &key)
             .await
             .unwrap();
-        Tab {
+        let tab = Tab {
             job: None,
             session_db_id: db.root_id().to_string(),
             session_db: db,
@@ -2621,7 +2625,8 @@ mod session_picker_tests {
             expanded_entries: HashSet::new(),
             expand_all: false,
             live: Default::default(),
-        }
+        };
+        (instance, tab)
     }
 
     #[tokio::test]
@@ -2738,7 +2743,8 @@ mod session_picker_tests {
 
     #[tokio::test]
     async fn early_tool_status_makes_escape_stop_before_activity_hydration() {
-        let mut app = App::new(HashSet::new(), test_tab().await);
+        let (_instance, tab) = test_tab_with_instance().await;
+        let mut app = App::new(HashSet::new(), tab);
         let (notify, _) = presentation::channel();
         let watch = presentation::SessionWatch::open(&app.active().session_db, notify, false)
             .await
