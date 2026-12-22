@@ -556,12 +556,13 @@ security:
                             # Return to Chat, then deliver more stale denials than
                             # one frame can dispatch (64 actions). A draw-only
                             # fence would arm while some of these n's remain queued.
-                            # Jobs is a FIFO witness after the whole burst, not a sleep.
-                            process.send_while_stopped("\x07" + "n" * 256 + "\x07")
-                            process.expect_screen("Tasks")
+                            # The hub is a FIFO witness after the whole burst,
+                            # not a sleep or a screen already in view.
+                            process.send_while_stopped("\x07" + "n" * 256 + "/sessions\r")
+                            process.expect_screen("+ New session")
                             self.assertEqual(len(calls), 1, "buffered n denied the tool")
                             previous_arms = approval_arms(home / "state")
-                            process.send("\x07")  # Fresh return to Chat.
+                            process.send("\x1b")  # Fresh return to Chat.
                             process.expect_approval_armed(home / "state", previous_arms)
                             self.assertEqual(len(calls), 1, "buffered n decided the tool")
                         process.capture(out / f"prompt-{turn}")

@@ -81,7 +81,7 @@ fn project(
             .chain(
                 changes
                     .iter()
-                    .flat_map(|(old, new)| old.lines().chain(new.lines())),
+                    .flat_map(|(old, new)| old.split('\n').chain(new.split('\n'))),
             )
             .any(|line| {
                 chaz_core::security::approval_display::quarantine_capped(line, usize::MAX).altered

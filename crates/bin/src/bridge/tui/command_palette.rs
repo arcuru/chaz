@@ -52,9 +52,7 @@ pub(super) fn handle_shortcut(app: &mut App, key: KeyEvent) -> bool {
     }
     match app.mode {
         TuiMode::ModelPicker if key.code == KeyCode::Char('p') => {
-            if !app.has_pending_approval() {
-                app.mode = app.model_picker_caller;
-            }
+            app.mode = app.model_picker_caller;
         }
         TuiMode::SessionPicker
             if key.code == KeyCode::Char('p') && app.session_picker_error.is_some() =>
@@ -341,7 +339,10 @@ pub(super) fn dispatch(
     notify_tx: &presentation::Sender,
     models_tx: &mpsc::Sender<ModelCatalog>,
 ) {
-    if !eligible(app) || !catalog(app).iter().any(|item| item.action == action) {
+    if app.overlay.is_some()
+        || !eligible(app)
+        || !catalog(app).iter().any(|item| item.action == action)
+    {
         return;
     }
     let chat_action = match action {
