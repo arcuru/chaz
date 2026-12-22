@@ -134,6 +134,10 @@ impl Operations {
     }
 
     pub(super) fn indicator(&self) -> String {
+        self.indicator_with_status("")
+    }
+
+    pub(super) fn indicator_with_status(&self, view_status: &str) -> String {
         let mut status = String::new();
         if let Some(notice) = &self.notice {
             status.push_str(&format!(" | ⚠ {notice}"));
@@ -144,6 +148,8 @@ impl Operations {
                 self.queue.len() + usize::from(self.task.is_some())
             ));
         }
+        // Keep the view's short freshness status ahead of long write details.
+        status.push_str(view_status);
         if self.warned {
             status.push_str(concat!(
                 " | ⚠ Write still pending; outcome unknown. ",
