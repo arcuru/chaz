@@ -115,3 +115,85 @@ mod tests {
         assert_eq!((at_z.cursor_row, at_z.cursor_col), (1, 2));
     }
 }
+pub(super) fn file_popup(
+    f: &mut ratatui::Frame,
+    app: &mut super::super::App,
+    top: u16,
+    input: ratatui::layout::Rect,
+) {
+    use super::super::{ClickRegion, ClickTarget, theme};
+    use ratatui::{
+        layout::Rect,
+        text::Line,
+        widgets::{Block, Paragraph},
+    };
+
+    let rows = app.files.rows();
+    let available = input.y.saturating_sub(top);
+    if available == 0 || input.width == 0 {
+        return;
+    }
+    if available < 3 || rows.is_empty() {
+        let area = Rect::new(input.x, input.y - 1, input.width, 1);
+        theme::clear_surface(f, area);
+        let label = rows
+            .get(app.files.selected)
+            .copied()
+            .unwrap_or_else(|| app.files.status());
+        f.render_widget(
+            Paragraph::new(super::content::clipped(label, area.width)).style(theme::dim()),
+            area,
+        );
+        if !rows.is_empty() {
+            app.click_regions.push(ClickRegion {
+                x: area.x,
+                y: area.y,
+                w: area.width,
+                h: 1,
+                target: ClickTarget::FileSelect(app.files.selected),
+            });
+        }
+        return;
+    }
+    let visible = rows.len().min(usize::from(available - 2));
+    let start = app.files.selected.saturating_sub(visible - 1);
+    let height = visible as u16 + 2;
+    let area = Rect::new(input.x, input.y - height, input.width, height);
+    theme::clear_surface(f, area);
+    let block = Block::bordered()
+        .border_style(theme::border())
+        .title(format!(
+            " {} · ↑↓ select · Tab insert · Esc dismiss ",
+            app.files.status()
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(i, path)| {
+            let selected = i == app.files.selected;
+            let marker = if selected { "▸ " } else { "  " };
+            Line::styled(
+                super::content::clipped(&format!("{marker}{path}"), inner.width),
+                if selected {
+                    theme::accent()
+                } else {
+                    theme::dim()
+                },
+            )
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    for row in 0..visible {
+        app.click_regions.push(ClickRegion {
+            x: inner.x,
+            y: inner.y + row as u16,
+            w: inner.width,
+            h: 1,
+            target: ClickTarget::FileSelect(start + row),
+        });
+    }
+}

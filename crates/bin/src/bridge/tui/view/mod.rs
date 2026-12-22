@@ -1359,7 +1359,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     );
     // Keep the draft and completion state, but don't cover an approval with
     // the popup or publish completion hit regions while it is hidden.
-    if !has_approval {
+    if super::input::files_eligible(app) && app.files.is_open() {
+        composer::file_popup(f, app, chunks[1].y, chunks[6]);
+    } else if !has_approval && app.overlay.is_none() {
         render_completion_popup(f, app, chunks[1], chunks[6]);
     }
 }

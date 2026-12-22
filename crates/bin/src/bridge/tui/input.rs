@@ -531,6 +531,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     let selectable = app.mode == TuiMode::Chat
         && app.overlay.is_none()
         && !app.has_pending_approval()
+        && !app.files.is_open()
         && app.completion.is_none();
     if !selectable {
         app.selection.clear();
@@ -577,6 +578,8 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 // Modal overlays own the wheel even when they have no scroll.
             } else if app.has_pending_approval() {
                 // Approval owns input; no wheel reaches the background.
+            } else if files_eligible(app) && app.files.is_open() {
+                app.files.step(down);
             } else if let Some(picker) = app.settings_picker.as_mut() {
                 if picker
                     .viewport
@@ -685,6 +688,12 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
             app.overlay = None;
             app.completion_dismissed = false;
             recompute_completion(app);
+        }
+        ClickTarget::FileSelect(i) => {
+            if files_eligible(app) && i < app.files.rows().len() {
+                app.files.selected = i;
+                accept_file(app);
+            }
         }
         ClickTarget::CompletionSelect(i) => {
             if app.has_pending_approval() {
@@ -1021,7 +1030,9 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
     }
     // Stop is a user event even during approval; don't turn Esc into a deny.
     if key.code == KeyCode::Esc {
-        if app.completion.is_some() {
+        if files_eligible(app) && app.files.is_open() {
+            app.files.dismiss();
+        } else if app.completion.is_some() && !app.has_pending_approval() {
             app.completion = None;
             app.completion_dismissed = true;
         } else if app.active().job.is_none() && app.active().active_turns > 0 {
@@ -1062,6 +1073,19 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
 
     if edit_draft(app, key) {
         return None;
+    }
+    if files_eligible(app) && app.files.is_open() {
+        match key.code {
+            KeyCode::Enter | KeyCode::Tab => {
+                accept_file(app);
+                return None;
+            }
+            KeyCode::Up | KeyCode::BackTab | KeyCode::Down => {
+                app.files.step(key.code == KeyCode::Down);
+                return None;
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -1281,6 +1305,7 @@ pub(super) fn paste_draft(app: &mut App, text: String) {
         app.paste.insert(&mut app.input, &mut app.cursor, &text);
         app.completion_dismissed = false;
         recompute_completion(app);
+        sync_files(app, true);
     }
 }
 
@@ -1297,7 +1322,32 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
         app.completion_dismissed = false;
         recompute_completion(app);
     }
+    if edited {
+        sync_files(app, changes_text);
+    }
     edited
+}
+
+pub(super) fn files_eligible(app: &App) -> bool {
+    app.mode == TuiMode::Chat
+        && app.current().is_some_and(|tab| !tab.live.worker_observer)
+        && app.overlay.is_none()
+        && !app.has_pending_approval()
+        && app.completion.is_none()
+}
+
+pub(super) fn sync_files(app: &mut App, edited: bool) {
+    if files_eligible(app) {
+        app.files.update(&app.input, app.cursor, &app.paste, edited);
+        app.files.drive();
+    } else {
+        app.files.reset();
+    }
+}
+
+fn accept_file(app: &mut App) {
+    app.files
+        .accept(&mut app.input, &mut app.cursor, &mut app.paste);
 }
 
 /// Shared local editor for ready, startup and new-session composers.

@@ -28,6 +28,7 @@ futures.workspace = true
 getrandom.workspace = true
 matrix-sdk.workspace = true
 nucleo-matcher.workspace = true
+ignore.workspace = true
 ratatui.workspace = true
 tui-markdown.workspace = true
 syntect.workspace = true
