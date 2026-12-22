@@ -130,6 +130,17 @@ async fn tui_branch_browsing_and_reopen_preserve_path_and_provider_context() {
         assert!(other.operations.indicator().contains("Path writing is disabled"));
         assert_eq!(other.input, "not sent");
         assert!(!other.operations.is_pending());
+        other.input.clear();
+        other.cursor = 0;
+        input::handle_paste(&mut other, "/quit".into());
+        key(&mut other, KeyCode::Home, &built, &backend, &other_notify);
+        for _ in 0..2 {
+            key(&mut other, KeyCode::Enter, &built, &backend, &other_notify);
+            assert_eq!((&*other.input, other.cursor), ("/quit", 0));
+            assert!(!other.should_quit && !other.operations.is_pending());
+        }
+        other.input.clear();
+        other.paste = Default::default();
 
         // At this point only B is a tip. A wrong saved point must not use
         // the otherwise valid singleton default.
