@@ -1333,6 +1333,10 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .branch
         .as_ref()
         .map(super::branches::View::prompt);
+    let active_tool = app.active().active_tool().map(|name| {
+        let safe = chaz_core::security::approval_display::quarantine(&name);
+        format!(" > running {} · Esc stop ", safe.text)
+    });
     render_composer(
         f,
         chunks[5],
@@ -1341,6 +1345,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             prompt
         } else if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
+        } else if let Some(status) = &active_tool {
+            status
         } else if app.active().active_turns > 0 {
             " > next-call input "
         } else {

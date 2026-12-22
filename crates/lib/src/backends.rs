@@ -295,11 +295,14 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
 }
 
+type ActiveToolSender = tokio::sync::watch::Sender<Option<Arc<str>>>;
+
 #[derive(Clone)]
 pub struct BackendManager {
     backends: Vec<Backend>,
     secrets: SecretStore,
     session_scope: Option<(String, String)>,
+    active_tool: Option<(String, ActiveToolSender)>,
     /// Optional override used by integration tests to bypass the OpenAI dispatch
     /// path. When set, `chat_with_tools_for_model` and `supports_tools_for_model`
     /// route through this trait object instead of constructing an `OpenAI` from
@@ -317,6 +320,28 @@ pub struct BackendManager {
     /// it in place.
     model_windows: Arc<RwLock<HashMap<String, u32>>>,
     model_info: Arc<RwLock<HashMap<String, ModelInfo>>>,
+}
+
+/// Clear the local status on completion, error, timeout or cancellation.
+pub(crate) struct ActiveTool {
+    sender: ActiveToolSender,
+    name: Arc<str>,
+}
+
+impl Drop for ActiveTool {
+    fn drop(&mut self) {
+        self.sender.send_if_modified(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|name| Arc::ptr_eq(name, &self.name))
+            {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// A generic Message
@@ -375,6 +400,7 @@ impl BackendManager {
             backends: backends.as_ref().cloned().unwrap_or_default(),
             secrets,
             session_scope: None,
+            active_tool: None,
             mock: None,
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -388,6 +414,35 @@ impl BackendManager {
         }
     }
 
+    /// Attach a local presentation feed to this session registration. No
+    /// arguments, output or provider request options are part of the feed.
+    pub fn observe_active_tool(
+        &mut self,
+        session_id: String,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<str>>> {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        self.active_tool = Some((session_id, sender));
+        receiver
+    }
+
+    pub(crate) fn show_active_tool(&self, name: &str, call_depth: usize) -> Option<ActiveTool> {
+        let (session, sender) = self.active_tool.as_ref()?;
+        if call_depth != 0
+            || self
+                .session_scope
+                .as_ref()
+                .is_none_or(|(id, _)| id != session)
+        {
+            return None;
+        }
+        let name = Arc::<str>::from(name);
+        sender.send(Some(name.clone())).ok()?;
+        Some(ActiveTool {
+            sender: sender.clone(),
+            name,
+        })
+    }
+
     /// Construct a BackendManager that dispatches all LLM calls to `mock`.
     /// Bypasses the OpenAI construction path; used by integration tests to
     /// drive the runtime without a real LLM. The `secrets` argument is held
@@ -397,6 +452,7 @@ impl BackendManager {
             backends: Vec::new(),
             secrets,
             session_scope: None,
+            active_tool: None,
             mock: Some(mock),
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -937,6 +993,25 @@ mod tests {
                 .collect(),
         );
         b
+    }
+
+    #[tokio::test]
+    async fn active_tool_feed_is_scoped_and_clears_on_drop() {
+        let mut backend = BackendManager::new(&None, empty_secrets().await);
+        let mut feed = backend.observe_active_tool("local".into());
+        assert!(backend.show_active_tool("not-scoped", 0).is_none());
+        let other = backend.for_session("other", "agent");
+        assert!(other.show_active_tool("other-tool", 0).is_none());
+        let local = backend.for_session("local", "agent");
+        assert!(local.show_active_tool("child-tool", 1).is_none());
+        assert!(!feed.has_changed().unwrap());
+        {
+            let _guard = local.show_active_tool("fixture-tool", 0).unwrap();
+            feed.changed().await.unwrap();
+            assert_eq!(feed.borrow().as_deref(), Some("fixture-tool"));
+        }
+        feed.changed().await.unwrap();
+        assert!(feed.borrow().is_none());
     }
 
     #[tokio::test]
