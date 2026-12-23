@@ -326,6 +326,13 @@ async fn main() -> anyhow::Result<()> {
         return run_settings(&config, &bridge_cfg, &base, settings).await;
     }
 
+    // Use the same strict store open and login without applying any sync settings.
+    let device_key_sync_configured = args.print_device_key
+        && config
+            .eidetica
+            .as_mut()
+            .is_some_and(|settings| settings.sync.take().is_some());
+
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
     let mut connected = process::connect(&config, process::MATRIX, &base).await?;
@@ -333,10 +340,11 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&base)?;
 
     if args.print_device_key {
-        let sync = connected.instance.sync().ok_or_else(|| {
-            anyhow::anyhow!("--print-device-key requires a direct owner with eidetica.sync")
-        })?;
-        println!("{}", sync.get_device_pubkey()?);
+        anyhow::ensure!(
+            device_key_sync_configured,
+            "--print-device-key requires a direct owner with eidetica.sync"
+        );
+        println!("{}", connected.instance.id());
         return Ok(());
     }
 
