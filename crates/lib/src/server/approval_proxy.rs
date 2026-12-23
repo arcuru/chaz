@@ -447,10 +447,12 @@ mod tests {
             metadata: None,
             routing: None,
         };
-        Session::initialize_turn_schema(&old).await.unwrap();
         let mut session = Session::new(sid.clone(), old.clone())
             .await
             .with_signing_key(Some(key.clone()));
+        // The delegated writer may baseline an existing session, but only the
+        // owner can enable timestamps in its database settings.
+        session.ensure_turn_schema_baseline().await.unwrap();
         let request = session.add_entry(entry("request")).await.unwrap();
         let attempt = session.start_turn_attempt(request).await.unwrap();
         let held = Arc::new(Mutex::new(session));
