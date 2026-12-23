@@ -3439,6 +3439,15 @@ async fn job_clarification_preserves_direct_target_on_reopen() {
                 .unwrap()
                 .is_some()
         );
+        // Durable acceptance is readable before the resident watcher has
+        // installed the runtime required for an execution wake.
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+            while !restarted.server.is_watching_session(child).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restarted executor did not adopt the paused job");
         assert_eq!(restarted.server.process_session(child).await.unwrap(), None);
         assert_eq!(
             restarted.server.job_status(child).await.unwrap().state,
