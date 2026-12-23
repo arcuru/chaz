@@ -587,6 +587,10 @@ pointer.
 
 ## HTTP peer registration
 
+When upgrading from Eidetica sync protocol v0 to v2, upgrade all syncing peers
+(including direct-owner bridges) together. Mixed versions cannot sync over
+HTTP or Iroh. Keep the existing stores and access grants.
+
 An HTTP connection to the executor does not give it a return route. A bridge
 can bootstrap from the executor's ticket and publish its login, yet the executor
 cannot pull a new room's session. This also affects existing direct owners after
