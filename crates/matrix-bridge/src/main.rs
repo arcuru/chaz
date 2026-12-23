@@ -184,6 +184,10 @@ struct ReadyLogin {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(
+        !args.print_device_key || args.command.is_none(),
+        "`--print-device-key` cannot be combined with a maintenance command"
+    );
+    anyhow::ensure!(
         !args.print_pubkey || !matches!(args.command, Some(Command::Settings(_))),
         "`--print-pubkey` cannot be combined with `settings`"
     );
@@ -250,6 +254,14 @@ async fn main() -> anyhow::Result<()> {
     // Agents live in their Agent DBs; refuse a legacy root `agents:` block
     // before connecting or bootstrapping anything.
     chaz_core::config::reject_legacy_agents(&config)?;
+    if args.print_device_key
+        && let Some(eidetica) = &config.eidetica
+    {
+        anyhow::ensure!(
+            !instance::is_service_connection(&eidetica.connection),
+            "--print-device-key requires a direct owner with eidetica.sync"
+        );
+    }
     if config.agent_config_dir.is_none() {
         config.agent_config_dir = Some(
             dirs::config_dir()
