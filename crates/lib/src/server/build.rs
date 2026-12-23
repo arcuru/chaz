@@ -1375,7 +1375,7 @@ async fn register_exposed_session_from_local(
     };
     let registered = match admission.await {
         Ok(()) => match server
-            .claim_and_watch_session(&sdb, default_backend.clone(), None, Some(approval_tx))
+            .claim_and_watch_session(&sdb, default_backend.clone(), None, Some(approval_tx), None)
             .await
         {
             Ok(()) => Ok(()),

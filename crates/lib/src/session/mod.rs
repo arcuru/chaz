@@ -26,6 +26,7 @@ use eidetica::{Database, Snapshot};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tracing::{error, warn};
 
 #[cfg(test)]
@@ -56,9 +57,11 @@ pub(crate) use registry::JobRequest;
 pub(crate) use registry::PreparedAgentJob;
 mod transport;
 pub(crate) mod turn_recorder;
+pub(crate) mod turn_status;
 #[cfg(feature = "tui-path-fixture")]
 #[doc(hidden)]
 pub use turn_recorder::PathFixture;
+pub use turn_status::TurnStatus;
 pub mod usage;
 pub(crate) mod wait_resume;
 pub(crate) mod wire;
@@ -707,6 +710,8 @@ pub struct Session {
     entry_ids: Vec<TurnRequestId>,
     /// Store name — "entries" for regular, "entries:{id}" for ephemeral
     store_name: String,
+    // Only installed on the executing turn's Session, never loaded from storage.
+    pub(crate) turn_observer: Option<Arc<turn_status::TurnObserver>>,
 }
 
 const META_STORE: &str = "meta";
@@ -939,6 +944,7 @@ impl Session {
             entries: Vec::new(),
             entry_ids: Vec::new(),
             store_name: "entries".to_string(),
+            turn_observer: None,
         };
 
         session.load_from_db().await;
@@ -1295,6 +1301,7 @@ impl Session {
             entries,
             entry_ids,
             store_name: "entries".into(),
+            turn_observer: None,
         };
         let baseline: HashSet<String> = match &legacy {
             Some(legacy) if legacy == at => {
@@ -1435,6 +1442,7 @@ impl Session {
             database: self.database.clone(),
             signing_key: None,
             store_name: self.store_name.clone(),
+            turn_observer: None,
         };
         let attempts = historical.read_turn_attempts_at(&snapshot).await?;
         let baseline = historical.read_turn_baseline_at(&snapshot).await?;

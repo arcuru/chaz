@@ -469,6 +469,7 @@ impl Server {
             session_db_id.clone(),
             super::SessionRuntime {
                 backend: self.default_backend.clone(),
+                turn_observer: None,
                 agent_override: Some(accepted.definition.target.clone()),
                 worker_prompt: None,
                 worker_model: None,

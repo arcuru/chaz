@@ -19,6 +19,7 @@ use crate::extension::{ExtensionHub, HookContext, ToolCallDecision};
 use crate::security::SecurityContext;
 use crate::session::fixed_call::MatrixRelease;
 use crate::session::fixed_call::{MATRIX_HISTORY_TOOL, PairedMatrixWait};
+use crate::session::turn_status::{LiveStatus, TurnSender, TurnStatus};
 use crate::tool::{
     NO_REPLY_TOOL, RateLimiter, ToolApprovalInfo, ToolContext, ToolDefinition, ToolOutput,
     ToolPolicyRegistry,
@@ -1092,6 +1093,7 @@ struct RoundProjector<'a> {
     scope: ModelCallScope,
     session_db: Option<eidetica::Database>,
     session_db_id: Option<String>,
+    turn_status: Option<TurnSender>,
     /// Sources for the messages present before the first model call.
     base_sources: Vec<ContextSource>,
     /// `(first message index, model sequence)` of each current-attempt
@@ -1111,6 +1113,7 @@ impl<'a> RoundProjector<'a> {
         resolved_model: &'a str,
         mut scope: ModelCallScope,
         initial_len: usize,
+        turn_status: Option<TurnSender>,
     ) -> Self {
         let hub = hub.filter(|hub| {
             !scope.prompt_only
@@ -1134,6 +1137,7 @@ impl<'a> RoundProjector<'a> {
             scope,
             session_db_id: session_db.as_ref().map(|db| db.root_id().to_string()),
             session_db,
+            turn_status,
             base_sources,
             rounds: Vec::new(),
             last_request: None,
@@ -1628,12 +1632,14 @@ impl<'a> RoundProjector<'a> {
             max_retries,
             cache,
             ChatCallOptions {
-                draft: backend.draft_feed(
-                    model,
-                    self.resolved_model,
-                    self.tool_ctx.call_depth,
-                    send_policy,
-                ),
+                draft: self
+                    .turn_status
+                    .as_ref()
+                    .filter(|sender| {
+                        !sender.is_closed()
+                            && backend.allows_drafts(model, self.resolved_model, send_policy)
+                    })
+                    .cloned(),
                 send_policy,
                 require_final_reply: self.tool_ctx.require_final_reply,
             },
@@ -2068,13 +2074,15 @@ async fn run_turn(
             return Err("no_reply requires a tool-capable model".into());
         }
     }
-    let session_id = tool_ctx
-        .session
-        .lock()
-        .await
-        .database()
-        .root_id()
-        .to_string();
+    let (session_id, turn_status) = {
+        let session = tool_ctx.session.lock().await;
+        let id = session.database().root_id().to_string();
+        let status = session
+            .turn_observer
+            .as_ref()
+            .and_then(|observer| observer.sender_for(&id, tool_ctx.call_depth));
+        (id, status)
+    };
     let caller = match &tool_ctx.agent_identity {
         Some(identity) => format!("agent-db:{}", identity.db_id),
         None => format!("legacy-agent:{}", tool_ctx.agent_name),
@@ -2087,6 +2095,7 @@ async fn run_turn(
         &resolved_model,
         scope,
         initial_messages.len(),
+        turn_status,
     )
     .await;
     // Boxed: keeps the settings read off this already large future.
@@ -2379,7 +2388,7 @@ async fn run_prepared_turn(
                             .map_or(remaining, |limit| remaining.min(limit)),
                     );
                     invoke_tool(
-                        backend,
+                        projector.turn_status.as_ref(),
                         tool,
                         args,
                         &call_ctx,
@@ -3142,7 +3151,7 @@ async fn run_prepared_turn(
                                 }
                             }
                             let Some(result) = invoke_tool(
-                                backend,
+                                projector.turn_status.as_ref(),
                                 tool,
                                 args,
                                 &call_ctx,
@@ -3257,7 +3266,7 @@ const STRUCTURED_OUTPUT_ERROR: &str =
 /// checkpoint retirement, result hooks or any later effect.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_tool(
-    backend: &BackendManager,
+    turn_status: Option<&TurnSender>,
     tool: &dyn crate::tool::Tool,
     args: serde_json::Value,
     call_ctx: &ToolContext,
@@ -3304,7 +3313,9 @@ async fn invoke_tool(
             .and_then(|(recorder, _, _)| recorder.context_compaction())
             .map(crate::session::ContextCompaction::tool_scope);
         let result = {
-            let _active_tool = backend.show_active_tool(name, call_ctx.call_depth);
+            let _active_tool = turn_status
+                .filter(|sender| !sender.is_closed())
+                .and_then(|sender| LiveStatus::show(sender, TurnStatus::Tool(name.into())));
             let execute = tool.execute_with_output(args, &call_ctx, compaction);
             match outer_deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, execute).await,
@@ -3683,12 +3694,11 @@ mod tests {
         config.stream_drafts = true;
         config.api_key = Some("test".into());
         config.api_base = Some(server.uri());
-        let mut backend = BackendManager::new(
+        let backend = BackendManager::new(
             &Some(vec![config]),
             crate::test_support::empty_secrets().await,
         );
-        let feed = backend.observe_turns("local".into());
-        let backend = backend.for_session("local", "agent");
+        let (draft, feed) = tokio::sync::watch::channel(None);
         let result = llm_call_with_retry(
             &backend,
             None,
@@ -3698,7 +3708,7 @@ mod tests {
             3,
             &crate::extensions::context::default_cache_options(),
             ChatCallOptions {
-                draft: backend.draft_feed(None, "model", 0, SendPolicy::Ordinary),
+                draft: Some(draft),
                 ..Default::default()
             },
         )

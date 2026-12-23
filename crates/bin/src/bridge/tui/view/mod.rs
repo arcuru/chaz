@@ -1,11 +1,12 @@
 //! Ratatui rendering for the two TUI modes (chat + session picker).
 //! Pure view functions — no mutation, no async.
 
-use chaz_core::backends::{BackendManager, TurnStatus};
+use chaz_core::backends::BackendManager;
 use chaz_core::config::Config;
 use chaz_core::mcp::{McpRegistryEntry, McpServerStatus};
 use chaz_core::server::Server;
 use chaz_core::session::EntryType;
+use chaz_core::session::TurnStatus;
 use chaz_core::util::truncate_chars;
 
 use std::collections::{HashMap, HashSet};

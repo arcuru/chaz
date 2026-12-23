@@ -24,6 +24,8 @@ graph TD
 
 There is no iteration cap. The loop ends when the model returns a response without native tool calls, when a model request fails after its bounded retries, or when the executor stops the task. Repeated identical calls are executed like any others; each gets its own result.
 
+Embedded TUI registration binds a transient status feed to the session database before catch-up. Only a matching top-level turn can publish to it. The runtime publishes the tool name around actual execution, after approval and the execution checkpoint; a transcript proposal is not execution evidence. An eligible model call can use the same feed for a draft, but model dispatch does not own the feed. Neither status is persisted or sent to remote observers.
+
 ## Security Gates
 
 Each tool call passes through multiple checks. Most are unconditional; the

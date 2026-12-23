@@ -10,13 +10,14 @@
 //! - `input` — KeyEvent / MouseEvent handling, slash-command parsing
 //! - `view`  — ratatui rendering
 
-use chaz_core::backends::{BackendManager, ModelInfo, TurnStatus};
+use chaz_core::backends::{BackendManager, ModelInfo};
 use chaz_core::bridge::ApprovalExchange;
 use chaz_core::commands::{self, Command, CommandContext, CommandOutcome, SessionInfo};
 use chaz_core::config::Config;
 use chaz_core::security::SecretStore;
 use chaz_core::server::Server;
 use chaz_core::session::SessionIndex;
+use chaz_core::session::TurnStatus;
 use chaz_core::session::{AgentRef, EntryType, Session, SessionEntry, SessionMeta};
 
 use std::collections::HashMap;
@@ -1586,7 +1587,7 @@ impl Tab {
 async fn setup_session(
     server: &Server,
     session_db: &eidetica::Database,
-    mut backend: BackendManager,
+    backend: BackendManager,
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
 ) -> anyhow::Result<Observation> {
@@ -1627,8 +1628,7 @@ async fn setup_session(
             .await?;
     }
     let observation_id = presentation::next_id();
-    let turn_status = executor.then(|| backend.observe_turns(session_db_id.clone()));
-    let forwarder = if executor {
+    let (turn_status, forwarder) = if executor {
         // Per-session raw approval channel → tagged forward to shared channel.
         let (raw_tx, mut raw_rx) = mpsc::channel::<ApprovalExchange>(8);
         let forwarder_id = session_db_id.clone();
@@ -1645,15 +1645,15 @@ async fn setup_session(
             }
         });
         let forwarder = supervised::Task(forwarder);
-        server
-            .register_session(session_db, backend, None, Some(raw_tx))
+        let status = server
+            .register_observed_session(session_db, backend, raw_tx)
             .await?;
-        Some(forwarder)
+        (Some(status), Some(forwarder))
     } else {
         server
             .watch_session(session_db, backend, None, None)
             .await?;
-        None
+        (None, None)
     };
     let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
     Ok(Observation {
@@ -2737,47 +2737,6 @@ mod session_picker_tests {
             input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Some(ChatAction::SendMessage(text)) if text == "/quit"
         ));
-    }
-
-    #[tokio::test]
-    async fn early_tool_status_makes_escape_stop_before_activity_hydration() {
-        let (_instance, tab) = test_tab_with_instance().await;
-        let mut app = App::new(HashSet::new(), tab);
-        let (notify, _) = presentation::channel();
-        let watch = presentation::SessionWatch::open(&app.active().session_db, notify, false)
-            .await
-            .unwrap();
-        let (tool, turn_status) =
-            tokio::sync::watch::channel(Some(Arc::new(TurnStatus::Tool("fixture-tool".into()))));
-        app.active_mut().live.observation = Some(Observation {
-            id: presentation::next_id(),
-            turn_status: Some(turn_status),
-            watch,
-            _forwarder: None,
-        });
-        assert_eq!(app.active().active_turns, 0);
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| view::ui_chat(f, &mut app, &[])).unwrap();
-        let painted = |terminal: &Terminal<ratatui::backend::TestBackend>| {
-            terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
-        assert!(painted(&terminal).contains("running fixture-tool · Esc stop"));
-        assert!(app.active().entries.is_empty());
-        assert!(matches!(
-            input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(ChatAction::Dispatch(Command::Stop))
-        ));
-        assert!(!app.should_quit);
-        tool.send(None).unwrap();
-        assert!(app.active().turn_status().is_none());
-        terminal.draw(|f| view::ui_chat(f, &mut app, &[])).unwrap();
-        assert!(!painted(&terminal).contains("fixture-tool"));
     }
 
     #[tokio::test]

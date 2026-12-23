@@ -27,10 +27,11 @@ use crate::session::fixed_call::{
     Binding as MatrixHistoryBinding, FixedCall, MATRIX_HISTORY_TOOL, MatrixWaitPlan,
 };
 use crate::session::turn_recorder::{EXECUTION_YIELDED, TurnRecorderOptions};
+use crate::session::turn_status::{TurnObserver, TurnSender};
 use crate::session::{
     EntryType, Session, SessionCommand, SessionCommandOutcome, SessionCommandRequest,
     SessionCommandResult, SessionEntry, SessionRegistry, TurnAttempt, TurnRequestId,
-    TurnRequestState,
+    TurnRequestState, TurnStatus,
 };
 #[cfg(test)]
 use crate::session::{TurnTranscriptMessage, TurnTranscriptRecord};
@@ -44,7 +45,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 mod agent_config;
@@ -308,6 +309,7 @@ pub(crate) fn bridge_home_to_migrate(
 /// Keyed by `session_db_id` in `Server::sessions`.
 struct SessionRuntime {
     backend: BackendManager,
+    turn_observer: Option<Arc<TurnObserver>>,
     agent_override: Option<String>,
     worker_prompt: Option<String>,
     /// Resolved spawn-time model override for a Worker child session
@@ -328,6 +330,7 @@ struct SessionRuntime {
 
 /// Context for spawned agent tasks (call depth, tool scope, completion signal).
 struct SpawnContext {
+    turn_observer: Option<Arc<TurnObserver>>,
     worker_prompt: Option<String>,
     /// Resolved spawn-time model override for the Worker child
     /// (`register_worker_request` is the only producer).
@@ -1881,7 +1884,7 @@ impl Server {
             .registration_lock(&session_db.root_id().to_string())
             .await;
         let _registration = registration.lock().await;
-        self.watch_session_locked(session_db, backend, agent_override, approval_tx)
+        self.watch_session_locked(session_db, backend, agent_override, approval_tx, None)
             .await
     }
 
@@ -1891,6 +1894,7 @@ impl Server {
         backend: BackendManager,
         agent_override: Option<String>,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
+        status_tx: Option<TurnSender>,
     ) -> anyhow::Result<()> {
         let session_db_id = session_db.root_id().to_string();
 
@@ -1900,6 +1904,8 @@ impl Server {
                 session_db_id.clone(),
                 SessionRuntime {
                     backend,
+                    turn_observer: status_tx
+                        .map(|sender| Arc::new(TurnObserver::new(session_db_id.clone(), sender))),
                     agent_override,
                     worker_prompt: None,
                     worker_model: None,
@@ -2009,12 +2015,38 @@ impl Server {
         agent_override: Option<String>,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
     ) -> anyhow::Result<()> {
+        self.register_session_inner(session_db, backend, agent_override, approval_tx, None)
+            .await
+    }
+
+    /// Register an embedded executor's interactive session and return its
+    /// transient, in-process presentation feed. Installed before catch-up.
+    pub async fn register_observed_session(
+        &self,
+        session_db: &eidetica::Database,
+        backend: BackendManager,
+        approval_tx: mpsc::Sender<ApprovalExchange>,
+    ) -> anyhow::Result<watch::Receiver<Option<Arc<TurnStatus>>>> {
+        let (sender, receiver) = watch::channel(None);
+        self.register_session_inner(session_db, backend, None, Some(approval_tx), Some(sender))
+            .await?;
+        Ok(receiver)
+    }
+
+    async fn register_session_inner(
+        &self,
+        session_db: &eidetica::Database,
+        backend: BackendManager,
+        agent_override: Option<String>,
+        approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
+        status_tx: Option<TurnSender>,
+    ) -> anyhow::Result<()> {
         let registration = self
             .registration_lock(&session_db.root_id().to_string())
             .await;
         let _registration = registration.lock().await;
         self.prepare_session_registration(session_db).await?;
-        self.claim_and_watch_session(session_db, backend, agent_override, approval_tx)
+        self.claim_and_watch_session(session_db, backend, agent_override, approval_tx, status_tx)
             .await
     }
 
@@ -2044,6 +2076,7 @@ impl Server {
         backend: BackendManager,
         agent_override: Option<String>,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
+        status_tx: Option<TurnSender>,
     ) -> anyhow::Result<()> {
         let session_db_id = session_db.root_id().to_string();
         let agent_name = agent_override
@@ -2056,7 +2089,7 @@ impl Server {
             .claim_runtime(session_db, agent_name, 0, self.runtime_mode())
             .await?;
         let watched = self
-            .watch_session_locked(session_db, backend, agent_override, approval_tx)
+            .watch_session_locked(session_db, backend, agent_override, approval_tx, status_tx)
             .await;
         if watched.is_err() && claimed {
             // A failed watch is not an adopted session. Allow a subsequent
@@ -2375,6 +2408,7 @@ impl Server {
                 session_db_id.clone(),
                 SessionRuntime {
                     backend,
+                    turn_observer: None,
                     agent_override: Some(agent_name.to_string()),
                     worker_prompt,
                     worker_model,
@@ -2778,6 +2812,7 @@ impl Server {
                     m.agent_override.clone(),
                     m.approval_tx.clone(),
                     SpawnContext {
+                        turn_observer: m.turn_observer.clone(),
                         worker_prompt: m.worker_prompt.clone(),
                         worker_model: m.worker_model.clone(),
                         worker_role_suffix: m.worker_role_suffix.clone(),
@@ -3184,6 +3219,7 @@ impl Server {
                     m.agent_override.clone(),
                     m.approval_tx.clone(),
                     SpawnContext {
+                        turn_observer: m.turn_observer.clone(),
                         worker_prompt: m.worker_prompt.clone(),
                         worker_model: m.worker_model.clone(),
                         worker_role_suffix: m.worker_role_suffix.clone(),
@@ -3767,7 +3803,7 @@ impl Server {
     async fn spawn_agent_task(
         self: &Arc<Self>,
         session_db_id: String,
-        session: Session,
+        mut session: Session,
         agent: crate::agent::Agent,
         approval_tx: Option<mpsc::Sender<ApprovalExchange>>,
         backend: BackendManager,
@@ -4004,6 +4040,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             if shutting_down.load(Ordering::Acquire) {
                 return;
             }
+            session.turn_observer = spawn.turn_observer;
             let session = Arc::new(Mutex::new(session));
 
             // A resumed attempt already acknowledged its turn.
