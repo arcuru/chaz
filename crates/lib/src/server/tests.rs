@@ -8488,6 +8488,7 @@ async fn a_stop_that_lands_before_the_turn_starts_still_stops_it() {
                 manager,
                 attempt.clone(),
                 SpawnContext {
+                    turn_observer: None,
                     worker_prompt: None,
                     worker_model: None,
                     worker_role_suffix: None,
@@ -9640,6 +9641,7 @@ async fn job_wait_executor_shutdown_and_observed_yield_stop_observation_or_reacq
                     backend,
                     attempt.clone(),
                     SpawnContext {
+                        turn_observer: None,
                         worker_prompt: None,
                         worker_model: None,
                         worker_role_suffix: None,

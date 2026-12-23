@@ -32,6 +32,7 @@ async fn session(db: &Database) -> Arc<Mutex<Session>> {
         entries: Vec::new(),
         entry_ids: Vec::new(),
         store_name: "entries".into(),
+        turn_observer: None,
     }))
 }
 

@@ -407,8 +407,14 @@ impl Server {
                 );
                 Session::ensure_turn_schema_baseline_from(&writer, legacy.as_ref()).await?;
                 self.registry.retain_local_client_session(id, &writer).await;
-                self.claim_and_watch_session(&writer, self.default_backend.clone(), None, None)
-                    .await?;
+                self.claim_and_watch_session(
+                    &writer,
+                    self.default_backend.clone(),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
                 info!(
                     session_db_id = id,
                     "Resident executor registered local client session"

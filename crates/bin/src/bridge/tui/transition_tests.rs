@@ -1,4 +1,4 @@
-//! Ordered UI transitions against disposable, non-executing backend state.
+//! Ordered UI transitions against disposable backend state and local model stubs.
 use super::*;
 use chaz_core::server::{BuildOptions, BuiltServer, McpReadiness};
 use eidetica::{Instance, NewAccount, backend::database::InMemory};
@@ -189,6 +189,175 @@ async fn session_app(built: &BuiltServer, backend: &BackendManager) -> App {
         HashSet::new(),
         build_tab(&built.server, backend, db, id).await.unwrap(),
     )
+}
+
+#[tokio::test]
+async fn registered_active_tool_paints_only_after_approval_and_clears_on_exit_or_stop() {
+    use chaz_core::bridge::ApprovalDecision;
+    use chaz_core::runtime::ToolResultOutcome;
+    use chaz_core::session::TurnTranscriptMessage;
+    use serde_json::json;
+    use std::time::Duration;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = MockServer::start().await;
+    let port = stub.address().port();
+    let arguments = json!({
+        "working_dir": dir.path(),
+        "command": "printf started > started; while [ ! -f release ]; do sleep 0.05; done; printf finished",
+        "timeout": 15,
+    }).to_string();
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = req.body_json().unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            let choice = if last["role"] == "tool" {
+                json!({"message":{"role":"assistant","content":"finished turn"},"finish_reason":"stop"})
+            } else {
+                let id = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
+                    .as_str().unwrap();
+                json!({"message":{"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                    "function":{"name":"shell","arguments":arguments}}]},"finish_reason":"tool_calls"})
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"choices":[choice]}))
+        })
+        .expect(5) // Denied and successful turns have follow-ups; a stopped turn does not.
+        .mount(&stub)
+        .await;
+
+    let built = runtime_with_stub(dir.path(), Some(port)).await;
+    let server = &built.server;
+    let mut configs = steering_backend(port);
+    configs[0].stream_drafts = true;
+    let backend = BackendManager::new(&Some(configs), built.secret_store.clone());
+    let (approval, mut approvals) = mpsc::channel(8);
+    let (notify, _notifications) = presentation::channel();
+    let mut tabs = Vec::new();
+    for _ in 0..2 {
+        let (id, db) = built.registry.create_session(Some("tui")).await.unwrap();
+        built
+            .registry
+            .attach_agent_to_session(&id.0, &server.agent_index().find_by_name("a").unwrap())
+            .await
+            .unwrap();
+        let observation = setup_session(
+            server,
+            &db,
+            backend.clone(),
+            approval.clone(),
+            notify.clone(),
+        )
+        .await
+        .unwrap();
+        let mut tab = build_tab(server, &backend, db, id.0).await.unwrap();
+        tab.live.observation = Some(observation);
+        tabs.push(tab);
+    }
+    let other = tabs.pop().unwrap();
+    let mut app = App::new(HashSet::from(["a".into()]), tabs.pop().unwrap());
+    app.push_tab(other);
+    app.set_active_tab(0);
+    let db = app.active().session_db.clone();
+    let observation = app.active().live.observation.as_ref().unwrap();
+    let observation_id = observation.id;
+    let mut status = observation.turn_status.clone().unwrap();
+    let mut session = Session::new(
+        chaz_core::types::ConversationId(app.active().session_db_id.clone()),
+        db.clone(),
+    )
+    .await;
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    let mut paint_running = |app: &mut App| {
+        app.click_regions.clear();
+        terminal.draw(|f| view::ui_chat(f, app, &[])).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("running shell · Esc stop")
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        for (prompt, approve, stop) in [("deny", false, false), ("complete", true, false), ("stop", true, true)] {
+            session.add_entry(SessionEntry {
+                sender: "user".into(), content: prompt.into(), timestamp: chrono::Utc::now(),
+                entry_type: EntryType::Message, metadata: None, routing: None,
+            }).await.unwrap();
+            let (id, observed, exchange) = approvals.recv().await.unwrap();
+            assert_eq!(id, app.active().session_db_id);
+            assert_eq!(observed, observation_id);
+            assert_eq!(exchange.info.name, "shell");
+            let [attempt]: [String; 1] = Session::active_turn_attempts(&db).await.unwrap().try_into().unwrap();
+            app.install_approval(0, exchange);
+            assert!(!paint_running(&mut app), "proposal must not appear as execution");
+            assert!(!status.has_changed().unwrap());
+            assert!(!dir.path().join("started").exists());
+            let decision = if approve { ApprovalDecision::Approve } else { ApprovalDecision::Deny };
+            app.active_mut().pending_approval.take().unwrap().decision_tx.send(decision).unwrap();
+
+            if approve {
+                status.wait_for(|value| matches!(value.as_deref(), Some(TurnStatus::Tool(name)) if name == "shell")).await.unwrap();
+                // Require the actual tool effect, not just publication by a pre-execution hook.
+                while !dir.path().join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(app.active().active_turns, 0, "no presentation hydration");
+                assert!(paint_running(&mut app));
+                app.set_active_tab(1);
+                assert!(!paint_running(&mut app), "other tab must not show the running tool");
+                app.set_active_tab(0);
+                if stop {
+                    assert!(matches!(input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                        Some(ChatAction::Dispatch(Command::Stop))));
+                    assert!(session.request_stop("user").await.unwrap());
+                } else {
+                    std::fs::write(dir.path().join("release"), "").unwrap();
+                }
+                status.wait_for(Option::is_none).await.unwrap();
+            }
+
+            while !Session::active_turn_attempts(&db).await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!paint_running(&mut app));
+            assert!(!status.has_changed().unwrap(), "no stray status after {prompt}");
+            let expected = match (approve, stop) {
+                (false, _) => ToolResultOutcome::Denied,
+                (true, false) => ToolResultOutcome::Success,
+                (true, true) => ToolResultOutcome::Cancelled,
+            };
+            assert!(session.turn_transcript(&attempt).await.unwrap().iter().any(|record| {
+                matches!(&record.message, TurnTranscriptMessage::ToolResult { name, outcome, .. }
+                    if name == "shell" && *outcome == expected)
+            }), "missing {expected:?} receipt after {prompt}");
+            if !approve {
+                assert!(!dir.path().join("started").exists(), "denied tool executed");
+            } else if !stop {
+                std::fs::remove_file(dir.path().join("started")).unwrap();
+                std::fs::remove_file(dir.path().join("release")).unwrap();
+            }
+        }
+    }).await.expect("approval, execution and cleanup should all settle");
+    // The server may also warm the model catalog with a GET (no JSON body).
+    let requests: Vec<_> = stub
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.body_json::<serde_json::Value>().unwrap()["stream"] == true)
+    );
+    built.shutdown().await;
 }
 
 async fn close_then_next_event(event: Event) {

@@ -574,7 +574,7 @@ impl OpenAI {
             {
                 let mut guard = None;
                 return stream::complete(&client, request, |prose| {
-                    guard = crate::backends::LiveStatus::draft(&sender, prose);
+                    guard = crate::session::turn_status::LiveStatus::draft(&sender, prose);
                 })
                 .await;
             }

@@ -538,6 +538,7 @@ impl HistoryRead<'_> {
             entries,
             entry_ids,
             store_name: "entries".into(),
+            turn_observer: None,
         })
     }
 
