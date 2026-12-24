@@ -269,7 +269,6 @@ async fn build_generation(
     let mut generation = BridgeGeneration::new(built, Arc::new(Notify::new()));
     let server = generation.server();
     let secret_store = generation.secret_store();
-    let shutdown = generation.shutdown_signal();
     let outbound = generation.outbound_scope();
 
     if capabilities.ownership() == InstanceOwnership::Service {
@@ -296,12 +295,11 @@ async fn build_generation(
             login.creds.clone(),
             config.clone(),
             secret_store.clone(),
-            shutdown.clone(),
             outbound.clone(),
         );
         let server = server.clone();
         info!(login = %login.spec.login_id, agent = %login.spec.agent, "Discord login spawned");
-        generation.spawn(async move { bridge.run(server).await });
+        generation.spawn_isolated(async move { bridge.run(server).await });
     }
     Ok(generation)
 }
