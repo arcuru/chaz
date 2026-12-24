@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, oneshot, watch};
-use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 const IDLE_STORE: &str = "resident_idle_v1";
@@ -74,16 +73,16 @@ impl Server {
     pub(super) fn start_resident_session_watcher(self: &Arc<Self>) {
         if self.executor_authorized {
             let server = self.clone();
-            self.track_task(tokio::spawn(async move {
-                server.watch_resident_catalog().await
-            }));
+            self.spawn_task(async move { server.watch_resident_catalog().await });
         }
     }
 
     async fn watch_resident_catalog(self: Arc<Self>) {
         let mut catalog = self.registry.catalog_changes();
         let lanes = Arc::new(ProbeLanes::new(self.registry.chaz_peer().clone()));
-        let mut watches = JoinSet::new();
+        // The catalog is the sole driver until joined. Leave the set on the
+        // server so shutdown can await every registration, not just abort it.
+        let mut watches = self.resident_watches.lock().await;
         let mut started = HashMap::new();
         let mut initial = true;
         loop {
@@ -111,15 +110,19 @@ impl Server {
                 let server = self.clone();
                 let lanes = lanes.clone();
                 let (scope, closed) = watch::channel(());
-                if initial {
-                    self.initial_resident_attempts
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let task = watches.spawn(async move {
-                    server
-                        .watch_resident_session(row, &lanes, initial, closed)
-                        .await
-                });
+                let Some(task) = self.admit(|_| {
+                    if initial {
+                        self.initial_resident_attempts
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    watches.spawn(async move {
+                        server
+                            .watch_resident_session(row, &lanes, initial, closed)
+                            .await
+                    })
+                }) else {
+                    return;
+                };
                 started.insert(id, (scope, task.id()));
             }
             // Removing a row closes its scope. A probe already committing or

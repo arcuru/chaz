@@ -471,7 +471,7 @@ impl Server {
             return Ok(true);
         }
         let allowed = Some(accepted.definition.allowed_tools.clone());
-        self.sessions.lock().await.insert(
+        self.install_runtime(
             session_db_id.clone(),
             super::SessionRuntime {
                 backend: self.default_backend.clone(),
@@ -485,7 +485,8 @@ impl Server {
                 parent_tools: Some(ScopedTools::new(self.tools.clone(), allowed)),
                 completion_tx: None,
             },
-        );
+        )
+        .await?;
         if let Err(error) = self
             .claim_runtime(
                 child_db,
@@ -517,7 +518,7 @@ impl Server {
                 return Err(error.into());
             }
         }
-        self.watched.lock().await.insert(session_db_id.clone());
+        self.mark_watched(session_db_id.clone()).await?;
         // Reconcile the persisted Directive even if the acceptance commit
         // preceded this callback or the process restarted after acceptance.
         let _ = self

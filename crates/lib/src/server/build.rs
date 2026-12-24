@@ -389,7 +389,14 @@ impl BuiltServer {
         let cause = cause.as_str();
         let start = Instant::now();
         info!(cause, "Registered-session cleanup begin");
-        let sessions = self.server.registered_session_ids().await;
+        let mut sessions = self.server.registered_session_ids().await;
+        if self.disconnected {
+            // A cancelled session_start hook can leave a claim before its
+            // session runtime is visible. Include it in the same local cleanup.
+            sessions.extend(self.server.runtime_lease.claimed_sessions());
+            sessions.sort_unstable();
+            sessions.dedup();
+        }
         for session in sessions {
             if self.disconnected {
                 // Auxiliary tasks are joined; hook context needs a live DB.
@@ -1132,9 +1139,9 @@ pub(super) async fn run_deferred_startup(
         }
 
         let engine_clone = engine.clone();
-        server.track_task(tokio::spawn(async move {
+        server.spawn_task(async move {
             engine_clone.run().await;
-        }));
+        });
     }
 
     // 4. Watch each hosted agent DB's session registry so the daemon runs the
@@ -1238,12 +1245,14 @@ async fn watch_agent_session_registries(
         registry,
         default_backend,
     });
-    server.track_task(super::exposed_sessions::spawn(
-        acquirer,
-        exposers,
-        super::exposed_sessions::RetryPolicy::default(),
-        shutdown,
-    ));
+    server.admit(|tasks| {
+        tasks.push(super::exposed_sessions::spawn(
+            acquirer,
+            exposers,
+            super::exposed_sessions::RetryPolicy::default(),
+            shutdown,
+        ))
+    });
 }
 
 /// One synchronous discovery-and-acquisition pass over every hosted agent,
@@ -1379,20 +1388,21 @@ async fn register_exposed_session_from_local(
     // Proxy tool approvals over the session DB: the runtime blocks on this
     // channel, the proxy writes a request entry, and the exposing bridge
     // renders it + writes the decision.
-    let (approval_tx, approval_tasks) = super::approval_proxy::spawn_session_db_approval_proxy(
+    let (approval_tx, start_proxy) = super::approval_proxy::prepare_session_db_approval_proxy(
         sdb.clone(),
         entry.display_name.clone(),
         server.approval_timeout(),
         signing_key,
     )
     .await;
-    let approval_aborts: Vec<_> = approval_tasks
-        .iter()
-        .map(|task| task.abort_handle())
-        .collect();
-    for task in approval_tasks {
-        server.track_task(task);
-    }
+    let Some(approval_aborts) = server.admit(|tasks| {
+        let proxy = start_proxy();
+        let aborts: Vec<_> = proxy.iter().map(|task| task.abort_handle()).collect();
+        tasks.extend(proxy);
+        aborts
+    }) else {
+        return LocalOutcome::Retry;
+    };
     let admission = async {
         check_session_attachment(&sdb, &agent_db_id).await?;
         check_exposure(adb, session_db_id).await
