@@ -568,8 +568,8 @@ fn track_owned_task(
 }
 
 #[cfg(test)]
-#[derive(Debug)]
-enum LocalAdoptionEvent {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LocalAdoptionEvent {
     Started(String),
     InitiallyProbed(String),
 }
@@ -979,6 +979,13 @@ impl Server {
     /// attempts have returned. Fresh discoveries and retries do not gate this.
     pub(crate) fn recovery_ready(&self) -> bool {
         self.is_startup_ready() && self.initial_resident_attempts.load(Ordering::Acquire) == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_local_adoption(&self) -> mpsc::UnboundedReceiver<LocalAdoptionEvent> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        self.local_adoption_events.set(events).unwrap();
+        receiver
     }
 
     /// Park until the startup gate opens. Returns immediately when ready

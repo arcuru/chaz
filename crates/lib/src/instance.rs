@@ -292,6 +292,8 @@ where
                 tracing::info!("Eidetica service reconnected; runtime reopened and reconciled");
                 recovery_pending = false;
             }
+            #[cfg(test)]
+            tests::observe_probe_cooldown().await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Ok::<(), ConnectError>(())
         };
@@ -1663,9 +1665,25 @@ eidetica:
         task.await.unwrap().unwrap();
     }
 
+    tokio::task_local! {
+        static PROBE_COOLDOWNS: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+    }
+
+    // A scoped observer can freeze supervision exactly at cooldown entry, so a
+    // report moved past the sleep cannot satisfy an eventual-log assertion.
+    pub(super) async fn observe_probe_cooldown() {
+        if let Ok(release) = PROBE_COOLDOWNS.try_with(|observer| {
+            let (resume, release) = tokio::sync::oneshot::channel();
+            observer.send(resume).unwrap();
+            release
+        }) {
+            let _ = release.await;
+        }
+    }
+
     #[tokio::test]
     async fn daemon_recovery_requires_a_fresh_probe_after_adoption() {
-        use crate::server::{BuildOptions, McpReadiness, build};
+        use crate::server::{BuildOptions, LocalAdoptionEvent, McpReadiness, build};
         use std::time::Duration;
 
         let logs = tempfile::NamedTempFile::new().unwrap();
@@ -1675,12 +1693,8 @@ eidetica:
                 .with_writer(logs.reopen().unwrap())
                 .finish(),
         );
-        let reports = || {
-            std::fs::read_to_string(logs.path())
-                .unwrap()
-                .matches("runtime reopened and reconciled")
-                .count()
-        };
+        let output = || std::fs::read_to_string(logs.path()).unwrap();
+        let reports = || output().matches("runtime reopened and reconciled").count();
         tokio::time::timeout(
             Duration::from_secs(45),
             Box::pin(async {
@@ -1706,7 +1720,7 @@ eidetica:
                     .await
                 };
                 let mut initial = daemon().await.unwrap();
-                initial
+                let (historical, _) = initial
                     .registry
                     .create_session(Some("historical"))
                     .await
@@ -1749,11 +1763,24 @@ eidetica:
                     0,
                     "rebuild returned before adoption even started"
                 );
-                // Lose this socket while the only historical session cannot open.
+                // Hold the sole historical attempt before it can open the session.
+                let mut adoption = server.observe_local_adoption();
                 let hold = server.registry().user_lock().await;
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::Started(historical.0.clone()))
+                );
+                assert!(server.is_startup_ready(), "processing gate should be open");
+                assert!(!server.recovery_ready(), "last attempt is still in flight");
+                assert!(output().contains("runtime reconciliation pending"));
                 drop(shutdown);
                 task.await.unwrap().unwrap();
                 assert!(!server.recovery_ready());
+                assert_eq!(
+                    reports(),
+                    0,
+                    "reported recovery while the last attempt was held"
+                );
                 drop(hold);
                 let service = ServiceServer::bind(owner, dir.path().join("service.sock"))
                     .await
@@ -1767,28 +1794,33 @@ eidetica:
                 };
                 assert!(!replacement.is_startup_ready());
                 assert_eq!(reports(), 0);
-                // Leave supervision unpolled across adoption. Its outstanding read
-                // must not confirm recovery even though the socket is healthy.
-                while !replacement.recovery_ready() {
-                    tokio::task::yield_now().await;
-                }
-                probe_service(replacement.registry().instance())
-                    .await
-                    .unwrap();
-                assert!(futures::poll!(&mut supervisor).is_pending());
+                // Leave supervision unpolled across adoption. The successful read
+                // already started on this socket must not confirm recovery.
+                let mut adoption = replacement.observe_local_adoption();
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::Started(historical.0.clone()))
+                );
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::InitiallyProbed(historical.0))
+                );
+                assert!(replacement.recovery_ready());
+
+                let (cooldown_tx, mut cooldown_rx) = tokio::sync::mpsc::unbounded_channel();
+                let supervisor = PROBE_COOLDOWNS.scope(cooldown_tx, &mut supervisor);
+                tokio::pin!(supervisor);
+                let resume = tokio::select! {
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    resume = cooldown_rx.recv() => resume.unwrap(),
+                };
                 assert_eq!(reports(), 0, "credited a read begun before adoption");
-                // Observe the confirmation in the poll that receives the fresh
-                // reply, while supervision is still sleeping between probes.
-                std::future::poll_fn(|cx| {
-                    use std::{future::Future, task::Poll};
-                    assert!(supervisor.as_mut().poll(cx).is_pending());
-                    if reports() == 1 {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
+                resume.send(()).unwrap();
+                let _hold = tokio::select! {
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    resume = cooldown_rx.recv() => resume.unwrap(),
+                };
+                assert_eq!(reports(), 1, "fresh reply must confirm before cooldown");
                 stop.send(()).unwrap();
                 supervisor.await.unwrap();
                 assert_eq!(reports(), 1);
