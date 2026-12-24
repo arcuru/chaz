@@ -323,6 +323,8 @@ impl DeliveryReconciler {
 
     /// Install inside [`OutboundScope::register`]. Shutdown cancels the
     /// transport future, never the receipt or progress following success.
+    /// With [`OutboundScope::with_lifetime`], the transport instead owns
+    /// cancellation so it can finish bookkeeping after SDK success.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach_scoped(
         scope: OutboundScope,
@@ -678,7 +680,9 @@ impl DeliveryReconciler {
                         .and_then(|d| d.message_id.as_deref()),
                     channel = %self.binding.channel, idempotency_key = %chunk.idempotency_key,
                     "Delivering addressed row chunk");
-                let result = if let Some(scope) = &self.scope {
+                let result = if let Some(scope) = &self.scope
+                    && !scope.transport_handles_stop()
+                {
                     let mut shutdown = self.shutdown.subscribe();
                     tokio::select! {
                         biased;

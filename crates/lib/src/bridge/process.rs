@@ -285,27 +285,53 @@ pub async fn publish_service_login(
 #[derive(Clone)]
 pub struct OutboundScope {
     fence: watch::Receiver<bool>,
+    lifetime: Option<watch::Receiver<bool>>,
     active: Arc<RwLock<()>>,
 }
 
 impl OutboundScope {
     pub(super) fn new() -> (watch::Sender<bool>, Self) {
         let (sender, fence) = watch::channel(false);
-        (
-            sender,
-            Self {
-                fence,
-                active: Arc::default(),
-            },
-        )
+        (sender, Self::from_fence(fence))
+    }
+
+    pub fn from_fence(fence: watch::Receiver<bool>) -> Self {
+        Self {
+            fence,
+            lifetime: None,
+            active: Arc::default(),
+        }
+    }
+
+    /// Share the generation drain with a transport that can retire earlier.
+    /// The transport must cancel its own requests on `stopped()` and detach,
+    /// leaving any post-acknowledgement work outside that cancellation point.
+    pub fn with_lifetime(&self, lifetime: watch::Receiver<bool>) -> Self {
+        Self {
+            lifetime: Some(lifetime),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn transport_handles_stop(&self) -> bool {
+        self.lifetime.is_some()
     }
 
     pub(super) fn is_stopped(&self) -> bool {
-        *self.fence.borrow() || self.fence.has_changed().is_err()
+        let stopped = |gate: &watch::Receiver<bool>| *gate.borrow() || gate.has_changed().is_err();
+        stopped(&self.fence) || self.lifetime.as_ref().is_some_and(stopped)
     }
 
-    pub(super) async fn stopped(&self) {
-        let _ = self.fence.clone().wait_for(|stop| *stop).await;
+    pub async fn stopped(&self) {
+        let mut fence = self.fence.clone();
+        if let Some(mut lifetime) = self.lifetime.clone() {
+            tokio::select! {
+                _ = fence.wait_for(|stop| *stop) => {},
+                _ = lifetime.wait_for(|stop| *stop) => {},
+            }
+        } else {
+            let _ = fence.wait_for(|stop| *stop).await;
+        }
     }
 
     pub(super) fn enter(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
