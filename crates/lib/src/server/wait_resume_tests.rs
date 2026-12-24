@@ -3797,7 +3797,6 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     await_pending_reconciliation(&parent.process.server).await;
     assert_eq!(parent.mock.recorded_calls().len(), 1, "still waiting");
 
-    let child_db = parent.child.db.clone();
     let child = parent
         .process
         .server
@@ -3841,7 +3840,17 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     let retired = [finished_checkpoint(parent.checkpoint)];
     assert_eq!(checkpoints(&parent.db).await, retired);
     parent.process.server.shutdown().await;
+    // A separate executor process cannot inherit the stopped executor's DB handles.
+    parent
+        .process
+        .server
+        .registry
+        .instance()
+        .remote_connection()
+        .expect("fixture executor uses the service")
+        .retire();
     drop(parent.process);
+    drop(parent.db);
 
     let mock = Arc::new(MockBackend::new());
     match use_finish {
@@ -3854,13 +3863,15 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     }
     let restarted = fx.start_with(mock).await;
     let server = &restarted.server;
+    let (parent_id, parent_db) = server.registry.open_session(&parent.sid).await.unwrap();
+    let (child_id, child_db) = server.registry.open_session(&child).await.unwrap();
     assert_eq!(server.process_session(&parent.sid).await.unwrap(), None);
     await_no_processing(server, &parent.sid).await;
-    assert_eq!(checkpoints(&parent.db).await, retired);
+    assert_eq!(checkpoints(&parent_db).await, retired);
     assert_eq!(server.job_status(&child).await.unwrap(), status);
     assert!(restarted.child_mock.recorded_calls().is_empty());
 
-    let child_session = Session::new(ConversationId(child.clone()), child_db.clone()).await;
+    let child_session = Session::new(child_id.clone(), child_db.clone()).await;
     child_session
         .update_meta(|meta| meta.agents[0].home_pubkey = None)
         .await
@@ -3898,7 +3909,7 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
 
     let reply = "Use the blue folder.";
     let gate = restarted.child_mock.block_next_call();
-    let session = Session::new(ConversationId(parent.sid.clone()), parent.db.clone()).await;
+    let session = Session::new(parent_id, parent_db.clone()).await;
     let mut ctx =
         crate::test_support::tool_context(Arc::new(Mutex::new(session)), server.tools.clone());
     ctx.turn_request_id = Some(retired[0].request_id.clone());
@@ -3928,7 +3939,7 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
             .is_err(),
         "an answered question cannot accept another reply"
     );
-    let session = Session::new(ConversationId(child.clone()), child_db.clone()).await;
+    let session = Session::new(child_id, child_db.clone()).await;
     let directives: Vec<_> = session
         .entries()
         .iter()
@@ -4012,7 +4023,7 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     assert_ne!(settled.request_id.as_str(), accepted.directive_id);
     assert_eq!(settled.status, crate::session::TurnAttemptStatus::Completed);
     assert_eq!(job_count(server).await, 1, "no replacement child DB");
-    assert_eq!(checkpoints(&parent.db).await, retired);
+    assert_eq!(checkpoints(&parent_db).await, retired);
     server.shutdown().await;
 }
 
