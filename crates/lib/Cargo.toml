@@ -55,6 +55,7 @@ uuid.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # `testing` lets the history test exercise an unverified entry.
 eidetica = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

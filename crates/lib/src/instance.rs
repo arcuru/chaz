@@ -196,6 +196,7 @@ pub enum CleanupCause {
     GenerationReplacement,
     GenerationFinished,
     ServiceProbeFailed,
+    ServiceProbeTimedOut,
     Explicit,
 }
 
@@ -207,6 +208,7 @@ impl CleanupCause {
             Self::GenerationReplacement => "generation_replacement",
             Self::GenerationFinished => "generation_finished",
             Self::ServiceProbeFailed => "service_probe_failed",
+            Self::ServiceProbeTimedOut => "service_probe_timed_out",
             Self::Explicit => "explicit",
         }
     }
@@ -215,6 +217,10 @@ impl CleanupCause {
 /// One application generation, retained by its caller across incomplete cleanup.
 #[allow(async_fn_in_trait)]
 pub trait ServiceGeneration: Sized {
+    /// Synchronously fence admission and retire the silent connection before
+    /// dropping the probe. Generations without this policy keep waiting.
+    const RETIRE_ON_SILENCE: Option<fn(&mut Self)> = None;
+
     /// The connection this generation was built on; probed for liveness.
     fn instance(&self) -> Instance;
 
@@ -235,6 +241,8 @@ pub trait ServiceGeneration: Sized {
 }
 
 impl ServiceGeneration for crate::server::BuiltServer {
+    const RETIRE_ON_SILENCE: Option<fn(&mut Self)> = Some(Self::retire_silent_service);
+
     fn instance(&self) -> Instance {
         self.registry.instance().clone()
     }
@@ -279,12 +287,26 @@ where
     loop {
         let instance = generation.instance();
         let probe = async {
-            probe_service(&instance).await?;
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            Ok::<(), ConnectError>(())
+            let read = probe_service(&instance);
+            let result = if let Some(retire) = G::RETIRE_ON_SILENCE {
+                // Cancelling a partially written frame can itself retire the
+                // FIFO. On expiry keep the read until admission is fenced.
+                let mut read = Box::pin(read);
+                match tokio::time::timeout(std::time::Duration::from_secs(120), &mut read).await {
+                    Ok(result) => result,
+                    Err(_) => return Err((retire, read)),
+                }
+            } else {
+                read.await
+            };
+            if result.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Ok(result)
         };
+        let mut listener = Box::pin(shutdown());
         tokio::select! {
-            signal = shutdown() => {
+            signal = &mut listener => {
                 let cause = if let Some(signal) = signal {
                     signal.log_accepted("steady_state");
                     CleanupCause::TerminalShutdown
@@ -295,12 +317,27 @@ where
                 return Ok(());
             }
             result = generation.finished() => {
+                drop(listener);
                 generation.shutdown_complete(CleanupCause::GenerationFinished).await;
                 return result;
             }
             result = probe => match result {
-                Ok(()) => reconnect_attempt = 0,
-                Err(error) if error.is_transient_service() => {
+                Err((retire, read)) => {
+                    tracing::error!("Eidetica service probe unanswered for 120s; daemon stopped until restart");
+                    retire(generation);
+                    // Release any partial frame's writer lock before joining waiters.
+                    drop(read);
+                    // Never classify the EOF caused by our own retirement as
+                    // reconnectable. Preserve the listener across the drain.
+                    generation.shutdown_complete(CleanupCause::ServiceProbeTimedOut).await;
+                    if let Some(signal) = listener.await {
+                        signal.log_accepted("stopped");
+                    }
+                    return Ok(());
+                }
+                Ok(Ok(())) => reconnect_attempt = 0,
+                Ok(Err(error)) if error.is_transient_service() => {
+                    drop(listener);
                     tracing::warn!(%error, "Eidetica service disconnected; tearing down runtime before reconnect");
                     replace_service_generation(generation, || async {
                         loop {
@@ -328,7 +365,8 @@ where
                         }
                     }).await?;
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
+                    drop(listener);
                     generation.shutdown_complete(CleanupCause::ServiceProbeFailed).await;
                     return Err(error.into());
                 }
@@ -1439,6 +1477,15 @@ eidetica:
 
     #[tokio::test]
     async fn terminal_shutdown_releases_sessions_with_stalled_service_replies() {
+        stalled_daemon(false).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_accepts_slow_reply_then_stops_on_silence() {
+        stalled_daemon(true).await;
+    }
+
+    async fn stalled_daemon(expire: bool) {
         use std::{sync::Arc, time::Duration};
 
         use eidetica::service::protocol::{ServerFrame, ServiceResponse, read_frame, write_frame};
@@ -1450,7 +1497,7 @@ eidetica:
         use crate::server::{BuildOptions, McpReadiness, build};
 
         timeout(
-            Duration::from_secs(50),
+            Duration::from_secs(290), // includes two virtual clock jumps
             Box::pin(async {
                 let (dir, shutdown, service, _owner, url) = service_fixture("executor").await;
                 let socket = url.strip_prefix("unix://").unwrap().to_owned();
@@ -1467,19 +1514,29 @@ eidetica:
                         let (mut replies, mut requests) = service.into_split();
                         let upstream = tokio::io::copy(&mut input, &mut requests);
                         let downstream = async {
+                            let mut slow_reply = expire;
                             while let Some(frame) = read_frame::<_, serde_json::Value>(&mut replies)
                                 .await
                                 .unwrap()
                             {
-                                if !*stalled.borrow() {
-                                    write_frame(&mut output, &frame).await.unwrap();
-                                } else if matches!(
-                                    serde_json::from_value(frame),
+                                if *stalled.borrow() && matches!(
+                                    serde_json::from_value(frame.clone()),
                                     Ok(ServerFrame::Response(response))
                                         if matches!(*response, ServiceResponse::InstanceMetadata(_))
                                 ) {
-                                    probe_reply_held.notify_one();
+                                    if !slow_reply {
+                                        probe_reply_held.notify_one();
+                                        std::future::pending::<()>().await;
+                                    }
+                                    // The 1s cooldown must not count against the read.
+                                    tokio::time::pause();
+                                    tokio::time::advance(Duration::from_millis(119_250)).await;
+                                    tokio::time::resume();
+                                    slow_reply = false;
+                                } else if *stalled.borrow() && !expire {
+                                    continue;
                                 }
+                                write_frame(&mut output, &frame).await.unwrap();
                             }
                         };
                         tokio::select! { _ = upstream => {}, _ = downstream => {} }
@@ -1525,9 +1582,11 @@ eidetica:
                 // actually receives and withholds the live service probe's reply.
                 stall.send(true).unwrap();
                 let server = built.server.clone();
+                let retained = built.instance();
+                let stopped = std::cell::Cell::new(false);
                 ids.sort();
                 timeout(
-                    Duration::from_secs(30),
+                    Duration::from_secs(if expire { 260 } else { 30 }),
                     supervise_service(
                         &mut built,
                         || async { panic!("unexpected reconnect") },
@@ -1536,6 +1595,28 @@ eidetica:
                             let mut registered = server.registered_session_ids().await;
                             registered.sort();
                             assert_eq!(registered, ids);
+                            if expire {
+                                let mut queued = std::pin::pin!(probe_service(&retained));
+                                assert!(futures::poll!(&mut queued).is_pending());
+                                // Resume even if supervision stops polling this listener to drain.
+                                tokio::spawn(async {
+                                    tokio::time::pause();
+                                    tokio::time::advance(Duration::from_secs(121)).await;
+                                    tokio::time::resume();
+                                })
+                                .await
+                                .unwrap();
+                                timeout(Duration::from_secs(3), async {
+                                    while !retained.remote_connection().unwrap().is_closed()
+                                        || !server.registered_session_ids().await.is_empty()
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                }).await.expect("silent daemon must retire and drain before shutdown");
+                                assert!(queued.await.is_err());
+                                assert!(probe_service(&retained).await.is_err());
+                                stopped.set(true);
+                            }
                             Some(ShutdownSignal::Term)
                         },
                     ),
@@ -1543,10 +1624,10 @@ eidetica:
                 .await
                 .expect("terminal shutdown waited for stalled Eidetica replies")
                 .unwrap();
-                assert!(
-                    !proxy.is_finished(),
-                    "proxy must stay open through shutdown"
-                );
+                assert_eq!(stopped.get(), expire, "daemon exited without waiting for shutdown");
+                if !expire {
+                    assert!(!proxy.is_finished(), "proxy must stay open through shutdown");
+                }
                 for id in ids {
                     assert!(
                         built.server.runtime_owner_of(&id).is_none(),
@@ -1556,7 +1637,9 @@ eidetica:
                 assert!(built.server.registered_session_ids().await.is_empty());
 
                 proxy.abort();
-                assert!(proxy.await.unwrap_err().is_cancelled());
+                if let Err(error) = proxy.await {
+                    assert!(error.is_cancelled());
+                }
                 drop(shutdown);
                 service.await.unwrap().unwrap();
             }),
