@@ -308,12 +308,34 @@ impl OutboundScope {
         )
     }
 
+    pub(super) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
     pub(super) fn is_stopped(&self) -> bool {
         *self.fence.borrow() || self.fence.has_changed().is_err()
     }
 
     pub async fn stopped(&self) {
         let _ = self.fence.clone().wait_for(|stop| *stop).await;
+    }
+
+    /// Serialize each HTTP poll (including SDK retries) with the shutdown fence.
+    /// Only for transport I/O: the future must not re-enter this scope while
+    /// polled. Never hold the watch borrow across a suspension or a DB write.
+    pub async fn send_until_stopped<T>(&self, request: impl Future<Output = T>) -> Option<T> {
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            () = self.stopped() => None,
+            result = std::future::poll_fn(|cx| {
+                let stopped = self.fence.borrow();
+                if *stopped {
+                    return std::task::Poll::Ready(None);
+                }
+                request.as_mut().poll(cx).map(Some)
+            }) => result,
+        }
     }
 
     pub(super) fn enter(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
@@ -355,10 +377,15 @@ impl OutboundScope {
 /// reconnect constructs the next generation.
 pub struct BridgeGeneration {
     built: BuiltServer,
-    tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    tasks: Vec<TransportTask>,
     shutdown: Arc<Notify>,
     fence: watch::Sender<bool>,
     outbound: OutboundScope,
+}
+
+struct TransportTask {
+    join: tokio::task::JoinHandle<anyhow::Result<()>>,
+    interrupt: Option<futures::future::AbortHandle>,
 }
 
 impl BridgeGeneration {
@@ -396,7 +423,33 @@ impl BridgeGeneration {
         &mut self,
         task: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     ) {
-        self.tasks.push(tokio::spawn(task));
+        self.tasks.push(TransportTask {
+            join: tokio::spawn(task),
+            interrupt: None,
+        });
+    }
+
+    /// For SDKs whose detached tasks can outlive their client. Keep the
+    /// blocking owner joinable even when graceful shutdown exceeds the grace:
+    /// aborting a running spawn_blocking handle alone would have no effect.
+    pub fn spawn_isolated(
+        &mut self,
+        task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        let (task, interrupt) = futures::future::abortable(task);
+        let join = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(task).unwrap_or(Ok(()));
+            // Drop all async SDK workers here, without waiting on blocking DNS.
+            runtime.shutdown_background();
+            result
+        });
+        self.tasks.push(TransportTask {
+            join,
+            interrupt: Some(interrupt),
+        });
     }
 }
 
@@ -411,7 +464,8 @@ impl ServiceGeneration for BridgeGeneration {
         if self.tasks.is_empty() {
             return std::future::pending().await;
         }
-        let (result, index, _) = futures::future::select_all(self.tasks.iter_mut()).await;
+        let (result, index, _) =
+            futures::future::select_all(self.tasks.iter_mut().map(|task| &mut task.join)).await;
         self.tasks.remove(index);
         match result {
             Ok(result) => result,
@@ -423,12 +477,15 @@ impl ServiceGeneration for BridgeGeneration {
         self.fence.send_replace(true);
         self.shutdown.notify_waiters();
         while let Some(task) = self.tasks.last_mut() {
-            if tokio::time::timeout(TRANSPORT_SHUTDOWN_GRACE, &mut *task)
+            if tokio::time::timeout(TRANSPORT_SHUTDOWN_GRACE, &mut task.join)
                 .await
                 .is_err()
             {
-                task.abort();
-                let _ = task.await;
+                if let Some(interrupt) = &task.interrupt {
+                    interrupt.abort();
+                }
+                task.join.abort();
+                let _ = (&mut task.join).await;
             }
             self.tasks.pop();
         }
