@@ -70,6 +70,15 @@ impl LocalRuntimeLease {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(super) fn claimed_sessions(&self) -> Vec<String> {
+        self.owners
+            .lock()
+            .expect("runtime lease poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
 }
 
 impl RuntimeLease for LocalRuntimeLease {

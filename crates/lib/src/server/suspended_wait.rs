@@ -31,7 +31,7 @@ impl Server {
                 .await
                 .insert(sid.clone(), wait.clone());
             let server = Arc::downgrade(self);
-            self.track_task(tokio::spawn(async move {
+            self.spawn_task(async move {
                 let Some(owner) = server.upgrade() else {
                     return;
                 };
@@ -50,7 +50,7 @@ impl Server {
                         owner.release_suspended_wait(&sid, &wait).await;
                     }
                 }
-            }));
+            });
         })
     }
 
