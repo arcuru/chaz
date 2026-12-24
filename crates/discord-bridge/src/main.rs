@@ -118,72 +118,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
-    let mut connected = process::connect(&config, process::DISCORD, &base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, &config, process::DISCORD, &base).await?;
     std::fs::create_dir_all(&base)?;
 
-    // Bridge identity + its own settings DB, then seed credentials (idempotent).
-    let bridge_key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
-    let (bridge_db, _) = match find_bridge_db(&connected.user, &bridge_cfg.label).await {
-        Some(found) => found,
-        None => create_bridge_db(&mut connected.user, &bridge_cfg.label).await?,
-    };
-    bridge_cfg.seed_into(&bridge_db).await?;
-    let unlock = bridge_cfg.resolve_unlock_password()?;
-    let bridge_db_id = bridge_db.id().to_string();
-
-    // Bring each configured login online. A direct owner ticket-bootstraps
-    // Write on its agent DB and publishes where its sync identity is
-    // reachable; a service client already holds the agent DB. Logins still
-    // pending owner approval are skipped until a re-run.
-    let sync_identity = SyncIdentity::of(&connected).await;
-    info!(
-        pubkey = ?sync_identity.peer_pubkey,
-        addresses = ?sync_identity.sync_addresses,
-        ownership = ?connected.capabilities.ownership(),
-        "Bringing Discord logins online"
-    );
-    let identity = BridgeIdentity {
-        key: &bridge_key,
-        key_name: BRIDGE_KEY_NAME,
-    };
-    let mut ready: Vec<ReadyLogin> = Vec::new();
-    for entry in &bridge_cfg.logins {
-        let spec = LoginSpec {
-            login_id: entry.login_id.clone(),
-            agent: entry.agent.clone(),
-            ticket: entry.ticket.clone(),
-        };
-        match process::bring_up_login(
-            &mut connected,
-            process::DISCORD,
-            &bridge_db_id,
-            &identity,
-            &sync_identity,
-            &spec,
+    let (bridge_key, bridge_db_id, ready) = startup
+        .prepare(
+            connected.instance.clone(),
+            prepare_logins(&mut connected, &bridge_cfg),
         )
-        .await?
-        {
-            LoginOutcome::Ready => {
-                let creds: DiscordCredentials = bridge_db
-                    .read_credentials(&spec.login_id, &unlock)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("no seeded credentials found for login {}", spec.login_id)
-                    })?;
-                ready.push(ReadyLogin { spec, creds });
-            }
-            LoginOutcome::Pending(_) => {}
-        }
-    }
-
-    if ready.is_empty() {
-        anyhow::bail!(
-            "no Discord logins are ready — none configured, or all are pending owner approval"
-        );
-    }
-
+        .await?;
     let ownership = connected.capabilities.ownership();
-    let startup = instance::ServiceStartup::default();
     let mut generation = build_generation(
         &startup,
         &mut config,
@@ -231,6 +176,74 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
     }
+}
+
+async fn prepare_logins(
+    connected: &mut ConnectedInstance,
+    bridge_cfg: &DiscordBridgeConfig,
+) -> anyhow::Result<(PublicKey, String, Vec<ReadyLogin>)> {
+    // Bridge identity + its own settings DB, then seed credentials (idempotent).
+    let bridge_key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
+    let (bridge_db, _) = match find_bridge_db(&connected.user, &bridge_cfg.label).await {
+        Some(found) => found,
+        None => create_bridge_db(&mut connected.user, &bridge_cfg.label).await?,
+    };
+    bridge_cfg.seed_into(&bridge_db).await?;
+    let unlock = bridge_cfg.resolve_unlock_password()?;
+    let bridge_db_id = bridge_db.id().to_string();
+
+    // Bring each configured login online. A direct owner ticket-bootstraps
+    // Write on its agent DB and publishes where its sync identity is
+    // reachable; a service client already holds the agent DB. Logins still
+    // pending owner approval are skipped until a re-run.
+    let sync_identity = SyncIdentity::of(connected).await;
+    info!(
+        pubkey = ?sync_identity.peer_pubkey,
+        addresses = ?sync_identity.sync_addresses,
+        ownership = ?connected.capabilities.ownership(),
+        "Bringing Discord logins online"
+    );
+    let identity = BridgeIdentity {
+        key: &bridge_key,
+        key_name: BRIDGE_KEY_NAME,
+    };
+    let mut ready: Vec<ReadyLogin> = Vec::new();
+    for entry in &bridge_cfg.logins {
+        let spec = LoginSpec {
+            login_id: entry.login_id.clone(),
+            agent: entry.agent.clone(),
+            ticket: entry.ticket.clone(),
+        };
+        match process::bring_up_login(
+            connected,
+            process::DISCORD,
+            &bridge_db_id,
+            &identity,
+            &sync_identity,
+            &spec,
+        )
+        .await?
+        {
+            LoginOutcome::Ready => {
+                let creds: DiscordCredentials = bridge_db
+                    .read_credentials(&spec.login_id, &unlock)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no seeded credentials found for login {}", spec.login_id)
+                    })?;
+                ready.push(ReadyLogin { spec, creds });
+            }
+            LoginOutcome::Pending(_) => {}
+        }
+    }
+
+    if ready.is_empty() {
+        anyhow::bail!(
+            "no Discord logins are ready — none configured, or all are pending owner approval"
+        );
+    }
+
+    Ok((bridge_key, bridge_db_id, ready))
 }
 
 /// Everything a service reconnect needs to rebuild the generation. The

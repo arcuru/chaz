@@ -311,7 +311,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect through the shared connector. Nothing is created implicitly:
     // missing settings stop here with the exact example for this binary.
-    let mut connected = process::connect(&config, process::MATRIX, &base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, &config, process::MATRIX, &base).await?;
     let ownership = connected.capabilities.ownership();
     std::fs::create_dir_all(&base)?;
 
@@ -329,6 +330,67 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let (bridge_key, bridge_db_id, ready) = startup
+        .prepare(
+            connected.instance.clone(),
+            prepare_logins(&mut connected, &bridge_cfg, &state_dirs),
+        )
+        .await?;
+    let mut generation = build_generation(
+        &startup,
+        &mut config,
+        &config_path,
+        connected,
+        &bridge_key,
+        &bridge_db_id,
+        &ready,
+    )
+    .await?;
+
+    match ownership {
+        InstanceOwnership::Direct => process::run_direct(generation).await,
+        InstanceOwnership::Service => {
+            let context = Arc::new(RebuildContext {
+                config,
+                config_path,
+                bridge_key,
+                bridge_db_id,
+                ready,
+            });
+            let reconnect_startup = startup.clone();
+            instance::supervise_service(
+                &mut generation,
+                move || {
+                    let context = context.clone();
+                    let startup = reconnect_startup.clone();
+                    async move {
+                        let connected = startup.connect(&context.config).await?;
+                        let mut config = context.config.clone();
+                        build_generation(
+                            &startup,
+                            &mut config,
+                            &context.config_path,
+                            connected,
+                            &context.bridge_key,
+                            &context.bridge_db_id,
+                            &context.ready,
+                        )
+                        .await
+                    }
+                },
+                || startup.shutdown(),
+            )
+            .await
+        }
+    }
+}
+
+async fn prepare_logins(
+    connected: &mut ConnectedInstance,
+    bridge_cfg: &MatrixBridgeConfig,
+    state_dirs: &[Resolution],
+) -> anyhow::Result<(PublicKey, String, Vec<ReadyLogin>)> {
+    let ownership = connected.capabilities.ownership();
     let (bridge_db_id, bridge_key, direct_settings, mut service_creds) = match ownership {
         InstanceOwnership::Direct => {
             let key = ensure_bridge_key(&mut connected.user, BRIDGE_KEY_NAME).await?;
@@ -346,7 +408,7 @@ async fn main() -> anyhow::Result<()> {
             )
         }
         InstanceOwnership::Service => {
-            let (id, key, creds) = service_settings::load(&connected.user, &bridge_cfg).await?;
+            let (id, key, creds) = service_settings::load(&connected.user, bridge_cfg).await?;
             (id.to_string(), key, None, creds.into_iter())
         }
     };
@@ -355,7 +417,7 @@ async fn main() -> anyhow::Result<()> {
     // Write on its agent DB and publishes where its sync identity is
     // reachable; a service client already holds the agent DB. Logins still
     // pending owner approval are skipped until a re-run.
-    let sync_identity = SyncIdentity::of(&connected).await;
+    let sync_identity = SyncIdentity::of(connected).await;
     info!(
         pubkey = ?sync_identity.peer_pubkey,
         addresses = ?sync_identity.sync_addresses,
@@ -367,7 +429,7 @@ async fn main() -> anyhow::Result<()> {
         key_name: BRIDGE_KEY_NAME,
     };
     let mut ready: Vec<ReadyLogin> = Vec::new();
-    for (entry, resolution) in bridge_cfg.logins.iter().zip(&state_dirs) {
+    for (entry, resolution) in bridge_cfg.logins.iter().zip(state_dirs) {
         let preloaded = service_creds.next();
         let spec = LoginSpec {
             login_id: entry.login.login_id().to_string(),
@@ -375,7 +437,7 @@ async fn main() -> anyhow::Result<()> {
             ticket: entry.ticket.clone(),
         };
         match process::bring_up_login(
-            &mut connected,
+            connected,
             process::MATRIX,
             &bridge_db_id,
             &identity,
@@ -430,54 +492,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let startup = instance::ServiceStartup::default();
-    let mut generation = build_generation(
-        &startup,
-        &mut config,
-        &config_path,
-        connected,
-        &bridge_key,
-        &bridge_db_id,
-        &ready,
-    )
-    .await?;
-
-    match ownership {
-        InstanceOwnership::Direct => process::run_direct(generation).await,
-        InstanceOwnership::Service => {
-            let context = Arc::new(RebuildContext {
-                config,
-                config_path,
-                bridge_key,
-                bridge_db_id,
-                ready,
-            });
-            let reconnect_startup = startup.clone();
-            instance::supervise_service(
-                &mut generation,
-                move || {
-                    let context = context.clone();
-                    let startup = reconnect_startup.clone();
-                    async move {
-                        let connected = startup.connect(&context.config).await?;
-                        let mut config = context.config.clone();
-                        build_generation(
-                            &startup,
-                            &mut config,
-                            &context.config_path,
-                            connected,
-                            &context.bridge_key,
-                            &context.bridge_db_id,
-                            &context.ready,
-                        )
-                        .await
-                    }
-                },
-                || startup.shutdown(),
-            )
-            .await
-        }
-    }
+    Ok((bridge_key, bridge_db_id, ready))
 }
 
 async fn run_settings(
@@ -494,29 +509,42 @@ async fn run_settings(
             "`settings` requires an Eidetica service connection"
         );
     }
-    let mut connected = process::connect(config, process::MATRIX, base).await?;
+    let startup = instance::ServiceStartup::default();
+    let mut connected = process::connect(&startup, config, process::MATRIX, base).await?;
     anyhow::ensure!(
         connected.capabilities.ownership() == InstanceOwnership::Service,
         "`settings` requires an Eidetica service connection"
     );
+    startup
+        .prepare(
+            connected.instance.clone(),
+            apply_settings(&mut connected.user, bridge_cfg, command),
+        )
+        .await
+}
+
+async fn apply_settings(
+    user: &mut AccountSession,
+    bridge_cfg: &MatrixBridgeConfig,
+    command: SettingsCommand,
+) -> anyhow::Result<()> {
     match command {
         SettingsCommand::Init => {
             anyhow::ensure!(
                 bridge_cfg.matrix_history_serving.is_none(),
                 "Matrix history serving requires a direct peer"
             );
-            let id = service_settings::initialize(&mut connected.user, bridge_cfg).await?;
+            let id = service_settings::initialize(user, bridge_cfg).await?;
             println!("Matrix service settings initialized: {id}");
         }
         SettingsCommand::FinishCreation { full_id, owner_key } => {
             let id = ID::parse(&full_id)?;
-            service_settings::finish_creation(&connected.user, &bridge_cfg.label, &id, &owner_key)
-                .await?;
+            service_settings::finish_creation(user, &bridge_cfg.label, &id, &owner_key).await?;
             println!("Matrix service settings marker restored: {id}; run `settings init`");
         }
         SettingsCommand::Repair { full_id } => {
             let id = ID::parse(&full_id)?;
-            service_settings::repair(&connected.user, &bridge_cfg.label, &id).await?;
+            service_settings::repair(user, &bridge_cfg.label, &id).await?;
             println!("Matrix service settings reference repaired: {id}");
         }
     }

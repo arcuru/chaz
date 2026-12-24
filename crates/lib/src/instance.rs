@@ -379,12 +379,27 @@ impl ServiceStartup {
         } else {
             open_instance(settings).await?
         };
+        self.prepare(instance.clone(), async {
+            Ok(complete_connection(instance, ownership, settings, execution).await?)
+        })
+        .await
+    }
+
+    /// Guard one-shot work before a generation owns the connection. As with
+    /// login, retire and drain on shutdown, never retry a possible write.
+    /// Only use for results that need no asynchronous cleanup.
+    pub async fn prepare<T>(
+        &self,
+        instance: Instance,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
         self.guard(
-            instance.clone(),
+            instance,
             || {},
             async {
-                anyhow::ensure!(self.shutdown.peek().is_none(), "shutdown before login");
-                Ok(complete_connection(instance, ownership, settings, execution).await?)
+                // The guard polls even unstarted work when draining.
+                anyhow::ensure!(self.shutdown.peek().is_none(), "shutdown before setup");
+                work.await
             },
             async |_| {},
         )
@@ -2170,6 +2185,49 @@ eidetica:
             .await;
         assert!(result.is_err());
         assert_eq!(*events.lock().unwrap(), ["abandon"]);
+        drop(shutdown);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_login_drains_setup_without_starting_more_work() {
+        use futures::FutureExt;
+        let (dir, shutdown, task, _owner, _) = service_fixture("setup").await;
+        let (url, hold) = stalling_proxy(dir.path().join("service.sock"), dir.path()).await;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let startup = ServiceStartup {
+            shutdown: async { stop_rx.await.ok() }.boxed().shared(),
+        };
+        let connected = startup
+            .connect(&Config {
+                eidetica: Some(settings(url, "setup")),
+                execution: Some(ExecutionRole::Client),
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+        hold.store(true, std::sync::atomic::Ordering::Release);
+        let mut settled = false;
+        let setup = startup.prepare(connected.instance.clone(), async {
+            let connection = connected.instance.remote_connection().unwrap();
+            let read = connection.get_instance_metadata();
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            stop_tx.send(ShutdownSignal::CtrlC).unwrap();
+            assert!(read.await.is_err());
+            settled = true;
+            Ok(())
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), setup)
+            .await
+            .expect("shutdown must release the pending RPC");
+        assert!(result.is_err() && settled);
+        let result = startup
+            .prepare::<()>(connected.instance, async {
+                panic!("must not start work after shutdown")
+            })
+            .await;
+        assert!(result.is_err());
         drop(shutdown);
         task.await.unwrap().unwrap();
     }
