@@ -660,11 +660,8 @@ where
         // EOF can settle the last adoption during the read or its cooldown.
         // Only a probe started after reconciliation can confirm recovery.
         let reconciled_before_probe = generation.reconciled();
-        let probe = || async {
-            probe_service_within(&instance, read_deadline).await?;
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            Ok::<(), ConnectError>(())
-        };
+        let probe = || probe_service_within(&instance, read_deadline);
+        let cooldown = || tokio::time::sleep(std::time::Duration::from_secs(1));
         let current = probe();
         tokio::pin!(current);
         // Only proven disconnects enter recovery. In particular, an arbitrary
@@ -686,17 +683,22 @@ where
                     .is_some_and(|read| service_disconnected(&read.0)) => Exit::Disconnected(error),
                 other => Exit::Stop(CleanupCause::GenerationFinished, other),
             },
-            result = &mut current => match result {
-                Ok(()) => {
-                    if reconciled_before_probe {
-                        reconnect_attempt = 0;
-                        if awaiting_confirmation {
-                            awaiting_confirmation = false;
-                            tracing::info!("Eidetica service recovery confirmed; reconnect re-armed");
-                        }
+            result = async {
+                (&mut current).await?;
+                // Cleanup may win the select during cooldown. Leave it a fresh
+                // probe and count this answer before another transport can fail.
+                current.set(probe());
+                if reconciled_before_probe {
+                    reconnect_attempt = 0;
+                    if awaiting_confirmation {
+                        awaiting_confirmation = false;
+                        tracing::info!("Eidetica service recovery confirmed; reconnect re-armed");
                     }
-                    continue;
                 }
+                cooldown().await;
+                Ok::<(), ConnectError>(())
+            } => match result {
+                Ok(()) => continue,
                 Err(error) if error.is_transient_service() => Exit::Disconnected(error.into()),
                 Err(error @ ConnectError::Unresponsive { .. }) => {
                     return fault_until_shutdown(generation.abandon_complete(), shutdown, error.into()).await;
@@ -755,6 +757,7 @@ where
                     break error;
                 }
                 current.set(probe());
+                cooldown().await;
             }
         };
         let fence = generation.fence_handle();
@@ -3191,6 +3194,81 @@ eidetica:
                 "abandon"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn transport_disconnect_during_probe_cooldown_rebuilds() {
+        use std::time::Duration;
+
+        let (_dir, shutdown, task, _owner, url) = service_fixture("transport").await;
+        let settings = settings(url, "transport");
+        let instance = connect_with(&settings, ExecutionRole::Client)
+            .await
+            .unwrap()
+            .instance;
+        retire_service_connection(&instance);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut installed = FinishingGeneration {
+            instance,
+            finish: None,
+            events: events.clone(),
+            cleanup_failures: 0,
+            reconciled: true,
+        };
+        let (tx, mut replacements) = tokio::sync::mpsc::unbounded_channel();
+        let supervisor = supervise_service(
+            &mut installed,
+            || {
+                let events = events.clone();
+                let tx = tx.clone();
+                let settings = &settings;
+                async move {
+                    let instance = connect_with(settings, ExecutionRole::Client)
+                        .await?
+                        .instance;
+                    let (finish, receiver) = tokio::sync::oneshot::channel();
+                    tx.send((instance.clone(), finish)).unwrap();
+                    Ok(FinishingGeneration {
+                        instance,
+                        finish: Some(receiver),
+                        events,
+                        cleanup_failures: 0,
+                        reconciled: true,
+                    })
+                }
+            },
+            std::future::pending,
+        );
+        let transport = async {
+            let (instance, finish) = replacements.recv().await.unwrap();
+            // The supervisor has submitted its first probe before yielding.
+            // A second FIFO response puts this failure in its cooldown.
+            probe_service(&instance).await.unwrap();
+            let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+            finish
+                .send(Err(TransportStartupReadError(eof.into()).into()))
+                .unwrap();
+            tokio::select! {
+                next = replacements.recv() => next.unwrap().1.send(Ok(())).unwrap(),
+                _ = wait_for_event(&events, "abandon") => panic!("answered probe did not re-arm recovery"),
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(biased; supervisor, transport)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "generation_replacement",
+                "generation_replacement",
+                "generation_finished"
+            ]
+        );
+        drop(shutdown);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
