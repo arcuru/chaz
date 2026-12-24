@@ -562,9 +562,9 @@ fn track_owned_task(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if shutting_down.load(Ordering::Acquire) {
         task.abort();
-    } else {
-        tasks.push(task);
     }
+    // Even an aborted child may still be running until joined.
+    tasks.push(task);
 }
 
 #[cfg(test)]
@@ -738,6 +738,7 @@ pub struct Server {
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     owned_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    joining_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Server {
@@ -841,6 +842,7 @@ impl Server {
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             owned_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            joining_tasks: Mutex::new(Vec::new()),
         });
 
         // The agent-running path. `processing_loop` drains `notify_tx` and
@@ -1079,26 +1081,39 @@ impl Server {
         self.executor_authorized
     }
 
-    /// Stop the generation's processing/watcher loops and routine engine.
-    /// Idempotent and intentionally awaited by reconnect supervision before a
-    /// replacement Server is built.
-    pub async fn shutdown(&self) {
+    fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         if let Some(engine) = self.routine_engine() {
             engine.stop();
         }
-        let tasks = self
+        for task in self
             .owned_tasks
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain(..)
-            .collect::<Vec<_>>();
-        for task in &tasks {
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
             task.abort();
         }
-        for task in tasks {
-            let _ = task.await;
+    }
+
+    /// Stop the generation's processing/watcher loops and routine engine.
+    /// Idempotent and intentionally awaited by reconnect supervision before a
+    /// replacement Server is built.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        // Keep joins on the server if supervision is cancelled. A producer
+        // being joined can still hand us an already-aborted child.
+        let mut joining = self.joining_tasks.lock().await;
+        loop {
+            joining.append(&mut self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner()));
+            if joining.is_empty() {
+                break;
+            }
+            while let Some(task) = joining.last_mut() {
+                let _ = task.await;
+                joining.pop();
+            }
         }
         self.extensions.shutdown_turn_complete().await;
     }
@@ -2477,6 +2492,10 @@ impl Server {
             }
         }
 
+        self.remove_session_runtime(session_db_id).await;
+    }
+
+    async fn remove_session_runtime(&self, session_db_id: &str) {
         // Drop the cached active set so a future re-register starts fresh.
         let mut cache = self.active_extensions.lock().await;
         cache.remove(session_db_id);
@@ -2492,9 +2511,11 @@ impl Server {
         // or a future owner). No-op if this peer never claimed it.
         self.runtime_lease.release(session_db_id);
 
+        // Keep the registration discoverable by a retry until both removals
+        // can finish without another cancellation point.
         let mut sessions = self.sessions.lock().await;
-        sessions.remove(session_db_id);
         self.watched.lock().await.remove(session_db_id);
+        sessions.remove(session_db_id);
     }
 
     async fn processing_loop(
