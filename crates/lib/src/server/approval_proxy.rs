@@ -38,21 +38,20 @@ use tracing::{debug, info, warn};
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
 
-/// Spawn the approval proxy for one bridge-exposed session and return the
+/// Prepare the proxy without spawning before server admission. Return the
 /// `approval_tx` to hand to [`Server::register_session`](crate::server::Server::register_session).
 ///
 /// `timeout` is the fail-closed ceiling: a request with no decision by then is
 /// denied, so a down or silent bridge cannot hang the agent's ReAct loop.
-pub async fn spawn_session_db_approval_proxy(
+pub(super) async fn prepare_session_db_approval_proxy(
     session_db: Database,
     agent_name: String,
     timeout: Duration,
     signing_key: Option<PrivateKey>,
 ) -> (
     mpsc::Sender<ApprovalExchange>,
-    Vec<tokio::task::JoinHandle<()>>,
+    impl FnOnce() -> Vec<tokio::task::JoinHandle<()>>,
 ) {
-    let mut tasks = Vec::new();
     let (tx, mut rx) = mpsc::channel::<ApprovalExchange>(8);
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let sid = session_db.root_id().to_string();
@@ -78,11 +77,11 @@ pub async fn spawn_session_db_approval_proxy(
     };
 
     // Resolver: on each write, match landed decisions to blocked requests.
-    {
+    let resolver = {
         let pending = pending.clone();
         let db = session_db.clone();
         let sid = sid.clone();
-        tasks.push(tokio::spawn(async move {
+        async move {
             let _subscription = subscription;
             while ping_rx.recv().await.is_some() {
                 while ping_rx.try_recv().is_ok() {} // debounce a burst
@@ -99,13 +98,13 @@ pub async fn spawn_session_db_approval_proxy(
                     }
                 }
             }
-        }));
-    }
+        }
+    };
 
     // Requester: write a request entry per exchange and track it as pending.
-    {
+    let requester = {
         let db = session_db;
-        tasks.push(tokio::spawn(async move {
+        async move {
             while let Some(exchange) = rx.recv().await {
                 let (request_id, entry) =
                     approval_request_entry(&agent_name, &exchange.info, timeout);
@@ -119,7 +118,8 @@ pub async fn spawn_session_db_approval_proxy(
                     let writer = current_session_writer(&db, signing_key.as_ref()).await?;
                     let mut session = Session::try_new(ConversationId(sid.clone()), writer).await?;
                     session.add_entry(entry).await
-                }.await;
+                }
+                .await;
                 if let Err(e) = written {
                     // Nobody will ever see this request, so waiting out the
                     // timeout only delays the inevitable: deny now.
@@ -153,18 +153,43 @@ pub async fn spawn_session_db_approval_proxy(
                     // a clock of their own.
                     let written = async {
                         let writer = current_session_writer(&db, signing_key.as_ref()).await?;
-                        let mut session = Session::try_new(ConversationId(sid.clone()), writer).await?;
-                        session.add_entry(approval_decision_entry("system", &request_id, ApprovalDecision::TimedOut)).await
-                    }.await;
+                        let mut session =
+                            Session::try_new(ConversationId(sid.clone()), writer).await?;
+                        session
+                            .add_entry(approval_decision_entry(
+                                "system",
+                                &request_id,
+                                ApprovalDecision::TimedOut,
+                            ))
+                            .await
+                    }
+                    .await;
                     if let Err(e) = written {
                         warn!(session = %sid, %request_id, "Could not record the approval timeout ({e}); the runtime was unblocked regardless");
                     }
                 });
             }
-        }));
-    }
+        }
+    };
 
-    (tx, tasks)
+    (tx, move || {
+        vec![tokio::spawn(resolver), tokio::spawn(requester)]
+    })
+}
+
+#[cfg(test)]
+async fn spawn_session_db_approval_proxy(
+    session_db: Database,
+    agent_name: String,
+    timeout: Duration,
+    signing_key: Option<PrivateKey>,
+) -> (
+    mpsc::Sender<ApprovalExchange>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let (tx, start) =
+        prepare_session_db_approval_proxy(session_db, agent_name, timeout, signing_key).await;
+    (tx, start())
 }
 
 #[cfg(test)]

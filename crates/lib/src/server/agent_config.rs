@@ -167,7 +167,7 @@ impl Server {
         sessions.insert(sid.to_owned());
         if start {
             let server = self.clone();
-            self.track_task(tokio::spawn(async move {
+            self.spawn_task(async move {
                 let result = AssertUnwindSafe(server.migrate_for_execution(&entry, &db))
                     .catch_unwind()
                     .await;
@@ -187,7 +187,7 @@ impl Server {
                     Ok(Err(error)) => tracing::warn!(agent = %entry.display_name, %error, "holding queued turns for unmigrated agent"),
                     Err(_) => tracing::error!(agent = %entry.display_name, "configuration migration panicked; holding queued turns"),
                 }
-            }));
+            });
         }
         Ok(None)
     }
@@ -508,10 +508,10 @@ impl Server {
                 Box::pin(async { Ok(()) })
             })
             .await?;
-        subscription.detach();
         let weak = self.self_ref.clone();
         let db_id = db_id.clone();
-        self.track_task(tokio::spawn(async move {
+        self.spawn_task(async move {
+            let _subscription = subscription;
             while rx.recv().await.is_some() {
                 let Some(server) = weak.upgrade() else { break; };
                 match server.project_agent_config(&db_id, false).await {
@@ -529,7 +529,7 @@ impl Server {
                     },
                 }
             }
-        }));
+        });
         Ok(tx)
     }
 
