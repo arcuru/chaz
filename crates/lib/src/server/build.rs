@@ -373,6 +373,14 @@ impl BuiltServer {
         self.try_shutdown_with_cause(CleanupCause::Explicit).await
     }
 
+    pub(crate) fn retire_silent_service(&mut self) {
+        self.disconnected = true;
+        self.server.begin_disconnected_shutdown();
+        if let Some(connection) = self.registry.instance().remote_connection() {
+            connection.retire();
+        }
+    }
+
     pub(crate) async fn try_shutdown_with_cause(&self, cause: CleanupCause) -> Result<(), String> {
         if self.disconnected {
             // The SDK has already fenced the socket and woken its waiters.
