@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use eidetica::Instance;
 use eidetica::sync::DatabaseTicket;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock, watch};
 use tracing::{info, warn};
 
 use crate::agent_db::LoginRef;
@@ -281,24 +281,83 @@ pub async fn publish_service_login(
     Ok(())
 }
 
+/// Admission and shutdown signal for one generation's outbound delivery.
+#[derive(Clone)]
+pub struct OutboundScope {
+    fence: watch::Receiver<bool>,
+    active: Arc<RwLock<()>>,
+}
+
+impl OutboundScope {
+    pub(super) fn new() -> (watch::Sender<bool>, Self) {
+        let (sender, fence) = watch::channel(false);
+        (
+            sender,
+            Self {
+                fence,
+                active: Arc::default(),
+            },
+        )
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        *self.fence.borrow() || self.fence.has_changed().is_err()
+    }
+
+    pub(super) async fn stopped(&self) {
+        let _ = self.fence.clone().wait_for(|stop| *stop).await;
+    }
+
+    pub(super) fn enter(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
+        // Only drain takes the writer. Never queue a nested first pass
+        // behind a drain waiting for that same registration to finish.
+        let permit = self.active.clone().try_read_owned()?;
+        anyhow::ensure!(!self.is_stopped(), "bridge delivery stopped");
+        Ok(permit)
+    }
+
+    pub(super) async fn drain(&self) {
+        drop(self.active.write().await);
+    }
+
+    /// Keep the entire registration (including installing its result) alive
+    /// if the transport drops the caller during a durable write.
+    pub async fn register<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = self.enter()?;
+        tokio::spawn(async move {
+            let _permit = permit;
+            work.await
+        })
+        .await?
+    }
+}
+
 /// One bridge generation: the application runtime built on one connection
 /// plus the transport tasks (one per login) running against it. Torn down
-/// as a unit — transports first, then the runtime — before a service
+/// as a unit — transports, then admitted delivery, then the runtime — before a service
 /// reconnect constructs the next generation.
 pub struct BridgeGeneration {
     built: BuiltServer,
     tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>>,
     shutdown: Arc<Notify>,
+    fence: watch::Sender<bool>,
+    outbound: OutboundScope,
 }
 
 impl BridgeGeneration {
     /// `shutdown` is the cooperative signal every transport task of this
     /// generation selects on.
     pub fn new(built: BuiltServer, shutdown: Arc<Notify>) -> Self {
+        let (fence, outbound) = OutboundScope::new();
         Self {
             built,
             tasks: Vec::new(),
             shutdown,
+            fence,
+            outbound,
         }
     }
 
@@ -312,6 +371,10 @@ impl BridgeGeneration {
 
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+
+    pub fn outbound_scope(&self) -> OutboundScope {
+        self.outbound.clone()
     }
 
     /// Run one transport task as part of this generation.
@@ -343,6 +406,7 @@ impl ServiceGeneration for BridgeGeneration {
     }
 
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+        self.fence.send_replace(true);
         self.shutdown.notify_waiters();
         while let Some(task) = self.tasks.last_mut() {
             if tokio::time::timeout(TRANSPORT_SHUTDOWN_GRACE, &mut *task)
@@ -354,6 +418,7 @@ impl ServiceGeneration for BridgeGeneration {
             }
             self.tasks.pop();
         }
+        self.outbound.drain().await;
         self.built.try_shutdown_with_cause(cause).await
     }
 }
