@@ -99,13 +99,13 @@ fn hard_split(token: &str, limit: usize, measure_char: fn(char) -> usize) -> Vec
 /// The caller supplies transport-specific transient-error classification; the
 /// bound, exponential backoff, and jitter stay identical across transports.
 /// A successful chunk is never sent again while a later chunk is retried.
-pub async fn retry_outbound_chunk<F, Fut, E, Classify>(
+pub async fn retry_outbound_chunk<F, Fut, T, E, Classify>(
     send: F,
     is_transient: Classify,
-) -> Result<(), E>
+) -> Result<T, E>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
     Classify: Fn(&E) -> bool,
 {
     retry_outbound_chunk_with_backoff(send, is_transient, |delay| async move {
@@ -114,21 +114,21 @@ where
     .await
 }
 
-async fn retry_outbound_chunk_with_backoff<F, Fut, E, Classify, Wait, WaitFut>(
+async fn retry_outbound_chunk_with_backoff<F, Fut, T, E, Classify, Wait, WaitFut>(
     send: F,
     is_transient: Classify,
     wait: Wait,
-) -> Result<(), E>
+) -> Result<T, E>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
     Classify: Fn(&E) -> bool,
     Wait: Fn(std::time::Duration) -> WaitFut,
     WaitFut: std::future::Future<Output = ()>,
 {
     for attempt in 1..=OUTBOUND_CHUNK_MAX_ATTEMPTS {
         match send().await {
-            Ok(()) => return Ok(()),
+            Ok(ack) => return Ok(ack),
             Err(error) if is_transient(&error) && attempt < OUTBOUND_CHUNK_MAX_ATTEMPTS => {
                 wait(outbound_chunk_backoff(attempt)).await;
             }
