@@ -5801,8 +5801,7 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
 
     // Install the observer before yielding to the spawned watcher on this
     // current-thread runtime. It signals before trying to take startup_hold.
-    let (adoption_tx, mut adoption_rx) = mpsc::unbounded_channel();
-    executor.local_adoption_events.set(adoption_tx).unwrap();
+    let mut adoption_rx = executor.observe_local_adoption();
     assert!(!executor.recovery_ready(), "catalog has not been scanned");
     executor.start_resident_session_watcher();
     assert!(matches!(
