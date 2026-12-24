@@ -345,60 +345,81 @@ impl Handler {
     /// Discovered by walking the owning agent's session registry — the sessions
     /// exposed on this bridge — and reading each session's bindings. Mirrors
     /// the Matrix bridge's startup reattach.
-    async fn reattach_existing_channels(&self, http: Arc<Http>) {
+    async fn reattach_existing_channels(self: &Arc<Self>, http: Arc<Http>) {
         let Some(agent_entry) = self.owning_agent_entry() else {
             info!("Owning agent not hosted yet; skipping startup reattach");
             return;
         };
-        let agent_db = match self
-            .server
-            .registry()
-            .open_agent_db(&agent_entry.db_id, None)
-            .await
-        {
+        let handler = self.clone();
+        let Some(agent_db) = read_in_generation(&self.outbound, async move {
+            handler
+                .server
+                .registry()
+                .open_agent_db(&agent_entry.db_id, None)
+                .await
+        })
+        .await
+        else {
+            return;
+        };
+        let agent_db = match agent_db {
             Ok(Some(db)) => db,
             _ => {
                 info!("Owning agent DB not openable yet; skipping startup reattach");
                 return;
             }
         };
-        let refs = agent_db.list_session_refs().await.unwrap_or_default();
+        let Some(refs) = read_in_generation(&self.outbound, async move {
+            agent_db.list_session_refs().await.unwrap_or_default()
+        })
+        .await
+        else {
+            return;
+        };
+        let open_session = |id: &str| {
+            let handler = self.clone();
+            let id = id.to_owned();
+            read_in_generation(&self.outbound, async move {
+                handler.server.registry().open_session(&id).await
+            })
+        };
         for r in refs {
             if !r.exposed_on.iter().any(|b| b == &self.login_id) {
                 continue;
             }
-            let Ok((_c, db)) = self.server.registry().open_session(&r.session_db_id).await else {
+            let Some(db) = open_session(&r.session_db_id).await else {
+                return;
+            };
+            let Ok((_c, db)) = db else {
                 continue;
             };
-            let bindings = chaz_core::session::transport_bindings(&db)
-                .await
-                .unwrap_or_default();
+            let Some(bindings) = read_in_generation(&self.outbound, async move {
+                chaz_core::session::transport_bindings(&db)
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            else {
+                return;
+            };
             for (transport, chan_login, channel) in bindings {
                 if transport != "discord" || chan_login != self.login_id {
                     continue;
                 }
-                if let Err(e) = self
-                    .reattach_channel(http.clone(), &channel, &r.session_db_id)
-                    .await
-                {
+                let Some(db) = open_session(&r.session_db_id).await else {
+                    return;
+                };
+                let attach = async {
+                    let (_conv_id, session_db) = db?;
+                    let channel_id = ChannelId::new(channel.parse::<u64>()?);
+                    self.attach_once(http.clone(), channel_id, &session_db, &r.session_db_id)
+                        .await
+                };
+                if let Err(e) = attach.await {
                     error!(channel = %channel, "Failed to reattach Discord channel: {e}");
                 }
             }
         }
-    }
-
-    /// Install the response-delivery reconciler for an already-bound channel
-    /// (no inbound entry, no agent run — the daemon runs the agent).
-    async fn reattach_channel(
-        &self,
-        http: Arc<Http>,
-        channel: &str,
-        session_db_id: &str,
-    ) -> anyhow::Result<()> {
-        let (_conv_id, session_db) = self.server.registry().open_session(session_db_id).await?;
-        let channel_id = ChannelId::new(channel.parse::<u64>()?);
-        self.attach_once(http, channel_id, &session_db, session_db_id)
-            .await
     }
 
     /// Handle a `!chaz <inner>` command. The view-local `help` verb is checked
@@ -920,7 +941,14 @@ async fn attach_approval_watcher(
                     return Ok(());
                 }
                 while_open(&scope, async {
-                    let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
+                    let Some(session) = read_in_generation(
+                        &scope,
+                        Session::new(ConversationId(sid.clone()), db.clone()),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
                     let mut seen = seen.lock().await;
                     let requests =
                         chaz_core::bridge::unrendered_approval_requests(session.entries(), &seen);
@@ -1061,7 +1089,24 @@ async fn send_approval_notice(
 /// scalar values, not bytes). Outbound bodies are split to fit this ceiling.
 const DISCORD_MESSAGE_LIMIT: usize = 2000;
 
-// Cancel callback work, not the generation-owned writes it has admitted.
+// A canceled DB read can interrupt a request frame on the connection shared
+// with admitted writes. Admit each read separately so a stopped callback
+// leaves its current read to the drain but cannot start the next one.
+async fn read_in_generation<T: Send + 'static>(
+    scope: &OutboundScope,
+    read: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    match scope.register(async move { Ok(read.await) }).await {
+        Ok(value) => Some(value),
+        Err(e) if e.is::<DeliveryStopped>() => None,
+        Err(e) => {
+            error!("Discord callback DB read task failed: {e}");
+            None
+        }
+    }
+}
+
+// Cancel callback work, not the generation-owned DB operations it has admitted.
 async fn while_open(scope: &OutboundScope, event: impl Future<Output = ()>) {
     tokio::select! {
         biased;
@@ -1245,6 +1290,55 @@ mod tests {
             assert!(handler.seen_messages.lock().await.is_empty());
             assert!(std::pin::pin!(listener.accept()).poll(&mut Context::from_waker(Waker::noop())).is_pending());
         }).await.expect("fencing must stop a pending retry without waiting on Discord");
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_leaves_admitted_db_read_for_drain() {
+        use tokio::sync::oneshot;
+
+        timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut generation, handler) = inbound_handler(dir.path(), None).await;
+            let scope = &handler.outbound;
+            let (started, running) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let (finish, mut finished) = oneshot::channel();
+            let mut callback = Box::pin(super::while_open(scope, async {
+                super::read_in_generation(scope, async move {
+                    started.send(()).unwrap();
+                    wait.await.unwrap();
+                    finish.send(()).unwrap();
+                })
+                .await;
+                panic!("callback continued past the suspended read");
+            }));
+            tokio::select! {
+                result = running => result.unwrap(),
+                () = &mut callback => panic!("read did not suspend"),
+            }
+
+            let mut shutdown = Box::pin(generation.shutdown(CleanupCause::Explicit));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+            assert!(callback.as_mut().poll(&mut cx).is_ready());
+            drop(callback);
+            assert_eq!(
+                finished.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+            assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+
+            let late: Option<()> = super::read_in_generation(scope, async {
+                panic!("read started after the shutdown fence");
+            })
+            .await;
+            assert!(late.is_none());
+            release.send(()).unwrap();
+            shutdown.await.unwrap();
+            assert_eq!(finished.try_recv(), Ok(()), "drain did not finish the read");
+        })
+        .await
+        .expect("callback cancellation must not strand a DB read");
     }
 
     async fn inbound_handler(
