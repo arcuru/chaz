@@ -126,6 +126,12 @@ reactions (✅ approve · ❌ deny · ⏭ approve all) or by replying `!chaz app
 - **Text only.** Like the Matrix bridge, the Discord bridge ingests only text;
   attachments and embeds are not seen by the model.
 - **One channel ↔ one session**, fixed. There is no in-Discord rebind command.
+- **Interrupted sends.** If a bridge generation stops while sending, the send
+  can log a warning without being retried in that generation. An approval prompt
+  may be left with only some reactions and no pending approval registered in
+  the bridge. There is no guaranteed replay on startup; another session write
+  can cause a later generation to post the prompt again if the request is still
+  open.
 
 ## See also
 

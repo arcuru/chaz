@@ -32,6 +32,7 @@
 //! trigger a pass, so whichever arrives first resumes delivery.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, error, warn};
 
-use super::render_outbound;
+use super::{process::OutboundScope, render_outbound};
 use crate::agent::AgentRegistry;
 use crate::session::{
     BridgeEventRole, EntryRouting, EntryType, Session, SessionEntry, TurnRequestId,
@@ -286,6 +287,9 @@ pub struct DeliveryReconciler {
     send: Box<SendFn>,
     backoff: Box<BackoffFn>,
     state: Mutex<ReconcileState>,
+    // None is idle; Some holds the dirty bit for the active callback task.
+    callback_work: StdMutex<Option<bool>>,
+    scope: Option<OutboundScope>,
     stop: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
 }
@@ -320,9 +324,64 @@ impl DeliveryReconciler {
         .await
     }
 
+    /// Attach delivery to a generation. Use [`OutboundScope::register`] for
+    /// attachment from an isolated transport, and make `send` observe the
+    /// fence so the generation can drain a blocked send without cancelling
+    /// reconciliation's durable writes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_scoped(
+        scope: OutboundScope,
+        session_db: Database,
+        store: DeliveryStore,
+        binding: DeliveryBinding,
+        agents: Arc<AgentRegistry>,
+        owning_agent: String,
+        chunk: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+        send: impl Fn(OutboundChunk) -> SendFuture + Send + Sync + 'static,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::attach_inner(
+            Some(scope),
+            session_db,
+            store,
+            binding,
+            agents,
+            owning_agent,
+            chunk,
+            send,
+            durable_retry_delay,
+        )
+        .await
+    }
+
     /// [`Self::attach`] with an explicit retry schedule; tests shorten it.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach_with_backoff(
+        session_db: Database,
+        store: DeliveryStore,
+        binding: DeliveryBinding,
+        agents: Arc<AgentRegistry>,
+        owning_agent: String,
+        chunk: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+        send: impl Fn(OutboundChunk) -> SendFuture + Send + Sync + 'static,
+        backoff: impl Fn(u32) -> Duration + Send + Sync + 'static,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::attach_inner(
+            None,
+            session_db,
+            store,
+            binding,
+            agents,
+            owning_agent,
+            chunk,
+            send,
+            backoff,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_inner(
+        scope: Option<OutboundScope>,
         session_db: Database,
         store: DeliveryStore,
         binding: DeliveryBinding,
@@ -356,6 +415,8 @@ impl DeliveryReconciler {
                 retry_attempt: 0,
                 retry_scheduled: false,
             }),
+            callback_work: StdMutex::new(None),
+            scope,
             stop,
             shutdown: watch::channel(false).0,
         });
@@ -369,8 +430,7 @@ impl DeliveryReconciler {
                 if latest != &baseline
                     && let Some(reconciler) = weak.upgrade()
                 {
-                    // Reconciliation can itself write a Matrix confirmation.
-                    tokio::spawn(async move { reconciler.run_pass().await });
+                    reconciler.wake_callback();
                 }
                 std::future::ready(Ok(()))
             })
@@ -378,6 +438,42 @@ impl DeliveryReconciler {
             .detach();
         this.run_pass().await;
         Ok(this)
+    }
+
+    fn wake_callback(self: Arc<Self>) {
+        if self.is_stopped() {
+            return;
+        }
+        {
+            let mut work = self.callback_work.lock().unwrap();
+            if work.is_some() {
+                *work = Some(true);
+                return;
+            }
+            *work = Some(false);
+        }
+        // Reconciliation can itself write a receipt. For scoped delivery,
+        // this work also outlives the isolated runtime.
+        let runtime = self
+            .scope
+            .as_ref()
+            .map_or_else(tokio::runtime::Handle::current, |scope| {
+                scope.runtime().clone()
+            });
+        runtime.spawn(async move {
+            loop {
+                self.run_pass().await;
+                let mut work = self.callback_work.lock().unwrap();
+                if *work == Some(true) {
+                    *work = Some(false);
+                } else {
+                    // Decide and relinquish under the same lock: the next
+                    // notification either dirties this task or starts a new one.
+                    *work = None;
+                    break;
+                }
+            }
+        });
     }
 
     pub fn binding(&self) -> &DeliveryBinding {
@@ -390,26 +486,44 @@ impl DeliveryReconciler {
         self.stop.send_replace(true);
     }
 
+    fn is_stopped(&self) -> bool {
+        *self.stop.borrow() || self.scope.as_ref().is_some_and(OutboundScope::is_stopped)
+    }
+
     /// Stop delivery for a torn-down transport generation and await the end
-    /// of its active send. Future session writes do no work.
+    /// of its active pass. Unscoped delivery cancels the pass; scoped
+    /// delivery leaves cancellation of in-flight sends to the transport.
     pub async fn shutdown(&self) {
         self.shutdown.send_replace(true);
         self.stop();
-        // reconcile_once owns this lock through every transport send. The
-        // shutdown signal cancels that future before this barrier resolves.
+        // reconcile_once owns this lock through every send and durable write.
         drop(self.state.lock().await);
     }
 
     /// Run one pass and, if anything is still undelivered, schedule a retry.
     pub async fn run_pass(self: &Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
-        if *shutdown.borrow() || *self.stop.borrow() {
+        if *shutdown.borrow() || self.is_stopped() {
             return;
         }
-        let outcome = tokio::select! {
-            biased;
-            _ = shutdown.changed() => return,
-            outcome = self.reconcile_once() => outcome,
+        let _permit = if let Some(scope) = &self.scope {
+            let Some(permit) = scope.enter().await else {
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let outcome = if self.scope.is_some() {
+            // Only the transport send observes the fence while in flight.
+            // Once acknowledged, the receipt and progress must finish.
+            self.reconcile_once().await
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                outcome = self.reconcile_once() => outcome,
+            }
         };
         let mut state = self.state.lock().await;
         match outcome {
@@ -428,7 +542,7 @@ impl DeliveryReconciler {
     }
 
     fn schedule_retry(self: &Arc<Self>, state: &mut ReconcileState) {
-        if state.retry_scheduled || *self.stop.borrow() {
+        if state.retry_scheduled || self.is_stopped() {
             return;
         }
         // A torn-down connection takes its subscriptions with it; the
@@ -447,10 +561,19 @@ impl DeliveryReconciler {
         let mut stop = self.stop.subscribe();
         tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = stop.changed() => return,
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                _ = async {
+                    match &this.scope {
+                        Some(scope) => scope.stopped().await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
+                _ = async {
+                    tokio::time::sleep(delay).await;
+                    this.state.lock().await.retry_scheduled = false;
+                } => {}
             }
-            this.state.lock().await.retry_scheduled = false;
             this.run_pass().await;
         });
     }
@@ -459,7 +582,7 @@ impl DeliveryReconciler {
     /// converged; `Ok(false)` when a send failed and the tail remains.
     async fn reconcile_once(&self) -> anyhow::Result<bool> {
         let mut state = self.state.lock().await;
-        if *self.stop.borrow() {
+        if self.is_stopped() {
             return Ok(true);
         }
         anyhow::ensure!(
@@ -549,6 +672,9 @@ impl DeliveryReconciler {
             .collect();
 
         for (id, entry) in pending {
+            if self.is_stopped() {
+                return Ok(true);
+            }
             if entry.bridge_role() == Some(BridgeEventRole::Outbound) {
                 let attachment = crate::session::session_attachment(&self.session_db).await?;
                 anyhow::ensure!(
@@ -577,7 +703,7 @@ impl DeliveryReconciler {
                 .then(|| paired_matrix_final(entry, &rows))
                 .flatten();
             for (index, body) in chunks.into_iter().enumerate().skip(start) {
-                if *self.stop.borrow() {
+                if self.is_stopped() {
                     return Ok(true);
                 }
                 let chunk = OutboundChunk {
@@ -1120,6 +1246,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_burst_while_send_is_blocked_coalesces_and_delivers_tail() {
+        let fx = fixture().await;
+        let wire = Arc::new(Transport::default());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reconciler = DeliveryReconciler::attach(
+            fx.session_db.clone(),
+            fx.store.clone(),
+            binding("room", &fx.session_db),
+            fx.agents.clone(),
+            "default".into(),
+            one_chunk,
+            {
+                let (started, release) = (started.clone(), release.clone());
+                let send = wire.send_fn();
+                move |chunk| {
+                    let (started, release) = (started.clone(), release.clone());
+                    let block = chunk.body == "head";
+                    let send = send(chunk);
+                    Box::pin(async move {
+                        if block {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        send.await
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        write(&fx.session_db, "default", "head").await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        write(&fx.session_db, "default", "tail").await;
+        wait_until("tail notification while blocked", async || {
+            *reconciler.callback_work.lock().unwrap() == Some(true)
+        })
+        .await;
+
+        // Drive the same entry point as on_write so upstream notification
+        // coalescing cannot hide a regression in our own task admission.
+        for _ in 0..32 {
+            reconciler.clone().wake_callback();
+        }
+        assert_eq!(
+            Arc::strong_count(&reconciler),
+            2,
+            "only the test and one callback task retain the reconciler"
+        );
+
+        release.notify_one();
+        wait_until("callback backlog to drain", async || {
+            reconciler.callback_work.lock().unwrap().is_none()
+        })
+        .await;
+        assert_eq!(wire.bodies().await, ["head", "tail"]);
+        reconciler.stop();
+    }
+
+    #[tokio::test]
     async fn a_response_committed_while_offline_delivers_on_reattach() {
         let fx = fixture().await;
         write(&fx.session_db, "user", "hello").await;
@@ -1225,6 +1414,80 @@ mod tests {
         assert_eq!(transport.bodies().await, vec!["blocked"]);
         assert!(transport.attempts.load(Ordering::SeqCst) >= 2);
         reconciler.stop();
+    }
+
+    #[tokio::test]
+    async fn scoped_delivery_drains_a_write_callback_and_cancels_its_retry_timer() {
+        let fx = fixture().await;
+        let id = write(&fx.session_db, "default", "first|tail").await;
+        let (fence, receiver) = watch::channel(false);
+        let scope = OutboundScope::new(receiver);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sending = Arc::new(tokio::sync::Notify::new());
+        let acknowledge = Arc::new(tokio::sync::Notify::new());
+        let reconciler = DeliveryReconciler::attach_inner(
+            Some(scope.clone()),
+            fx.session_db.clone(),
+            fx.store.clone(),
+            binding("room", &fx.session_db),
+            fx.agents.clone(),
+            "default".into(),
+            pipe_chunks,
+            {
+                let (attempts, sending, acknowledge) =
+                    (attempts.clone(), sending.clone(), acknowledge.clone());
+                move |chunk| {
+                    let (attempts, sending, acknowledge) =
+                        (attempts.clone(), sending.clone(), acknowledge.clone());
+                    Box::pin(async move {
+                        match attempts.fetch_add(1, Ordering::SeqCst) {
+                            0 => anyhow::bail!("offline on initial pass"),
+                            1 => {
+                                assert_eq!(chunk.body, "first");
+                                sending.notify_one();
+                                acknowledge.notified().await;
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })
+                }
+            },
+            |_| Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        assert!(reconciler.state.lock().await.retry_scheduled);
+
+        // An actual session subscription, not an explicit pass, retries the
+        // send while the durable timer is still pending.
+        write(&fx.session_db, "user", "wake the subscription").await;
+        let deadline = Duration::from_secs(5);
+        tokio::time::timeout(deadline, sending.notified())
+            .await
+            .unwrap();
+        fence.send_replace(true);
+        let drain = scope.drain();
+        tokio::pin!(drain);
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        acknowledge.notify_one();
+        tokio::time::timeout(deadline, drain).await.unwrap();
+
+        let progress = fx.store.load(reconciler.binding()).await.unwrap().unwrap();
+        assert_eq!(
+            progress.entries.get(id.as_str()),
+            Some(&DeliveryMark::Chunks(1))
+        );
+        write(&fx.session_db, "default", "after fence").await;
+        reconciler.run_pass().await;
+        let weak = Arc::downgrade(&reconciler);
+        drop(reconciler);
+        wait_until(
+            "the fenced retry timer to release the reconciler",
+            async || weak.upgrade().is_none(),
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

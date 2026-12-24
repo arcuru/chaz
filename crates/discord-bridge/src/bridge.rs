@@ -25,8 +25,11 @@ use chaz_core::bridge::delivery::{DeliveryBinding, DeliveryReconciler, DeliveryS
 use chaz_core::bridge::outbound::{
     chunk_message_chars, is_transient_outbound_status, retry_outbound_chunk,
 };
+use chaz_core::bridge::process::OutboundScope;
 use chaz_core::bridge::{ApprovalDecision, Bridge, inbound_user_entry};
-use chaz_core::commands::{self, CommandContext, CommandOutcome, Parsed};
+use chaz_core::commands::{
+    self, Command, CommandContext, CommandOutcome, ExtensionsAction, Parsed,
+};
 use chaz_core::config::Config;
 use chaz_core::hosted_index::DbEntry;
 use chaz_core::security::SecretStore;
@@ -42,7 +45,7 @@ use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use serenity::prelude::*;
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, watch};
 use tracing::{error, info};
 
 use crate::credentials::DiscordCredentials;
@@ -56,9 +59,7 @@ pub struct DiscordBridge {
     pub creds: DiscordCredentials,
     pub config: Config,
     pub secrets: SecretStore,
-    /// Cooperative shutdown signal: when notified, the gateway connection is
-    /// closed and `run` returns `Ok(())`.
-    pub shutdown: Arc<Notify>,
+    scope: OutboundScope,
 }
 
 impl DiscordBridge {
@@ -68,7 +69,7 @@ impl DiscordBridge {
         creds: DiscordCredentials,
         config: Config,
         secrets: SecretStore,
-        shutdown: Arc<Notify>,
+        scope: OutboundScope,
     ) -> Self {
         Self {
             login_id,
@@ -76,7 +77,7 @@ impl DiscordBridge {
             creds,
             config,
             secrets,
-            shutdown,
+            scope,
         }
     }
 }
@@ -94,6 +95,7 @@ impl Bridge for DiscordBridge {
             | GatewayIntents::DIRECT_MESSAGE_REACTIONS;
 
         let handler = Handler {
+            scope: self.scope.clone(),
             server,
             login_id: self.login_id.clone(),
             owning_agent: self.owning_agent.clone(),
@@ -105,15 +107,15 @@ impl Bridge for DiscordBridge {
             message_counts: Arc::new(Mutex::new(HashMap::new())),
             // No timeout here: the daemon owns the clock and stamps each
             // request with its own deadline.
-            pending: Arc::new(ApprovalRelay {
-                slots: Mutex::new(HashMap::new()),
-            }),
+            pending: Arc::default(),
             bot_id: Arc::new(Mutex::new(None)),
         };
 
-        let mut client = Client::builder(&token, intents)
-            .event_handler(handler)
-            .await?;
+        let mut client = tokio::select! {
+            biased;
+            () = self.scope.stopped() => return Ok(()),
+            client = Client::builder(&token, intents).event_handler(Gateway(Arc::new(handler))) => client?,
+        };
 
         info!(
             login_id = %self.login_id,
@@ -123,7 +125,7 @@ impl Bridge for DiscordBridge {
         let shard_manager = client.shard_manager.clone();
         tokio::select! {
             biased;
-            _ = self.shutdown.notified() => {
+            () = self.scope.stopped() => {
                 info!("Discord bridge received shutdown signal");
                 shard_manager.shutdown_all().await;
                 Ok(())
@@ -145,6 +147,7 @@ type AttachedChannels = Arc<Mutex<HashMap<(String, String), Arc<DeliveryReconcil
 /// method an owned `Context` (with `ctx.http` for sends) but no per-callback
 /// capture, so everything lives here behind `Arc`/`Clone`.
 struct Handler {
+    scope: OutboundScope,
     server: Arc<Server>,
     login_id: String,
     owning_agent: String,
@@ -176,7 +179,11 @@ impl Handler {
 
     /// Inbound path, fallible so the trait method can log uniformly. Returns
     /// `Ok(())` for ignored messages (bot/self/not-allowed).
-    async fn handle_message(&self, ctx: &Context, msg: &Message) -> anyhow::Result<()> {
+    async fn handle_message(
+        self: &Arc<Self>,
+        http: &Arc<Http>,
+        msg: &Message,
+    ) -> anyhow::Result<()> {
         // Never react to bots (covers our own messages and other integrations).
         if msg.author.bot {
             return Ok(());
@@ -201,7 +208,7 @@ impl Handler {
                 (r.is_empty() || r.starts_with(char::is_whitespace)).then(|| r.trim().to_string())
             })
         {
-            return self.handle_command(ctx, msg, &inner).await;
+            return self.handle_command(http, msg, &inner).await;
         }
 
         // Per-user quota, the same `message_limit` the Matrix bridge enforces:
@@ -215,23 +222,32 @@ impl Handler {
         .await
         {
             error!(user = %msg.author.id, "Discord user is over their message limit of {limit}");
-            msg.channel_id
-                .say(
-                    &ctx.http,
+            if let Some(result) = until_fenced(
+                self.scope.receiver(),
+                msg.channel_id.say(
+                    http,
                     format!(
                         "!chaz Error: you have used up your message limit of {limit} messages."
                     ),
-                )
-                .await?;
+                ),
+            )
+            .await
+            {
+                result?;
+            }
             return Ok(());
         }
 
-        let channel = msg.channel_id.get().to_string();
+        self.record_message(http.clone(), msg).await
+    }
 
-        // Resolve (or create) the session bound to this channel. On create this
-        // binds the channel into the session DB, attaches the owning agent as
-        // host (delegating session auth to the agent DB), and exposes the
-        // session on this bridge — so the daemon discovers and runs it.
+    // Creation can write long before add_entry. Admit the whole operation
+    // once, not just the delivery registration inside it.
+    async fn record_message(
+        self: &Arc<Self>,
+        http: Arc<Http>,
+        msg: &Message,
+    ) -> anyhow::Result<()> {
         let Some(agent_entry) = self.owning_agent_entry() else {
             error!(
                 owning_agent = %self.owning_agent,
@@ -239,45 +255,43 @@ impl Handler {
             );
             return Ok(());
         };
-        let (_conv_id, session_db) = self
-            .server
+        let channel_id = msg.channel_id;
+        let channel = channel_id.get().to_string();
+        let entry = inbound_user_entry(
+            "discord",
+            &self.login_id,
+            &channel,
+            &msg.author.name,
+            msg.author.global_name.clone(),
+            &msg.content,
+            Some(msg.id.get().to_string()),
+        );
+        let handler = self.clone();
+        self.scope
+            .register(observe_inbound("record message", async move {
+                let (id, db) = handler.channel_session(&agent_entry, &channel).await?;
+                handler.attach_once(http, channel_id, &db, &id.0).await?;
+                Session::try_new(id, db).await?.add_entry(entry).await?;
+                Ok(())
+            }))
+            .await
+    }
+
+    async fn channel_session(
+        &self,
+        agent: &DbEntry,
+        channel: &str,
+    ) -> anyhow::Result<(ConversationId, eidetica::Database)> {
+        self.server
             .registry()
             .get_or_create_channel_session(
-                &agent_entry,
+                agent,
                 &self.login_id,
                 "discord",
                 &self.login_id,
-                &channel,
+                channel,
             )
-            .await?;
-        let session_db_id = session_db.root_id().to_string();
-
-        // Install the reconciler once per session: outbound delivery is the
-        // lib's job; we only supply the Discord send closure.
-        self.attach_once(
-            ctx.http.clone(),
-            msg.channel_id,
-            &session_db,
-            &session_db_id,
-        )
-        .await?;
-
-        // Stamp transport provenance so an agent's reply routes back here. This
-        // is the bridge's whole inbound job — the daemon runs the agent.
-        let display = msg.author.global_name.clone();
-        let mut session = Session::new(ConversationId(session_db_id), session_db).await;
-        session
-            .add_entry(inbound_user_entry(
-                "discord",
-                &self.login_id,
-                &channel,
-                &msg.author.name,
-                display,
-                &msg.content,
-                Some(msg.id.get().to_string()),
-            ))
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Install durable outbound delivery for `(channel, session)` exactly once
@@ -294,44 +308,49 @@ impl Handler {
         session_db_id: &str,
     ) -> anyhow::Result<()> {
         let key = (channel_id.get().to_string(), session_db_id.to_string());
-        let mut attached = self.attached.lock().await;
+        // Both callers already hold a generation permit. Don't require a
+        // second admission to finish a write after the gateway closes.
+        let mut attached = tokio::select! {
+            biased;
+            () = self.scope.stopped() => return Ok(()),
+            attached = self.attached.lock() => attached,
+        };
         if attached.contains_key(&key) {
             return Ok(());
         }
+        let binding = DeliveryBinding::new("discord", &self.login_id, &key.0, session_db_id);
+        let store = DeliveryStore::new(self.server.registry().chaz_peer().clone());
+        let scope = self.scope.clone();
         // Same session DB, two watchers: deliver agent replies, and surface
         // tool-approval prompts the daemon proxied here.
-        attach_approval_watcher(session_db, http.clone(), channel_id, self.pending.clone()).await?;
-        let binding = DeliveryBinding::new("discord", &self.login_id, &key.0, session_db_id);
-        let reconciler = DeliveryReconciler::attach(
+        attach_approval_watcher(
+            session_db,
+            http.clone(),
+            channel_id,
+            self.pending.clone(),
+            scope.clone(),
+        )
+        .await?;
+        let reconciler = DeliveryReconciler::attach_scoped(
+            scope.clone(),
             session_db.clone(),
-            DeliveryStore::new(self.server.registry().chaz_peer().clone()),
+            store,
             binding,
             self.server.agents_arc(),
             self.owning_agent.clone(),
             |body| chunk_message_chars(body, DISCORD_MESSAGE_LIMIT),
             move |chunk| {
-                let http = http.clone();
-                Box::pin(async move {
-                    info!("→ Discord({channel_id}): {}", chunk.body.replace('\n', " "));
-                    retry_outbound_chunk(
-                        || {
-                            let message = CreateMessage::new()
-                                .content(chunk.body.clone())
-                                .nonce(Nonce::String(chunk.idempotency_key.clone()))
-                                .enforce_nonce(true);
-                            let http = http.clone();
-                            async move { channel_id.send_message(&http, message).await.map(|_| ()) }
-                        },
-                        is_transient_discord_send_error,
-                    )
-                    .await?;
-                    Ok(())
-                })
+                Box::pin(send_chunk(
+                    scope.receiver(),
+                    http.clone(),
+                    channel_id,
+                    chunk,
+                ))
             },
         )
         .await?;
+        info!(session_db_id = %key.1, "Discord outbound delivery installed");
         attached.insert(key, reconciler);
-        info!(session_db_id, "Discord outbound delivery installed");
         Ok(())
     }
 
@@ -340,7 +359,7 @@ impl Handler {
     /// Discovered by walking the owning agent's session registry — the sessions
     /// exposed on this bridge — and reading each session's bindings. Mirrors
     /// the Matrix bridge's startup reattach.
-    async fn reattach_existing_channels(&self, http: Arc<Http>) {
+    async fn reattach_existing_channels(self: &Arc<Self>, http: Arc<Http>) {
         let Some(agent_entry) = self.owning_agent_entry() else {
             info!("Owning agent not hosted yet; skipping startup reattach");
             return;
@@ -385,14 +404,19 @@ impl Handler {
     /// Install the response-delivery reconciler for an already-bound channel
     /// (no inbound entry, no agent run — the daemon runs the agent).
     async fn reattach_channel(
-        &self,
+        self: &Arc<Self>,
         http: Arc<Http>,
         channel: &str,
         session_db_id: &str,
     ) -> anyhow::Result<()> {
-        let (_conv_id, session_db) = self.server.registry().open_session(session_db_id).await?;
         let channel_id = ChannelId::new(channel.parse::<u64>()?);
-        self.attach_once(http, channel_id, &session_db, session_db_id)
+        let handler = self.clone();
+        let id = session_db_id.to_owned();
+        self.scope
+            .register(observe_inbound("reattach channel", async move {
+                let (_, db) = handler.server.registry().open_session(&id).await?;
+                handler.attach_once(http, channel_id, &db, &id).await
+            }))
             .await
     }
 
@@ -400,26 +424,30 @@ impl Handler {
     /// first; everything else normalizes to `/<inner>` and runs through the
     /// shared parser/dispatch — the same grammar Matrix and the TUI use.
     async fn handle_command(
-        &self,
-        ctx: &Context,
+        self: &Arc<Self>,
+        http: &Http,
         msg: &Message,
         inner: &str,
     ) -> anyhow::Result<()> {
         let verb = inner.split_whitespace().next().unwrap_or("");
         if verb.is_empty() || verb == "help" {
-            msg.channel_id.say(&ctx.http, help_text()).await?;
+            if let Some(result) =
+                until_fenced(self.scope.receiver(), msg.channel_id.say(http, help_text())).await
+            {
+                result?;
+            }
             return Ok(());
         }
         if verb == "approve" || verb == "deny" {
-            resolve_pending_approval(
-                &ctx.http,
+            return resolve_pending_approval(
+                &self.scope,
+                http,
                 msg.channel_id,
                 &self.pending,
-                &msg.author.id.to_string(),
+                msg.author.id.to_string(),
                 verb == "approve",
             )
             .await;
-            return Ok(());
         }
 
         // Shared vocabulary: `!chaz <rest>` → `/<rest>`.
@@ -430,14 +458,14 @@ impl Handler {
             // Unreachable: `slash` always has a leading `/`.
             Parsed::NotCommand => return Ok(()),
         };
-        self.render_outcome(ctx, msg.channel_id, outcome).await;
+        self.render_outcome(http, msg.channel_id, outcome).await;
         Ok(())
     }
 
     /// Run a parsed shared command against this channel's session.
     async fn dispatch_shared(
-        &self,
-        cmd: commands::Command,
+        self: &Arc<Self>,
+        cmd: Command,
         channel_id: ChannelId,
     ) -> anyhow::Result<CommandOutcome> {
         let channel = channel_id.get().to_string();
@@ -447,17 +475,30 @@ impl Handler {
                 self.owning_agent
             )));
         };
-        let (_conv_id, session_db) = self
-            .server
-            .registry()
-            .get_or_create_channel_session(
-                &agent_entry,
-                &self.login_id,
-                "discord",
-                &self.login_id,
-                &channel,
-            )
-            .await?;
+        let handler = self.clone();
+        let binding = observe_inbound("bind command channel", async move {
+            handler.channel_session(&agent_entry, &channel).await
+        });
+        // Keep one admission across binding and a durable command's writes.
+        // In particular, renaming commits the alias before updating metadata.
+        if drains_shared_command(&cmd) {
+            let handler = self.clone();
+            return self
+                .scope
+                .register(async move {
+                    let (_, db) = binding.await?;
+                    Ok(handler.run_shared(cmd, db).await)
+                })
+                .await;
+        }
+
+        // Even a read-only command can create a binding, but its dispatch
+        // (and every Discord reply) remains owned by the fenced callback.
+        let (_, db) = self.scope.register(binding).await?;
+        Ok(self.run_shared(cmd, db).await)
+    }
+
+    async fn run_shared(&self, cmd: Command, session_db: eidetica::Database) -> CommandOutcome {
         let session_db_id = session_db.root_id().to_string();
         let backend = BackendManager::new(&self.config.backends, self.secrets.clone());
         let meta = chaz_core::session::read_meta_from_db(&session_db).await;
@@ -475,11 +516,11 @@ impl Handler {
             current_agent: agent.as_ref().map_or("", |agent| agent.name.as_str()),
             session_name: meta.name.as_deref(),
         };
-        Ok(commands::dispatch(cmd, &ctx).await)
+        commands::dispatch(cmd, &ctx).await
     }
 
     /// Render a [`CommandOutcome`] to the channel.
-    async fn render_outcome(&self, ctx: &Context, channel_id: ChannelId, outcome: CommandOutcome) {
+    async fn render_outcome(&self, http: &Http, channel_id: ChannelId, outcome: CommandOutcome) {
         let text = match outcome {
             CommandOutcome::Text(t) => t,
             CommandOutcome::Error(e) => format!("!chaz Error: {e}"),
@@ -505,10 +546,56 @@ impl Handler {
             }
             CommandOutcome::Quit => return,
         };
-        if let Err(e) = channel_id.say(&ctx.http, text).await {
+        if let Some(Err(e)) = until_fenced(self.scope.receiver(), channel_id.say(http, text)).await
+        {
             error!("Failed to send command response: {e}");
         }
     }
+}
+
+/// Local mutations that can finish without waiting for another peer or an
+/// executor. Keep remote imports, executor result waits, and open-ended
+/// extension dispatch out of the drain until their writes can be separated.
+fn drains_shared_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::NewSession(_)
+            | Command::NameSession(_)
+            | Command::ClearSessionName
+            | Command::DescribeSession(_)
+            | Command::ClearSessionDescription
+            | Command::Share
+            | Command::SessionUnshare
+            | Command::Stop
+            | Command::AgentAdd(_)
+            | Command::AgentRemove(_)
+            | Command::AgentUpdatePin(_)
+            | Command::AgentSetHost(_)
+            | Command::AgentSetBurst(_)
+            | Command::AgentNew { .. }
+            | Command::AgentShare(_)
+            | Command::AgentDelete(_)
+            | Command::AgentUnshare(_)
+            | Command::AgentSet { .. }
+            | Command::AgentReload(_)
+            | Command::AgentProject(_)
+            | Command::AgentInvite { .. }
+            | Command::AgentRevokePeer { .. }
+            | Command::AgentRehost { .. }
+            | Command::SharingApprove(_)
+            | Command::SharingReject(_)
+            | Command::Extensions(
+                ExtensionsAction::MigrateSettings
+                    | ExtensionsAction::Add(..)
+                    | ExtensionsAction::Remove(..)
+                    | ExtensionsAction::Set { .. }
+                    | ExtensionsAction::Reset { .. }
+            )
+            | Command::Model(Some(_))
+            | Command::AgentModel { .. }
+            | Command::Role(Some(_))
+            | Command::SetBackend { .. }
+    )
 }
 
 fn is_transient_discord_send_error(error: &serenity::Error) -> bool {
@@ -520,6 +607,22 @@ fn is_transient_discord_send_error(error: &serenity::Error) -> bool {
                 .is_some_and(|status| is_transient_outbound_status(status.as_u16())),
         },
         _ => false,
+    }
+}
+
+// Run inside the parent task: Serenity may drop the only observer of the join.
+// Storage errors can contain user data; expose only the failed operation.
+fn observe_inbound<T>(
+    operation: &'static str,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> impl Future<Output = anyhow::Result<T>> {
+    // Keep the large session setup future off the callback's stack during handoff.
+    let work = Box::pin(work);
+    async move {
+        work.await.map_err(|_| {
+            error!(operation, "Discord inbound operation failed");
+            anyhow::anyhow!("Discord inbound operation failed: {operation}")
+        })
     }
 }
 
@@ -585,6 +688,7 @@ fn help_text() -> String {
 /// What a posted approval prompt resolves: the session DB to write the decision
 /// into, the request it answers, and the channel (so a `!chaz approve` command
 /// resolves the right channel's oldest pending prompt).
+#[derive(Clone)]
 struct PendingApproval {
     session_db: eidetica::Database,
     request_id: String,
@@ -595,10 +699,87 @@ struct PendingApproval {
 }
 
 /// The posted prompts awaiting an answer.
+#[derive(Default)]
 struct ApprovalRelay {
     slots: Mutex<HashMap<MessageId, PendingApproval>>,
+    // Serialize check/write across text and reactions without blocking timeout removal.
+    decisions: Mutex<()>,
 }
 type PendingApprovals = Arc<ApprovalRelay>;
+
+const APPROVAL_WRITE_FAILED: &str =
+    "Could not confirm that decision. If the prompt is still open, retry by reacting to it.";
+
+impl ApprovalRelay {
+    async fn decide(
+        self: &Arc<Self>,
+        scope: &OutboundScope,
+        channel_id: ChannelId,
+        message_id: Option<MessageId>,
+        approver: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<Option<&'static str>> {
+        // Bind before registration, without removing anything. Cancellation or
+        // fencing before spawn leaves the slot intact. Only the parent consumes it.
+        let target = {
+            let slots = self.slots.lock().await;
+            match message_id {
+                Some(id) => slots
+                    .get(&id)
+                    .filter(|p| p.channel_id == channel_id)
+                    .map(|p| (id, p.seq)),
+                None => chaz_core::bridge::oldest_pending(
+                    slots
+                        .iter()
+                        .map(|(id, p)| ((*id, p.seq), p.channel_id, p.seq)),
+                    &channel_id,
+                ),
+            }
+        };
+        let relay = self.clone();
+        scope
+            .register(async move {
+                let text = message_id.is_none();
+                let Some((id, seq)) = target else {
+                    return Ok(text.then_some("No pending approval requests"));
+                };
+                let _guard = relay.decisions.lock().await;
+                let req = relay
+                    .slots
+                    .lock()
+                    .await
+                    .get(&id)
+                    .filter(|p| p.seq == seq)
+                    .cloned();
+                let Some(req) = req else {
+                    return Ok(text.then_some("That approval is no longer pending"));
+                };
+                let approve = matches!(decision, ApprovalDecision::Approve);
+                let Ok(already) =
+                    write_approval_decision(&req.session_db, &approver, &req.request_id, decision)
+                        .await
+                else {
+                    // Never reinsert: the timeout watcher may have retired this prompt.
+                    error!("Failed to record Discord approval decision");
+                    return Ok(Some(APPROVAL_WRITE_FAILED));
+                };
+                let mut slots = relay.slots.lock().await;
+                if slots.get(&id).is_some_and(|p| p.seq == seq) {
+                    slots.remove(&id);
+                }
+                Ok(match already {
+                    Some(ApprovalDecision::TimedOut) => {
+                        Some("⌛ That approval had already expired — the tool was not run")
+                    }
+                    Some(_) => text.then_some("That approval had already been answered"),
+                    None if !text => None,
+                    None if approve => Some("✅ Approved"),
+                    None => Some("❌ Denied"),
+                })
+            })
+            .await
+    }
+}
 
 /// Stamps [`PendingApproval::seq`]. Process-wide: prompts from every channel
 /// share one order, and only their relative order matters.
@@ -636,30 +817,19 @@ async fn write_approval_decision(
     approver: &str,
     request_id: &str,
     decision: ApprovalDecision,
-) -> Option<ApprovalDecision> {
+) -> anyhow::Result<Option<ApprovalDecision>> {
     let sid = session_db.root_id().to_string();
-    let mut session = Session::new(ConversationId(sid), session_db.clone()).await;
+    let mut session = Session::try_new(ConversationId(sid), session_db.clone()).await?;
     if let Some(already) = chaz_core::bridge::existing_decision(session.entries(), request_id) {
         info!(%request_id, ?already, "Request already resolved; not writing this answer");
-        return Some(already);
+        return Ok(Some(already));
     }
-    if let Err(e) = session
+    session
         .add_entry(chaz_core::bridge::approval_decision_entry(
             approver, request_id, decision,
         ))
-        .await
-    {
-        error!("Failed to write approval decision for {request_id}: {e}");
-    }
-    None
-}
-
-/// What the channel is told when an answer arrives for a request that is
-/// already closed. `None` when the answer simply lost a race with another
-/// human's, which needs no explanation.
-fn already_resolved_notice(already: &ApprovalDecision) -> Option<String> {
-    matches!(already, ApprovalDecision::TimedOut)
-        .then(|| "⌛ That approval had already expired — the tool was not run".to_string())
+        .await?;
+    Ok(None)
 }
 
 /// Drop the posted prompt for a request the daemon has given up on, and tell
@@ -668,25 +838,30 @@ fn already_resolved_notice(already: &ApprovalDecision) -> Option<String> {
 /// The daemon owns the clock and has already written the `TimedOut` decision;
 /// this only renders it, the same way the watcher renders the request itself.
 async fn announce_timeout(
+    gate: watch::Receiver<bool>,
     pending: &PendingApprovals,
     http: &Http,
     channel_id: ChannelId,
     req: &chaz_core::bridge::ApprovalRequestPayload,
-) {
+) -> Option<()> {
+    // Only the HTTP request belongs inside the per-poll watch borrow.
     pending
         .slots
         .lock()
         .await
         .retain(|_, p| p.request_id != req.request_id);
-    let _ = channel_id
-        .say(
+    until_fenced(
+        gate,
+        channel_id.say(
             http,
             format!(
                 "⌛ Tool approval for `{}` expired with no answer — not approved",
                 req.tool_name
             ),
-        )
-        .await;
+        ),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Install a per-session watcher that posts each new `ApprovalRequest` entry to
@@ -704,6 +879,7 @@ async fn attach_approval_watcher(
     http: Arc<Http>,
     channel_id: ChannelId,
     pending: PendingApprovals,
+    scope: OutboundScope,
 ) -> anyhow::Result<()> {
     let sid = session_db.root_id().to_string();
     let seen: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -721,49 +897,77 @@ async fn attach_approval_watcher(
             let announced = announced.clone();
             let sid = sid.clone();
             let db = db.clone();
+            let scope = scope.clone();
             Box::pin(async move {
                 if !changed {
                     return Ok(());
                 }
-                let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
-                let mut seen = seen.lock().await;
-                let requests =
-                    chaz_core::bridge::unrendered_approval_requests(session.entries(), &seen);
-                for req in requests {
-                    seen.insert(req.request_id.clone());
-                    match channel_id.say(&http, approval_body(&req)).await {
-                        Ok(posted) => {
-                            for e in ["✅", "❌", "⏭️"] {
-                                let _ = posted
-                                    .react(&http, ReactionType::Unicode(e.to_string()))
-                                    .await;
+                let Some(_active) = scope.enter().await else {
+                    return Ok(());
+                };
+                while_open(scope.receiver(), async {
+                    let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
+                    let mut seen = seen.lock().await;
+                    let requests =
+                        chaz_core::bridge::unrendered_approval_requests(session.entries(), &seen);
+                    for req in requests {
+                        seen.insert(req.request_id.clone());
+                        let Some(result) = until_fenced(
+                            scope.receiver(),
+                            channel_id.say(&http, approval_body(&req)),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        match result {
+                            Ok(posted) => {
+                                for e in ["✅", "❌", "⏭️"] {
+                                    if until_fenced(
+                                        scope.receiver(),
+                                        posted.react(&http, ReactionType::Unicode(e.to_string())),
+                                    )
+                                    .await
+                                    .is_none()
+                                    {
+                                        return;
+                                    }
+                                }
+                                pending.slots.lock().await.insert(
+                                    posted.id,
+                                    PendingApproval {
+                                        session_db: db.clone(),
+                                        request_id: req.request_id,
+                                        channel_id,
+                                        seq: NEXT_PROMPT_SEQ.fetch_add(1, Ordering::Relaxed),
+                                    },
+                                );
                             }
-                            pending.slots.lock().await.insert(
-                                posted.id,
-                                PendingApproval {
-                                    session_db: db.clone(),
-                                    request_id: req.request_id,
-                                    channel_id,
-                                    seq: NEXT_PROMPT_SEQ.fetch_add(1, Ordering::Relaxed),
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            error!("Failed to post approval prompt: {e}");
-                            seen.remove(&req.request_id); // retry on next write
+                            Err(e) => {
+                                error!("Failed to post approval prompt: {e}");
+                                seen.remove(&req.request_id); // retry on next write
+                            }
                         }
                     }
-                }
 
-                let mut announced = announced.lock().await;
-                for req in chaz_core::bridge::unannounced_timeouts(session.entries(), &announced) {
-                    announced.insert(req.request_id.clone());
-                    info!(
-                        session = %sid, request_id = %req.request_id, tool = %req.tool_name,
-                        "Daemon timed out an approval; telling the channel"
-                    );
-                    announce_timeout(&pending, &http, channel_id, &req).await;
-                }
+                    let mut announced = announced.lock().await;
+                    for req in
+                        chaz_core::bridge::unannounced_timeouts(session.entries(), &announced)
+                    {
+                        announced.insert(req.request_id.clone());
+                        info!(
+                            session = %sid, request_id = %req.request_id, tool = %req.tool_name,
+                            "Daemon timed out an approval; telling the channel"
+                        );
+                        if announce_timeout(scope.receiver(), &pending, &http, channel_id, &req)
+                            .await
+                            .is_none()
+                        {
+                            return;
+                        }
+                    }
+                })
+                .await;
                 Ok(())
             })
         })
@@ -775,123 +979,872 @@ async fn attach_approval_watcher(
 /// Approve or deny the oldest pending tool-approval request for a channel — the
 /// `!chaz approve` / `!chaz deny` text path.
 async fn resolve_pending_approval(
+    scope: &OutboundScope,
     http: &Http,
     channel_id: ChannelId,
     pending: &PendingApprovals,
-    approver: &str,
+    approver: String,
     approve: bool,
-) {
-    let resolved = {
-        let mut p = pending.slots.lock().await;
-        let message_id = chaz_core::bridge::oldest_pending(
-            p.iter().map(|(id, pa)| (*id, pa.channel_id, pa.seq)),
-            &channel_id,
-        );
-        message_id.and_then(|id| p.remove(&id))
-    };
-    let Some(req) = resolved else {
-        let _ = channel_id.say(http, "No pending approval requests").await;
-        return;
-    };
+) -> anyhow::Result<()> {
     let decision = if approve {
         ApprovalDecision::Approve
     } else {
         ApprovalDecision::Deny
     };
-    let already =
-        write_approval_decision(&req.session_db, approver, &req.request_id, decision).await;
-    let label = match already.as_ref() {
-        Some(already) => already_resolved_notice(already)
-            .unwrap_or_else(|| "That approval had already been answered".to_string()),
-        None if approve => "✅ Approved".to_string(),
-        None => "❌ Denied".to_string(),
-    };
-    let _ = channel_id.say(http, label).await;
+    if let Some(label) = pending
+        .decide(scope, channel_id, None, approver, decision)
+        .await?
+    {
+        let _ = until_fenced(scope.receiver(), channel_id.say(http, label)).await;
+    }
+    Ok(())
 }
 
 /// Resolve an approval decision arriving as an emoji reaction on a prompt,
 /// ignoring the bot's own seed reactions.
 async fn handle_approval_reaction(
+    scope: &OutboundScope,
     add: Reaction,
     pending: &PendingApprovals,
     bot_id: Option<UserId>,
     allowed_users: &HashSet<u64>,
     http: &Http,
-) {
+) -> anyhow::Result<()> {
     if add.user_id == bot_id {
-        return;
+        return Ok(());
     }
     // Same gate as the message path: when an allow-list is configured, only
     // those users may resolve an approval. Without this, any channel member
     // could ✅ a privileged tool call.
     let reactor = add.user_id.map(|u| u.get());
     if !allowed_users.is_empty() && !reactor.is_some_and(|u| allowed_users.contains(&u)) {
-        return;
+        return Ok(());
     }
     let ReactionType::Unicode(emoji) = &add.emoji else {
-        return;
+        return Ok(());
     };
     let decision = match emoji.as_str() {
         "✅" => ApprovalDecision::Approve,
         "❌" => ApprovalDecision::Deny,
         "⏭" | "⏭️" => ApprovalDecision::ApproveAll,
-        _ => return,
+        _ => return Ok(()),
     };
-    let Some(req) = pending.slots.lock().await.remove(&add.message_id) else {
-        return;
-    };
+    let channel_id = add.channel_id;
+    let message_id = add.message_id;
     let approver = add
         .user_id
         .map(|u| u.to_string())
         .unwrap_or_else(|| "discord-user".to_string());
-    info!(channel = %add.channel_id, request_id = %req.request_id, ?decision, "Approval decision via reaction");
-    let already =
-        write_approval_decision(&req.session_db, &approver, &req.request_id, decision).await;
-    if let Some(notice) = already.as_ref().and_then(already_resolved_notice) {
-        let _ = add.channel_id.say(http, notice).await;
+    let notice = pending
+        .decide(scope, channel_id, Some(message_id), approver, decision)
+        .await?;
+    if let Some(notice) = notice {
+        let _ = until_fenced(scope.receiver(), channel_id.say(http, notice)).await;
     }
+    Ok(())
+}
+
+async fn send_chunk(
+    gate: watch::Receiver<bool>,
+    http: Arc<Http>,
+    channel_id: ChannelId,
+    chunk: chaz_core::bridge::delivery::OutboundChunk,
+) -> anyhow::Result<()> {
+    info!("→ Discord({channel_id}): {}", chunk.body.replace('\n', " "));
+    let send = retry_outbound_chunk(
+        || {
+            let message = CreateMessage::new()
+                .content(chunk.body.clone())
+                .nonce(Nonce::String(chunk.idempotency_key.clone()))
+                .enforce_nonce(true);
+            let http = http.clone();
+            async move { channel_id.send_message(&http, message).await.map(|_| ()) }
+        },
+        is_transient_discord_send_error,
+    );
+    until_fenced(gate, send)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Discord delivery fenced"))??;
+    Ok(())
 }
 
 /// Discord rejects messages longer than 2000 characters (counted as Unicode
 /// scalar values, not bytes). Outbound bodies are split to fit this ceiling.
 const DISCORD_MESSAGE_LIMIT: usize = 2000;
 
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    // Drop the watch read guard before awaiting shard cleanup.
+    let _ = shutdown.wait_for(|stop| *stop).await;
+}
+
+// Serialize each HTTP poll with the generation's watch write. A biased
+// select alone leaves a gap between checking the fence and polling a send.
+// Only wrap transport work here: never hold a watch borrow across an await
+// or re-enter this same watch from within the polled future.
+async fn until_fenced<T>(
+    mut shutdown: watch::Receiver<bool>,
+    request: impl Future<Output = T>,
+) -> Option<T> {
+    let gate = shutdown.clone();
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        () = stopped(&mut shutdown) => None,
+        result = std::future::poll_fn(|cx| {
+            let fenced = gate.borrow();
+            if *fenced {
+                return std::task::Poll::Ready(None);
+            }
+            request.as_mut().poll(cx).map(Some)
+        }) => result,
+    }
+}
+
+// Serenity dispatches callbacks in separate tasks. Check the sticky fence
+// before the first poll (including local commands that never touch the DB),
+// and stop pending handlers while the shard manager closes the gateway.
+async fn while_open(mut shutdown: watch::Receiver<bool>, event: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = stopped(&mut shutdown) => {}
+        () = event => {}
+    }
+}
+
+// Serenity borrows its event handler. Keep an owned handle for work that
+// must outlive the callback and its isolated transport runtime.
+struct Gateway(Arc<Handler>);
+
 #[async_trait]
-impl EventHandler for Handler {
+impl EventHandler for Gateway {
     async fn message(&self, ctx: Context, msg: Message) {
-        if let Err(e) = self.handle_message(&ctx, &msg).await {
-            error!(channel = %msg.channel_id, "Discord inbound error: {e}");
-        }
+        while_open(self.0.scope.receiver(), async {
+            if let Err(e) = self.0.handle_message(&ctx.http, &msg).await {
+                error!(channel = %msg.channel_id, "Discord inbound error: {e}");
+            }
+        })
+        .await;
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
-        info!(bot = %ready.user.name, "Discord bridge connected");
-        // Remember our own id so we ignore the seed reactions we post on
-        // approval prompts.
-        *self.bot_id.lock().await = Some(ready.user.id);
-        // Reattach already-bound channels so the daemon's scheduled output
-        // flows without an inbound message first.
-        self.reattach_existing_channels(ctx.http.clone()).await;
+        while_open(self.0.scope.receiver(), async {
+            info!(bot = %ready.user.name, "Discord bridge connected");
+            // Remember our own id so we ignore the seed reactions we post on
+            // approval prompts.
+            *self.0.bot_id.lock().await = Some(ready.user.id);
+            // Reattach already-bound channels so the daemon's scheduled output
+            // flows without an inbound message first.
+            self.0.reattach_existing_channels(ctx.http.clone()).await;
+        })
+        .await;
     }
 
     /// ✅/❌/⏭️ on a posted approval prompt is the primary approve path. Look the
     /// reacted-to message up in `pending` and write the decision back into its
     /// session DB.
     async fn reaction_add(&self, ctx: Context, add: Reaction) {
-        let bot_id = *self.bot_id.lock().await;
-        handle_approval_reaction(add, &self.pending, bot_id, &self.allowed_users, &ctx.http).await;
+        while_open(self.0.scope.receiver(), async {
+            let bot_id = *self.0.bot_id.lock().await;
+            let channel_id = add.channel_id;
+            if let Err(e) = handle_approval_reaction(
+                &self.0.scope,
+                add,
+                &self.0.pending,
+                bot_id,
+                &self.0.allowed_users,
+                &ctx.http,
+            )
+            .await
+            {
+                error!(channel = %channel_id, "Discord approval reaction error: {e}");
+            }
+        })
+        .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{charge_message_quota, first_delivery, is_transient_discord_send_error};
+    use super::*;
 
+    use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
     use reqwest::{Method, StatusCode};
     use serenity::http::{ErrorResponse, HttpError as SerenityHttpError};
-    use serenity::model::id::MessageId;
-    use std::collections::{HashMap, HashSet};
-    use tokio::sync::Mutex;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn gateway_fence_rejects_local_commands_even_in_late_callbacks() {
+        let (stop, gate) = tokio::sync::watch::channel(false);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, pending) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            super::while_open(gate.clone(), async { replies.push(super::help_text()) }).await;
+            super::while_open(gate.clone(), async {
+                started.send(()).unwrap();
+                pending.await.unwrap();
+                replies.push(super::help_text());
+            })
+            .await;
+            super::while_open(gate, async { replies.push(super::help_text()) }).await;
+            replies
+        });
+        ready.await.unwrap();
+        stop.send_replace(true);
+        let _ = resume.send(());
+        assert_eq!(worker.await.unwrap(), [super::help_text()]);
+    }
+
+    const APPROVAL_TEST_DEADLINE: Duration = Duration::from_secs(5);
+    const TEST_CHANNEL: ChannelId = ChannelId::new(7);
+    const TEST_PROMPT: MessageId = MessageId::new(8);
+    const TEST_REQUEST: &str = "test-request";
+
+    async fn pending_prompt() -> (Instance, eidetica::Database, PendingApprovals) {
+        let (instance, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("peer", "test-password"),
+        )
+        .await
+        .unwrap();
+        let key = user.get_default_key().unwrap();
+        let db = user.create_database(Doc::new(), &key).await.unwrap();
+        let pending = Arc::new(ApprovalRelay {
+            decisions: Mutex::default(),
+            slots: Mutex::new(HashMap::from([(
+                TEST_PROMPT,
+                PendingApproval {
+                    session_db: db.clone(),
+                    request_id: TEST_REQUEST.into(),
+                    channel_id: TEST_CHANNEL,
+                    seq: 0,
+                },
+            )])),
+        });
+        (instance, db, pending)
+    }
+
+    async fn approval_callback(
+        scope: &OutboundScope,
+        http: &Http,
+        pending: &PendingApprovals,
+        reaction: bool,
+    ) -> anyhow::Result<()> {
+        if reaction {
+            let add = serenity::json::from_str(
+                r#"{"user_id":"9","channel_id":"7","message_id":"8","emoji":{"name":"❌"},"burst":false,"type":0}"#,
+            )
+            .unwrap();
+            handle_approval_reaction(
+                scope,
+                add,
+                pending,
+                Some(UserId::new(10)),
+                &HashSet::from([9]),
+                http,
+            )
+            .await
+        } else {
+            resolve_pending_approval(scope, http, TEST_CHANNEL, pending, "9".into(), true).await
+        }
+    }
+
+    async fn offline_discord_http() -> (TcpListener, Http) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("offline")
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .ratelimiter_disabled(true)
+            .build();
+        (listener, http)
+    }
+
+    async fn inbound_server() -> (Instance, Arc<Server>) {
+        use chaz_core::{
+            agent::{Agent, AgentRegistry},
+            agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
+            extension::ExtensionHub,
+            hosted_index::HostedIndex,
+            security::{LeakDetector, LeakPolicy, SecurityContext},
+            session::SessionRegistry,
+            tool::{ToolPolicyRegistry, ToolRegistry},
+            tool_host::NativeToolHost,
+        };
+
+        let (instance, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("inbound", "test-password"),
+        )
+        .await
+        .unwrap();
+        let config = AgentDbConfig::default();
+        let (db, pubkey) = create_agent_db(
+            &mut user,
+            "default",
+            &config,
+            &AgentMeta {
+                display_name: Some("default".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        instance.enable_sync().await.unwrap();
+        let agents = Arc::new(AgentRegistry::default());
+        agents
+            .register(Agent::from_db_config("default", &config))
+            .unwrap();
+        let registry = Arc::new(
+            SessionRegistry::new(instance.clone(), user, agents.clone())
+                .await
+                .unwrap(),
+        );
+        let index = HostedIndex::empty("agent");
+        index.register(DbEntry {
+            db_id: db.id(),
+            pubkey,
+            display_name: "default".into(),
+        });
+        let secrets = SecretStore::new(registry.chaz_peer().clone()).await;
+        let server = Server::new(
+            registry,
+            agents,
+            index,
+            HostedIndex::empty("bank"),
+            HostedIndex::empty("skill_bank"),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(ToolPolicyRegistry::empty()),
+            SecurityContext {
+                leak_detector: LeakDetector::new(LeakPolicy::default()),
+                auto_approved_tools: HashSet::new(),
+                approval_callback: None,
+            },
+            HashMap::new(),
+            Default::default(),
+            Arc::new(NativeToolHost::new()),
+            Arc::new(ExtensionHub::new()),
+            BackendManager::new(&None, secrets),
+            Arc::new(chaz_core::mcp::McpRegistry::new()),
+            None,
+        );
+        (instance, server)
+    }
+
+    async fn inbound_handler(server: Arc<Server>) -> (watch::Sender<bool>, Arc<Handler>) {
+        let (stop, gate) = watch::channel(false);
+        let secrets = SecretStore::new(server.registry().chaz_peer().clone()).await;
+        let handler = Handler {
+            scope: OutboundScope::new(gate),
+            server,
+            login_id: "test-login".into(),
+            owning_agent: "default".into(),
+            secrets,
+            config: Config::default(),
+            allowed_users: Default::default(),
+            attached: Default::default(),
+            seen_messages: Default::default(),
+            message_counts: Default::default(),
+            pending: Arc::default(),
+            bot_id: Default::default(),
+        };
+        (stop, Arc::new(handler))
+    }
+
+    fn inbound_message(id: u64, content: &str) -> Message {
+        let mut msg = Message::default();
+        msg.id = MessageId::new(id);
+        msg.channel_id = TEST_CHANNEL;
+        msg.author.id = UserId::new(9);
+        msg.author.name = "test-user".into();
+        msg.content = content.into();
+        msg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_name_command_drains_alias_and_metadata_without_reply() {
+        timeout(Duration::from_secs(10), async {
+            let (_instance, server) = inbound_server().await;
+            let (listener, http) = offline_discord_http().await;
+            let http = Arc::new(http);
+            let (stop, handler) = inbound_handler(server.clone()).await;
+            let msg = inbound_message(11, "!chaz name retained-alias");
+            tokio::task::yield_now().await;
+            let mut callback = Box::pin(while_open(handler.scope.receiver(), async {
+                handler.handle_message(&http, &msg).await.unwrap();
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            // Admit the real command, then fence before the parent task can
+            // run. A binding-only handoff would lose the rename at this point.
+            assert!(callback.as_mut().poll(&mut cx).is_pending());
+            stop.send_replace(true);
+            assert!(callback.as_mut().poll(&mut cx).is_ready());
+            drop(callback);
+
+            let mut drain = Box::pin(handler.scope.drain());
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+            drain.await;
+
+            let registry = server.registry();
+            let (_, db) = registry
+                .find_channel_session(
+                    &handler.owning_agent_entry().unwrap(),
+                    &handler.login_id,
+                    "discord",
+                    &handler.login_id,
+                    &TEST_CHANNEL.get().to_string(),
+                )
+                .await
+                .unwrap()
+                .expect("drain must leave a published session");
+            assert_eq!(
+                registry.find_by_name("retained-alias").await.unwrap(),
+                Some(db.root_id().to_string())
+            );
+            assert_eq!(
+                chaz_core::session::read_meta_from_db(&db)
+                    .await
+                    .name
+                    .as_deref(),
+                Some("retained-alias")
+            );
+            assert!(std::pin::pin!(listener.accept()).poll(&mut cx).is_pending());
+        })
+        .await
+        .expect("fenced rename must drain without waiting for a Discord reply");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_message_callbacks_leave_admitted_inbounds_for_drain() {
+        for after_publication in [false, true] {
+            assert!(
+                timeout(Duration::from_secs(10), canceled_inbound(after_publication))
+                    .await
+                    .is_ok(),
+                "inbound timed out (after_publication={after_publication})"
+            );
+        }
+    }
+
+    async fn canceled_inbound(after_publication: bool) {
+        let (_instance, server) = inbound_server().await;
+        let (_listener, http) = offline_discord_http().await;
+        let http = Arc::new(http);
+        let (stop, handler) = inbound_handler(server.clone()).await;
+        let agent = handler.owning_agent_entry().unwrap();
+        let channel = TEST_CHANNEL.get().to_string();
+        let registry = server.registry();
+        let login = &handler.login_id;
+        let find = || registry.find_channel_session(&agent, login, "discord", login, &channel);
+        let gate = if after_publication {
+            Some(handler.attached.lock().await)
+        } else {
+            None
+        };
+
+        let first = inbound_message(11, "first inbound");
+        tokio::task::yield_now().await;
+        let mut callback = Box::pin(while_open(handler.scope.receiver(), async {
+            handler.record_message(http.clone(), &first).await.unwrap();
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // The first poll registers the work, but its spawned task cannot run
+        // until this test yields on the current-thread runtime.
+        assert!(callback.as_mut().poll(&mut cx).is_pending());
+        let published = if after_publication {
+            Some(loop {
+                if let Some((conv, db)) = find().await.unwrap() {
+                    let session = Session::try_new(conv, db.clone()).await.unwrap();
+                    assert!(
+                        session.entries().is_empty(),
+                        "inbound must wait for attachment"
+                    );
+                    break db.root_id().to_string();
+                }
+                tokio::task::yield_now().await;
+            })
+        } else {
+            None
+        };
+        stop.send_replace(true);
+        assert!(callback.as_mut().poll(&mut cx).is_ready());
+        drop(callback);
+        let mut drained = Box::pin(handler.scope.drain());
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
+        drop(gate);
+        drained.await;
+
+        let (_, db) = find()
+            .await
+            .unwrap()
+            .expect("drain must leave a published session");
+        let sid = db.root_id().to_string();
+        if let Some(published) = published {
+            assert_eq!(published, sid);
+        }
+
+        let second = inbound_message(12, "second inbound");
+        assert!(handler.record_message(http.clone(), &second).await.is_err());
+        let (_next_stop, next) = inbound_handler(server.clone()).await;
+        next.record_message(http, &second).await.unwrap();
+        let (conv, db) = find().await.unwrap().unwrap();
+        assert_eq!(db.root_id().to_string(), sid);
+        let session = Session::try_new(conv, db).await.unwrap();
+        let inbounds: Vec<_> = session
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let source = entry.routing.as_ref()?.source.as_ref()?;
+                (source.transport == "discord"
+                    && source.login_id == login.as_str()
+                    && source.channel == channel)
+                    .then_some((source.message_id.as_deref(), entry.content.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            inbounds,
+            [
+                (Some("11"), "first inbound"),
+                (Some("12"), "second inbound")
+            ]
+        );
+        assert_eq!(
+            registry
+                .find_sessions_by_source(&format!("discord:{channel}"))
+                .await
+                .unwrap(),
+            [sid],
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admitted_text_never_moves_to_a_replacement_prompt() {
+        for reaction in [false, true] {
+            let (_instance, db, pending) = pending_prompt().await;
+            let (_listener, http) = offline_discord_http().await;
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            // No yield on this current-thread runtime until both callbacks are
+            // gone. The parent cannot have run either decision yet.
+            if reaction {
+                let mut deny = Box::pin(approval_callback(&scope, &http, &pending, true));
+                assert!(deny.as_mut().poll(&mut cx).is_pending());
+            }
+            let mut approve = Box::pin(approval_callback(&scope, &http, &pending, false));
+            assert!(approve.as_mut().poll(&mut cx).is_pending());
+            drop(approve);
+            {
+                let mut slots = pending.slots.try_lock().unwrap();
+                if !reaction {
+                    // The timeout watcher retires the original before the parent runs.
+                    slots.remove(&TEST_PROMPT);
+                }
+                slots.insert(
+                    MessageId::new(11),
+                    PendingApproval {
+                        session_db: db.clone(),
+                        request_id: "replacement".into(),
+                        channel_id: TEST_CHANNEL,
+                        seq: 1,
+                    },
+                );
+            }
+            stop.send_replace(true);
+            timeout(APPROVAL_TEST_DEADLINE, scope.drain())
+                .await
+                .unwrap();
+            let session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+            assert_eq!(
+                chaz_core::bridge::existing_decision(session.entries(), "replacement"),
+                None
+            );
+            assert_eq!(session.entries().len(), usize::from(reaction));
+            assert!(pending.slots.lock().await.contains_key(&MessageId::new(11)));
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_approval_callbacks_leave_the_prompt_untouched() {
+        let (_instance, db, pending) = pending_prompt().await;
+        let (_listener, http) = offline_discord_http().await;
+        let (_stop, gate) = watch::channel(true);
+        let scope = OutboundScope::new(gate);
+        for reaction in [false, true] {
+            assert!(
+                approval_callback(&scope, &http, &pending, reaction)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(pending.slots.lock().await.contains_key(&TEST_PROMPT));
+        let session = Session::try_new(ConversationId(db.root_id().to_string()), db)
+            .await
+            .unwrap();
+        assert!(session.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_approval_writes_do_not_acknowledge_or_consume_the_prompt() {
+        let (instance, db, pending) = pending_prompt().await;
+        let read_only = eidetica::Database::open(&instance, db.root_id())
+            .await
+            .unwrap();
+        pending
+            .slots
+            .lock()
+            .await
+            .get_mut(&TEST_PROMPT)
+            .unwrap()
+            .session_db = read_only;
+        check_detached_failure_logs(&pending).await;
+        let (_stop, gate) = watch::channel(false);
+        let scope = OutboundScope::new(gate);
+        for id in [None, Some(TEST_PROMPT)] {
+            let notice = pending
+                .decide(
+                    &scope,
+                    TEST_CHANNEL,
+                    id,
+                    "9".into(),
+                    ApprovalDecision::Approve,
+                )
+                .await
+                .unwrap();
+            assert_eq!(notice, Some(APPROVAL_WRITE_FAILED));
+        }
+        let sid = ConversationId(db.root_id().to_string());
+        assert!(
+            Session::try_new(sid.clone(), db.clone())
+                .await
+                .unwrap()
+                .entries()
+                .is_empty()
+        );
+        pending
+            .slots
+            .lock()
+            .await
+            .get_mut(&TEST_PROMPT)
+            .unwrap()
+            .session_db = db.clone();
+        let notice = pending
+            .decide(
+                &scope,
+                TEST_CHANNEL,
+                None,
+                "9".into(),
+                ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+        assert_eq!(notice, Some("❌ Denied"));
+        let session = Session::try_new(sid, db).await.unwrap();
+        assert_eq!(
+            chaz_core::bridge::existing_decision(session.entries(), TEST_REQUEST),
+            Some(ApprovalDecision::Deny)
+        );
+    }
+
+    // Exercise the detached failure before retrying the same read-only prompt,
+    // so parallel tests don't race to register the same tracing callsite.
+    async fn check_detached_failure_logs(pending: &PendingApprovals) {
+        let (_listener, http) = offline_discord_http().await;
+        let (stop, gate) = watch::channel(false);
+        let scope = OutboundScope::new(gate);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut inbound = Box::pin(scope.register(observe_inbound("record message", async {
+                Err::<(), _>(anyhow::anyhow!("private-body"))
+            })));
+            let mut approval = Box::pin(approval_callback(&scope, &http, pending, false));
+            assert!(inbound.as_mut().poll(&mut cx).is_pending());
+            assert!(approval.as_mut().poll(&mut cx).is_pending());
+        }
+        stop.send_replace(true);
+        timeout(APPROVAL_TEST_DEADLINE, scope.drain())
+            .await
+            .unwrap();
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        assert!(events.contains("Discord inbound operation failed"));
+        assert!(events.contains("Failed to record Discord approval decision"));
+        assert!(!events.contains("private-body"));
+        assert!(!events.contains(TEST_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn canceled_approval_callbacks_leave_admitted_decisions_for_drain() {
+        for (reaction, expected) in [
+            (false, ApprovalDecision::Approve),
+            (true, ApprovalDecision::Deny),
+        ] {
+            let (_instance, db, pending) = pending_prompt().await;
+            let (_listener, http) = offline_discord_http().await;
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate);
+            // Poll once without yielding to the registered parent task.
+            let mut callback = Box::pin(approval_callback(&scope, &http, &pending, reaction));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(callback.as_mut().poll(&mut cx).is_pending());
+            drop(callback);
+            stop.send_replace(true);
+            let mut drained = Box::pin(scope.drain());
+            assert!(drained.as_mut().poll(&mut cx).is_pending());
+            assert!(pending.slots.try_lock().unwrap().contains_key(&TEST_PROMPT));
+            timeout(APPROVAL_TEST_DEADLINE, drained).await.unwrap();
+            assert!(pending.slots.lock().await.is_empty());
+            let session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+            assert_eq!(
+                chaz_core::bridge::existing_decision(session.entries(), TEST_REQUEST),
+                Some(expected),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fencing_cancels_inflight_approval_replies_without_the_callback_guard() {
+        use tokio::io::AsyncReadExt;
+
+        for (reaction, has_prompt) in [(false, false), (false, true), (true, true)] {
+            let (_instance, db, pending) = pending_prompt().await;
+            if reaction {
+                // Reactions only reply if the daemon already timed out the request.
+                assert_eq!(
+                    write_approval_decision(
+                        &db,
+                        "daemon",
+                        TEST_REQUEST,
+                        ApprovalDecision::TimedOut
+                    )
+                    .await
+                    .unwrap(),
+                    None,
+                );
+            } else if !has_prompt {
+                pending.slots.lock().await.clear();
+            }
+            let (listener, http) = offline_discord_http().await;
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate);
+            let mut callback = Box::pin(approval_callback(&scope, &http, &pending, reaction));
+            // Hold the HTTP response back and fence only once a real POST is in flight.
+            // Poll the inner callback directly so while_open cannot hide an unfenced send.
+            let _socket = timeout(APPROVAL_TEST_DEADLINE, async {
+                let request = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut method = [0; 5];
+                    socket.read_exact(&mut method).await.unwrap();
+                    assert_eq!(&method, b"POST ");
+                    socket
+                };
+                tokio::select! {
+                    socket = request => socket,
+                    result = &mut callback => panic!("approval callback exited before POST: {result:?}"),
+                }
+            }).await.unwrap();
+            stop.send_replace(true);
+            timeout(APPROVAL_TEST_DEADLINE, callback)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_stops_approval_writes_seed_reactions_and_chunk_sends() {
+        use chaz_core::bridge::{approval_request_entry, delivery::OutboundChunk};
+        use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (instance, mut user) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::with_password("peer", "test-password"),
+        )
+        .await
+        .unwrap();
+        let key = user.get_default_key().unwrap();
+        // Both abnormal fencing and ordinary stop publish the same sticky bit.
+        for seed in [false, true] {
+            let db = user.create_database(Doc::new(), &key).await.unwrap();
+            let (listener, http) = offline_discord_http().await;
+            let http = Arc::new(http);
+            let (stop, gate) = watch::channel(false);
+            let scope = OutboundScope::new(gate.clone());
+            let pending = Arc::new(ApprovalRelay::default());
+            let channel = ChannelId::new(7);
+            attach_approval_watcher(&db, http.clone(), channel, pending.clone(), scope.clone())
+                .await
+                .unwrap();
+            let request = || {
+                approval_request_entry(
+                    "default",
+                    &ToolApprovalInfo {
+                        name: "test".into(),
+                        arguments_display: "{}".into(),
+                        risk_level: RiskLevel::High,
+                    },
+                    Duration::from_secs(300),
+                )
+                .1
+            };
+            let mut session =
+                Session::new(ConversationId(db.root_id().to_string()), db.clone()).await;
+            let entry = request();
+            let writer = tokio::spawn(async move {
+                session.add_entry(entry).await.unwrap();
+                session
+            });
+            let accept = async || {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let size = socket.read(&mut bytes).await.unwrap();
+                (socket, String::from_utf8_lossy(&bytes[..size]).into_owned())
+            };
+            let deadline = Duration::from_secs(5);
+            let (mut prompt, head) = timeout(deadline, accept()).await.unwrap();
+            assert!(head.starts_with("POST "));
+            let _reaction = if seed {
+                let mut message = Message::default();
+                message.id = MessageId::new(8);
+                message.channel_id = channel;
+                let body = serenity::json::to_string(&message).unwrap();
+                prompt.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                let (socket, head) = timeout(deadline, accept()).await.unwrap();
+                assert!(head.starts_with("PUT ") && head.contains("/reactions/"));
+                Some(socket)
+            } else {
+                None
+            };
+            let chunk = || OutboundChunk {
+                body: "reply".into(),
+                idempotency_key: "nonce".into(),
+                matrix_reply: None,
+            };
+            let sending = tokio::spawn(send_chunk(gate.clone(), http.clone(), channel, chunk()));
+            let (_socket, head) = timeout(deadline, accept()).await.unwrap();
+            assert!(head.starts_with("POST "));
+            stop.send_replace(true);
+            timeout(deadline, scope.drain()).await.unwrap();
+            assert!(timeout(deadline, sending).await.unwrap().unwrap().is_err());
+            let mut session = timeout(deadline, writer).await.unwrap().unwrap();
+            session.add_entry(request()).await.unwrap();
+            assert!(send_chunk(gate, http, channel, chunk()).await.is_err());
+            assert!(pending.slots.lock().await.is_empty());
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        drop(instance);
+    }
 
     /// Build a `serenity::Error` shaped as the SDK surfaces a failed send:
     /// `Http(UnsuccessfulRequest(ErrorResponse))` carrying the given status.

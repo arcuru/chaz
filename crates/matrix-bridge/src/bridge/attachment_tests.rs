@@ -17,6 +17,17 @@ const LOGIN: &str = "@bot:example.com";
 const ROOM: &str = "!one:example.com";
 const OTHER_ROOM: &str = "!two:example.com";
 
+fn channels(stopped: tokio::sync::watch::Receiver<bool>) -> Channels {
+    Channels {
+        outbound: OutboundScope::new(stopped.clone()),
+        ack_gate: Default::default(),
+        bindings: Arc::new(Mutex::new(Some(HashMap::new()))),
+        stopped,
+        observer_tasks: Default::default(),
+        feedback: Default::default(),
+    }
+}
+
 struct Fixture {
     _instance: Instance,
     registry: Arc<SessionRegistry>,
@@ -119,6 +130,7 @@ impl Fixture {
             session_db_id: db.root_id().to_string(),
             active: Mutex::new(true),
             stop,
+            ack_gate: Default::default(),
             feedback: Default::default(),
         })
     }
@@ -148,12 +160,7 @@ async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
         .await
         .unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let attached = Arc::new(Channels {
-        bindings: Mutex::new(Some(HashMap::new())),
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
-    });
+    let attached = Arc::new(channels(stopped));
     let startup = Arc::new(HashMap::from([(
         ROOM.into(),
         Arc::new(bootstrap::StartupRoom::default()),
@@ -399,6 +406,7 @@ async fn outbound_route_refuses_both_ambiguities_and_explicit_detach_restores_or
                     RoomTarget::timeline(room.clone()),
                     route.clone(),
                     chunk,
+                    OutboundScope::new(route.stop.subscribe()),
                 ))
             }
         },
@@ -635,6 +643,7 @@ async fn detach_stops_delivery_and_approval_observers_without_history_replay() {
                     RoomTarget::timeline(room.clone()),
                     route.clone(),
                     chunk,
+                    OutboundScope::new(route.stop.subscribe()),
                 ))
             }
         },
@@ -802,10 +811,8 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     let store = clear::Store::new(&server, LOGIN.into());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let attached = Arc::new(Channels {
-        bindings: Mutex::new(None), // fail at install, after the durable replacement
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
+        bindings: Arc::new(Mutex::new(None)), // fail at install, after the durable replacement
+        ..channels(stopped)
     });
     let approvals = Arc::new(ApprovalRelay {
         slots: Mutex::default(),
@@ -954,12 +961,7 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
         };
         let server = fx.server().await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let attached = Arc::new(Channels {
-            bindings: Mutex::new(Some(HashMap::new())),
-            stopped,
-            observer_tasks: Default::default(),
-            feedback: Default::default(),
-        });
+        let attached = Arc::new(channels(stopped));
         let pending = Arc::new(ApprovalRelay {
             slots: Mutex::new(HashMap::new()),
         });
@@ -1085,12 +1087,7 @@ async fn reattach_waits_for_the_old_observers_to_finish() {
     let server = fx.server().await;
     let (http, room) = mock_room().await;
     let (_stop, stopped) = tokio::sync::watch::channel(false);
-    let attached = Arc::new(Channels {
-        bindings: Mutex::new(Some(HashMap::new())),
-        stopped,
-        observer_tasks: Default::default(),
-        feedback: Default::default(),
-    });
+    let attached = Arc::new(channels(stopped));
     let pending = Arc::new(ApprovalRelay {
         slots: Mutex::new(HashMap::new()),
     });
@@ -1259,6 +1256,369 @@ async fn approval_reaction_cannot_resolve_another_rooms_request() {
 }
 
 #[tokio::test]
+async fn matrix_response_stop_drains_only_acknowledged_chunks() {
+    use std::time::Duration;
+
+    for acknowledged in [false, true] {
+        let fx = Fixture::new().await;
+        let db = fx.bound().await;
+        let server = fx.server().await;
+        let (http, room) = mock_room().await;
+        if !acknowledged {
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/.*"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"event_id":"$late"}))
+                        .set_delay(Duration::from_secs(60)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&http)
+                .await;
+        }
+        let attach = async || {
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let attached = Arc::new(channels(stopped));
+            attach_once(
+                &attached,
+                &db,
+                RoomTarget::timeline(room.clone()),
+                &server,
+                LOGIN,
+                "default",
+                Arc::new(ApprovalRelay {
+                    slots: Mutex::default(),
+                }),
+            )
+            .await
+            .unwrap();
+            let channel = attached
+                .bindings
+                .lock()
+                .await
+                .take()
+                .unwrap()
+                .into_values()
+                .next()
+                .unwrap();
+            (stop, channel)
+        };
+        let receipts = async || {
+            Session::new(ConversationId(db.root_id().to_string()), db.clone())
+                .await
+                .entries()
+                .iter()
+                .filter(|entry| entry.bridge_role() == Some(BridgeEventRole::Receipt))
+                .count()
+        };
+        let (stop, channel) = attach().await;
+        let route = channel.route.clone();
+        let gate = route.ack_gate.1.lock().await;
+        let write = tokio::spawn({
+            let db = db.clone();
+            async move { outbound(&db, ROOM, "response").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if acknowledged {
+                route.ack_gate.0.notified().await;
+            } else {
+                while sent(&http).await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .expect("response must reach the intended SDK boundary");
+        stop.send_replace(true);
+        let mut finish = Box::pin(channel.finish());
+        if acknowledged {
+            assert!(futures::poll!(&mut finish).is_pending());
+        }
+        drop(gate);
+        tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap();
+        write.await.unwrap();
+        assert_eq!(receipts().await, usize::from(acknowledged));
+        let (_stop, next) = tokio::time::timeout(Duration::from_secs(5), attach())
+            .await
+            .unwrap();
+        let paths: Vec<_> = http
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.url.path().to_owned())
+            .filter(|p| p.contains("/send/m.room.message/"))
+            .collect();
+        assert_eq!(paths.len(), if acknowledged { 1 } else { 2 });
+        assert_eq!(
+            paths.first(),
+            paths.last(),
+            "retry must reuse the transaction"
+        );
+        assert_eq!(receipts().await, 1);
+        next.finish().await;
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_matrix_attachment_is_reused_by_same_generation_retry() {
+    use tokio::time::{Duration, timeout};
+    const LIMIT: Duration = Duration::from_secs(5);
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(channels(stopped));
+    let pending = Arc::new(ApprovalRelay {
+        slots: Mutex::default(),
+    });
+    outbound(&db, ROOM, "response").await;
+
+    let install = || {
+        attach_once(
+            &attached,
+            &db,
+            RoomTarget::timeline(room.clone()),
+            &server,
+            LOGIN,
+            "default",
+            pending.clone(),
+        )
+    };
+    let ack = attached.ack_gate.1.lock().await;
+    let mut first = Box::pin(install());
+    tokio::select! {
+        result = &mut first => panic!("attachment finished before acknowledgement was released: {result:?}"),
+        result = timeout(LIMIT, attached.ack_gate.0.notified()) => {
+            result.expect("initial pass must reach SDK acknowledgement");
+        }
+    }
+    // A workspace timeout drops this future, not the generation or the
+    // admitted initial pass. Hold that pass at acknowledgement across retry.
+    drop(first);
+    assert!(
+        attached.bindings.try_lock().is_err(),
+        "registration must still own publication after caller cancellation"
+    );
+    let mut retry = Box::pin(install());
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(ack);
+    timeout(LIMIT, retry).await.unwrap().unwrap();
+
+    assert_eq!(attached.observer_tasks.lock().unwrap().len(), 2);
+    assert_eq!(sent(&http).await.len(), 1);
+    let channels = attached.bindings.lock().await.take().unwrap();
+    assert_eq!(channels.len(), 1);
+    channels.into_values().next().unwrap().finish().await;
+    let session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| entry.bridge_role() == Some(BridgeEventRole::Receipt))
+            .count(),
+        1
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_matrix_stop_drains_startup_ack() {
+    force_stop_after_ack(true).await;
+}
+
+#[tokio::test]
+async fn forced_matrix_stop_drains_subscription_ack() {
+    force_stop_after_ack(false).await;
+}
+
+async fn force_stop_after_ack(startup_send: bool) {
+    use tokio::time::{Duration, timeout};
+    const LIMIT: Duration = Duration::from_secs(5);
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    let (fence, receiver) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(Channels {
+        outbound: OutboundScope::new(receiver),
+        ..channels(stopped)
+    });
+    let generation = attached.outbound.clone();
+    let ack = attached.ack_gate.clone();
+    let held = ack.1.lock().await;
+    let lifetime = ChannelLifetime {
+        stop,
+        tasks: attached.observer_tasks.clone(),
+    };
+    let install = {
+        let server = server.clone();
+        let client = room.client();
+        move |attached: AttachedChannels| async move {
+            attach_registered_channels(
+                &server,
+                &client,
+                &attached,
+                LOGIN,
+                "default",
+                Arc::new(ApprovalRelay {
+                    slots: Mutex::default(),
+                }),
+                &workspace::RoomIndex::default(),
+                &StartupRooms::default(),
+                true,
+            )
+            .await;
+        }
+    };
+    if startup_send {
+        outbound(&db, ROOM, "response").await;
+    }
+    let (retired, startup_stopped) = tokio::sync::oneshot::channel();
+    let transport = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let mut startup = JoinSet::new();
+            startup.spawn(install(attached.clone()));
+            if startup_send {
+                attached.outbound.stopped().await;
+                lifetime.stop.send_replace(true);
+                startup.shutdown().await;
+                retired.send(()).unwrap();
+            } else {
+                startup.join_next().await.unwrap().unwrap();
+                outbound(&db, ROOM, "response").await;
+            }
+            // Forced teardown drops these without AttachedChannel::finish.
+            std::future::pending::<()>().await;
+            drop((lifetime, attached));
+        }
+    });
+    timeout(LIMIT, ack.0.notified())
+        .await
+        .expect("SDK acknowledged the send");
+    fence.send_replace(true);
+    if startup_send {
+        timeout(LIMIT, startup_stopped).await.unwrap().unwrap();
+    }
+    transport.abort();
+    assert!(transport.await.unwrap_err().is_cancelled());
+    let drain = generation.drain();
+    tokio::pin!(drain);
+    assert!(
+        futures::poll!(drain.as_mut()).is_pending(),
+        "replacement must wait for persistence"
+    );
+    drop(held);
+    timeout(LIMIT, drain).await.unwrap();
+    let session = Session::new(ConversationId(db.root_id().to_string()), db.clone()).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.bridge_role() == Some(BridgeEventRole::Receipt)
+                    && entry.routing.as_ref().and_then(|r| r.reply_to.as_deref())
+                        == Some("response")
+            })
+            .count(),
+        1
+    );
+
+    // Fresh attachment must find the progress, not just the shared receipt.
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let next = Arc::new(channels(stopped));
+    attach_once(
+        &next,
+        &db,
+        RoomTarget::timeline(room),
+        &server,
+        LOGIN,
+        "default",
+        Arc::new(ApprovalRelay {
+            slots: Mutex::default(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent(&http).await.len(), 1);
+    for binding in next.bindings.lock().await.take().unwrap().into_values() {
+        binding.finish().await;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_matrix_abort_releases_pending_delivery_retry() {
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            "/_matrix/client/v3/rooms/.*/send/m.room.message/.*",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN", "error": "offline"
+        })))
+        .with_priority(1)
+        .mount(&http)
+        .await;
+    outbound(&db, ROOM, "pending").await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(channels(stopped));
+    let lifetime = ChannelLifetime {
+        stop,
+        tasks: attached.observer_tasks.clone(),
+    };
+    attach_once(
+        &attached,
+        &db,
+        RoomTarget::timeline(room),
+        &server,
+        LOGIN,
+        "default",
+        Arc::new(ApprovalRelay {
+            slots: Mutex::new(HashMap::new()),
+        }),
+    )
+    .await
+    .unwrap();
+    let channels = attached.bindings.lock().await.take().unwrap();
+    let delivery = &channels.values().next().unwrap().delivery;
+    assert_eq!(sent(&http).await.len(), 1);
+    assert!(Arc::strong_count(delivery) > 1, "retry must own delivery");
+    let weak = Arc::downgrade(delivery);
+
+    // An aborted bridge drops its lifetime without running AttachedChannel::finish.
+    // Keep the old Instance alive, as on a latched generation fault.
+    let bridge = tokio::spawn(async move {
+        let _lifetime = lifetime;
+        std::future::pending::<()>().await;
+    });
+    bridge.abort();
+    assert!(bridge.await.unwrap_err().is_cancelled());
+    delivery.run_pass().await;
+    drop(channels);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired retry must release delivery rather than reschedule");
+    assert!(db.instance().is_ok());
+    assert_eq!(sent(&http).await.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
     use std::time::Duration;
 
@@ -1283,12 +1643,7 @@ async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
             .mount(&http)
             .await;
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let attached = Arc::new(Channels {
-            bindings: Mutex::new(Some(HashMap::new())),
-            stopped,
-            observer_tasks: Default::default(),
-            feedback: Default::default(),
-        });
+        let attached = Arc::new(channels(stopped));
         attach_once(
             &attached,
             &db,

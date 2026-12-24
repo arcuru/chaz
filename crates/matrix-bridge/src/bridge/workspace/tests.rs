@@ -733,6 +733,127 @@ async fn repeated_and_concurrent_delivery_of_one_request_creates_one_chat() {
 }
 
 #[tokio::test]
+async fn installed_workspace_disconnect_shares_the_probe_recovery_epoch() {
+    use chaz_core::instance::{
+        CleanupCause, ServiceGeneration, retire_service_connection, supervise_service,
+    };
+    use eidetica::service::ServiceServer;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct Installed<'a> {
+        client: Instance,
+        failure: Option<anyhow::Error>,
+        cleanups: &'a StdMutex<Vec<CleanupCause>>,
+        fault: &'a Notify,
+    }
+    impl ServiceGeneration for Installed<'_> {
+        fn instance(&self) -> Instance {
+            self.client.clone()
+        }
+        async fn finished(&mut self) -> anyhow::Result<()> {
+            // The transport task has already returned, before the next probe.
+            Err(self.failure.take().unwrap())
+        }
+        async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+            self.cleanups.lock().unwrap().push(cause);
+            if cause == CleanupCause::ServiceProbeFailed {
+                self.fault.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    let h = harness("12").await;
+    h.setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("workspace.sock");
+    let service = ServiceServer::bind(h._instance.clone(), &socket)
+        .await
+        .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(service.run(stopped));
+    let cleanups = StdMutex::new(Vec::new());
+    let fault = Notify::new();
+    let installed = async |disconnect: bool| {
+        let client = Instance::connect(format!("unix://{}", socket.display()))
+            .await
+            .unwrap();
+        let user = client.login_account("t", "test-password").await.unwrap();
+        let store = WorkspaceStore::new(
+            user.open_database(h.store.db.root_id()).await.unwrap(),
+            LOGIN,
+        );
+        if disconnect {
+            retire_service_connection(&client);
+        }
+        let agent = if disconnect { AGENT } else { "wrong-agent" };
+        let failure = open(&store, &h.hs, &h.reg, agent, Some(MANAGER))
+            .await
+            .err()
+            .expect("workspace open must fail");
+        Installed {
+            client,
+            failure: Some(failure),
+            cleanups: &cleanups,
+            fault: &fault,
+        }
+    };
+    let mut permanent = installed(false).await;
+    let error = supervise_service(
+        &mut permanent,
+        || async { panic!("identity failure rebuilt") },
+        std::future::pending,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("workspace identity differs"));
+    assert_eq!(
+        cleanups.lock().unwrap().pop(),
+        Some(CleanupCause::GenerationFinished)
+    );
+
+    let mut first = installed(true).await;
+    let mut replacement = Some(installed(true).await);
+    let shutdown = Notify::new();
+    let run = supervise_service(
+        &mut first,
+        || std::future::ready(Ok(replacement.take().expect("second disconnect rebuilt"))),
+        || async {
+            shutdown.notified().await;
+            None
+        },
+    );
+    tokio::pin!(run);
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("exited before shutdown: {result:?}"),
+            () = fault.notified() => shutdown.notify_one(),
+        }
+        run.await.unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *cleanups.lock().unwrap(),
+        [
+            CleanupCause::GenerationReplacement,
+            CleanupCause::ServiceProbeFailed
+        ]
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("before a successful post-reconciliation probe")
+    );
+    drop(stop);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_lost_create_response_is_reconciled_never_reposted() {
     use eidetica::service::ServiceServer;
     use std::os::unix::fs::PermissionsExt;

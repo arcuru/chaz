@@ -80,6 +80,73 @@ Interrupted turns are displayed by `/interrupted` and run only after an
 explicit `/retry <request_id>`; Chaz never automatically replays a possibly
 completed model/tool effect.
 
+### When the Eidetica service stops answering
+
+| Condition                                           | What the daemon does                                       |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| Socket closes                                       | Tear down, reconnect with bounded backoff, reconcile       |
+| Pre-login service open takes more than 120 seconds  | Generation fault: close the socket; do not log in or retry |
+| A liveness read gets no answer within 120 seconds   | Generation fault: retire the connection, stop, stay down   |
+| The socket fails again before recovery is confirmed | Generation fault: no further automatic rebuild             |
+| A probe started after reconciliation succeeds       | Recovery re-armed; a later disconnect reconnects again     |
+
+At daemon startup or during reconnect, the socket open, handshake and first
+instance metadata read share one 120-second deadline. Shutdown can cancel this
+phase immediately because login and data writes have not started. If shutdown
+interrupts service open or runtime construction, the daemon may exit with a
+nonzero status.
+
+After opening the socket, the daemon checks its service connection about once a second with a cheap
+read-only request. All requests share one ordered connection, so one stuck
+response can hold up later reads even while the daemon looks like it is still
+running. The 120-second deadline turns that into a visible fault. It is an
+operational failure threshold, not a latency target, and it never applies to
+writes.
+
+A fault is logged at `ERROR` before any cleanup. The daemon then cancels its
+runtime work and retires the connection, so queued requests fail immediately.
+A write that was already sent may or may not have committed; Chaz does not
+replay it. Cleanup is local only: per-session shutdown
+hooks, which need the database, are skipped. The process keeps running but
+stops serving until it is restarted, instead of rebuilding into the same stuck
+work in a loop.
+
+A rebuilt runtime counts as recovered only after its processing gate opens
+and each eligible session in its initial catalog has had a first adoption
+attempt, followed by a successful liveness check. New sessions can still be
+picked up during that scan. A check that started during the scan does not
+count: a disconnect can itself end the last adoption attempt. Until a fresh
+check succeeds, one more failure is terminal.
+
+Recovering from a fault:
+
+1. Find the fault in the daemon log:
+
+   ```text
+   ERROR chaz_core::instance: Eidetica service generation faulted; retiring connection. Queued requests fail; started writes may or may not have committed and are not replayed. Runtime stays stopped until restart error="Eidetica service unresponsive: instance metadata probe did not answer within 120s"
+   WARN chaz_core::server::build: Faulted runtime cleaned up locally; session shutdown hooks skipped
+   ERROR chaz_core::instance: Faulted generation cleaned up; degraded until restart
+   ```
+
+   If the fault happened before login, the error instead identifies the service
+   open. There is no runtime from that attempt to clean up:
+
+   ```text
+   error="Eidetica service unresponsive: service open (handshake and instance metadata) did not answer within 120s"
+   ```
+
+   A connection that keeps dropping while the rebuilt runtime starts reports
+   this cause instead:
+
+   ```text
+   error="Eidetica service failed again before a successful post-reconciliation probe; not rebuilding: ..."
+   ```
+
+2. Check the Eidetica service logs for the cause. Once resolved, restart the
+   Chaz daemon (for example `systemctl --user restart chaz-daemon`).
+3. Check `/interrupted` in affected sessions and `/retry <request_id>` only
+   the turns you want to run again.
+
 Ticket/bootstrap and daemon sync administration commands fail on a service
 client before mutation and direct the operator to run them on the Eidetica
 owner. Ordinary session, agent, approval, and user-level sync-preference data

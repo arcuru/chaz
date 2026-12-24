@@ -1,6 +1,7 @@
 //! One coherent workspace snapshot per login, in the never-synced bridge peer DB.
 
 use anyhow::{Context, bail, ensure};
+use chaz_core::instance::TransportStartupReadError;
 use eidetica::Database;
 use eidetica::crdt::{Doc, doc::Value};
 use eidetica::store::{DocStore, StoreError};
@@ -30,8 +31,15 @@ impl WorkspaceStore {
     }
 
     pub(super) async fn load(&self) -> anyhow::Result<Option<WorkspaceState>> {
-        let txn = self.db.new_transaction().await?;
-        let store = txn.get_store::<DocStore>(STORE).await?;
+        let txn = self
+            .db
+            .new_transaction()
+            .await
+            .map_err(TransportStartupReadError)?;
+        let store = txn
+            .get_store::<DocStore>(STORE)
+            .await
+            .map_err(TransportStartupReadError)?;
         let value = match store.get(&self.key).await {
             Ok(value) => value,
             Err(e)
@@ -40,7 +48,7 @@ impl WorkspaceStore {
             {
                 return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(TransportStartupReadError(e).into()),
         };
         match value {
             Value::Text(json) => serde_json::from_str(&json).map_err(Into::into),

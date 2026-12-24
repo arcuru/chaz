@@ -94,7 +94,9 @@ With `execution: executor`, this runs schedules, the routine engine, and the
 agent loop with no user interface, logging to stdout for systemd, a container,
 or a supervisor to collect. It stops cleanly on Ctrl-C or `SIGTERM`. A daemon
 using a `unix://` Eidetica service reconnects after transient service restarts,
-tearing down its old runtime before creating the replacement.
+tearing down its old runtime before creating the replacement. A service that
+stays connected but stops answering is reported as a fault instead; see
+[When the Eidetica service stops answering](configuration.md#when-the-eidetica-service-stops-answering).
 
 Direct-owner transport bridges sync against this process. Service-client
 bridges instead connect to the same Eidetica service login.

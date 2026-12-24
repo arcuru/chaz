@@ -355,7 +355,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let t = Instant::now();
-    let connected = instance::connect(&config).await?;
+    let startup = instance::ServiceStartup::default();
+    let connected = if daemon_mode {
+        startup.connect(&config).await?
+    } else {
+        instance::connect(&config).await?
+    };
     let capabilities = connected.capabilities;
     info!(
         elapsed_ms = t.elapsed().as_millis() as u64,
@@ -419,15 +424,18 @@ async fn main() -> anyhow::Result<()> {
             server::McpReadiness::Deferred,
         )
     };
-    let mut built = Some(
-        server::build(
-            &mut config,
-            connected.instance,
-            connected.user,
-            build_options,
-        )
-        .await?,
+    let instance = connected.instance.clone();
+    let build = server::build(
+        &mut config,
+        connected.instance,
+        connected.user,
+        build_options,
     );
+    let mut built = Some(if daemon_mode {
+        startup.build(instance, build).await?
+    } else {
+        build.await?
+    });
     let server = built.as_ref().unwrap().server.clone();
     let secret_store = built.as_ref().unwrap().secret_store.clone();
     info!(
@@ -459,8 +467,13 @@ async fn main() -> anyhow::Result<()> {
         // work continues, then explicitly settle the owned runtime below.
         info!("chaz daemon ready; waiting for shutdown signal");
         if capabilities.ownership() == instance::InstanceOwnership::Service {
-            supervise_daemon_service(config.clone(), config_path.clone(), built.take().unwrap())
-                .await?;
+            supervise_daemon_service(
+                config.clone(),
+                config_path.clone(),
+                built.take().unwrap(),
+                startup,
+            )
+            .await?;
             return Ok(());
         }
         let _ = instance::wait_for_shutdown().await;
@@ -493,20 +506,24 @@ async fn supervise_daemon_service(
     config: Config,
     config_path: PathBuf,
     mut built: server::BuiltServer,
+    startup: instance::ServiceStartup,
 ) -> anyhow::Result<()> {
+    let listener = startup.clone();
     let config = Arc::new(config);
     instance::supervise_service(
         &mut built,
         move || {
             let config = config.clone();
             let config_path = config_path.clone();
+            let startup = startup.clone();
             async move {
-                let connected = instance::connect(&config).await?;
+                let connected = startup.connect(&config).await?;
                 // A rebuild applies the same first-boot reconcile to a fresh
                 // copy of the parsed configuration; nothing here mutates the
                 // file or the previous generation's view of it.
                 let mut config = (*config).clone();
-                let replacement = server::build(
+                let instance = connected.instance.clone();
+                let build = server::build(
                     &mut config,
                     connected.instance,
                     connected.user,
@@ -516,12 +533,11 @@ async fn supervise_daemon_service(
                         Vec::new(),
                         server::McpReadiness::Deferred,
                     ),
-                )
-                .await?;
-                Ok(replacement)
+                );
+                startup.build(instance, build).await
             }
         },
-        instance::wait_for_shutdown,
+        || listener.shutdown(),
     )
     .await
 }
