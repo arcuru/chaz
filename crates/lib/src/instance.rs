@@ -242,6 +242,13 @@ impl ServiceGeneration for crate::server::BuiltServer {
         std::future::pending().await
     }
     async fn shutdown(&mut self, cause: CleanupCause) -> Result<(), String> {
+        // Only the installed daemon uses BuiltServer as its generation. A
+        // replacement request (or an I/O error) alone doesn't prove loss.
+        // Keep the decision across cancellation and explicit cleanup retries.
+        self.disconnected |= self
+            .instance()
+            .remote_connection()
+            .is_some_and(|c| c.is_closed());
         self.try_shutdown_with_cause(cause).await
     }
 }
