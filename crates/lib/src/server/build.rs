@@ -363,6 +363,7 @@ pub struct BuiltServer {
     pub secret_store: security::SecretStore,
     tasks: Vec<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     server_slot: crate::instance::ServerSlot,
+    pub(crate) disconnected: bool,
 }
 
 impl BuiltServer {
@@ -373,21 +374,45 @@ impl BuiltServer {
     }
 
     pub(crate) async fn try_shutdown_with_cause(&self, cause: CleanupCause) -> Result<(), String> {
+        if self.disconnected {
+            // The SDK has already fenced the socket and woken its waiters.
+            // Fence local work too, before the first fallible or async step.
+            self.server.begin_shutdown();
+        }
         self.server.mcp_registry().begin_close()?;
         self.server_slot.clear();
+        if self.disconnected {
+            // Stop producers before taking the final session snapshot.
+            self.stop_background_tasks().await;
+            self.server.shutdown().await;
+        }
         let cause = cause.as_str();
         let start = Instant::now();
         info!(cause, "Registered-session cleanup begin");
         let sessions = self.server.registered_session_ids().await;
         for session in sessions {
-            self.server.deregister_session(&session).await;
+            if self.disconnected {
+                // Auxiliary tasks are joined; hook context needs a live DB.
+                self.server.remove_session_runtime(&session).await;
+            } else {
+                self.server.deregister_session(&session).await;
+            }
         }
         info!(
             cause,
             elapsed_ms = start.elapsed().as_millis() as u64,
             "Registered-session cleanup end"
         );
-        self.server.shutdown().await;
+        if !self.disconnected {
+            self.server.shutdown().await;
+            self.stop_background_tasks().await;
+        }
+        self.server.mcp_registry().shutdown().await?;
+        info!("Runtime cleanup complete");
+        Ok(())
+    }
+
+    async fn stop_background_tasks(&self) {
         for slot in &self.tasks {
             let mut slot = slot.lock().await;
             if let Some(task) = slot.as_mut() {
@@ -396,9 +421,6 @@ impl BuiltServer {
                 slot.take();
             }
         }
-        self.server.mcp_registry().shutdown().await?;
-        info!("Runtime cleanup complete");
-        Ok(())
     }
 
     /// Terminal callers keep this generation in place until explicit cleanup
@@ -992,6 +1014,7 @@ pub async fn build(
             .map(|task| tokio::sync::Mutex::new(Some(task)))
             .collect(),
         server_slot,
+        disconnected: false,
     })
 }
 
