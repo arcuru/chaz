@@ -27,7 +27,9 @@ use chaz_core::bridge::outbound::{
 };
 use chaz_core::bridge::process::OutboundScope;
 use chaz_core::bridge::{ApprovalDecision, Bridge, inbound_user_entry};
-use chaz_core::commands::{self, CommandContext, CommandOutcome, Parsed};
+use chaz_core::commands::{
+    self, Command, CommandContext, CommandOutcome, ExtensionsAction, Parsed,
+};
 use chaz_core::config::Config;
 use chaz_core::hosted_index::DbEntry;
 use chaz_core::security::SecretStore;
@@ -177,7 +179,11 @@ impl Handler {
 
     /// Inbound path, fallible so the trait method can log uniformly. Returns
     /// `Ok(())` for ignored messages (bot/self/not-allowed).
-    async fn handle_message(self: &Arc<Self>, ctx: &Context, msg: &Message) -> anyhow::Result<()> {
+    async fn handle_message(
+        self: &Arc<Self>,
+        http: &Arc<Http>,
+        msg: &Message,
+    ) -> anyhow::Result<()> {
         // Never react to bots (covers our own messages and other integrations).
         if msg.author.bot {
             return Ok(());
@@ -202,7 +208,7 @@ impl Handler {
                 (r.is_empty() || r.starts_with(char::is_whitespace)).then(|| r.trim().to_string())
             })
         {
-            return self.handle_command(ctx, msg, &inner).await;
+            return self.handle_command(http, msg, &inner).await;
         }
 
         // Per-user quota, the same `message_limit` the Matrix bridge enforces:
@@ -219,7 +225,7 @@ impl Handler {
             if let Some(result) = until_fenced(
                 self.scope.receiver(),
                 msg.channel_id.say(
-                    &ctx.http,
+                    http,
                     format!(
                         "!chaz Error: you have used up your message limit of {limit} messages."
                     ),
@@ -232,7 +238,7 @@ impl Handler {
             return Ok(());
         }
 
-        self.record_message(ctx.http.clone(), msg).await
+        self.record_message(http.clone(), msg).await
     }
 
     // Creation can write long before add_entry. Admit the whole operation
@@ -419,17 +425,14 @@ impl Handler {
     /// shared parser/dispatch — the same grammar Matrix and the TUI use.
     async fn handle_command(
         self: &Arc<Self>,
-        ctx: &Context,
+        http: &Http,
         msg: &Message,
         inner: &str,
     ) -> anyhow::Result<()> {
         let verb = inner.split_whitespace().next().unwrap_or("");
         if verb.is_empty() || verb == "help" {
-            if let Some(result) = until_fenced(
-                self.scope.receiver(),
-                msg.channel_id.say(&ctx.http, help_text()),
-            )
-            .await
+            if let Some(result) =
+                until_fenced(self.scope.receiver(), msg.channel_id.say(http, help_text())).await
             {
                 result?;
             }
@@ -438,7 +441,7 @@ impl Handler {
         if verb == "approve" || verb == "deny" {
             return resolve_pending_approval(
                 &self.scope,
-                &ctx.http,
+                http,
                 msg.channel_id,
                 &self.pending,
                 msg.author.id.to_string(),
@@ -455,14 +458,14 @@ impl Handler {
             // Unreachable: `slash` always has a leading `/`.
             Parsed::NotCommand => return Ok(()),
         };
-        self.render_outcome(ctx, msg.channel_id, outcome).await;
+        self.render_outcome(http, msg.channel_id, outcome).await;
         Ok(())
     }
 
     /// Run a parsed shared command against this channel's session.
     async fn dispatch_shared(
         self: &Arc<Self>,
-        cmd: commands::Command,
+        cmd: Command,
         channel_id: ChannelId,
     ) -> anyhow::Result<CommandOutcome> {
         let channel = channel_id.get().to_string();
@@ -472,15 +475,30 @@ impl Handler {
                 self.owning_agent
             )));
         };
-        // A command can create a channel too. Drain the binding, not
-        // arbitrary command execution or the gateway reply.
         let handler = self.clone();
-        let (_, session_db) = self
-            .scope
-            .register(observe_inbound("bind command channel", async move {
-                handler.channel_session(&agent_entry, &channel).await
-            }))
-            .await?;
+        let binding = observe_inbound("bind command channel", async move {
+            handler.channel_session(&agent_entry, &channel).await
+        });
+        // Keep one admission across binding and a durable command's writes.
+        // In particular, renaming commits the alias before updating metadata.
+        if drains_shared_command(&cmd) {
+            let handler = self.clone();
+            return self
+                .scope
+                .register(async move {
+                    let (_, db) = binding.await?;
+                    Ok(handler.run_shared(cmd, db).await)
+                })
+                .await;
+        }
+
+        // Even a read-only command can create a binding, but its dispatch
+        // (and every Discord reply) remains owned by the fenced callback.
+        let (_, db) = self.scope.register(binding).await?;
+        Ok(self.run_shared(cmd, db).await)
+    }
+
+    async fn run_shared(&self, cmd: Command, session_db: eidetica::Database) -> CommandOutcome {
         let session_db_id = session_db.root_id().to_string();
         let backend = BackendManager::new(&self.config.backends, self.secrets.clone());
         let meta = chaz_core::session::read_meta_from_db(&session_db).await;
@@ -498,11 +516,11 @@ impl Handler {
             current_agent: agent.as_ref().map_or("", |agent| agent.name.as_str()),
             session_name: meta.name.as_deref(),
         };
-        Ok(commands::dispatch(cmd, &ctx).await)
+        commands::dispatch(cmd, &ctx).await
     }
 
     /// Render a [`CommandOutcome`] to the channel.
-    async fn render_outcome(&self, ctx: &Context, channel_id: ChannelId, outcome: CommandOutcome) {
+    async fn render_outcome(&self, http: &Http, channel_id: ChannelId, outcome: CommandOutcome) {
         let text = match outcome {
             CommandOutcome::Text(t) => t,
             CommandOutcome::Error(e) => format!("!chaz Error: {e}"),
@@ -528,12 +546,56 @@ impl Handler {
             }
             CommandOutcome::Quit => return,
         };
-        if let Some(Err(e)) =
-            until_fenced(self.scope.receiver(), channel_id.say(&ctx.http, text)).await
+        if let Some(Err(e)) = until_fenced(self.scope.receiver(), channel_id.say(http, text)).await
         {
             error!("Failed to send command response: {e}");
         }
     }
+}
+
+/// Local mutations that can finish without waiting for another peer or an
+/// executor. Keep remote imports, executor result waits, and open-ended
+/// extension dispatch out of the drain until their writes can be separated.
+fn drains_shared_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::NewSession(_)
+            | Command::NameSession(_)
+            | Command::ClearSessionName
+            | Command::DescribeSession(_)
+            | Command::ClearSessionDescription
+            | Command::Share
+            | Command::SessionUnshare
+            | Command::Stop
+            | Command::AgentAdd(_)
+            | Command::AgentRemove(_)
+            | Command::AgentUpdatePin(_)
+            | Command::AgentSetHost(_)
+            | Command::AgentSetBurst(_)
+            | Command::AgentNew { .. }
+            | Command::AgentShare(_)
+            | Command::AgentDelete(_)
+            | Command::AgentUnshare(_)
+            | Command::AgentSet { .. }
+            | Command::AgentReload(_)
+            | Command::AgentProject(_)
+            | Command::AgentInvite { .. }
+            | Command::AgentRevokePeer { .. }
+            | Command::AgentRehost { .. }
+            | Command::SharingApprove(_)
+            | Command::SharingReject(_)
+            | Command::Extensions(
+                ExtensionsAction::MigrateSettings
+                    | ExtensionsAction::Add(..)
+                    | ExtensionsAction::Remove(..)
+                    | ExtensionsAction::Set { .. }
+                    | ExtensionsAction::Reset { .. }
+            )
+            | Command::Model(Some(_))
+            | Command::AgentModel { .. }
+            | Command::Role(Some(_))
+            | Command::SetBackend { .. }
+    )
 }
 
 fn is_transient_discord_send_error(error: &serenity::Error) -> bool {
@@ -1057,7 +1119,7 @@ struct Gateway(Arc<Handler>);
 impl EventHandler for Gateway {
     async fn message(&self, ctx: Context, msg: Message) {
         while_open(self.0.scope.receiver(), async {
-            if let Err(e) = self.0.handle_message(&ctx, &msg).await {
+            if let Err(e) = self.0.handle_message(&ctx.http, &msg).await {
                 error!(channel = %msg.channel_id, "Discord inbound error: {e}");
             }
         })
@@ -1297,6 +1359,59 @@ mod tests {
         msg.author.name = "test-user".into();
         msg.content = content.into();
         msg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_name_command_drains_alias_and_metadata_without_reply() {
+        timeout(Duration::from_secs(10), async {
+            let (_instance, server) = inbound_server().await;
+            let (listener, http) = offline_discord_http().await;
+            let http = Arc::new(http);
+            let (stop, handler) = inbound_handler(server.clone()).await;
+            let msg = inbound_message(11, "!chaz name retained-alias");
+            tokio::task::yield_now().await;
+            let mut callback = Box::pin(while_open(handler.scope.receiver(), async {
+                handler.handle_message(&http, &msg).await.unwrap();
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            // Admit the real command, then fence before the parent task can
+            // run. A binding-only handoff would lose the rename at this point.
+            assert!(callback.as_mut().poll(&mut cx).is_pending());
+            stop.send_replace(true);
+            assert!(callback.as_mut().poll(&mut cx).is_ready());
+            drop(callback);
+
+            let mut drain = Box::pin(handler.scope.drain());
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+            drain.await;
+
+            let registry = server.registry();
+            let (_, db) = registry
+                .find_channel_session(
+                    &handler.owning_agent_entry().unwrap(),
+                    &handler.login_id,
+                    "discord",
+                    &handler.login_id,
+                    &TEST_CHANNEL.get().to_string(),
+                )
+                .await
+                .unwrap()
+                .expect("drain must leave a published session");
+            assert_eq!(
+                registry.find_by_name("retained-alias").await.unwrap(),
+                Some(db.root_id().to_string())
+            );
+            assert_eq!(
+                chaz_core::session::read_meta_from_db(&db)
+                    .await
+                    .name
+                    .as_deref(),
+                Some("retained-alias")
+            );
+            assert!(std::pin::pin!(listener.accept()).poll(&mut cx).is_pending());
+        })
+        .await
+        .expect("fenced rename must drain without waiting for a Discord reply");
     }
 
     #[tokio::test(flavor = "current_thread")]
