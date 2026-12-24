@@ -8,8 +8,15 @@ use tokio::io::AsyncReadExt;
 use tokio::time::{Instant, timeout, timeout_at};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
+    http::Method,
     matchers::{method, path},
 };
+
+#[path = "agent_restart/deadline.rs"]
+mod restart_deadline;
+use restart_deadline::{JoinObservations, StubRequest, deadline_report, stock_cli_snapshot};
+
+const FIXTURE_REPLY: &str = "fixture reply";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_model_survives_unchanged_config_process_restarts() {
@@ -38,7 +45,7 @@ async fn live_model_survives_unchanged_config_process_restarts() {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{
-            "message":{"role":"assistant","content":"fixture reply"}, "finish_reason":"stop"
+            "message":{"role":"assistant","content":FIXTURE_REPLY}, "finish_reason":"stop"
         }]})))
         .mount(&model)
         .await;
@@ -49,8 +56,9 @@ async fn live_model_survives_unchanged_config_process_restarts() {
         .await;
     let prompt_path = dir.path().join("prompt.md");
     std::fs::write(&prompt_path, "fixture prompt").unwrap();
+    let state_dir = dir.path().join("state");
     let config = json!({
-        "state_dir":dir.path().join("state"), "execution":"executor",
+        "state_dir":state_dir, "execution":"executor",
         "eidetica":{"connection":connection, "login":{"username":"fixture", "password":"test-password"}},
         "backends":[{"name":"stub", "type":"openaicompatible", "api_base":format!("{}/v1",model.uri()), "api_key":"fixture", "models":[{"name":"baseline"},{"name":"live"}]}],
         "default_agents":["chaz"]
@@ -66,7 +74,9 @@ async fn live_model_survives_unchanged_config_process_restarts() {
     let mut launches = 0;
     let mut run = |args: &[&str]| {
         launches += 1;
-        let launch = format!("child #{launches} {args:?}");
+        let ordinal = launches;
+        let is_print = args[0] == "--print";
+        let launch = format!("child #{ordinal} {args:?}");
         let mut child = tokio::process::Command::new(&binary);
         child
             .env_clear()
@@ -88,8 +98,9 @@ async fn live_model_survives_unchanged_config_process_restarts() {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let model = &model;
+        let state_dir = &state_dir;
         async move {
-            let before = stub_request_paths(model).await;
+            let before = stub_requests(model).await;
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut child = child
                 .spawn()
@@ -99,6 +110,7 @@ async fn live_model_survives_unchanged_config_process_restarts() {
             let mut stderr = child.stderr.take().unwrap();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let mut status = None;
+            let (mut stdout_eof, mut stderr_eof) = (false, false);
             // Keep bytes already read and keep the child alive for the deadline snapshot.
             let result = timeout_at(deadline, async {
                 tokio::try_join!(
@@ -106,29 +118,29 @@ async fn live_model_survives_unchanged_config_process_restarts() {
                         status = Some(child.wait().await?);
                         Ok::<_, std::io::Error>(())
                     },
-                    stdout.read_to_end(&mut out),
-                    stderr.read_to_end(&mut err),
+                    async {
+                        stdout.read_to_end(&mut out).await?;
+                        stdout_eof = true;
+                        Ok(())
+                    },
+                    async {
+                        stderr.read_to_end(&mut err).await?;
+                        stderr_eof = true;
+                        Ok(())
+                    },
                 )
             })
             .await;
             match result {
                 Ok(result) => result.unwrap_or_else(|err| panic!("{launch} (pid {pid}): {err}")),
                 Err(_) => {
-                    let requests = match (before, stub_request_paths(model).await) {
-                        (Some(before), Some(after)) if after.len() > before.len() => {
-                            format!("{:?}", &after[before.len()..])
-                        }
-                        _ => "unknown (no new requests observed or snapshot unavailable)".into(),
-                    };
-                    let exit = status.map_or_else(|| "unknown".into(), |status| status.to_string());
+                    let join =
+                        JoinObservations::new(status.is_some(), stdout_eof, stderr_eof, &out);
+                    let stock = stock_cli_snapshot(ordinal, is_print, state_dir);
+                    let after = stub_requests(model).await;
                     panic!(
-                        "{launch} (pid {pid}) exceeded 30s deadline\n\
-                         lifecycle: spawned; exit: {exit}\n\
-                         stub requests since pre-launch snapshot: {requests}\n\
-                         session prompt write, executor pickup, and stub response delivery: unknown\n\
-                         stdout: {}\nstderr: {}",
-                        captured_output(&out),
-                        captured_output(&err),
+                        "{}",
+                        deadline_report(ordinal, join, stock, before.as_deref(), after.as_deref())
                     );
                 }
             };
@@ -205,23 +217,19 @@ async fn live_model_survives_unchanged_config_process_restarts() {
     );
 }
 
-async fn stub_request_paths(model: &MockServer) -> Option<Vec<String>> {
+async fn stub_requests(model: &MockServer) -> Option<Vec<StubRequest>> {
     // Diagnostics must not wait indefinitely on the stub.
     timeout(Duration::from_millis(100), model.received_requests())
         .await
         .ok()?
-        .map(|requests| {
+        .and_then(|requests| {
             requests
                 .iter()
-                .map(|request| format!("{} {}", request.method, request.url.path()))
+                .map(|request| match (&request.method, request.url.path()) {
+                    (&Method::GET, "/v1/models") => Some(StubRequest::GetModels),
+                    (&Method::POST, "/v1/chat/completions") => Some(StubRequest::PostCompletion),
+                    _ => None,
+                })
                 .collect()
         })
-}
-
-fn captured_output(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    if bytes.is_empty() {
-        "unknown (no bytes captured)".into()
-    } else {
-        String::from_utf8_lossy(bytes)
-    }
 }
