@@ -1598,9 +1598,14 @@ eidetica:
                             if expire {
                                 let mut queued = std::pin::pin!(probe_service(&retained));
                                 assert!(futures::poll!(&mut queued).is_pending());
-                                tokio::time::pause();
-                                tokio::time::advance(Duration::from_secs(121)).await;
-                                tokio::time::resume();
+                                // Resume even if supervision stops polling this listener to drain.
+                                tokio::spawn(async {
+                                    tokio::time::pause();
+                                    tokio::time::advance(Duration::from_secs(121)).await;
+                                    tokio::time::resume();
+                                })
+                                .await
+                                .unwrap();
                                 timeout(Duration::from_secs(3), async {
                                     while !retained.remote_connection().unwrap().is_closed()
                                         || !server.registered_session_ids().await.is_empty()
