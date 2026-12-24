@@ -247,11 +247,13 @@ impl AttachedChannel {
         self.typing.finish().await;
     }
 }
+type ChannelBindings = Option<HashMap<(String, String), AttachedChannel>>;
+
 struct Channels {
     outbound: OutboundScope,
     #[cfg(test)]
     ack_gate: Arc<(Notify, Mutex<()>)>,
-    bindings: Mutex<Option<HashMap<(String, String), AttachedChannel>>>,
+    bindings: Arc<Mutex<ChannelBindings>>,
     stopped: tokio::sync::watch::Receiver<bool>,
     observer_tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
     feedback: Arc<Mutex<feedback::Feedback>>,
@@ -274,8 +276,7 @@ impl Drop for ChannelLifetime {
     }
 }
 
-/// Install durable outbound delivery and the approval watcher for a Matrix
-/// delivery target.
+/// Install durable outbound delivery for a Matrix delivery target.
 ///
 /// Thin transport adapter over [`chaz_core::bridge::delivery`]: the
 /// reconcile rule, persisted progress, retry schedule, and `[guest]`
@@ -286,53 +287,40 @@ impl Drop for ChannelLifetime {
 /// executor writes the agent's reply into the session DB, the callback fires
 /// here, and the reply lands on the target — the room's main timeline for a
 /// room-wide session, or inside its own thread for a thread session.
-async fn attach_response_callback(
+async fn attach_delivery(
     session_db: &eidetica::Database,
-    target: Arc<RoomTarget>,
+    target: &Arc<RoomTarget>,
     server: &Server,
     scope: OutboundScope,
     owning_agent: String,
-    pending: PendingApprovals,
     route: Arc<ChannelRoute>,
-) -> anyhow::Result<(Arc<DeliveryReconciler>, ApprovalWatcher)> {
-    // Same session DB, two watchers: deliver agent replies, and surface tool
-    // approval prompts the daemon proxied here.
-    let approval =
-        attach_approval_watcher(session_db, (*target).clone(), pending, route.clone()).await?;
+) -> anyhow::Result<Arc<DeliveryReconciler>> {
     let binding = DeliveryBinding::new(
         "matrix",
         &route.login_id,
         target.channel(),
         session_db.root_id().to_string(),
     );
-    let weak_target = Arc::downgrade(&target);
-    // Startup's JoinSet can abort the attachment even after SDK success.
-    // Keep the initial pass alive under the same drain as later callbacks.
-    let registration = scope.clone();
-    // Keep the reconciliation future out of the registration state carried
-    // by every attachment caller, including room clear and workspace setup.
-    let delivery = registration
-        .register(Box::pin(DeliveryReconciler::attach_scoped(
-            scope.clone(),
-            session_db.clone(),
-            DeliveryStore::new(server.registry().chaz_peer().clone()),
-            binding,
-            server.agents_arc(),
-            owning_agent,
-            |body| chunk_message_bytes(body, MATRIX_MESSAGE_LIMIT),
-            move |chunk| {
-                let target = weak_target.upgrade();
-                let route = route.clone();
-                let scope = scope.clone();
-                Box::pin(async move {
-                    let target =
-                        target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
-                    send_response_chunk((*target).clone(), route, chunk, scope).await
-                })
-            },
-        )))
-        .await?;
-    Ok((delivery, approval))
+    let weak_target = Arc::downgrade(target);
+    DeliveryReconciler::attach_scoped(
+        scope.clone(),
+        session_db.clone(),
+        DeliveryStore::new(server.registry().chaz_peer().clone()),
+        binding,
+        server.agents_arc(),
+        owning_agent,
+        |body| chunk_message_bytes(body, MATRIX_MESSAGE_LIMIT),
+        move |chunk| {
+            let target = weak_target.upgrade();
+            let route = route.clone();
+            let scope = scope.clone();
+            Box::pin(async move {
+                let target = target.ok_or_else(|| anyhow::anyhow!("Matrix channel shut down"))?;
+                send_response_chunk((*target).clone(), route, chunk, scope).await
+            })
+        },
+    )
+    .await
 }
 
 async fn send_response_chunk(
@@ -911,7 +899,7 @@ async fn detach_room_binding(
 }
 
 async fn finish_detached_route(
-    bindings: &mut Option<HashMap<(String, String), AttachedChannel>>,
+    bindings: &mut ChannelBindings,
     room_id: &str,
     session: &str,
     pending: &PendingApprovals,
@@ -1140,7 +1128,7 @@ impl Bridge for MatrixBridge {
             outbound: self.outbound,
             #[cfg(test)]
             ack_gate: Default::default(),
-            bindings: Mutex::new(Some(HashMap::new())),
+            bindings: Arc::new(Mutex::new(Some(HashMap::new()))),
             stopped,
             observer_tasks,
             feedback: Arc::new(Mutex::new(feedback::Feedback::new(
@@ -2391,12 +2379,11 @@ async fn attach_once(
     pending: PendingApprovals,
 ) -> anyhow::Result<()> {
     let key = (target.channel(), session_db.root_id().to_string());
-    let mut guard = attached.bindings.lock().await;
-    let attached_bindings = guard
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("Matrix generation stopped"))?;
+    let guard = attached.bindings.clone().lock_owned().await;
+    let mut bindings = tokio::sync::OwnedMutexGuard::try_map(guard, Option::as_mut)
+        .map_err(|_| anyhow::anyhow!("Matrix generation stopped"))?;
     anyhow::ensure!(!*attached.stopped.borrow(), "Matrix generation stopped");
-    if attached_bindings.contains_key(&key) {
+    if bindings.contains_key(&key) {
         return Ok(());
     }
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -2422,45 +2409,62 @@ async fn attach_once(
         anyhow::ensure!(!*attached.stopped.borrow(), "Matrix generation stopped");
         tasks.push(typing.abort_handle());
     }
-    let target = Arc::new(target);
-    let (reconciler, approval) = attach_response_callback(
-        session_db,
-        target.clone(),
-        server,
-        // ChannelLifetime fences retries even if abort skips AttachedChannel::finish.
-        attached.outbound.with_lifetime(attached.stopped.clone()),
-        owning_agent.to_string(),
-        pending,
-        route.clone(),
-    )
-    .await?;
+    let approval =
+        attach_approval_watcher(session_db, target.clone(), pending, route.clone()).await?;
     {
-        // Forced generation cancellation must abort this observer too, not
-        // just typing; normal detach uses its awaited per-route shutdown.
+        // Register transport tasks for forced cancellation before moving
+        // their handles to work that can outlive the transport caller.
         let mut tasks = attached.observer_tasks.lock().unwrap();
-        if *attached.stopped.borrow() {
-            reconciler.stop();
-            anyhow::bail!("Matrix generation stopped");
-        }
+        anyhow::ensure!(!*attached.stopped.borrow(), "Matrix generation stopped");
         tasks.push(approval.0.abort_handle());
     }
-    info!(
-        session_db_id = %key.1,
-        thread_root = target.thread_root().map(|root| root.as_str()),
-        room_id = %target.room().room_id(),
-        "Matrix outbound delivery installed"
-    );
-    attached_bindings.insert(
-        key,
-        AttachedChannel {
-            delivery: reconciler,
-            typing,
-            approval,
-            route,
-            _target: target,
-        },
-    );
-    Ok(())
+    let (session_db, server, owning_agent) =
+        (session_db.clone(), server.clone(), owning_agent.to_owned());
+    let stopped = attached.stopped.clone();
+    // ChannelLifetime fences retries even if abort skips AttachedChannel::finish.
+    let scope = attached.outbound.with_lifetime(stopped.clone());
+    let delivery_scope = scope.clone();
+    let target = Arc::new(target);
+    // The initial pass must drain after SDK acknowledgement, even if startup
+    // is aborted. Own the bindings lock through publication in that same
+    // task so a cancelled caller cannot race a same-generation retry. Box
+    // this work to keep reconciliation off attachment callers' stacks.
+    scope
+        .register(Box::pin(async move {
+            let delivery = attach_delivery(
+                &session_db,
+                &target,
+                &server,
+                delivery_scope,
+                owning_agent,
+                route.clone(),
+            )
+            .await?;
+            // Serialize publication with ChannelLifetime raising its fence.
+            let stopped = stopped.borrow();
+            if *stopped {
+                delivery.stop();
+                anyhow::bail!("Matrix generation stopped");
+            }
+            info!(
+                session_db_id = %key.1,
+                thread_root = target.thread_root().map(|root| root.as_str()),
+                room_id = %target.room().room_id(),
+                "Matrix outbound delivery installed"
+            );
+            bindings.insert(
+                key,
+                AttachedChannel {
+                    delivery,
+                    typing,
+                    approval,
+                    route,
+                    _target: target,
+                },
+            );
+            Ok(())
+        }))
+        .await
 }
 
 /// Install the currently unambiguous routes after startup or explicit detach.

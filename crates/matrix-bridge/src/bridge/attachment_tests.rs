@@ -21,7 +21,7 @@ fn channels(stopped: tokio::sync::watch::Receiver<bool>) -> Channels {
     Channels {
         outbound: OutboundScope::new(stopped.clone()),
         ack_gate: Default::default(),
-        bindings: Mutex::new(Some(HashMap::new())),
+        bindings: Arc::new(Mutex::new(Some(HashMap::new()))),
         stopped,
         observer_tasks: Default::default(),
         feedback: Default::default(),
@@ -811,7 +811,7 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
     let store = clear::Store::new(&server, LOGIN.into());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let attached = Arc::new(Channels {
-        bindings: Mutex::new(None), // fail at install, after the durable replacement
+        bindings: Arc::new(Mutex::new(None)), // fail at install, after the durable replacement
         ..channels(stopped)
     });
     let approvals = Arc::new(ApprovalRelay {
@@ -1362,6 +1362,69 @@ async fn matrix_response_stop_drains_only_acknowledged_chunks() {
         next.finish().await;
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn cancelled_matrix_attachment_is_reused_by_same_generation_retry() {
+    use tokio::time::{Duration, timeout};
+    const LIMIT: Duration = Duration::from_secs(5);
+    let fx = Fixture::new().await;
+    let db = fx.bound().await;
+    let server = fx.server().await;
+    let (http, room) = mock_room().await;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let attached = Arc::new(channels(stopped));
+    let pending = Arc::new(ApprovalRelay {
+        slots: Mutex::default(),
+    });
+    outbound(&db, ROOM, "response").await;
+
+    let install = || {
+        attach_once(
+            &attached,
+            &db,
+            RoomTarget::timeline(room.clone()),
+            &server,
+            LOGIN,
+            "default",
+            pending.clone(),
+        )
+    };
+    let ack = attached.ack_gate.1.lock().await;
+    let mut first = Box::pin(install());
+    tokio::select! {
+        result = &mut first => panic!("attachment finished before acknowledgement was released: {result:?}"),
+        result = timeout(LIMIT, attached.ack_gate.0.notified()) => {
+            result.expect("initial pass must reach SDK acknowledgement");
+        }
+    }
+    // A workspace timeout drops this future, not the generation or the
+    // admitted initial pass. Hold that pass at acknowledgement across retry.
+    drop(first);
+    assert!(
+        attached.bindings.try_lock().is_err(),
+        "registration must still own publication after caller cancellation"
+    );
+    let mut retry = Box::pin(install());
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(ack);
+    timeout(LIMIT, retry).await.unwrap().unwrap();
+
+    assert_eq!(attached.observer_tasks.lock().unwrap().len(), 2);
+    assert_eq!(sent(&http).await.len(), 1);
+    let channels = attached.bindings.lock().await.take().unwrap();
+    assert_eq!(channels.len(), 1);
+    channels.into_values().next().unwrap().finish().await;
+    let session = Session::new(ConversationId(db.root_id().to_string()), db).await;
+    assert_eq!(
+        session
+            .entries()
+            .iter()
+            .filter(|entry| entry.bridge_role() == Some(BridgeEventRole::Receipt))
+            .count(),
+        1
+    );
+    server.shutdown().await;
 }
 
 #[tokio::test]
