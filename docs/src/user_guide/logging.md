@@ -59,17 +59,19 @@ rather than disabling command providers or changing executor credentials.
 
 At `info` level, compare these events from the same process invocation:
 
-| Event                              | Fields                                                                          |
-| ---------------------------------- | ------------------------------------------------------------------------------- |
-| `Service shutdown signal accepted` | `signal`: `sigterm` or `ctrl_c`; `phase`: `steady_state` or `reconnect_backoff` |
-| `Registered-session cleanup begin` | `cause`                                                                         |
-| `Registered-session cleanup end`   | `cause`, `elapsed_ms`                                                           |
+| Event                              | Fields                                                                                     |
+| ---------------------------------- | ------------------------------------------------------------------------------------------ |
+| `Service shutdown signal accepted` | `signal`: `sigterm` or `ctrl_c`; `phase`: `steady_state`, `reconnect_backoff` or `stopped` |
+| `Registered-session cleanup begin` | `cause`                                                                                    |
+| `Registered-session cleanup end`   | `cause`, `elapsed_ms`                                                                      |
 
 `cause` is `terminal_shutdown` when the supervisor selects a signal during
 steady state, `shutdown_listener_ended` when that wait ends without a signal,
 `generation_replacement` before reconnect, `generation_finished` when the
 generation exits on its own, or `service_probe_failed` after a non-retryable
-probe failure. Cleanup requested outside the service supervisor uses `explicit`.
+probe failure. A [silent service](configuration.md#when-the-service-stops-answering)
+triggers `service_probe_timed_out` before the daemon waits for shutdown in the
+`stopped` phase. Cleanup requested outside the service supervisor uses `explicit`.
 
 1. For a normal steady-state stop, expect the signal event followed by both
    cleanup events, for example (timestamps and log targets omitted):

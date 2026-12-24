@@ -85,6 +85,29 @@ client before mutation and direct the operator to run them on the Eidetica
 owner. Ordinary session, agent, approval, and user-level sync-preference data
 operations continue through the service API.
 
+### When the service stops answering
+
+An unanswered probe means the daemon did not get a reply, not that the service
+or its data was lost. Chaz blocks new work, retires the connection, and drains
+in-flight work. The daemon then stays stopped, waiting for shutdown rather than
+reconnecting. Ordinary EOF still follows the reconnect path described above.
+
+| Applies to                              | Check                                                       | Fixed timeout                                 |
+| --------------------------------------- | ----------------------------------------------------------- | --------------------------------------------- |
+| Installed `chaz daemon` using `unix://` | One metadata health read on the installed connection's FIFO | 120 seconds without a reply; not configurable |
+
+1. If the health read goes unanswered for 120 seconds, the daemon logs this
+   line before cleanup:
+
+   ```text
+   Eidetica service probe unanswered for 120s; daemon stopped until restart
+   ```
+
+2. Check that the Eidetica service is healthy and review any work whose effects
+   are uncertain. Confirm what happened before retrying an interrupted turn.
+3. Explicitly stop and restart `chaz daemon` once the service is healthy.
+   Restoring the service alone does not resume work.
+
 ## Bookkeeping roots
 
 Every Chaz login has two peer-local bookkeeping databases: `chaz_group` (the session index and session names) and `chaz_peer` (credentials, peer defaults, schedule state, delivery progress and cached model metadata).
