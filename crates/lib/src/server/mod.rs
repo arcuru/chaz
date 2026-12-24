@@ -723,6 +723,9 @@ pub struct Server {
     /// startup work releases the gate. Paired with `startup_ready_flag`
     /// (the flag is the source of truth; this just avoids a poll loop).
     startup_ready_notify: Arc<tokio::sync::Notify>,
+    /// Initial resident-session attempts plus a sentinel until the first
+    /// successful catalog scan has dispatched all its watches.
+    initial_resident_attempts: AtomicUsize,
     /// Single-owner guard behind [`Server::claim_runtime`]. In-process today
     /// (a [`LocalRuntimeLease`]); the seam a daemon-arbitrated eidetica lease
     /// drops into later. See `server::runtime_lease`.
@@ -832,6 +835,7 @@ impl Server {
             // tests) never gate.
             startup_ready_flag: Arc::new(AtomicBool::new(true)),
             startup_ready_notify: Arc::new(tokio::sync::Notify::new()),
+            initial_resident_attempts: AtomicUsize::new(1),
             runtime_lease: Arc::new(LocalRuntimeLease::new()),
             runtime_mode: std::sync::RwLock::new(RuntimeMode::Auto),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -969,6 +973,12 @@ impl Server {
     /// a "reconciling agents…" status line while it returns false.
     pub fn is_startup_ready(&self) -> bool {
         self.startup_ready_flag.load(Ordering::Acquire)
+    }
+
+    /// Whether startup is ready and the executor's initial resident-session
+    /// attempts have returned. Fresh discoveries and retries do not gate this.
+    pub(crate) fn recovery_ready(&self) -> bool {
+        self.is_startup_ready() && self.initial_resident_attempts.load(Ordering::Acquire) == 0
     }
 
     /// Park until the startup gate opens. Returns immediately when ready

@@ -96,6 +96,14 @@ or a supervisor to collect. It stops cleanly on Ctrl-C or `SIGTERM`. A daemon
 using a `unix://` Eidetica service reconnects after transient service restarts,
 tearing down its old runtime before creating the replacement.
 
+`Eidetica service reconnected; runtime reconciliation pending` means the
+executor has reopened the connection. It can discover new sessions while it
+checks older ones. It logs `Eidetica service reconnected; runtime reopened and
+reconciled` only after processing is enabled, each eligible session in the
+initial catalog has had a first adoption attempt, and a new read on that
+connection succeeds. Individual sessions can still be retrying. If the service
+disconnects during these checks, the next replacement starts its own checks.
+
 Direct-owner transport bridges sync against this process. Service-client
 bridges instead connect to the same Eidetica service login.
 

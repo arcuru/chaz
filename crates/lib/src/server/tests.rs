@@ -5751,10 +5751,10 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     assert!(!client_server.is_watching_session(&sid).await);
     assert!(client_server.runtime_owner_of(&sid).is_none());
     write_user_message_with_content(&client_db, &sid, "hello resident executor").await;
-    let mut idle = std::collections::HashSet::new();
+    let mut backfill = std::collections::HashSet::from([sid.clone()]);
     for _ in 0..19 {
         let (id, _) = client_registry.create_session(Some("old")).await.unwrap();
-        idle.insert(id.0);
+        backfill.insert(id.0);
     }
 
     // Connect and construct the resident after the client has queued its turn.
@@ -5803,6 +5803,7 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     // current-thread runtime. It signals before trying to take startup_hold.
     let (adoption_tx, mut adoption_rx) = mpsc::unbounded_channel();
     executor.local_adoption_events.set(adoption_tx).unwrap();
+    assert!(!executor.recovery_ready(), "catalog has not been scanned");
     executor.start_resident_session_watcher();
     assert!(matches!(
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, adoption_rx.recv())
@@ -5833,6 +5834,8 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     })
     .await
     .expect("fresh discovery must not wait for a held startup probe");
+    assert!(executor.is_startup_ready(), "ordinary intake stays open");
+    assert!(!executor.recovery_ready(), "initial probes are still held");
     drop(startup_hold);
 
     await_call_count(&mock, 2).await;
@@ -5844,9 +5847,10 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     assert!(executor.is_watching_session(&sid).await);
     assert!(executor.runtime_owner_of(&sid).is_some());
     tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
-        while !idle.is_empty() {
+        while !backfill.is_empty() {
             if let LocalAdoptionEvent::InitiallyProbed(id) = adoption_rx.recv().await.unwrap()
-                && idle.remove(&id)
+                && backfill.remove(&id)
+                && id != sid
             {
                 assert!(executor.runtime_owner_of(&id).is_none());
                 assert!(!executor.is_watching_session(&id).await);
@@ -5854,7 +5858,12 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
         }
     })
     .await
-    .expect("idle backfill should finish without taking runtime leases");
+    .expect("initial backfill should finish");
+    assert!(executor.recovery_ready());
+    executor.mark_startup_pending();
+    assert!(!executor.recovery_ready(), "the startup gate still applies");
+    executor.mark_startup_ready();
+    assert!(executor.recovery_ready());
     let session_ref = agent_db.find_session_ref(&sid).await.unwrap().unwrap();
     assert!(
         session_ref.exposed_on.is_empty(),
