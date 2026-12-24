@@ -508,65 +508,6 @@ pub struct ReloadReport {
     pub failed: Vec<(crate::hosted_index::DbEntry, String)>,
 }
 
-/// Background half of "learn a model's context window on first use", shared by
-/// the schedule and worker turn paths (the latter runs inside a spawned task
-/// with no `&self`). No-op when `model` is empty, already has a known window,
-/// or a fetch for it is already in flight. Otherwise spawns one fetch of the
-/// backend's live catalog, slots the window into the live overlay (so the next
-/// turn budgets correctly without a restart), and persists the model to the
-/// in-use [`ModelInfoStore`](crate::model_info_store::ModelInfoStore).
-fn spawn_model_window_fetch(
-    chaz_peer: eidetica::Database,
-    inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    backend: BackendManager,
-    model: String,
-    owned_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    shutting_down: Arc<AtomicBool>,
-) {
-    if model.is_empty() || backend.context_window(&model).is_some() {
-        return;
-    }
-    {
-        let mut guard = inflight.lock().unwrap();
-        if !guard.insert(model.clone()) {
-            return; // already being fetched
-        }
-    }
-    let store = crate::model_info_store::ModelInfoStore::new(chaz_peer);
-    let task = tokio::spawn(async move {
-        match backend.fetch_models_with_info().await {
-            Ok(models) => {
-                if let Some(info) = models.into_iter().find(|m| m.id == model) {
-                    backend.insert_model_info(info.clone());
-                    if let Err(e) = store.put(&info).await {
-                        tracing::warn!(model = %model, "model info store write failed: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::debug!(model = %model, "background model info fetch failed: {e}");
-            }
-        }
-        inflight.lock().unwrap().remove(&model);
-    });
-    track_owned_task(&owned_tasks, &shutting_down, task);
-}
-
-fn track_owned_task(
-    owned_tasks: &std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    shutting_down: &AtomicBool,
-    task: tokio::task::JoinHandle<()>,
-) {
-    let mut tasks = owned_tasks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if shutting_down.load(Ordering::Acquire) {
-        task.abort();
-    }
-    // Even an aborted child may still be running until joined.
-    tasks.push(task);
-}
-
 #[cfg(test)]
 #[derive(Debug)]
 enum LocalAdoptionEvent {
@@ -726,7 +667,7 @@ pub struct Server {
     /// Single-owner guard behind [`Server::claim_runtime`]. In-process today
     /// (a [`LocalRuntimeLease`]); the seam a daemon-arbitrated eidetica lease
     /// drops into later. See `server::runtime_lease`.
-    runtime_lease: Arc<dyn RuntimeLease>,
+    runtime_lease: LocalRuntimeLease,
     /// Default runtime-ownership mode applied by [`Server::register_session`]
     /// (the back-compat wrapper). Set once at startup from `config.runtime`
     /// via [`Server::set_runtime_mode`]; a dumb bridge runs `Never`. Defaults
@@ -734,8 +675,9 @@ pub struct Server {
     runtime_mode: std::sync::RwLock<RuntimeMode>,
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
-    owned_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    owned_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     joining_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    resident_watches: Mutex<tokio::task::JoinSet<Option<String>>>,
 }
 
 impl Server {
@@ -833,12 +775,13 @@ impl Server {
             // tests) never gate.
             startup_ready_flag: Arc::new(AtomicBool::new(true)),
             startup_ready_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_lease: Arc::new(LocalRuntimeLease::new()),
+            runtime_lease: LocalRuntimeLease::new(),
             runtime_mode: std::sync::RwLock::new(RuntimeMode::Auto),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
-            owned_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            owned_tasks: std::sync::Mutex::new(Vec::new()),
             joining_tasks: Mutex::new(Vec::new()),
+            resident_watches: Mutex::new(tokio::task::JoinSet::new()),
         });
 
         // The agent-running path. `processing_loop` drains `notify_tx` and
@@ -850,9 +793,9 @@ impl Server {
         // sends behind `register_session` become harmless no-ops.
         if executor_authorized {
             let server_weak = Arc::downgrade(&server);
-            server.track_task(tokio::spawn(async move {
+            server.spawn_task(async move {
                 Server::processing_loop(server_weak, notify_rx).await;
-            }));
+            });
         }
 
         server
@@ -1065,18 +1008,16 @@ impl Server {
     }
 
     fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+        {
+            let tasks = self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            self.shutting_down.store(true, Ordering::Release);
+            for task in tasks.iter() {
+                task.abort();
+            }
+        }
         self.shutdown_notify.notify_waiters();
         if let Some(engine) = self.routine_engine() {
             engine.stop();
-        }
-        for task in self
-            .owned_tasks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-        {
-            task.abort();
         }
     }
 
@@ -1085,24 +1026,29 @@ impl Server {
     /// replacement Server is built.
     pub async fn shutdown(&self) {
         self.begin_shutdown();
-        // Keep joins on the server if supervision is cancelled. A producer
-        // being joined can still hand us an already-aborted child.
+        // Admission is closed. Keep joins on the server across cancellation.
         let mut joining = self.joining_tasks.lock().await;
-        loop {
-            joining.append(&mut self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner()));
-            if joining.is_empty() {
-                break;
-            }
-            while let Some(task) = joining.last_mut() {
-                let _ = task.await;
-                joining.pop();
-            }
+        joining.append(&mut self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner()));
+        while let Some(task) = joining.last_mut() {
+            let _ = task.await;
+            joining.pop();
         }
+        self.resident_watches.lock().await.shutdown().await;
         self.extensions.shutdown_turn_complete().await;
     }
 
-    pub(crate) fn track_task(&self, task: tokio::task::JoinHandle<()>) {
-        track_owned_task(&self.owned_tasks, &self.shutting_down, task);
+    // Tokio can poll on another thread before spawn returns. Serialize spawn,
+    // handle retention and registration publication with begin_shutdown.
+    fn admit<T>(
+        &self,
+        start: impl FnOnce(&mut Vec<tokio::task::JoinHandle<()>>) -> T,
+    ) -> Option<T> {
+        let mut tasks = self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        (!self.shutting_down.load(Ordering::Acquire)).then(|| start(&mut tasks))
+    }
+
+    pub(crate) fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.admit(|tasks| tasks.push(tokio::spawn(task)));
     }
 
     /// The running `RoutineEngine`, if one has been registered. `None`
@@ -1154,6 +1100,22 @@ impl Server {
     /// enumerating the durable catalog and reopening unrelated sessions.
     pub async fn registered_session_ids(&self) -> Vec<String> {
         self.sessions.lock().await.keys().cloned().collect()
+    }
+
+    async fn install_runtime(&self, id: String, runtime: SessionRuntime) -> anyhow::Result<()> {
+        let mut sessions = self.sessions.lock().await;
+        self.admit(|_| {
+            sessions.insert(id, runtime);
+        })
+        .ok_or_else(|| anyhow::anyhow!("server shutting down"))
+    }
+
+    async fn mark_watched(&self, id: String) -> anyhow::Result<()> {
+        let mut watched = self.watched.lock().await;
+        self.admit(|_| {
+            watched.insert(id);
+        })
+        .ok_or_else(|| anyhow::anyhow!("server shutting down"))
     }
 
     /// Load only the agents and attached banks referenced by `session_db` into
@@ -1711,14 +1673,34 @@ impl Server {
     /// select. `model` is the id as resolved for budgeting (backend-prefixed
     /// in multi-backend setups), matching `BackendManager::context_window`.
     pub fn ensure_model_window_cached(&self, backend: &BackendManager, model: &str) {
-        spawn_model_window_fetch(
-            self.registry.chaz_peer().clone(),
-            self.model_fetch_inflight.clone(),
-            backend.clone(),
-            model.to_string(),
-            self.owned_tasks.clone(),
-            self.shutting_down.clone(),
-        );
+        if model.is_empty() || backend.context_window(model).is_some() {
+            return;
+        }
+        let inflight = self.model_fetch_inflight.clone();
+        let model = model.to_string();
+        let backend = backend.clone();
+        let store = crate::model_info_store::ModelInfoStore::new(self.registry.chaz_peer().clone());
+        self.admit(|tasks| {
+            if !inflight.lock().unwrap().insert(model.clone()) {
+                return;
+            }
+            tasks.push(tokio::spawn(async move {
+                match backend.fetch_models_with_info().await {
+                    Ok(models) => {
+                        if let Some(info) = models.into_iter().find(|m| m.id == model) {
+                            backend.insert_model_info(info.clone());
+                            if let Err(e) = store.put(&info).await {
+                                tracing::warn!(model = %model, "model info store write failed: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(model = %model, "background model info fetch failed: {e}");
+                    }
+                }
+                inflight.lock().unwrap().remove(&model);
+            }));
+        });
     }
 
     /// The concrete per-turn context budget (in tokens) the runtime would
@@ -1909,24 +1891,22 @@ impl Server {
     ) -> anyhow::Result<()> {
         let session_db_id = session_db.root_id().to_string();
 
-        {
-            let mut sessions = self.sessions.lock().await;
-            sessions.insert(
-                session_db_id.clone(),
-                SessionRuntime {
-                    backend,
-                    agent_override,
-                    worker_prompt: None,
-                    worker_model: None,
-                    worker_role_suffix: None,
-                    approval_tx,
-                    call_depth: 0,
-                    max_call_depth: 0,
-                    parent_tools: None,
-                    completion_tx: None,
-                },
-            );
-        }
+        self.install_runtime(
+            session_db_id.clone(),
+            SessionRuntime {
+                backend,
+                agent_override,
+                worker_prompt: None,
+                worker_model: None,
+                worker_role_suffix: None,
+                approval_tx,
+                call_depth: 0,
+                max_call_depth: 0,
+                parent_tools: None,
+                completion_tx: None,
+            },
+        )
+        .await?;
 
         if self.is_watching_session(&session_db_id).await {
             return Ok(());
@@ -1997,7 +1977,7 @@ impl Server {
             debug!(session_db_id = %session_db_id, "No processing loop; skipping catch-up");
         }
 
-        self.watched.lock().await.insert(session_db_id.clone());
+        self.mark_watched(session_db_id.clone()).await?;
         subscription.detach();
         info!(session_db_id = %session_db_id, "Server watching session (transport)");
         Ok(())
@@ -2214,7 +2194,9 @@ impl Server {
         // per-session `Mutex<Option<OwnerId>>`; a real eidetica lease drops in
         // here later (Track D) with no caller changes.
         let owner: OwnerId = uuid::Uuid::new_v4().to_string();
-        if let Err(LeaseError::Held(holder)) = self.runtime_lease.try_claim(&session_db_id, &owner)
+        if let Err(LeaseError::Held(holder)) = self
+            .admit(|_| self.runtime_lease.try_claim(&session_db_id, &owner))
+            .ok_or_else(|| anyhow::anyhow!("server shutting down"))?
         {
             return match mode {
                 RuntimeMode::Always => Err(anyhow::anyhow!(
@@ -2379,24 +2361,22 @@ impl Server {
         let session_db_id = session_db.root_id().to_string();
         let (completion_tx, completion_rx) = mpsc::channel(1);
 
-        {
-            let mut sessions = self.sessions.lock().await;
-            sessions.insert(
-                session_db_id.clone(),
-                SessionRuntime {
-                    backend,
-                    agent_override: Some(agent_name.to_string()),
-                    worker_prompt,
-                    worker_model,
-                    worker_role_suffix,
-                    approval_tx,
-                    call_depth,
-                    max_call_depth,
-                    parent_tools: Some(parent_tools),
-                    completion_tx: Some(completion_tx),
-                },
-            );
-        }
+        self.install_runtime(
+            session_db_id.clone(),
+            SessionRuntime {
+                backend,
+                agent_override: Some(agent_name.to_string()),
+                worker_prompt,
+                worker_model,
+                worker_role_suffix,
+                approval_tx,
+                call_depth,
+                max_call_depth,
+                parent_tools: Some(parent_tools),
+                completion_tx: Some(completion_tx),
+            },
+        )
+        .await?;
 
         // Initialize the runtime before the subscription's initial Snapshot
         // can wake the child. A fresh child id does not contend for ownership.
@@ -2428,7 +2408,7 @@ impl Server {
                     return Err(error.into());
                 }
             }
-            self.watched.lock().await.insert(session_db_id.clone());
+            self.mark_watched(session_db_id.clone()).await?;
 
             info!(
                 session_db_id = %session_db_id,
@@ -2922,7 +2902,7 @@ impl Server {
                 Err(TryAcquireError::NoPermits) => {
                     let server = Arc::downgrade(self);
                     let semaphore = self.semaphore.clone();
-                    self.track_task(tokio::spawn(async move {
+                    self.spawn_task(async move {
                         let Ok(permit) = semaphore.acquire_owned().await else {
                             return;
                         };
@@ -2942,7 +2922,7 @@ impl Server {
                                 permit,
                             )
                             .await;
-                    }));
+                    });
                 }
                 Err(TryAcquireError::Closed) => {
                     self.processing.lock().await.remove(session_db_id);
@@ -3872,11 +3852,6 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
         let spawn_extensions = self.extensions.clone();
         let routine_engine = self.routine_engine().cloned();
         let max_context_tokens = agent.max_context_tokens;
-        // Captured for the background "learn this model's window" path, since
-        // the spawned task below has no `&self`.
-        let chaz_peer = self.registry.chaz_peer().clone();
-        let model_fetch_inflight = self.model_fetch_inflight.clone();
-        let owned_tasks = self.owned_tasks.clone();
         let active_extensions = self
             .active_extensions_for_agent(&session_db_id, &agent_name)
             .await;
@@ -3912,7 +3887,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
         self.observe_stop_requests(&session_db_id, &fresh, &meta)
             .await;
 
-        self.track_task(tokio::spawn(async move {
+        self.spawn_task(async move {
             let claim_db = session.database().clone();
             let incarnation = spawn.job_incarnation.clone();
             let projection = spawn.job_projection.clone();
@@ -4217,15 +4192,8 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 );
                 // First use of a model we don't have a window for yet: learn it
                 // in the background so the next turn budgets window-aware.
-                if let Some(m) = budget_model.as_deref() {
-                    spawn_model_window_fetch(
-                        chaz_peer.clone(),
-                        model_fetch_inflight.clone(),
-                        backend.clone(),
-                        m.to_string(),
-                        owned_tasks.clone(),
-                        shutting_down.clone(),
-                    );
+                if let Some(m) = budget_model.as_deref() && let Some(server) = server.upgrade() {
+                    server.ensure_model_window_cached(&backend, m);
                 }
                 let max_tokens_override = resolve_context_max_tokens(
                     &backend,
@@ -4561,7 +4529,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             if let Some(tx) = spawn.completion_tx {
                 let _ = tx.send(()).await;
             }
-        }));
+        });
     }
 }
 
