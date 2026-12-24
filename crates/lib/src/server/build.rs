@@ -377,7 +377,7 @@ impl BuiltServer {
         if self.disconnected {
             // The SDK has already fenced the socket and woken its waiters.
             // Fence local work too, before the first fallible or async step.
-            self.server.begin_shutdown();
+            self.server.begin_disconnected_shutdown();
         }
         self.server.mcp_registry().begin_close()?;
         self.server_slot.clear();
