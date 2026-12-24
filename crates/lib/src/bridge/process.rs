@@ -281,14 +281,21 @@ pub async fn publish_service_login(
     Ok(())
 }
 
-/// Admission and shutdown signal for one generation's outbound delivery.
+/// Admission refused during shutdown, distinct from a failed durable write.
+#[derive(Debug, thiserror::Error)]
+#[error("bridge delivery stopped")]
+pub struct DeliveryStopped;
+
+/// Admission and shutdown signal for one generation's delivery and inbound writes.
 #[derive(Clone)]
 pub struct OutboundScope {
     fence: watch::Receiver<bool>,
     active: Arc<RwLock<()>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl OutboundScope {
+    /// Capture the generation runtime before starting any transport callbacks.
     pub(super) fn new() -> (watch::Sender<bool>, Self) {
         let (sender, fence) = watch::channel(false);
         (
@@ -296,6 +303,7 @@ impl OutboundScope {
             Self {
                 fence,
                 active: Arc::default(),
+                runtime: tokio::runtime::Handle::current(),
             },
         )
     }
@@ -304,18 +312,23 @@ impl OutboundScope {
         *self.fence.borrow() || self.fence.has_changed().is_err()
     }
 
-    pub(super) async fn stopped(&self) {
+    pub async fn stopped(&self) {
         let _ = self.fence.clone().wait_for(|stop| *stop).await;
     }
 
     pub(super) fn enter(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
         // Only drain takes the writer. Never queue a nested first pass
         // behind a drain waiting for that same registration to finish.
-        let permit = self.active.clone().try_read_owned()?;
-        anyhow::ensure!(!self.is_stopped(), "bridge delivery stopped");
+        let permit = self
+            .active
+            .clone()
+            .try_read_owned()
+            .map_err(|_| DeliveryStopped)?;
+        anyhow::ensure!(!self.is_stopped(), DeliveryStopped);
         Ok(permit)
     }
 
+    /// After closing admission, wait for all admitted operations to finish.
     pub(super) async fn drain(&self) {
         drop(self.active.write().await);
     }
@@ -327,11 +340,12 @@ impl OutboundScope {
         work: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     ) -> anyhow::Result<T> {
         let permit = self.enter()?;
-        tokio::spawn(async move {
-            let _permit = permit;
-            work.await
-        })
-        .await?
+        self.runtime
+            .spawn(async move {
+                let _permit = permit;
+                work.await
+            })
+            .await?
     }
 }
 
@@ -455,6 +469,33 @@ mod tests {
         let text = connector_example(DISCORD, Path::new("/tmp/d"));
         assert!(text.contains("chaz-discord requires"));
         assert!(text.contains("username: chaz-discord"));
+    }
+
+    #[tokio::test]
+    async fn admitted_work_survives_callback_runtime_exit() {
+        let (fence, scope) = OutboundScope::new();
+        let callback = scope.clone();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let registration = callback.register(async move {
+                    sent.send(()).unwrap();
+                    Ok(())
+                });
+                tokio::pin!(registration);
+                assert!(futures::poll!(registration).is_pending());
+            });
+        })
+        .join()
+        .unwrap();
+        fence.send_replace(true);
+        scope.drain().await;
+        received
+            .await
+            .expect("callback runtime dropped admitted work");
     }
 
     #[tokio::test]
