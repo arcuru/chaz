@@ -674,6 +674,7 @@ pub struct Server {
     /// to [`RuntimeMode::Auto`].
     runtime_mode: std::sync::RwLock<RuntimeMode>,
     shutting_down: Arc<AtomicBool>,
+    registrations_closed: std::sync::Mutex<bool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     owned_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     joining_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -778,6 +779,7 @@ impl Server {
             runtime_lease: LocalRuntimeLease::new(),
             runtime_mode: std::sync::RwLock::new(RuntimeMode::Auto),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            registrations_closed: std::sync::Mutex::new(false),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             owned_tasks: std::sync::Mutex::new(Vec::new()),
             joining_tasks: Mutex::new(Vec::new()),
@@ -1007,6 +1009,14 @@ impl Server {
         self.executor_authorized
     }
 
+    fn begin_disconnected_shutdown(&self) {
+        *self
+            .registrations_closed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = true;
+        self.begin_shutdown();
+    }
+
     fn begin_shutdown(&self) {
         {
             let tasks = self.owned_tasks.lock().unwrap_or_else(|p| p.into_inner());
@@ -1038,7 +1048,7 @@ impl Server {
     }
 
     // Tokio can poll on another thread before spawn returns. Serialize spawn,
-    // handle retention and registration publication with begin_shutdown.
+    // and handle retention with begin_shutdown.
     fn admit<T>(
         &self,
         start: impl FnOnce(&mut Vec<tokio::task::JoinHandle<()>>) -> T,
@@ -1102,20 +1112,29 @@ impl Server {
         self.sessions.lock().await.keys().cloned().collect()
     }
 
+    // Stopping the processing loop alone still permits manual registration.
+    // Only a disconnected generation must reject all further publication.
+    fn publish_registration<T>(&self, publish: impl FnOnce() -> T) -> anyhow::Result<T> {
+        let closed = self
+            .registrations_closed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(!*closed, "service disconnected");
+        Ok(publish())
+    }
+
     async fn install_runtime(&self, id: String, runtime: SessionRuntime) -> anyhow::Result<()> {
         let mut sessions = self.sessions.lock().await;
-        self.admit(|_| {
+        self.publish_registration(|| {
             sessions.insert(id, runtime);
         })
-        .ok_or_else(|| anyhow::anyhow!("server shutting down"))
     }
 
     async fn mark_watched(&self, id: String) -> anyhow::Result<()> {
         let mut watched = self.watched.lock().await;
-        self.admit(|_| {
+        self.publish_registration(|| {
             watched.insert(id);
         })
-        .ok_or_else(|| anyhow::anyhow!("server shutting down"))
     }
 
     /// Load only the agents and attached banks referenced by `session_db` into
@@ -2194,9 +2213,8 @@ impl Server {
         // per-session `Mutex<Option<OwnerId>>`; a real eidetica lease drops in
         // here later (Track D) with no caller changes.
         let owner: OwnerId = uuid::Uuid::new_v4().to_string();
-        if let Err(LeaseError::Held(holder)) = self
-            .admit(|_| self.runtime_lease.try_claim(&session_db_id, &owner))
-            .ok_or_else(|| anyhow::anyhow!("server shutting down"))?
+        if let Err(LeaseError::Held(holder)) =
+            self.publish_registration(|| self.runtime_lease.try_claim(&session_db_id, &owner))?
         {
             return match mode {
                 RuntimeMode::Always => Err(anyhow::anyhow!(
