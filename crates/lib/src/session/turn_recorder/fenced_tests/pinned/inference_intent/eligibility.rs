@@ -3,64 +3,22 @@
 use super::*;
 use crate::{
     config::{ModelApi, ReasoningControl},
-    db_kind::{KIND_SESSION, write_marker},
-    inference::{Mode, Refusal, Resolved, RouteLimits, Selection},
+    inference::{Mode, Refusal, Resolved, Selection},
     session::{
-        AgentRef, CallId,
+        CallId,
         executor_enrollment::custody::{
             Installation,
-            route::{Api, Egress, Request},
-            tests::{BASE, UNLOCK, enrolled},
+            route::Api,
+            tests::{UNLOCK, enrolled},
         },
         update_meta_on_db,
     },
 };
-use eidetica::auth::{AuthKey, Permission};
+use eidetica::auth::Permission;
 
 mod chat;
 
-fn route(c: &crate::inference::Candidate) -> anyhow::Result<Request<'_>> {
-    let api = match c.api {
-        ModelApi::ChatCompletions => Api::Chat,
-        ModelApi::Responses => Api::Responses,
-        ModelApi::AnthropicMessages => anyhow::bail!("unsupported pinned native API binding"),
-    };
-    Ok(Request {
-        backend: &c.backend_id,
-        model: &c.wire_model,
-        api,
-        base: BASE,
-        egress: Some(Egress::Direct),
-        redirect: false,
-        overrides: false,
-    })
-}
-
-// Unlike legacy dispatch, converted sessions must positively identify one
-// home. The local Agent handle represents this peer, not the executor signer.
-async fn require_current_home(
-    db: &Database,
-    agent: &AgentDb,
-    local: &Installation,
-) -> anyhow::Result<()> {
-    let roster = crate::session::try_read_meta_from_db(db).await?.agents;
-    let root = agent.id().to_string();
-    let mut attached = roster.iter().filter(|entry| entry.db_id == root);
-    let home = attached
-        .next()
-        .and_then(|entry| entry.home_pubkey.as_deref())
-        .and_then(|key| eidetica::PublicKey::from_prefixed_string(key).ok());
-    anyhow::ensure!(
-        attached.next().is_none()
-            && home.is_some_and(|key| {
-                &key != local.executor()
-                    && agent.database().auth_identity()
-                        == Some(&eidetica::auth::SigKey::from_pubkey(&key))
-            }),
-        "cannot verify current session home"
-    );
-    Ok(())
-}
+use crate::session::turn_recorder::recording::{self, observe_excluding, route};
 
 async fn observe<'a>(
     shared: &Instance,
@@ -76,41 +34,6 @@ async fn observe<'a>(
     .await
 }
 
-async fn observe_excluding<'a>(
-    shared: &Instance,
-    db: &Database,
-    agent: &AgentDb,
-    local: &Installation,
-    pinned: &'a AgentDbConfig,
-    selection: &Selection<'_>,
-    rejected: Option<&str>,
-) -> anyhow::Result<Resolved<'a>> {
-    // Probe in resolver order, not profile order. Never touch a fallback
-    // slot for a requirement. Only denials survive a probe, and only inside
-    // this observation: a binding refusal excludes the entire candidate.
-    let mut denied = Vec::new();
-    loop {
-        let proposed = pinned.resolve_inference(selection, |candidate, _| {
-            (Some(candidate.id.as_str()) != rejected && !denied.contains(&candidate.id)).then_some(
-                RouteLimits {
-                    context: None,
-                    output: None,
-                },
-            )
-        })?;
-        let c = proposed.candidate;
-        let request = route(c)?;
-        Box::pin(require_current_home(db, agent, local)).await?;
-        if Box::pin(local.check(&UNLOCK, shared, &agent.id(), db.root_id(), &request))
-            .await
-            .is_ok()
-        {
-            return Ok(proposed);
-        }
-        denied.push(c.id.clone());
-    }
-}
-
 #[tokio::test]
 async fn pinned_fixture_checks_current_executor_for_each_candidate() -> anyhow::Result<()> {
     for mode in [Mode::Prefer, Mode::Require] {
@@ -120,21 +43,7 @@ async fn pinned_fixture_checks_current_executor_for_each_candidate() -> anyhow::
 }
 
 async fn attach(db: &Database, id: &ID, member: &eidetica::PublicKey) -> anyhow::Result<()> {
-    write_marker(db, KIND_SESSION, "fixture").await?;
-    let tx = db.new_transaction().await?;
-    tx.get_settings()?
-        .set_auth_key(member, AuthKey::active(None, Permission::Write(10)))
-        .await?;
-    tx.commit().await?;
-    update_meta_on_db(db, |meta| {
-        meta.agents.push(AgentRef {
-            db_id: id.to_string(),
-            display_name: AGENT.into(),
-            home_pubkey: Some(member.to_string()),
-        })
-    })
-    .await?;
-    Ok(())
+    recording::attach(db, id, member, AGENT).await
 }
 
 async fn exercise(mode: Mode) -> anyhow::Result<()> {

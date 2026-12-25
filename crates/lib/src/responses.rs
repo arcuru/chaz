@@ -507,7 +507,7 @@ pub(crate) fn pinned_responses_fixture(
     Ok(serde_json::to_value(request)?)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(crate) fn parse_fixture_response(
     value: Value,
     requested_model: &str,

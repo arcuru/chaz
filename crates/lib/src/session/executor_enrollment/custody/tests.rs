@@ -1,18 +1,13 @@
+pub(in crate::session) use super::fixture::{BASE, UNLOCK, enrolled_models};
+use super::fixture::{TOKEN, grant};
 use super::*;
 use crate::session::{
-    executor_enrollment::{PURPOSE, enroll_fixture, tests::grant},
+    executor_enrollment::PURPOSE,
     test_helpers::{make_agent_entry, make_registry},
 };
 use eidetica::{auth::Permission, backend::database::InMemory};
 use route::{Api, Egress};
 use std::cell::{Cell, RefCell};
-
-const TOKEN: &str = "synthetic-slot-value-only";
-pub(in crate::session) const BASE: &str = "https://local.example.invalid:8443/v1";
-pub(in crate::session) const UNLOCK: Unlock<'static> = Unlock {
-    login: "synthetic-login-password",
-    store: "synthetic-store-password",
-};
 
 #[derive(Default)]
 pub(super) struct Recorder {
@@ -50,32 +45,6 @@ pub(in crate::session) async fn enrolled(
     model: &str,
 ) -> anyhow::Result<Installation> {
     enrolled_models(path, agent, session, backend, Api::Chat, &[model]).await
-}
-
-pub(in crate::session) async fn enrolled_models(
-    path: &std::path::Path,
-    agent: &Database,
-    session: &Database,
-    backend: &str,
-    api: Api,
-    models: &[&str],
-) -> anyhow::Result<Installation> {
-    let route = Route {
-        backend: backend.into(),
-        api,
-        models: models.iter().map(|s| s.to_string()).collect(),
-        ..route()
-    };
-    let local = Installation::provision(path, &UNLOCK, agent.root_id(), route, TOKEN).await?;
-    enroll_fixture(agent, session, &local).await?;
-    Ok(local)
-}
-
-impl Installation {
-    pub(in crate::session) async fn fixture_writer(&self, session: &Database) -> Result<Database> {
-        let (signer, _, _) = self.location.reopen(&UNLOCK).await?;
-        Ok(session.clone().with_key(DatabaseKey::new(signer)))
-    }
 }
 
 fn request() -> Request<'static> {

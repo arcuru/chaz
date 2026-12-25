@@ -15,12 +15,12 @@ pub(super) struct PinnedTurn {
     instructions: String,
     pub(super) model: Option<Execution>,
     pub(super) selection: Option<crate::session::CallInput>,
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub(super) applied: Option<(
         crate::session::conversation::settings::Settings,
         Vec<crate::tool::ToolDefinition>,
     )>,
-    #[cfg(all(test, unix))]
+    #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
     pub(super) retry: Option<ID>,
     pub(super) tool: Option<(u64, usize, Execution)>,
     pub(super) terminal: Option<ID>,
@@ -170,7 +170,7 @@ impl TurnRecorder {
             input.call == call && input.attempt == self.attempt.attempt_id,
             "wrong rejected call"
         );
-        let staged = Box::pin(self.staging(db, &exec.at, &exec.txn, &call.branch)).await?;
+        let staged = Box::pin(self.staging(db, &exec.at, &exec.txn, &call.branch, true)).await?;
         let retry = Box::pin(staged.stage_rejection(db, &used, input, observed)).await?;
         ensure!(!refuse_commit, "injected rejection commit refusal");
         let receipt = Box::pin(state.commit(&session, &self.attempt, exec.txn)).await?;
@@ -178,7 +178,10 @@ impl TurnRecorder {
         state.pinned.as_mut().unwrap().retry = Some(receipt);
         Ok(())
     }
+}
 
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+impl TurnRecorder {
     /// Bind the adapter's actual controls to the retained execution before
     /// releasing the serialized request to the in-memory recorder.
     pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
@@ -368,9 +371,9 @@ impl Session {
                 instructions: config.system_prompt,
                 model: None,
                 selection: None,
-                #[cfg(test)]
+                #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
                 applied: None,
-                #[cfg(all(test, unix))]
+                #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
                 retry: None,
                 tool: None,
                 terminal: None,

@@ -22,6 +22,8 @@ pub use fenced::InferenceFixture;
 pub use fenced::PathFixture;
 #[cfg(test)]
 mod fenced_tests;
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+mod recording;
 
 /// The writer bound to one attempt and one execution branch.
 pub(crate) struct TurnRecorder {

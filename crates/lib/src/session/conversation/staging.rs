@@ -202,7 +202,7 @@ impl<'a> Staging<'a> {
     }
 
     pub async fn observe(&self, observation: Observation) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
         if self.read.alias_call_settings
             && (matches!(observation, Observation::ModelExecuted { .. })
                 || observation.call_key().is_some())
@@ -340,7 +340,7 @@ impl<'a> Staging<'a> {
         Ok(&view::fact(id, &self.read.operations)?.payload)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub fn requires_call_settings(&self) -> bool {
         self.read.alias_call_settings
     }
@@ -407,7 +407,7 @@ impl<'a> Staging<'a> {
 impl Staging<'_> {
     /// Only the host commits the retained transaction, after all three
     /// pieces (sparse settings, native fact and receipt) stage successfully.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub async fn stage_model_v2(
         &self,
         db: &Database,

@@ -1160,18 +1160,6 @@ fn convert_chat_context(
     (model, messages)
 }
 
-#[cfg(all(test, unix))]
-pub(crate) async fn pinned_chat_fixture(
-    resolved: &crate::inference::Resolved<'_>,
-    base: &str,
-    messages: &[RuntimeMessage],
-    cache: &CacheOptions,
-    tools: &[ToolDefinition],
-) -> anyhow::Result<Value> {
-    let secrets = crate::test_support::empty_secrets().await;
-    serialize_pinned_chat_fixture(resolved, base, messages, cache, tools, &secrets)
-}
-
 /// Serialize the supported pinned test binding without constructing an HTTP client.
 #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
 pub(crate) fn serialize_pinned_chat_fixture(

@@ -19,6 +19,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(test, feature = "tui-inference-fixture"))]
+pub(in crate::session) mod fixture;
 pub(crate) mod route;
 
 const LOGIN: &str = "executor";

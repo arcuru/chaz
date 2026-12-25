@@ -2,9 +2,8 @@
 //! consumes the real adapter's JSON in memory; no HTTP client exists.
 use super::*;
 use crate::{
-    cache::{CacheAnchor, CacheOptions},
-    extension::projection::{self, ContextSource, ProjectedRequest},
-    runtime::{CallPreparation, LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
+    extension::projection::ProjectedRequest,
+    runtime::{LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
         TurnAttemptStatus,
         conversation::{pins, staging::stage_settings_descriptor},
@@ -23,7 +22,7 @@ const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
 const RESPONSES_O: &str = "synthetic-responses-o";
 const RESPONSES_T: &str = "synthetic-responses-t";
-const OPAQUE: &str = "stub-opaque-reasoning";
+use recording::{OPAQUE, Return, require_current_home};
 
 #[derive(Clone, Copy)]
 enum Binding {
@@ -45,11 +44,6 @@ enum First<'a> {
     RevokeAfterReceipt(&'a AgentDb, &'a PublicKey),
     RepinAfterReceipt,
     RejectedAgain,
-}
-
-enum Return {
-    RejectedBeforeExecution,
-    Response(Box<LLMResponse>),
 }
 
 // A provider response is never itself authority to send again.
@@ -93,33 +87,7 @@ impl Stub<'_> {
         if self.requests.len() == 1 && self.requests[0].get("tools").is_some() {
             return Ok(Return::Response(Box::new(tools::reply())));
         }
-        let content = format!("reply {}", self.requests.len());
-        if api == ModelApi::Responses {
-            let reported = (self.omit_responses_model_on != Some(self.requests.len()))
-                .then_some("served-model");
-            return crate::responses::parse_fixture_response(
-                json!({
-                    "status":"completed", "id":format!("resp_{}", self.requests.len()),
-                    "model":reported, "usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18},
-                    "output":[
-                        {"type":"reasoning", "encrypted_content":OPAQUE},
-                        {"type":"message", "status":"completed", "role":"assistant",
-                         "content":[{"type":"output_text", "text":content}]}
-                    ]
-                }),
-                self.requests.last().unwrap()["model"]
-                    .as_str()
-                    .context("missing stub model")?,
-            ).map(Box::new).map(Return::Response);
-        }
-        Ok(Return::Response(Box::new(LLMResponse::Text {
-            content,
-            provider_extra: Default::default(),
-            metadata: Some(ResponseMetadata {
-                model: "served-model".into(),
-                ..Default::default()
-            }),
-        })))
+        recording::reply(api, &self.requests, self.omit_responses_model_on)
     }
 }
 
@@ -148,12 +116,10 @@ async fn execute(
     stub: &mut Stub<'_>,
     admission: Admission,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
-    recorder.begin_turn(false).map_err(anyhow::Error::msg)?;
-    let db = recorder.session.lock().await.database().clone();
-    ensure!(
-        db.auth_identity() == Some(&SigKey::from_pubkey(local.executor())),
-        "wrong executor"
-    );
+    let executor = Box::pin(recording::Executor::begin(
+        shared, agent, local, input, recorder,
+    ))
+    .await?;
     let exchange = match admission {
         Admission::ToolExchange(case) => Some(case),
         _ => None,
@@ -161,141 +127,38 @@ async fn execute(
     let mut sequence = 0;
     for send in 0..=1 {
         let retry = send == 1 && sequence == 0;
-        let fresh = recorder
-            .fresh_call_context(&[], &[])
-            .await
-            .map_err(anyhow::Error::msg)?
-            .context("no pinned execution")?;
-        let history = Session::history(&db).await?;
-        let (accepted, defaults, request) =
-            Box::pin(history.preflight_selection(input, agent, &recorder.call_id(sequence)))
-                .await?;
-        let selection = Selection {
-            intent: &defaults.intent(),
-            request: request.as_ref().map(intent::Request::borrowed),
-            worker_or_preset: None,
-            needs_tools: exchange.is_some(),
-            modalities: &[],
-            required_input: None,
-            requested_output: 4000,
-            fallback_context: 8192,
-        };
-        let id = agent.id();
-        let resolved = Box::pin(observe_excluding(
-            shared,
-            &db,
-            agent,
-            local,
-            &accepted,
-            &selection,
-            retry.then_some("o"),
-        ))
-        .await?;
-        if matches!(
-            admission,
-            Admission::AllowChatFallback | Admission::ToolExchange(_)
-        ) {
-            ensure!(
-                resolved.candidate.api == ModelApi::ChatCompletions
-                    && resolved.candidate.id == if retry { "t" } else { "o" },
-                "wrong Chat transport"
-            );
-        }
-        let budget = Some(resolved.input_budget());
-        let mut pack = ProjectedRequest {
-            cache: CacheOptions {
-                anchors: if resolved.candidate.backend_id == "openrouter" {
-                    vec![CacheAnchor::LatestUser]
-                } else {
-                    vec![]
-                },
-                ..Default::default()
-            },
-            messages: fresh.messages,
+        let round = recording::Round {
+            sequence,
+            retry,
             tools: exchange
                 .map(|_| vec![tools::definition()])
                 .unwrap_or_default(),
+            expect_chat: matches!(
+                admission,
+                Admission::AllowChatFallback | Admission::ToolExchange(_)
+            ),
+            alter_wire: if let Admission::AlterWire(alter) = admission {
+                Some(alter)
+            } else {
+                None
+            },
+            wrong_tools: matches!(exchange, Some(tools::Case::WrongPreparation)),
+            wrong_api: matches!(admission, Admission::WrongPreparationApi),
         };
-        if let Some(case) = exchange
-            && sequence == 1
-        {
-            case.alter_replay(&mut pack)?;
-        }
-        projection::check_budget(&pack, budget)?;
-        let slots = fresh
-            .sources
-            .iter()
-            .map(|source| match source {
-                ContextSource::Instructions => Ok(CallMessageBinding::PinnedInstructions),
-                ContextSource::ConversationRepresentation { id } => {
-                    Ok(CallMessageBinding::Representation(id.clone()))
+        let Some(recorded) = Box::pin(executor.execute(
+            round,
+            |pack| {
+                if let Some(case) = exchange
+                    && sequence == 1
+                {
+                    case.alter_replay(pack)?;
                 }
-                _ => anyhow::bail!("not a signed input slot"),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let route = route(resolved.candidate)?;
-        let api = resolved.candidate.api;
-        let mut wire = if api == ModelApi::Responses {
-            crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
-        } else {
-            crate::openai::pinned_chat_fixture(
-                &resolved,
-                route.base,
-                &pack.messages,
-                &pack.cache,
-                &pack.tools,
-            )
-            .await?
-        };
-        if let Admission::AlterWire(alter) = admission {
-            alter(&mut wire);
-        }
-        let mut observation = usage::CallObservation {
-            model_sequence: sequence,
-            timestamp: Utc::now(),
-            requested_model: resolved.candidate.wire_model.clone(),
-            request_budget_tokens: budget,
-            input_tokens: crate::context::estimate_request_tokens(&pack.messages, &pack.tools)
-                as u64,
-            output_tokens: None,
-            prices: None,
-            metadata: None,
-            responded: false,
-        };
-        let check = || async {
-            Box::pin(require_current_home(&db, agent, local)).await?;
-            Box::pin(local.check(&UNLOCK, shared, &id, db.root_id(), &route)).await?;
-            anyhow::Ok(())
-        };
-        Box::pin(check()).await?;
-        recorder
-            .bind_adapter_fixture(&resolved, &pack.cache, &wire, &pack.tools)
-            .await?;
-        if matches!(exchange, Some(tools::Case::WrongPreparation)) {
-            pack.tools.clear();
-        }
-        recorder
-            .prepare_call(CallPreparation {
-                observation: observation.clone(),
-                messages: &pack.messages,
-                baseline: &pack.messages,
-                sources: Some(&fresh.sources),
-                tools: &pack.tools,
-                cache: &pack.cache,
-                max_retries: 0,
-                api: Some(match admission {
-                    Admission::WrongPreparationApi => ModelApi::ChatCompletions,
-                    _ => api,
-                }),
-            })
-            .await
-            .map_err(anyhow::Error::msg)?;
-        Box::pin(check()).await?;
-        let reply = Box::pin(stub.send(api, wire)).await?;
-        Box::pin(check())
-            .await
-            .context("fixture result authority")?;
-        let Return::Response(reply) = reply else {
+                Ok(())
+            },
+            async |api, wire| stub.send(api, wire).await,
+        ))
+        .await?
+        else {
             Box::pin(recorder.rejected_fixture(
                 matches!(admission, Admission::AllowChatFallback),
                 matches!(stub.first, Some(First::RefuseReceipt)),
@@ -305,6 +168,7 @@ async fn execute(
                 revoke(agent, executor).await?;
             } else if matches!(stub.first, Some(First::RepinAfterReceipt)) {
                 // The retry sees this Entry, but must resolve the original pin.
+                let db = recorder.session.lock().await.database().clone();
                 let mut revised = agent.read_config().await?;
                 revised.system_prompt = B.into();
                 let mut profile = serde_json::to_value(&revised.inference)?;
@@ -320,47 +184,11 @@ async fn execute(
             }
             continue;
         };
-        observation.response(&reply);
         if exchange.is_some() {
-            stub.observations.push(observation.clone());
+            stub.observations.push(recorded.observation);
         }
-        recorder
-            .observe_call(observation)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        let (content, tool_calls, provider_extra, metadata) = match *reply {
-            LLMResponse::Text {
-                content,
-                provider_extra,
-                metadata,
-            } => (Some(content), vec![], provider_extra, metadata),
-            LLMResponse::ToolCalls {
-                content,
-                tool_calls,
-                provider_extra,
-                metadata,
-            } => {
-                ensure!(
-                    sequence == 0 && exchange.is_some() && tool_calls.len() == 1,
-                    "unexpected tools"
-                );
-                (content, tool_calls, provider_extra, metadata)
-            }
-        };
-        let tool = tool_calls.first().cloned();
-        Box::pin(require_current_home(&db, agent, local)).await?;
-        recorder
-            .record(RuntimeRecord::ModelResponse {
-                model_sequence: sequence,
-                content,
-                tool_calls,
-                provider_extra,
-                metadata,
-                terminal: tool.is_none(),
-            })
-            .await
-            .map_err(anyhow::Error::msg)?;
-        if let Some(tool) = tool {
+        if let Some(tool) = recorded.tool {
+            let check = || executor.check(&recorded.candidate);
             let case = exchange.context("unexpected tool")?;
             let args = tools::arguments(&tool)?;
             recorder
@@ -380,7 +208,7 @@ async fn execute(
             sequence += 1;
             continue;
         }
-        return Ok(slots);
+        return Ok(recorded.slots);
     }
     anyhow::bail!("no further transport authorized")
 }

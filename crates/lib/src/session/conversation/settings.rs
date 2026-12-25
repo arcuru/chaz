@@ -4,9 +4,11 @@
 mod tests;
 mod transport;
 mod wire;
-use super::{CallId, CallInput};
 #[cfg(test)]
-use super::{record::NativeResponse, staging};
+use super::record::NativeResponse;
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+use super::staging;
+use super::{CallId, CallInput};
 pub(super) use transport::Transports;
 #[cfg(test)]
 pub(super) use transport::stage_rejection;
@@ -484,7 +486,7 @@ pub(super) async fn read(
     Ok(evidence)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(super) async fn stage(
     txn: &Transaction,
     read: &ConversationRead,
@@ -518,7 +520,7 @@ pub(super) async fn stage(
     Ok(retry)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(super) async fn stage_result(
     txn: &Transaction,
     response: FactId,

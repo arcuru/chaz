@@ -15,8 +15,8 @@ name = "chaz_core"
 [features]
 # Used only by the TUI crate's dev dependency to exercise the disposable writer.
 tui-path-fixture = []
-# Only the TUI dev dependency exposes this disposable in-memory acceptance fixture.
-tui-inference-fixture = []
+# Only the TUI dev dependency exposes the disposable recording fixture.
+tui-inference-fixture = ["dep:tempfile"]
 # Only the disposable Matrix harness builds with this feature.
 e2e-iroh = ["eidetica/testing"]
 
@@ -66,3 +66,4 @@ wiremock = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tempfile = { workspace = true, optional = true }

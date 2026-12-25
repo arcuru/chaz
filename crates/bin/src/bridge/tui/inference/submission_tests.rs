@@ -1,7 +1,7 @@
 use super::{super::*, *};
 use anyhow::Result;
 use chaz_core::{
-    config::{ModelApi, ReasoningEffort},
+    config::{ModelApi, ReasoningControl, ReasoningEffort},
     inference::{AnswerRequest, SettingsPatch, Submission},
     session::{DefaultIntent, InferenceFixture, Session, try_read_meta_from_db, update_meta_on_db},
 };
@@ -89,6 +89,15 @@ fn shift_tab(app: &mut App) {
 
 #[tokio::test]
 async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> Result<()> {
+    Box::pin(combined(false)).await
+}
+
+#[tokio::test]
+async fn keys_refuse_combined_dispatch_after_home_change_without_replay() -> Result<()> {
+    Box::pin(combined(true)).await
+}
+
+async fn combined(rehost: bool) -> Result<()> {
     let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
     let mut target = Box::pin(fixture(&mut app)).await?;
     let original = Box::pin(install(&mut app, &target)).await?;
@@ -165,11 +174,12 @@ async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> 
     assert!(fixture_submission(&app).is_err());
     app.active_mut().current_agent = InferenceFixture::AGENT.into();
 
-    let input = Box::pin(target.submit(app.input.clone(), choice.clone())).await?;
+    let input = Box::pin(target.accept(app.input.clone(), choice.clone())).await?;
+    assert!(target.requests().is_empty());
     let cut = Box::pin(target.observe()).await?.defaults;
     assert_eq!(cut.frontier, Snapshot::from([input.clone()]));
     assert_eq!(cut.binding.intent_heads, [input].into());
-    let DefaultIntent::Agreed(value) = cut.intent else {
+    let DefaultIntent::Agreed(value) = &cut.intent else {
         panic!("expected agreed defaults")
     };
     let saved = value.intent();
@@ -177,6 +187,30 @@ async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> 
     assert_eq!(saved.by_alias.len(), 1);
     assert_eq!(saved.by_alias["second"].candidate, Some("t"));
     assert_eq!(saved.by_alias["second"].reasoning, None);
+    let text = app.input.clone();
+    drop(app); // release the tab's DB handle before reopening SQLite
+    if rehost {
+        update_meta_on_db(target.database(), |meta| meta.agents[0].home_pubkey = None).await?;
+        let before = target.database().snapshot().await?;
+        let refused = Box::pin(target.dispatch()).await.unwrap_err();
+        assert_eq!(refused.to_string(), "cannot verify current session home");
+        let replay = Box::pin(target.dispatch()).await.unwrap_err();
+        assert_eq!(
+            replay.to_string(),
+            "fenced attempt cannot execute twice or resume"
+        );
+        assert!(target.requests().is_empty());
+        let (snapshot, accounting) = Box::pin(target.reopen()).await?;
+        assert_eq!(snapshot.defaults.frontier, before);
+        assert_eq!(snapshot.defaults.binding, cut.binding);
+        assert_eq!(snapshot.defaults.intent, cut.intent);
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].content, text);
+        assert!(snapshot.published_send.is_none());
+        assert!(accounting.is_empty());
+        return Ok(());
+    }
+    Box::pin(target.dispatch()).await?;
     let [wire] = target.requests() else {
         panic!("expected exactly one recorded request")
     };
@@ -189,20 +223,62 @@ async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> 
         wire["messages"],
         json!([
             {"role": "system", "content": PINNED_PROMPT},
-            {"role": "user", "content": app.input}
+            {"role": "user", "content": text}
         ])
     );
 
     // The retained choice was made before this edit wrote a new intent head.
-    let failure = Box::pin(target.submit("stale draft".into(), choice))
+    let wire = wire.clone();
+    let published = target.database().snapshot().await?;
+    let failure = Box::pin(target.accept("stale draft".into(), choice))
         .await
         .unwrap_err();
     assert!(
         failure.to_string().contains("stale composer binding"),
         "{failure}"
     );
-    assert_eq!(target.database().snapshot().await?, cut.frontier);
+    assert_eq!(target.database().snapshot().await?, published);
     assert_eq!(target.requests().len(), 1);
+    let (snapshot, accounting) = Box::pin(target.reopen()).await?;
+    assert_eq!(snapshot.defaults.frontier, published);
+    assert_eq!(snapshot.defaults.binding, cut.binding);
+    assert_eq!(snapshot.defaults.intent, cut.intent);
+    let defaults = &snapshot.defaults;
+    let DefaultIntent::Agreed(retained) = &defaults.intent else {
+        panic!("expected agreed defaults after reopen")
+    };
+    let mut composer = Composer::new(defaults.binding.clone(), Mode::Prefer);
+    let draft = composer.observe(&defaults.binding, &defaults.profile, &retained.intent())?;
+    let next = draft.next_default();
+    assert_eq!(next.alias.id, "second");
+    assert_eq!(next.candidate_preference, Some("t"));
+    assert_eq!(next.reasoning, Reasoning::ProviderDefault);
+    let [question, answer] = snapshot.rows.as_slice() else {
+        panic!("expected one exchange")
+    };
+    assert_eq!(question.content, text);
+    assert_eq!(answer.content, "reply 1");
+    let sent = snapshot
+        .published_send
+        .expect("missing published transport");
+    assert_eq!(answer.representation_id.as_ref(), Some(&sent.answer));
+    assert_eq!(sent.agent, cut.binding.agent);
+    assert_eq!(sent.accepted_pin, cut.binding.pin);
+    assert_eq!(sent.candidate, "o");
+    assert_eq!(sent.requested_model, wire["model"]);
+    assert_eq!(
+        sent.reasoning,
+        Some(ReasoningControl::TopLevel(ReasoningEffort::None))
+    );
+    assert_eq!(sent.provider_model.as_deref(), Some("served-model"));
+    let [measured] = accounting.as_slice() else {
+        panic!("expected exactly one call")
+    };
+    assert_eq!(measured.requested_model, sent.requested_model);
+    assert_eq!(measured.request_budget_tokens, Some(8192 - 4000));
+    assert!(measured.responded && measured.input_tokens > 0);
+    assert!(measured.output_tokens.is_some_and(|n| n > 0));
+    assert_eq!(measured.metadata.as_ref().unwrap().model, "served-model");
     Ok(())
 }
 
@@ -252,10 +328,11 @@ async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<
         assert!(target.requests().is_empty());
         assert_eq!(target.database().snapshot().await?, before);
         assert_eq!(app.input, "one answer draft");
-        let input = Box::pin(target.submit(app.input.clone(), choice)).await?;
+        let input = Box::pin(target.accept(app.input.clone(), choice)).await?;
         let cut = Box::pin(target.observe()).await?.defaults;
         assert_eq!(cut.frontier, Snapshot::from([input]));
         assert_eq!(cut.binding.intent_heads, original.binding.intent_heads);
+        Box::pin(target.dispatch()).await?;
         let [wire] = target.requests() else {
             panic!("expected exactly one recorded request")
         };
@@ -282,10 +359,11 @@ async fn keys_record_pinned_responses_with_omitted_or_explicit_none_effort() -> 
         }
         let choice = fixture_submission(&app)?;
         assert_eq!(target.database().snapshot().await?, original.frontier);
-        let id = Box::pin(target.submit(app.input.clone(), choice)).await?;
+        let id = Box::pin(target.accept(app.input.clone(), choice)).await?;
         let cut = Box::pin(target.observe()).await?.defaults;
         assert_eq!(cut.frontier, Snapshot::from([id]));
         assert_eq!(cut.binding.intent_heads, original.binding.intent_heads);
+        Box::pin(target.dispatch()).await?;
 
         let [wire] = target.requests() else {
             panic!("expected exactly one recorded request");
@@ -330,7 +408,8 @@ async fn keys_accept_input_but_do_not_record_when_pinned_prompt_exceeds_budget()
     app.input = "Hi".into();
     shift_tab(&mut app);
     let choice = fixture_submission(&app)?;
-    let refusal = Box::pin(target.submit(app.input.clone(), choice))
+    Box::pin(target.accept(app.input.clone(), choice)).await?;
+    let refusal = Box::pin(target.dispatch())
         .await
         .expect_err("request with pinned prompt must not fit");
     assert!(
@@ -385,7 +464,8 @@ async fn keys_accept_input_but_do_not_record_chat_after_restored_legacy_model_wr
     let restored = restore.commit().await?;
     assert!(try_read_meta_from_db(db).await?.model.is_none());
 
-    let result = Box::pin(target.submit(app.input.clone(), choice)).await;
+    Box::pin(target.accept(app.input.clone(), choice)).await?;
+    let result = Box::pin(target.dispatch()).await;
     assert!(
         target.requests().is_empty(),
         "legacy write reached the recording sink"

@@ -24,9 +24,7 @@ pub(crate) async fn enroll_fixture(
     session: &Database,
     installation: &custody::Installation,
 ) -> Result<()> {
-    let key = installation.executor();
-    tests::grant(agent, key, Some(PURPOSE), Permission::Read).await?;
-    tests::grant(session, key, None, Permission::Write(10)).await
+    custody::fixture::enroll(agent, session, installation).await
 }
 
 /// Roots and expected key come from trusted local selection, never a job or
@@ -123,21 +121,8 @@ mod tests {
             test_helpers::{make_agent_entry, make_registry},
         },
     };
-    use eidetica::auth::{AuthKey, crypto::generate_keypair};
-
-    pub(super) async fn grant(
-        db: &Database,
-        key: &PublicKey,
-        name: Option<&str>,
-        permission: Permission,
-    ) -> Result<()> {
-        let txn = db.new_transaction().await?;
-        txn.get_settings()?
-            .set_auth_key(key, AuthKey::active(name, permission))
-            .await?;
-        txn.commit().await?;
-        Ok(())
-    }
+    use custody::fixture::grant;
+    use eidetica::auth::crypto::generate_keypair;
 
     #[tokio::test]
     async fn revocation_survives_reopen_without_revoking_other_executor_or_session_write()

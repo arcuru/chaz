@@ -236,7 +236,7 @@ pub(in crate::session::conversation) async fn stage_rejection(
     Ok(retry)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl ConversationRead {
     pub(in crate::session::conversation) fn retry_receipt(
         &self,
@@ -249,7 +249,7 @@ impl ConversationRead {
         };
         ensure!(
             first.signer == *key
-                && matches!(first.outcome, Outcome::Rejected(_))
+                && matches!(first.outcome, Outcome::Rejected(..))
                 && self.transport(call, attempt, 1)?.is_none(),
             "transport already settled or foreign receipt"
         );
@@ -265,7 +265,10 @@ impl ConversationRead {
             .transports
             .get(&(call.clone(), attempt.to_owned(), ordinal)))
     }
+}
 
+#[cfg(test)]
+impl ConversationRead {
     pub(in crate::session) fn recorded_transport(
         &self,
         call: &CallId,

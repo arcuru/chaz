@@ -316,9 +316,12 @@ impl TurnRecorder {
         at: &Snapshot,
         txn: &'a Transaction,
         branch: &'a str,
+        _pinned: bool,
     ) -> anyhow::Result<Staging<'a>> {
         match &self.path {
             Some(path) => Box::pin(Staging::on_path(db, at, txn, branch, &path.id)).await,
+            #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+            None if _pinned => Box::pin(Staging::at_pinned(db, at, txn, branch)).await,
             None => Ok(Box::pin(Staging::at(db, at, txn, branch)).await?),
         }
     }
@@ -355,7 +358,7 @@ impl TurnRecorder {
         let sequence = call.observation.model_sequence;
         use crate::config::ModelApi;
 
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
         let fixture_api = state
             .pinned
             .as_ref()
@@ -365,7 +368,7 @@ impl TurnRecorder {
         let api = call
             .api
             .filter(|api| {
-                #[cfg(test)]
+                #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
                 if *api == ModelApi::Responses && fixture_api == Some(*api) {
                     return true;
                 }
@@ -412,12 +415,14 @@ impl TurnRecorder {
             }
         };
         let txn = &exec.txn;
-        let staged = self.staging(db, &exec.at, txn, &id.branch).await?;
+        let staged = self
+            .staging(db, &exec.at, txn, &id.branch, state.pinned.is_some())
+            .await?;
         #[cfg(all(test, unix))]
         if let Some(receipt) = retry {
             staged.check_retry(db, &id, &self.attempt.attempt_id, &receipt)?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
         {
             let applied = state.pinned.as_ref().and_then(|p| p.applied.as_ref());
             ensure!(
@@ -684,7 +689,9 @@ impl TurnRecorder {
             .execution_id
             .as_deref()
             .context("missing fenced branch")?;
-        let staged = self.staging(db, &exec.at, &txn, branch).await?;
+        let staged = self
+            .staging(db, &exec.at, &txn, branch, state.pinned.is_some())
+            .await?;
         match message {
             RuntimeRecord::ModelResponse {
                 model_sequence,
@@ -731,7 +738,7 @@ impl TurnRecorder {
                     prices: observed.prices,
                 });
                 let op = match &mut state.pinned {
-                    #[cfg(test)]
+                    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
                     Some(pin) if pin.applied.is_some() => {
                         let (used, _) = pin.applied.take().unwrap();
                         let input = pin.selection.take().context("missing prepared input")?;
@@ -908,6 +915,7 @@ impl TurnRecorder {
                     .execution_id
                     .as_deref()
                     .context("missing fenced branch")?,
+                state.pinned.is_some(),
             )
             .await?;
         let publication = staged.publish(&response, &final_entry.content).await?;
