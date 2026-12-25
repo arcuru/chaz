@@ -1,18 +1,89 @@
-//! Pure preview at one caller-supplied historical Session cut. The caller must
-//! supply metadata and route confirmations from that cut, not current attachments
-//! or today's backend order. This fixture neither authenticates nor converts it.
+//! Read-only import preview at one actor-authorized legacy Session cut.
+//! Route and profile confirmations remain explicit; this fixture never imports.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eidetica::Snapshot;
+use eidetica::{
+    Database, Snapshot,
+    database::DatabaseKey,
+    state::{ReadScope, StateReader},
+};
 use serde::Serialize;
 
 use super::{AgentInference, ID, Mapping, Preview as AgentPreview, Reasoning, public_id};
 use crate::{
     config::ReasoningEffort,
+    db_kind::{KIND_SESSION, read_marker_at},
     inference::Candidate,
-    session::{InferenceIntentSettings as Settings, InferenceIntentValue as Intent, SessionMeta},
+    session::{
+        InferenceIntentSettings as Settings, InferenceIntentValue as Intent, Session, SessionMeta,
+    },
 };
+
+struct LegacySession<'a> {
+    // Operator-supplied public source label, not a peer attestation.
+    peer: &'a str,
+    root: &'a ID,
+    database: &'a Database,
+    actor: &'a DatabaseKey,
+}
+
+impl LegacySession<'_> {
+    async fn preview(
+        &self,
+        profiles: &BTreeMap<ID, AgentInference>,
+        routes: &[Route],
+        existing: &BTreeMap<ID, Intent>,
+        reviewed: Option<&Review>,
+    ) -> Result<Preview, Refusal> {
+        if !public_id(self.peer) || self.root.is_empty() {
+            return Err(Refusal::MissingIdentity);
+        }
+        if self.database.root_id() != self.root {
+            return Err(Refusal::WrongSessionRoot);
+        }
+        let instance = self
+            .database
+            .instance()
+            .map_err(|_| Refusal::SessionSnapshotUnavailable)?;
+        // Do not use Database::snapshot: that can promote pending history.
+        let cut = StateReader::new(&instance, self.actor)
+            .capture(self.root, ReadScope::Verified)
+            .await
+            .map_err(|_| Refusal::SessionSnapshotUnavailable)?;
+        let at = cut.snapshot();
+        if at.tips().len() != 1 {
+            return Err(Refusal::SessionNeedsSingleTip);
+        }
+        if !read_marker_at(self.database, at)
+            .await
+            .is_ok_and(|(kind, _)| kind == KIND_SESSION)
+        {
+            return Err(Refusal::NotSessionDatabase);
+        }
+        let history = Session::history_at(self.database, at)
+            .await
+            .map_err(|_| Refusal::SessionSnapshotUnavailable)?;
+        history.require_legacy().map_err(|_| Refusal::NotLegacy)?;
+        let (meta, reasoning) = history
+            .legacy_import_metadata()
+            .await
+            .map_err(|_| Refusal::InvalidLegacyMetadata)?;
+        preview(
+            &Source {
+                peer: self.peer,
+                root: self.root,
+                at,
+                meta: &meta,
+                reasoning: &reasoning.into_iter().collect::<Vec<_>>(),
+            },
+            profiles,
+            routes,
+            existing,
+            reviewed,
+        )
+    }
+}
 
 struct Source<'a> {
     peer: &'a str,
@@ -71,6 +142,12 @@ impl Route {
 #[serde(rename_all = "snake_case")]
 enum Refusal {
     MissingIdentity,
+    WrongSessionRoot,
+    SessionSnapshotUnavailable,
+    SessionNeedsSingleTip,
+    NotSessionDatabase,
+    NotLegacy,
+    InvalidLegacyMetadata,
     DuplicateIdentity,
     OrphanIdentity,
     UnapprovedRoute,

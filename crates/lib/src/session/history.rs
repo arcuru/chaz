@@ -528,6 +528,35 @@ impl HistoryRead<'_> {
         require_legacy_format(matches!(self.format, Format::ConversationV1(_)))
     }
 
+    /// Load the migration inputs from the same view used to check the format.
+    /// Regular metadata readers don't consume the retained PR-only pins.
+    #[cfg(test)]
+    pub(crate) async fn legacy_import_metadata(
+        &self,
+    ) -> anyhow::Result<(
+        super::SessionMeta,
+        std::collections::BTreeMap<String, Option<crate::config::ReasoningEffort>>,
+    )> {
+        self.require_legacy()?;
+        let doc = self
+            .txn
+            .get_store::<DocStore>(META_STORE)
+            .await?
+            .get_all()
+            .await?;
+        // Inspect raw JSON before the ordinary reader can collapse duplicate keys.
+        for key in ["agents", "agent_models"] {
+            if let Some(raw) = super::meta_text(&doc, key)? {
+                let _: serde_json::Value = conversation::atom::decode(&raw)?;
+            }
+        }
+        let reasoning = super::meta_text(&doc, "reasoning_overrides")?
+            .map(|raw| conversation::atom::decode(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((super::try_read_meta_from_doc(&doc)?, reasoning))
+    }
+
     /// Inspect original signed Store atoms, including invalid deltas. No
     /// effective winner, fallback, write, or execution is implied.
     pub async fn inspect_conversation(&self) -> anyhow::Result<Option<&ConversationInspection>> {

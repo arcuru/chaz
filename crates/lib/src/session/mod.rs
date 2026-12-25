@@ -2401,12 +2401,17 @@ pub async fn try_read_meta_at(
 }
 
 async fn try_read_meta_from_store(store: &DocStore) -> anyhow::Result<SessionMeta> {
-    let doc = store.get_all().await?;
-    let text = |key: &str| -> anyhow::Result<Option<String>> {
-        doc.get(key)
-            .map(|v| v.try_into().map_err(Into::into))
-            .transpose()
-    };
+    try_read_meta_from_doc(&store.get_all().await?)
+}
+
+fn meta_text(doc: &eidetica::crdt::Doc, key: &str) -> anyhow::Result<Option<String>> {
+    doc.get(key)
+        .map(|v| v.try_into().map_err(Into::into))
+        .transpose()
+}
+
+fn try_read_meta_from_doc(doc: &eidetica::crdt::Doc) -> anyhow::Result<SessionMeta> {
+    let text = |key| meta_text(doc, key);
     fn json<T: serde::de::DeserializeOwned + Default>(value: Option<String>) -> anyhow::Result<T> {
         value
             .map(|v| serde_json::from_str(&v))

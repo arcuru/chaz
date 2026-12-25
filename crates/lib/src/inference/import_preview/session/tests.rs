@@ -6,6 +6,10 @@ use serde_json::{json, to_value};
 const PEER: &str = "legacy-peer";
 const GLOBAL: &str = "first:team/common:v1";
 const OVERRIDE: &str = "second:team/special";
+const RAW_REASONING: &str =
+    r#"{"[\"first\",\"team/common:v1\"]":null,"[\"second\",\"team/special\"]":"none"}"#;
+
+mod sqlite;
 
 struct Fixture {
     root: ID,
@@ -82,8 +86,10 @@ fn pin(
 
 impl Fixture {
     fn new() -> Self {
-        let a = ID::from_bytes(b"agent-one");
-        let b = ID::from_bytes(b"agent-two");
+        Self::with_roots(ID::from_bytes(b"agent-one"), ID::from_bytes(b"agent-two"))
+    }
+
+    fn with_roots(a: ID, b: ID) -> Self {
         let routes = vec![
             choice(&a, "first", "team/common:v1", "a-common"),
             choice(&a, "second", "team/special", "a-special"),
@@ -103,12 +109,10 @@ impl Fixture {
             ..SessionMeta::default()
         };
         // The retained DocStore value was a JSON map with stringified pair keys.
-        let reasoning = serde_json::from_str::<BTreeMap<_, _>>(
-            r#"{"[\"first\",\"team/common:v1\"]":null,"[\"second\",\"team/special\"]":"none"}"#,
-        )
-        .unwrap()
-        .into_iter()
-        .collect();
+        let reasoning = serde_json::from_str::<BTreeMap<_, _>>(RAW_REASONING)
+            .unwrap()
+            .into_iter()
+            .collect();
         Self {
             root,
             at,
