@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     cache::{CacheAnchor, CacheOptions},
     extension::projection::{self, ContextSource, ProjectedRequest},
+    inference::Dialect,
     runtime::{CallPreparation, LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
         TurnAttemptStatus,
@@ -20,6 +21,12 @@ use eidetica::{PublicKey, auth::SigKey};
 
 const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
+
+#[derive(Clone, Copy)]
+enum Binding {
+    OpenRouter,
+    TopLevel,
+}
 
 enum InFlight<'a> {
     Cancel(&'a TurnCancel),
@@ -64,32 +71,50 @@ async fn revoke(agent: &AgentDb, executor: &PublicKey) -> anyhow::Result<()> {
 fn applied(resolved: &Resolved<'_>, cache: CacheOptions, wire: &Value) -> anyhow::Result<Settings> {
     let candidate = resolved.candidate;
     let model = wire["model"].as_str().context("missing model")?;
-    let limit: u32 = serde_json::from_value(wire["max_tokens"].clone())?;
-    let reasoning = wire
-        .get("reasoning")
-        .map(|r| -> anyhow::Result<_> {
-            ensure!(
-                r.as_object().is_some_and(|o| o.len() == 1),
-                "wrong reasoning object"
-            );
-            Ok(ReasoningControl::Object(serde_json::from_value(
-                r["effort"].clone(),
-            )?))
-        })
-        .transpose()?;
+    let (limit, output, reasoning) = match candidate.reasoning_dialect {
+        Dialect::Object => {
+            ensure!(wire.get("reasoning_effort").is_none());
+            ensure!(wire.get("max_completion_tokens").is_none());
+            let limit = serde_json::from_value(wire["max_tokens"].clone())?;
+            let reasoning = wire
+                .get("reasoning")
+                .map(|r| -> anyhow::Result<_> {
+                    ensure!(
+                        r.as_object().is_some_and(|o| o.len() == 1),
+                        "wrong reasoning object"
+                    );
+                    Ok(ReasoningControl::Object(serde_json::from_value(
+                        r["effort"].clone(),
+                    )?))
+                })
+                .transpose()?;
+            (limit, Output::MaxTokens(limit), reasoning)
+        }
+        Dialect::TopLevel => {
+            ensure!(wire.get("reasoning").is_none());
+            ensure!(wire.get("max_tokens").is_none());
+            let limit = serde_json::from_value(wire["max_completion_tokens"].clone())?;
+            let reasoning = wire
+                .get("reasoning_effort")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .map(ReasoningControl::TopLevel);
+            (limit, Output::MaxCompletionTokens(limit), reasoning)
+        }
+        Dialect::Unsupported => anyhow::bail!("unsupported Chat reasoning dialect"),
+    };
     ensure!(
         model == candidate.wire_model
             && limit as usize == resolved.output_reserve
-            && reasoning == resolved.reasoning
-            && wire.get("reasoning_effort").is_none()
-            && wire.get("max_completion_tokens").is_none(),
+            && reasoning == resolved.reasoning,
         "Chat request differs from resolution"
     );
     Ok(Settings {
         candidate_id: candidate.id.clone(),
         requested_model: model.into(),
         reasoning,
-        output: Some(Output::MaxTokens(limit)),
+        output: Some(output),
         window: candidate.context_window,
         context_ceiling: resolved.context_ceiling,
         output_reserve: resolved.output_reserve,
@@ -134,7 +159,11 @@ async fn execute(
     let budget = Some(resolved.input_budget());
     let pack = ProjectedRequest {
         cache: CacheOptions {
-            anchors: vec![CacheAnchor::LatestUser],
+            anchors: if resolved.candidate.backend_id == "openrouter" {
+                vec![CacheAnchor::LatestUser]
+            } else {
+                vec![]
+            },
             ..Default::default()
         },
         messages: fresh.messages,
@@ -215,13 +244,24 @@ async fn execute(
 
 #[tokio::test]
 async fn pinned_fixture_chat_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
-    Box::pin(exercise_chat(None)).await
+    Box::pin(exercise_chat(Binding::OpenRouter, None)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_top_level_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
+    Box::pin(exercise_chat(Binding::TopLevel, None)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_explicit_native_effort_before_dispatch() -> anyhow::Result<()>
+{
+    Box::pin(exercise_chat(Binding::OpenRouter, Some("native-effort"))).await
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_wrong_binding_controls_and_budget() -> anyhow::Result<()> {
     for problem in ["model", "dialect", "descriptor", "budget"] {
-        Box::pin(exercise_chat(Some(problem))).await?;
+        Box::pin(exercise_chat(Binding::OpenRouter, Some(problem))).await?;
     }
     Ok(())
 }
@@ -237,20 +277,39 @@ fn require_o() -> intent::Request {
 
 async fn setup_chat(
     disk: &tempfile::TempDir,
+    binding: Binding,
     problem: Option<&str>,
 ) -> anyhow::Result<(Instance, Database, AgentDb, Installation)> {
     let (shared, db) = sqlite_fixture_db(disk).await;
     let mut user = shared.login_account("test", "test-password").await?;
-    let mut profile = json!(profile(O));
+    let (backend, dialect, o, t) = match binding {
+        Binding::OpenRouter => ("openrouter", "object", O, T),
+        Binding::TopLevel => (
+            "openai-chat-fixture",
+            "top_level",
+            "synthetic-chat-o",
+            "synthetic-chat-t",
+        ),
+    };
+    let mut profile = json!(profile(o));
     profile["aliases"][0]["default_reasoning"] = json!("provider_default");
     for candidate in profile["candidates"].as_array_mut().unwrap() {
-        candidate["backend_id"] = json!("openrouter");
-        candidate["reasoning_dialect"] = json!("object");
+        candidate["backend_id"] = json!(backend);
+        candidate["reasoning_dialect"] = json!(dialect);
+        if matches!(binding, Binding::TopLevel) {
+            candidate["max_output"] = json!(2048);
+        }
     }
-    profile["candidates"][1]["wire_model"] = json!(T);
+    profile["candidates"][1]["wire_model"] = json!(t);
     if problem == Some("dialect") {
         profile["candidates"][0]["reasoning_dialect"] = json!("top_level");
         profile["aliases"][0]["default_reasoning"] = json!({"effort":"high"});
+    }
+    if problem == Some("native-effort") {
+        let candidate = &mut profile["candidates"][0];
+        candidate["api"] = json!("anthropic-messages");
+        candidate["reasoning_dialect"] = json!("unsupported");
+        candidate["supported_efforts"] = json!([]);
     }
     let cfg = AgentDbConfig {
         inference: Some(serde_json::from_value(profile)?),
@@ -277,24 +336,24 @@ async fn setup_chat(
     txn.commit().await?;
     attach(&db, &agent.id(), &member).await?;
     let models: &[&str] = if problem == Some("model") {
-        &[T]
+        &[t]
     } else {
-        &[O, T]
+        &[o, t]
     };
     let x = Box::pin(enrolled_models(
         &disk.path().join("x"),
         agent.database(),
         &db,
-        "openrouter",
+        backend,
         models,
     ))
     .await?;
     Ok((shared, db, agent, x))
 }
 
-async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
+async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
-    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, problem)).await?;
+    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, binding, problem)).await?;
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
     let mut stub = Stub::default();
     let mut results = Vec::new();
@@ -307,14 +366,23 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
                         "flash".into(),
                         SettingsPatch {
                             candidate: Some(Set("t".into())),
-                            reasoning: Some(Set(Effort(ReasoningEffort::None))),
+                            reasoning: Some(Set(Effort(match binding {
+                                Binding::OpenRouter => ReasoningEffort::None,
+                                Binding::TopLevel => ReasoningEffort::High,
+                            }))),
                         },
                     )]
                     .into(),
                     ..Default::default()
                 }),
             )),
-            one_call: (i == 0).then(require_o),
+            one_call: (i == 0).then(|| {
+                let mut request = require_o();
+                if problem == Some("native-effort") {
+                    request.reasoning = Some(Effort(ReasoningEffort::High));
+                }
+                request
+            }),
         };
         let (input, attempt, recorder) = Box::pin(Session::submit_pinned_fixture(
             session.clone(),
@@ -337,6 +405,9 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
                 "model" => "no permitted route",
                 "dialect" => "unsupported pinned Chat",
                 "descriptor" => "wrong Chat settings descriptor",
+                // Must fail at effort resolution, not at the fixture's
+                // separate native-transport gate after selection.
+                "native-effort" => "no permitted route",
                 _ => "budget",
             };
             assert!(err.to_string().contains(reason), "{err:#}");
@@ -389,21 +460,24 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
             .enumerate()
             .take(i + 1)
         {
-            if j == i {
+            if j == i && matches!(binding, Binding::OpenRouter) {
                 expected.push(json!({"role":"user","content":[{"type":"text", "text":text, "cache_control":{"type":"ephemeral"}}]}));
             } else {
                 expected.push(json!({"role":"user", "content":text}));
+            }
+            if j < i {
                 expected.push(json!({"role":"assistant", "content":format!("reply {}", j+1)}));
             }
         }
         assert_eq!(wire["messages"], json!(expected));
-        let ceiling = assert_sent_controls(call, &wire, i != 0);
+        let budget = assert_sent_controls(binding, call, &wire, i != 0);
         let measured = &accounting
             .iter()
             .find(|e| e.invocation == attempt)
             .unwrap()
             .call;
-        assert_eq!(measured.request_budget_tokens, Some(ceiling - 4000));
+        assert_eq!(measured.request_budget_tokens, Some(budget));
+        assert!(measured.input_tokens <= budget as u64);
         assert_eq!(measured.requested_model, call.requested_model);
         assert_eq!(measured.metadata.as_ref().unwrap().model, "served-model");
         assert_eq!(history.recorded_call(&key, &attempt).await?, Some(call));
@@ -411,29 +485,61 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn assert_sent_controls(call: &CallInput, wire: &Value, switched: bool) -> usize {
-    let (model, candidate, window, ceiling) = if switched {
-        (T, "t", 128_000, 128_000)
+fn assert_sent_controls(binding: Binding, call: &CallInput, wire: &Value, switched: bool) -> usize {
+    let (candidate, window, ceiling) = if switched {
+        ("t", 128_000, 128_000)
     } else {
-        (O, "o", 1_000_000, 200_000)
+        ("o", 1_000_000, 200_000)
+    };
+    let (model, reserve, output, reasoning, anchors) = match binding {
+        Binding::OpenRouter => {
+            assert_eq!(wire["max_tokens"], 4000);
+            assert!(wire.get("max_completion_tokens").is_none());
+            assert!(wire.get("reasoning_effort").is_none());
+            assert_eq!(
+                wire.get("reasoning").cloned(),
+                switched.then(|| json!({"effort":"none"}))
+            );
+            (
+                if switched { T } else { O },
+                4000,
+                json!({"max_tokens":wire["max_tokens"]}),
+                switched.then(|| json!({"object":"none"})),
+                json!(["latest_user"]),
+            )
+        }
+        Binding::TopLevel => {
+            assert_eq!(wire["max_completion_tokens"], 2048);
+            assert!(wire.get("max_tokens").is_none());
+            assert!(wire.get("reasoning").is_none());
+            assert_eq!(
+                wire.get("reasoning_effort"),
+                switched.then_some(&json!("high"))
+            );
+            (
+                if switched {
+                    "synthetic-chat-t"
+                } else {
+                    "synthetic-chat-o"
+                },
+                2048,
+                json!({"max_completion_tokens":wire["max_completion_tokens"]}),
+                switched.then(|| json!({"top_level":"high"})),
+                json!([]),
+            )
+        }
     };
     assert_eq!(wire["model"], model);
     assert_eq!(wire["model"], call.requested_model);
-    assert_eq!(wire["max_tokens"], 4000);
-    assert!(wire.get("max_completion_tokens").is_none() && wire.get("reasoning_effort").is_none());
-    assert_eq!(
-        wire.get("reasoning").cloned(),
-        switched.then(|| json!({"effort":"none"}))
-    );
     assert_eq!(
         json!(call.effective_nonsecret_settings),
         json!({
-            "candidate_id": candidate, "reasoning": switched.then(|| json!({"object":"none"})),
-            "output": {"max_tokens":wire["max_tokens"]}, "window":window,
-            "context_ceiling":ceiling, "output_reserve":4000, "cache":{"anchors":["latest_user"],"ttl":"five_minutes"}
+            "candidate_id": candidate, "reasoning": reasoning,
+            "output": output, "window":window,
+            "context_ceiling":ceiling, "output_reserve":reserve, "cache":{"anchors":anchors,"ttl":"five_minutes"}
         })
     );
-    ceiling
+    ceiling - reserve
 }
 
 #[derive(Clone, Copy)]
@@ -475,7 +581,7 @@ async fn pinned_fixture_chat_lost_result_ack_reads_committed_call_without_dispat
 async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     const QUESTION: &str = "accepted once";
     let disk = tempfile::tempdir()?;
-    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, None)).await?;
+    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, Binding::OpenRouter, None)).await?;
     let writer = Box::pin(x.fixture_writer(&db)).await?;
     let live = session(&writer).await;
     let cancel = TurnCancel::new();
@@ -615,13 +721,13 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
                 CallMessageBinding::Representation(rows[0].representation_id.clone().unwrap())
             ]
         );
-        let ceiling = assert_sent_controls(call, &requests[0], false);
+        let budget = assert_sent_controls(Binding::OpenRouter, call, &requests[0], false);
         assert_eq!(accounting.len(), 1);
         let evidence = &accounting[0];
         assert_eq!(evidence.invocation, attempt.attempt_id);
         assert_eq!(evidence.branch.as_deref(), Some(key.branch.as_str()));
         assert_eq!(evidence.call.requested_model, call.requested_model);
-        assert_eq!(evidence.call.request_budget_tokens, Some(ceiling - 4000));
+        assert_eq!(evidence.call.request_budget_tokens, Some(budget));
         assert_eq!(
             evidence.call.output_tokens,
             Some(crate::context::estimate_tokens("reply 1") as u64)

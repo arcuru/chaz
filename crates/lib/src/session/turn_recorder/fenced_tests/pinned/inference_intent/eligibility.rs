@@ -19,11 +19,11 @@ use eidetica::auth::{AuthKey, Permission};
 
 mod chat;
 
-fn route(c: &crate::inference::Candidate) -> Result<Request<'_>, Refusal> {
+fn route(c: &crate::inference::Candidate) -> anyhow::Result<Request<'_>> {
     let api = match c.api {
         ModelApi::ChatCompletions => Api::Chat,
         ModelApi::Responses => Api::Responses,
-        ModelApi::AnthropicMessages => return Err(Refusal::NoEligibleRoute),
+        ModelApi::AnthropicMessages => anyhow::bail!("unsupported pinned native API binding"),
     };
     Ok(Request {
         backend: &c.backend_id,
@@ -43,7 +43,7 @@ async fn observe<'a>(
     local: &Installation,
     pinned: &'a AgentDbConfig,
     selection: &Selection<'_>,
-) -> Result<Resolved<'a>, Refusal> {
+) -> anyhow::Result<Resolved<'a>> {
     // Probe in resolver order, not profile order. Never touch a fallback
     // slot for a requirement. Only denials survive a probe, and only inside
     // this observation: a binding refusal excludes the entire candidate.
@@ -187,7 +187,10 @@ async fn exercise(mode: Mode) -> anyhow::Result<()> {
     let tx = agent.database().new_transaction().await?;
     tx.get_settings()?.revoke_auth_key(x.executor()).await?;
     tx.commit().await?;
-    assert_eq!(check(&x).await, Err(Refusal::NoEligibleRoute));
+    assert_eq!(
+        check(&x).await.unwrap_err().downcast::<Refusal>()?,
+        Refusal::NoEligibleRoute
+    );
     assert_eq!(x.lookups(), 1);
     let other = check(&y).await;
     match mode {
@@ -201,7 +204,10 @@ async fn exercise(mode: Mode) -> anyhow::Result<()> {
             assert_eq!(y.lookups(), 1);
         }
         Mode::Require => {
-            assert_eq!(other, Err(Refusal::NoEligibleRoute));
+            assert_eq!(
+                other.unwrap_err().downcast::<Refusal>()?,
+                Refusal::NoEligibleRoute
+            );
             assert_eq!(y.lookups(), 0);
         }
     }

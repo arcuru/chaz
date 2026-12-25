@@ -1180,18 +1180,33 @@ pub(crate) async fn pinned_chat_fixture(
         "pinned fixture rejects fallback"
     );
     anyhow::ensure!(
-        candidate.backend_id == "openrouter"
-            && candidate.api == ModelApi::ChatCompletions
-            && model
-                .strip_prefix("anthropic/")
-                .is_some_and(|id| !id.is_empty())
-            && candidate.reasoning_dialect == Dialect::Object,
+        candidate.api == ModelApi::ChatCompletions,
         "unsupported pinned Chat fixture binding"
     );
+    let (token_limit, anchors) = match (candidate.backend_id.as_str(), candidate.reasoning_dialect)
+    {
+        ("openrouter", Dialect::Object)
+            if model
+                .strip_prefix("anthropic/")
+                .is_some_and(|id| !id.is_empty()) =>
+        {
+            (ChatTokenLimit::MaxTokens, &[CacheAnchor::LatestUser][..])
+        }
+        ("openai-chat-fixture", Dialect::TopLevel)
+            if matches!(model, "synthetic-chat-o" | "synthetic-chat-t") =>
+        {
+            (ChatTokenLimit::MaxCompletionTokens, &[][..])
+        }
+        _ => anyhow::bail!("unsupported pinned Chat fixture binding"),
+    };
     match resolved.reasoning {
         None => {}
-        Some(ReasoningControl::Object(effort)) if candidate.supported_efforts.contains(&effort) => {
-        }
+        Some(ReasoningControl::Object(effort))
+            if candidate.reasoning_dialect == Dialect::Object
+                && candidate.supported_efforts.contains(&effort) => {}
+        Some(ReasoningControl::TopLevel(effort))
+            if candidate.reasoning_dialect == Dialect::TopLevel
+                && candidate.supported_efforts.contains(&effort) => {}
         Some(_) => anyhow::bail!("unsupported pinned Chat fixture reasoning control"),
     }
     let max_tokens = u32::try_from(resolved.output_reserve)?;
@@ -1202,8 +1217,8 @@ pub(crate) async fn pinned_chat_fixture(
 
     cache.validate(messages)?;
     anyhow::ensure!(
-        cache.anchors.as_slice() == [CacheAnchor::LatestUser],
-        "pinned fixture requires only the LatestUser cache anchor"
+        cache.anchors == anchors,
+        "wrong cache anchors for pinned Chat fixture binding"
     );
     anyhow::ensure!(
         !messages.iter().any(|message| matches!(
@@ -1212,26 +1227,27 @@ pub(crate) async fn pinned_chat_fixture(
         )),
         "pinned fixture does not support tool messages"
     );
-    let latest_user = messages
-        .iter()
-        .rposition(|message| matches!(message, RuntimeMessage::User(_)))
-        .ok_or_else(|| anyhow::anyhow!("LatestUser cache anchor has no user message"))?;
-
     let mut backend = Backend::new(BackendType::OpenAICompatible);
     backend.name = Some(candidate.backend_id.clone());
     backend.api_base = Some(base.into());
-    backend.chat_token_limit = ChatTokenLimit::MaxTokens;
+    backend.chat_token_limit = token_limit;
     let secrets = crate::test_support::empty_secrets().await;
     let adapter = OpenAI::new(&backend, &secrets);
     let mut request = adapter.build_chat_request(messages, &[], model, cache, resolved.reasoning);
     request.set_output_limit(backend.chat_token_limit, Some(max_tokens));
 
     let wire = serde_json::to_value(request)?;
-    anyhow::ensure!(
-        wire["messages"][latest_user]["content"][0]["cache_control"]
-            == serde_json::to_value(cache.control())?,
-        "pinned fixture did not apply the LatestUser cache control"
-    );
+    if !anchors.is_empty() {
+        let latest_user = messages
+            .iter()
+            .rposition(|message| matches!(message, RuntimeMessage::User(_)))
+            .ok_or_else(|| anyhow::anyhow!("LatestUser cache anchor has no user message"))?;
+        anyhow::ensure!(
+            wire["messages"][latest_user]["content"][0]["cache_control"]
+                == serde_json::to_value(cache.control())?,
+            "pinned fixture did not apply the LatestUser cache control"
+        );
+    }
     Ok(wire)
 }
 
