@@ -459,6 +459,15 @@ impl HistoryRead<'_> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) async fn fixture_settings_activation(&self) -> anyhow::Result<&ID> {
+        use anyhow::Context;
+        self.conversation()
+            .await?
+            .context("missing fixture conversation")?
+            .fixture_settings_activation()
+    }
+
     /// Reconstruct only the choice, not permission to run or retry. The input
     /// itself may have changed (or resolved) the default at its parents.
     #[cfg(test)]

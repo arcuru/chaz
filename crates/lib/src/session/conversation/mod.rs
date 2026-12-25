@@ -202,6 +202,22 @@ impl ConversationRead {
         &self.inspection
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_settings_activation(&self) -> anyhow::Result<&ID> {
+        if let Some(error) = self.inspection.issues.first() {
+            return Err(error.clone().into());
+        }
+        anyhow::ensure!(
+            self.alias_call_settings,
+            "wrong fixture settings descriptor"
+        );
+        anyhow::ensure!(
+            self.descriptor_entries.len() == 1,
+            "ambiguous fixture activation"
+        );
+        Ok(self.descriptor_entries.iter().next().unwrap())
+    }
+
     fn effective(&self) -> Result<view::ConversationView> {
         if let Some(error) = self.inspection.issues.first() {
             return Err(error.clone());

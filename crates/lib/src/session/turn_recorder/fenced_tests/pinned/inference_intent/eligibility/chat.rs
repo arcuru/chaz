@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{PublicKey, auth::SigKey};
+mod legacy_writes;
 mod retry;
 mod tools;
 
@@ -252,6 +253,7 @@ async fn execute(
             .map_err(anyhow::Error::msg)?
             .context("no pinned execution")?;
         let history = Session::history(&db).await?;
+        Box::pin(legacy_writes::require_compatible(&db, &history, agent)).await?;
         let (accepted, defaults, request) =
             Box::pin(history.accepted_selection(input, agent, &recorder.call_id(sequence))).await?;
         let selection = Selection {
@@ -380,7 +382,9 @@ async fn execute(
                 revoke(agent, executor).await?;
             } else if matches!(stub.first, Some(First::RepinAfterReceipt)) {
                 // The retry sees this Entry, but must resolve the original pin.
-                agent.write_config(&config(B)).await?;
+                let mut revised = agent.read_config().await?;
+                revised.system_prompt = B.into();
+                agent.write_config(&revised).await?;
                 ensure!(
                     Box::pin(Session::update_agent_pin(&db, agent))
                         .await?
@@ -610,6 +614,10 @@ async fn setup_fixture(
 async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
     let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, binding, problem)).await?;
+    let description = "post-activation description";
+    if problem.is_none() {
+        update_meta_on_db(&db, |meta| meta.description = Some(description.into())).await?;
+    }
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
     let mut stub = Stub::default();
     let mut results = Vec::new();
@@ -708,6 +716,13 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
     let shared = reopen(&disk).await;
     let user = shared.login_account("test", "test-password").await?;
     let db = user.open_database(&root).await?;
+    assert_eq!(
+        crate::session::try_read_meta_from_db(&db)
+            .await?
+            .description
+            .as_deref(),
+        Some(description)
+    );
     let accounting = Session::history(&db)
         .await?
         .conversation_accounting()
