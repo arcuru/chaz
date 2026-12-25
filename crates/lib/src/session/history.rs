@@ -23,6 +23,9 @@ use std::{
 use tokio::sync::OnceCell;
 use tracing::warn;
 
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+mod fixture_compatibility;
+
 /// A Session history read using the caller's database handle (and therefore
 /// its native read scope). Never hands out a transaction or installs a writer.
 pub struct HistoryRead<'a> {
@@ -544,15 +547,6 @@ impl HistoryRead<'_> {
             Some(read) => read.accepted_agent_pin(input)?,
             None => None,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) async fn fixture_settings_activation(&self) -> anyhow::Result<&ID> {
-        use anyhow::Context;
-        self.conversation()
-            .await?
-            .context("missing fixture conversation")?
-            .settings_activation()
     }
 
     /// Project settings at this verified Session cut using the addressed

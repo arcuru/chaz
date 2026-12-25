@@ -3,9 +3,10 @@ use anyhow::Result;
 use chaz_core::{
     config::ReasoningEffort,
     inference::{AnswerRequest, SettingsPatch, Submission},
-    session::{DefaultIntent, InferenceFixture, Session, update_meta_on_db},
+    session::{DefaultIntent, InferenceFixture, Session, try_read_meta_from_db, update_meta_on_db},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use eidetica::store::DocStore;
 use serde_json::json;
 
 async fn fixture(app: &mut App) -> Result<InferenceFixture> {
@@ -241,5 +242,64 @@ async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<
             assert!(wire.get("reasoning_effort").is_none(), "{wire}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_accept_input_but_do_not_record_chat_after_restored_legacy_model_write() -> Result<()>
+{
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    let mut target = Box::pin(fixture(&mut app)).await?;
+    Box::pin(install(&mut app, &target)).await?;
+    app.input = "accepted but not sent".into();
+    shift_tab(&mut app);
+    let choice = fixture_submission(&app)?;
+    assert!(matches!(choice, Submission::OneCall { .. }));
+
+    let db = target.database();
+    assert!(try_read_meta_from_db(db).await?.model.is_none());
+    // Model an older writer that doesn't check the v2 descriptor.
+    let write = db.new_transaction().await?;
+    write
+        .get_store::<DocStore>("meta")
+        .await?
+        .set_string("model", "legacy-model")
+        .await?;
+    let offending = write.commit().await?;
+    let restore = db.new_transaction().await?;
+    assert!(
+        restore
+            .get_store::<DocStore>("meta")
+            .await?
+            .delete("model")
+            .await?
+    );
+    let restored = restore.commit().await?;
+    assert!(try_read_meta_from_db(db).await?.model.is_none());
+
+    let result = Box::pin(target.submit(app.input.clone(), choice)).await;
+    assert!(
+        target.requests().is_empty(),
+        "legacy write reached the recording sink"
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("legacy Session model write at {offending}")
+    );
+
+    // Refusing to record must not misrepresent the already committed input.
+    let snapshot = Box::pin(target.observe()).await?;
+    let [row] = snapshot.rows.as_slice() else {
+        panic!("expected only the accepted input");
+    };
+    assert_eq!(row.content, app.input);
+    assert!(snapshot.published_send.is_none());
+    let [accepted] = snapshot.defaults.frontier.tips() else {
+        panic!("expected one accepted input tip");
+    };
+    assert_eq!(
+        target.database().get_entry(accepted).await?.parents()?,
+        [restored]
+    );
     Ok(())
 }

@@ -257,7 +257,7 @@ async fn execute(
             .map_err(anyhow::Error::msg)?
             .context("no pinned execution")?;
         let history = Session::history(&db).await?;
-        Box::pin(legacy_writes::require_compatible(&db, &history, agent)).await?;
+        Box::pin(history.require_fixture_compatible(agent)).await?;
         let (accepted, defaults, request) =
             Box::pin(history.accepted_selection(input, agent, &recorder.call_id(sequence))).await?;
         let selection = Selection {

@@ -98,6 +98,7 @@ impl InferenceFixture {
         let history = Box::pin(Session::history(&self.db)).await?;
         let (config, defaults, request) =
             Box::pin(history.accepted_selection(&input, &self.agent, &recorder.call_id(0))).await?;
+        Box::pin(history.require_fixture_compatible(&self.agent)).await?;
         let selection = Selection {
             intent: &defaults.intent(),
             request: request.as_ref().map(Request::borrowed),

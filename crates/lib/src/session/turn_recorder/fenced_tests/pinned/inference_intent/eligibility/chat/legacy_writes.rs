@@ -1,114 +1,5 @@
-//! Admission for the fresh, offline paired fixture only. This is not an old
-//! writer barrier: it checks the accepted history the fixture can see.
 use super::*;
-use crate::{
-    agent_db::CONFIG_STORE,
-    agent_record::KEY,
-    session::{
-        META_STORE, conversation::atom, execution::store_entries_at, history::accepted_frontier,
-    },
-};
-
-pub(super) async fn require_compatible(
-    db: &Database,
-    history: &crate::session::HistoryRead<'_>,
-    agent: &AgentDb,
-) -> anyhow::Result<()> {
-    let activation = history.fixture_settings_activation().await?;
-    let at = Snapshot::from([activation.clone()]);
-    let initial = Session::history_at(db, &at).await?;
-    // A pin and profile must already agree at activation. A later pin
-    // (even the input's pin) must not move the Agent boundary past bad writes.
-    let (_, reference) = initial
-        .agent_pin(&agent.id())
-        .await?
-        .context("missing Agent pin at fixture activation")?;
-    let baseline = agent.read_config_ref(reference).await?;
-    ensure!(
-        baseline.inference.is_some(),
-        "missing versioned Agent profile at fixture activation"
-    );
-
-    let session_prefix = Snapshot::from(db.get_entry(activation).await?.parents()?);
-    for entry in changes(db, META_STORE, &session_prefix, history.snapshot()).await? {
-        let id = entry.id_ref();
-        let delta = atom::decode_doc(entry.data(META_STORE)?)
-            .with_context(|| format!("invalid Session metadata delta at {id}"))?;
-        ensure!(!delta.is_atomic(), "atomic Session metadata delta at {id}");
-        // A signed write or tombstone matters even if a later edit restores
-        // the effective value.
-        for key in ["model", "agent_models"] {
-            ensure!(
-                delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key),
-                "legacy Session {key} write at {id}"
-            );
-        }
-    }
-
-    let current = accepted_frontier(agent.database()).await?;
-    for entry in changes(
-        agent.database(),
-        CONFIG_STORE,
-        &reference.frontier,
-        &current,
-    )
-    .await?
-    {
-        let id = entry.id_ref();
-        let delta = atom::decode_doc(entry.data(CONFIG_STORE)?)
-            .with_context(|| format!("invalid Agent config delta at {id}"))?;
-        ensure!(!delta.is_atomic(), "atomic Agent config store at {id}");
-        if let Some(value) = delta.get_literal(KEY) {
-            // A singleton Entry cut sees this whole replacement, not a later
-            // restore or the winner at a joined frontier.
-            ensure!(
-                value.as_text().is_some() || value.as_doc().is_some_and(|doc| doc.is_atomic()),
-                "invalid Agent config replacement at {id}"
-            );
-            let (config, _) = agent
-                .read_config_bound(&Snapshot::from([id.clone()]))
-                .await
-                .with_context(|| format!("invalid Agent config replacement at {id}"))?;
-            ensure!(
-                config.inference.is_some(),
-                "legacy Agent config replacement at {id}"
-            );
-            ensure!(
-                config.model == baseline.model,
-                "legacy Agent model drift at {id}"
-            );
-        } else {
-            ensure!(
-                !delta.is_tombstone_literal(KEY),
-                "deleted Agent config at {id}"
-            );
-        }
-    }
-    let (config, _) = agent.read_config_bound(&current).await?;
-    ensure!(
-        config.inference.is_some(),
-        "missing current versioned Agent profile"
-    );
-    Ok(())
-}
-
-async fn changes(
-    db: &Database,
-    store: &str,
-    prefix: &Snapshot,
-    current: &Snapshot,
-) -> anyhow::Result<Vec<Entry>> {
-    let before: std::collections::HashSet<_> = store_entries_at(db, store, prefix)
-        .await?
-        .into_iter()
-        .map(|entry| entry.id())
-        .collect();
-    Ok(store_entries_at(db, store, current)
-        .await?
-        .into_iter()
-        .filter(|entry| !before.contains(entry.id_ref()))
-        .collect())
-}
+use crate::{agent_db::CONFIG_STORE, session::META_STORE};
 
 #[derive(Clone, Copy)]
 enum Drift {
@@ -387,7 +278,8 @@ async fn exercise_pairing(problem: &str, refusal: Option<&str>) -> anyhow::Resul
     let agent = AgentDb::from_database(user.open_database(&agent_id).await?);
     let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
     let history = Session::history(&db).await?;
-    let activation = history.fixture_settings_activation().await?;
+    let fixture = Box::pin(history.fixture_read()).await?;
+    let activation = fixture.settings_activation()?;
     let initial = Session::history_at(&db, &Snapshot::from([activation.clone()])).await?;
     let current = history
         .agent_pin(&agent_id)
