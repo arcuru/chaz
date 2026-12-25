@@ -14,6 +14,8 @@ use eidetica::{
     entry::ID,
 };
 
+pub(crate) mod custody;
+
 const PURPOSE: &str = "chaz-executor-v1";
 
 /// Roots and expected key come from trusted local selection, never a job or
@@ -112,7 +114,7 @@ mod tests {
     };
     use eidetica::auth::{AuthKey, crypto::generate_keypair};
 
-    async fn grant(
+    pub(super) async fn grant(
         db: &Database,
         key: &PublicKey,
         name: Option<&str>,
