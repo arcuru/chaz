@@ -100,6 +100,131 @@ async fn make_session(registry: &chaz_core::session::SessionRegistry) -> Result<
 }
 
 #[tokio::test]
+async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<()> {
+    use super::super::tests::{fixture_snapshot, recorded, screen};
+    use crate::bridge::tui::{Observation, session_picker_tests::test_tab_with_instance};
+
+    let (_instance, tab) = test_tab_with_instance().await;
+    let mut app = App::new(HashSet::new(), tab);
+    let (notify, wake) = presentation::channel();
+    let mut watch =
+        presentation::SessionWatch::open(&app.active().session_db, notify.clone(), false).await?;
+    watch.initial().await.map_err(anyhow::Error::msg)?;
+    let tab = app.active_mut();
+    tab.live.pinned_observer = true;
+    tab.live.observation = Some(Observation {
+        id: presentation::next_id(),
+        active_tool: None,
+        watch,
+        _forwarder: None,
+    });
+
+    let agent = ID::from_bytes("addressed-agent");
+    let mut snapshot = fixture_snapshot(&app, agent.clone());
+    let sent = recorded(&snapshot.defaults.binding);
+    // Equal display sender and body cannot identify the answered row.
+    let mut earlier = fixture_snapshot(&app, agent).rows.remove(0);
+    earlier.representation_id.as_mut().unwrap().operation = "earlier".into();
+    snapshot.rows.insert(0, earlier);
+    let apply_projection = |app: &mut App, snapshot| {
+        apply(
+            app.active_mut(),
+            Ok(Projection::new(snapshot, None, "chaz".into())),
+        );
+    };
+    snapshot.published_send = Some(sent.clone());
+    apply_projection(&mut app, snapshot);
+    let drawn = screen(&mut app);
+    assert!(drawn.contains("chaz (answer #2):"), "{drawn}");
+    assert!(drawn.contains("Actually sent: answer #2 · reasoning.effort=none · requested-old (old-candidate) · transport 1"), "{drawn}");
+    assert!(
+        drawn.contains("Provider-reported model: reported-other"),
+        "{drawn}"
+    );
+    assert!(drawn.contains("Next default: reasoning high"), "{drawn}");
+
+    let held = notify.hold_reads().await;
+    let db = &app.active().session_db;
+    chaz_core::session::update_meta_on_db(db, |meta| meta.name = Some("new cut".into())).await?;
+    let next = db.snapshot().await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app.active().live.snapshot_started().is_none() {
+            wake.notified().await;
+        }
+    })
+    .await?;
+    assert!(app.active().live.covered.is_some());
+    let waiting = screen(&mut app);
+    assert!(
+        waiting.contains("waiting for pinned observation"),
+        "{waiting}"
+    );
+    assert!(waiting.contains("Actually sent: unavailable"), "{waiting}");
+    assert!(!waiting.contains("requested-old") && !waiting.contains("reported-other"));
+    drop(held);
+    let watch = &app.active().live.observation.as_ref().unwrap().watch;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !watch.has_snapshot(&next) {
+            wake.notified().await;
+        }
+    })
+    .await?;
+    assert!(app.active().live.snapshot_started().is_none());
+    let unapplied = screen(&mut app);
+    assert!(
+        unapplied.contains("Actually sent: unavailable"),
+        "{unapplied}"
+    );
+    // The test injects the next typed projection in place of this watch result.
+    app.active()
+        .live
+        .observation
+        .as_ref()
+        .unwrap()
+        .watch
+        .take()
+        .unwrap();
+
+    let mut snapshot = fixture_snapshot(&app, sent.agent.clone());
+    snapshot.published_send = Some(RecordedSend {
+        reasoning: None,
+        provider_model: None,
+        ..sent.clone()
+    });
+    apply_projection(&mut app, snapshot);
+    let omitted = screen(&mut app);
+    assert!(
+        omitted.contains("Actually sent: answer #1 · reasoning omitted"),
+        "{omitted}"
+    );
+    assert!(
+        omitted.contains("Provider-reported model: unavailable"),
+        "{omitted}"
+    );
+
+    let mut snapshot = fixture_snapshot(&app, sent.agent.clone());
+    snapshot.published_send = Some(RecordedSend {
+        agent: ID::from_bytes("foreign"),
+        ..sent
+    });
+    apply_projection(&mut app, snapshot);
+    let foreign = screen(&mut app);
+    assert!(foreign.contains("Actually sent: unavailable"), "{foreign}");
+    assert!(!foreign.contains("(answer #1)") && !foreign.contains("requested-old"));
+
+    // Restore a real projection shape before injecting a blocked refresh.
+    let mut snapshot = fixture_snapshot(&app, ID::from_bytes("addressed-agent"));
+    snapshot.published_send = Some(recorded(&snapshot.defaults.binding));
+    apply_projection(&mut app, snapshot);
+    apply(app.active_mut(), Err("fixture blocked refresh".into()));
+    let blocked = screen(&mut app);
+    assert!(blocked.contains("pinned observation blocked"), "{blocked}");
+    assert!(blocked.contains("Actually sent: unavailable"), "{blocked}");
+    assert!(!blocked.contains("requested-old") && !blocked.contains("reported-other"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn pinned_tab_opens_refreshes_and_rebinds_without_legacy_writes() -> Result<()> {
     // No configured model backend, extension, or live service; all DBs are disposable.
     let (_instance, server, backend, fixture_app) = view::list_tests::fixture().await;

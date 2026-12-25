@@ -120,9 +120,11 @@ async fn check_results(v2: bool) -> Result<()> {
         eidetica::auth::crypto::generate_keypair().1
     ));
     // Each case is a signed sibling, not a mutated materialized projection.
+    let mut valid = None;
     for (case, reason) in [
         ("v1", "v1 model result"),
         ("v2", "record v2"),
+        ("duplicate", "duplicate transport outcome"),
         ("missing", "incomplete"),
         ("foreign", "foreign settings lane"),
         ("malformed", "invalid type"),
@@ -204,7 +206,11 @@ async fn check_results(v2: bool) -> Result<()> {
             }
         }
         let id = txn.commit().await?;
-        let mut at = Snapshot::from([id.clone()]);
+        let mut at = if case == "duplicate" {
+            Snapshot::from([id.clone(), valid.clone().context("missing valid sibling")?])
+        } else {
+            Snapshot::from([id.clone()])
+        };
         if matches!(case, "missing" | "foreign" | "malformed" | "standalone") {
             // Inspect through a descendant so inherited damage cannot disappear.
             let txn = db.new_transaction_at(&at).await?;
@@ -218,10 +224,17 @@ async fn check_results(v2: bool) -> Result<()> {
         let call = Box::pin(history.recorded_call_entry(&id)).await;
         if case == (if v2 { "v2" } else { "v1" }) {
             assert_eq!(call?.unwrap().requested_model, used.requested_model);
+            valid = Some(id);
         } else {
             let error = call.unwrap_err();
             assert!(error.to_string().contains(reason), "{case}: {error:#}");
             assert!(history.conversation_accounting().await.is_err());
+            if v2 {
+                let blocked = Box::pin(history.pinned_client_snapshot(&agent))
+                    .await
+                    .unwrap_err();
+                assert!(blocked.to_string().contains(reason), "{case}: {blocked:#}");
+            }
         }
     }
     Ok(())

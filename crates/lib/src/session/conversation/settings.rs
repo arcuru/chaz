@@ -9,7 +9,7 @@ use super::{record::NativeResponse, staging};
 pub(super) use transport::Transports;
 #[cfg(test)]
 pub(super) use transport::stage_rejection;
-use transport::{Outcome, Rejection, Transport};
+use transport::{Outcome, Rejection, Responded, Transport};
 
 use super::{
     Ancestry, CallMessageBinding, ConversationRead, FactId, Originals, atom,
@@ -429,10 +429,11 @@ pub(super) async fn read(
                 )
             }
             Native::ModelExecuted { result } | Native::RetryExecuted { result } => {
-                let outcome = Outcome::Responded(
-                    #[cfg(test)]
-                    result.response.clone(),
-                );
+                let outcome = Outcome::Responded(Responded {
+                    fact: result.response.clone(),
+                    candidate: used.candidate_id.clone(),
+                    reasoning: used.reasoning,
+                });
                 authored.push((entry, hash, result.project(&used)?));
                 projections.insert(entry.id(), used);
                 outcome

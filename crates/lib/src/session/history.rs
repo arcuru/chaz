@@ -6,6 +6,7 @@ use super::{
     SessionEntry, TURN_ATTEMPTS_STORE, TURN_TRANSCRIPT_STORE, TurnRequestId, TurnRequestState,
     TurnTranscriptRecord, index_attempt_states, is_turn_request, read_turn_baseline_from,
 };
+use crate::config::ReasoningControl;
 use crate::extension::durable_context::{self, CommittedContribution};
 #[cfg(all(test, unix))]
 use anyhow::Context;
@@ -52,12 +53,32 @@ pub struct PinnedDefaults {
     pub intent: DefaultIntent,
 }
 
-/// Display and next-answer defaults at the same verified Session cut. Rows
-/// retain ConversationStore identity and reply cues; they are not raw entries.
+/// Display, next-answer defaults, and historical answering transport at the
+/// same verified Session cut. Rows retain native identity and reply cues.
 #[derive(Debug)]
 pub struct PinnedClientSnapshot {
     pub rows: Vec<DisplayRow>,
     pub defaults: PinnedDefaults,
+    /// Evidence for the last visible publication by the addressed Agent in
+    /// transcript order, not the last call or most recent provider response.
+    pub published_send: Option<PublishedSend>,
+}
+
+/// Signed observation of the transport that produced a displayed answer.
+/// `None` reasoning records wire omission, not the current default or zero
+/// provider reasoning. Provider-reported model is separate from the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedSend {
+    pub answer: RepresentationId,
+    pub agent: ID,
+    pub accepted_pin: ID,
+    pub call: CallId,
+    pub attempt: String,
+    pub ordinal: u8,
+    pub candidate: String,
+    pub requested_model: String,
+    pub reasoning: Option<ReasoningControl>,
+    pub provider_model: Option<String>,
 }
 
 /// Divergent signed heads have no implicit winner.
@@ -596,10 +617,10 @@ impl HistoryRead<'_> {
         let root = agent.id();
         let (pin, reference) = read.pin(&root)?;
         let heads = read.heads(self.database, &self.snapshot, &root).await?;
-        let rows = if include_display {
-            read.display_rows()?
+        let (rows, published_send) = if include_display {
+            read.display(&root)?
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let profile = agent
             .read_config_ref(reference)
@@ -624,6 +645,7 @@ impl HistoryRead<'_> {
         };
         Ok(PinnedClientSnapshot {
             rows,
+            published_send,
             defaults: PinnedDefaults {
                 binding,
                 frontier: self.snapshot.clone(),

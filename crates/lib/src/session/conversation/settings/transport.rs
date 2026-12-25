@@ -13,11 +13,15 @@ pub(in crate::session::conversation) struct Transport {
     pub(super) outcome: Outcome,
 }
 
-// Defaults need the validated outcome tag for retry ordering, but only
-// the recorded-call fixture retains the payload for display.
 pub(super) enum Outcome {
-    Responded(#[cfg(test)] FactId),
+    Responded(Responded),
     Rejected(#[cfg(test)] Box<Rejected>),
+}
+
+pub(super) struct Responded {
+    pub(super) fact: FactId,
+    pub(super) candidate: String,
+    pub(super) reasoning: Option<ReasoningControl>,
 }
 
 pub(super) struct Rejected {
@@ -289,11 +293,11 @@ impl ConversationRead {
         Ok(
             match self.transport(call, attempt, ordinal)?.map(|t| &t.outcome) {
                 Some(Outcome::Rejected(rejected)) => Some(&rejected.observation),
-                Some(Outcome::Responded(id)) => {
+                Some(Outcome::Responded(response)) => {
                     let index = self
                         .provenance
                         .response_usage
-                        .get(id)
+                        .get(&response.fact)
                         .context("missing response accounting")?;
                     Some(&self.provenance.accounting[*index].call)
                 }
@@ -309,17 +313,16 @@ impl ConversationRead {
         if let Some(issue) = self.inspection.issues.first() {
             return Err(issue.clone().into());
         }
+        let Ok(Fact {
+            payload: Payload::NativeModelResponse { response },
+            ..
+        }) = super::super::view::fact(fact, &self.operations)
+        else {
+            return Ok(None);
+        };
         Ok(self
-            .provenance
-            .transports
-            .iter()
-            .find_map(|((call, attempt, ordinal), t)| {
-                matches!(&t.outcome, Outcome::Responded(id) if id == fact).then_some((
-                    call,
-                    attempt.as_str(),
-                    *ordinal,
-                ))
-            }))
+            .responding_transport(fact, &response.call, &response.attempt)?
+            .map(|(ordinal, _, _)| (&response.call, response.attempt.as_str(), ordinal)))
     }
 
     pub(in crate::session::conversation) fn rejected_entry(
@@ -333,5 +336,103 @@ impl ConversationRead {
                 Outcome::Rejected(r) if t.entry == *entry => Some(&r.input),
                 _ => None,
             })
+    }
+}
+
+impl ConversationRead {
+    /// Resolve position within this call using the exact validated response
+    /// fact. In particular, ordinal zero may only be a rejection receipt.
+    fn responding_transport(
+        &self,
+        fact: &FactId,
+        call: &CallId,
+        attempt: &str,
+    ) -> Result<Option<(u8, &ID, &Responded)>> {
+        let mut matches = self
+            .provenance
+            .transports
+            .range(
+                (call.clone(), attempt.to_owned(), 0)..=(call.clone(), attempt.to_owned(), u8::MAX),
+            )
+            .filter_map(|((_, _, ordinal), transport)| match &transport.outcome {
+                Outcome::Responded(response) if response.fact == *fact => {
+                    Some((*ordinal, &transport.entry, response))
+                }
+                _ => None,
+            });
+        let matched = matches.next();
+        ensure!(matches.next().is_none(), "ambiguous responding transport");
+        Ok(matched)
+    }
+
+    pub(in crate::session::conversation) fn published_send(
+        &self,
+        agent: &ID,
+        rows: &[crate::session::history::DisplayRow],
+    ) -> Result<Option<crate::session::history::PublishedSend>> {
+        use super::super::view;
+        use crate::session::history::PublishedSend;
+
+        // Choose the last displayed answer by this Agent, not the last raw
+        // response. Once chosen, missing evidence never selects an older send.
+        let agent_root = agent.to_string();
+        for answer in rows
+            .iter()
+            .rev()
+            .filter_map(|row| row.representation_id.as_ref())
+        {
+            let Some(fact) = self.provenance.published_responses.get(answer) else {
+                continue;
+            };
+            let Payload::NativeModelResponse { response } =
+                &view::fact(fact, &self.operations)?.payload
+            else {
+                anyhow::bail!("publication lacks its validated native response");
+            };
+            let (_, input) = self
+                .provenance
+                .inputs
+                .get(&response.call.request)
+                .context("publication lacks its accepted input")?;
+            let pin = input
+                .pin
+                .as_ref()
+                .context("publication lacks its accepted Agent pin")?;
+            let config = self
+                .pins
+                .config(pin)
+                .context("publication lacks its accepted Agent pin")?;
+            if config.database != agent_root {
+                continue;
+            }
+            let Some((ordinal, entry, sent)) =
+                self.responding_transport(fact, &response.call, &response.attempt)?
+            else {
+                return Ok(None);
+            };
+            let recorded = self
+                .recorded_call_entry(entry)?
+                .context("missing responding call")?;
+            return Ok(Some(PublishedSend {
+                answer: answer.clone(),
+                agent: agent.clone(),
+                accepted_pin: pin.clone(),
+                call: response.call.clone(),
+                attempt: response.attempt.clone(),
+                ordinal,
+                candidate: sent.candidate.clone(),
+                requested_model: recorded.requested_model.clone(),
+                reasoning: sent.reasoning,
+                // These adapters normalize a missing response model to the
+                // requested name. An identical value cannot prove an echo.
+                provider_model: response
+                    .metadata
+                    .as_ref()
+                    .map(|metadata| &metadata.model)
+                    .filter(|model| !model.trim().is_empty() && **model != recorded.requested_model)
+                    .cloned(),
+            }));
+        }
+        Ok(None)
     }
 }

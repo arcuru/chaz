@@ -3,11 +3,10 @@
 
 use std::collections::HashMap;
 
-use chaz_core::config::ReasoningControl;
 use chaz_core::inference::{
     AgentInference, Composer, ComposerBinding, Draft, Intent, Mode, Preference, Reasoning,
 };
-use chaz_core::session::{CallId, parse_mentions};
+use chaz_core::session::{PublishedSend as RecordedSend, parse_mentions};
 use eidetica::{Snapshot, entry::ID};
 
 use super::{App, TuiMode};
@@ -29,21 +28,6 @@ struct Observation {
     by_alias: HashMap<String, (Option<String>, Option<Reasoning>)>,
     mode: Mode,
     recorded: Option<RecordedSend>,
-}
-
-/// A projection of one identified, validated send and its own response. In
-/// this slice only fixtures supply it. No raw provider metadata crosses this
-/// boundary, and the current pin/defaults cannot fill in historical fields.
-#[cfg_attr(test, derive(Clone))]
-struct RecordedSend {
-    session: ID,
-    agent: ID,
-    call: CallId,
-    attempt: String,
-    candidate: String,
-    requested_model: String,
-    reasoning: Option<ReasoningControl>,
-    provider_model: Option<String>,
 }
 
 #[derive(Default)]
@@ -218,39 +202,9 @@ pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
     };
     let obs = app.inference.observation.as_ref()?;
     let (alias, default) = default_status(&obs.profile, obs.intent(None))?;
-    let recorded = obs
-        .recorded
-        .as_ref()
-        .filter(|sent| sent.session == obs.binding.session && sent.agent == obs.binding.agent);
-    let (sent, provider) = recorded.map_or_else(
-        || {
-            (
-                "Actually sent: unavailable".into(),
-                "Provider-reported model: unavailable".into(),
-            )
-        },
-        |sent| {
-            let control = sent.reasoning.map_or_else(
-                || "reasoning omitted".into(),
-                |wire| format!("{}={}", wire.field(), wire.effort().as_str()),
-            );
-            (
-                format!(
-                    "Actually sent: {control} · {} ({}) · call {}/{}/{} attempt {}",
-                    sent.requested_model,
-                    sent.candidate,
-                    sent.call.request,
-                    sent.call.branch,
-                    sent.call.model_sequence,
-                    sent.attempt
-                ),
-                format!(
-                    "Provider-reported model: {}",
-                    sent.provider_model.as_deref().unwrap_or("unavailable")
-                ),
-            )
-        },
-    );
+    let recorded = obs.recorded.as_ref().filter(|sent| {
+        sent.answer.database == obs.binding.session.to_string() && sent.agent == obs.binding.agent
+    });
     let mut rows = vec![pending];
     if app.inference.pending.defaults.is_some() {
         let mut staged = "Session defaults staged locally · not applied".to_string();
@@ -259,8 +213,39 @@ pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
         }
         rows.push(staged);
     }
-    rows.extend([default, sent, provider]);
+    rows.push(default);
+    rows.extend(recorded_status(recorded, None));
     Some(rows)
+}
+
+fn recorded_status(recorded: Option<&RecordedSend>, answer_number: Option<usize>) -> [String; 2] {
+    let Some(sent) = recorded else {
+        return [
+            "Actually sent: unavailable".into(),
+            "Provider-reported model: unavailable".into(),
+        ];
+    };
+    let answer = answer_number.map_or_else(String::new, |n| format!("answer #{n} · "));
+    let control = sent.reasoning.map_or_else(
+        || "reasoning omitted".into(),
+        |wire| format!("{}={}", wire.field(), wire.effort().as_str()),
+    );
+    [
+        format!(
+            "Actually sent: {answer}{control} · {} ({}) · transport {} · call {}/{}/{} attempt {}",
+            sent.requested_model,
+            sent.candidate,
+            sent.ordinal,
+            sent.call.request,
+            sent.call.branch,
+            sent.call.model_sequence,
+            sent.attempt
+        ),
+        format!(
+            "Provider-reported model: {}",
+            sent.provider_model.as_deref().unwrap_or("unavailable")
+        ),
+    ]
 }
 
 fn default_status<'a>(

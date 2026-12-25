@@ -272,6 +272,37 @@ tool result for the outcome.
 | `/debug` with an item expanded | Original argument/result spelling, still sanitized                                                |
 | Unpaired audit entry           | Identity unavailable; expandable independently, never paired by proximity                         |
 
+## Answer evidence in pinned inspection
+
+When the TUI opens a supported pinned session, it shows a read-only transcript.
+This inspection view does not create or upgrade pinned sessions or enable sending.
+
+| Status                    | What it tells you                                                         |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `Next default`            | The observed Agent's choice for a future answer, not a record of a send.  |
+| `Actually sent`           | The labeled answer's requested model, candidate and wire reasoning.       |
+| `Provider-reported model` | A model reported with that response, if it can be established separately. |
+
+`Actually sent` refers to the last visible answer by the observed Agent in
+transcript order. The `answer #N` tag identifies its row in this view, not a
+permanent answer number. With a retry, the status describes the transport that
+answered, not the rejected request. `reasoning omitted` means the request had no
+reasoning control; `reasoning.effort=none` means it explicitly sent `none`.
+Neither tells you what reasoning the provider performed.
+
+### Walkthrough: distinguish the last answer from the next default
+
+1. In a pinned inspection tab with a completed answer, find its tag next to the
+   sender, such as `assistant (answer #2):`. The status might read
+   `Actually sent: answer #2 · reasoning.effort=none · example-model (route) · transport 0`.
+   `Next default: reasoning high · alias quick` describes a different thing:
+   the current default, even though that answer explicitly sent `none`.
+2. While the view is loading or its read is blocked, the status reads
+   `Actually sent: unavailable`. Once a verified observation is available again,
+   the label and status refer to that observation. If the provider model cannot
+   be confirmed, the view says `Provider-reported model: unavailable` rather
+   than repeating the requested model as if the provider had reported it.
+
 ## Tool runs follow evidence, not adjacency
 
 A tool run belongs to one request, attempt, execution branch and agent in this

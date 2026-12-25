@@ -1807,6 +1807,7 @@ fn build_transcript(
 
     if tab.live.pinned_observer {
         if let Some(view) = &tab.live.pinned_view {
+            let answer_number = view.recorded_answer_number();
             for (i, row) in view.rows().iter().enumerate() {
                 // Pinned rows have representation identities, not entry
                 // IDs, and only the validated receipt supplies a reply cue.
@@ -1816,10 +1817,13 @@ fn build_transcript(
                         theme::dim(),
                     ));
                 }
-                lines.push(Line::styled(
-                    format!("{}:", content::safe_line(&row.sender)),
-                    theme::accent_bold(),
-                ));
+                let sender = content::safe_line(&row.sender);
+                let label = if answer_number == Some(i + 1) {
+                    format!("{sender} (answer #{}):", i + 1)
+                } else {
+                    format!("{sender}:")
+                };
+                lines.push(Line::styled(label, theme::accent_bold()));
                 for (line, body) in markdown(i, &row.content) {
                     sources.push((lines.len(), 2, body));
                     lines.push(line);

@@ -21,7 +21,10 @@ pub(crate) use atom::canonical_json;
 pub use provenance::{CallInput, CallMessageBinding, Fidelity, RecordRef};
 pub use record::{CallId, FactId, ObservedBinding, RepresentationId};
 
-use crate::session::{SessionContextView, history::DisplayRow};
+use crate::session::{
+    SessionContextView,
+    history::{DisplayRow, PublishedSend},
+};
 use eidetica::{
     Database, Snapshot, Transaction,
     entry::{Entry, ID},
@@ -551,8 +554,13 @@ impl PinnedRead {
         intent::heads(db, frontier, agent, &self.ancestry).await
     }
 
-    pub(super) fn display_rows(&self) -> Result<Vec<DisplayRow>> {
-        self.read.display_rows()
+    pub(super) fn display(
+        &self,
+        agent: &ID,
+    ) -> anyhow::Result<(Vec<DisplayRow>, Option<PublishedSend>)> {
+        let rows = self.read.display_rows()?;
+        let sent = self.read.published_send(agent, &rows)?;
+        Ok((rows, sent))
     }
 }
 

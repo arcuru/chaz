@@ -269,6 +269,8 @@ pub(super) struct Evidence {
     pub applied_compactions: BTreeSet<String>,
     pub completed_at: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     pub reply_targets: BTreeMap<String, RepresentationId>,
+    /// Validated published representation → the native response it publishes.
+    pub published_responses: BTreeMap<RepresentationId, FactId>,
     /// Publication operation ID → the completing Agent's display sender.
     pub senders: BTreeMap<String, String>,
 }
@@ -663,6 +665,12 @@ pub(super) async fn validate(
                 evidence
                     .reply_targets
                     .insert(completion.publication.clone(), trigger);
+                if conversation.alias_call_settings {
+                    evidence.published_responses.insert(
+                        conversation.operations[&completion.publication].representation_id(0),
+                        completion.response.clone(),
+                    );
+                }
                 if let Some(sender) = &completion.sender {
                     evidence
                         .senders

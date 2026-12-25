@@ -154,7 +154,9 @@ async fn pinned_defaults_keep_old_cut_and_ignore_unrelated_writes() -> anyhow::R
     let PinnedClientSnapshot {
         defaults: current,
         rows: later_rows,
+        published_send,
     } = Box::pin(client(&db, &after, &first)).await?;
+    assert!(published_send.is_none());
     assert_eq!(current.frontier, after);
     assert_eq!(later_rows.len(), 3);
     assert_eq!(&later_rows[..1], &early_client.rows);
@@ -179,6 +181,7 @@ async fn pinned_defaults_keep_old_cut_and_ignore_unrelated_writes() -> anyhow::R
     let PinnedClientSnapshot {
         defaults: reopened,
         rows: reopened_rows,
+        ..
     } = Box::pin(client(&db, &old, &first)).await?;
     assert_eq!(reopened_rows, early_client.rows);
     assert_eq!(reopened, original);
@@ -239,6 +242,7 @@ async fn pinned_defaults_preserve_equal_heads_and_show_divergent_alternatives() 
     let PinnedClientSnapshot {
         defaults: projected,
         rows,
+        ..
     } = Box::pin(client(&db, &joined, &agent)).await?;
     assert_eq!(rows.len(), 3, "a conflict still has a validated display");
     assert_eq!(

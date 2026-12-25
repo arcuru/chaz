@@ -219,6 +219,24 @@ cancellation rows, and bridge outbox/delivery retain their existing safeguards.
 In particular the absence of a dispatch record here must not be used to justify
 removing effect intents from an executor that can recover or resume external work.
 
+#### Published send evidence in pinned inspection
+
+For the read-only alias-call-settings format, `PinnedClientSnapshot` projects
+display, defaults, and answering transport from one verified Session cut.
+The completion binds a publication representation to its native response
+FactId, including when a result hook changed the published text. The response
+identifies the signed accepted request and the transport that responded by
+call, attempt and ordinal. For a retry, ordinal zero is a rejection receipt,
+not the answering transport. The original accepted Agent pin determines
+scope even if that Agent has since changed its Session pin.
+
+The historical model argument, candidate and reasoning controls come from
+the verified result's signed settings lane at that result, never from the
+Agent's current defaults. The adapters normalize a missing provider model
+to the requested model. Historical metadata equal to the request therefore
+does not establish an echo and is shown as unavailable. Inspection adds no
+receipt or settings write and does not grant replay or execution authority.
+
 #### Frozen conversation paths
 
 The opt-in `frozen-paths-v1` format uses one named ConversationStore per path

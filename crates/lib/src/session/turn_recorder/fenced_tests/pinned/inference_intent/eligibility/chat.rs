@@ -70,6 +70,7 @@ struct Stub<'a> {
     observations: Vec<usage::CallObservation>,
     in_flight: Option<InFlight<'a>>,
     first: Option<First<'a>>,
+    omit_responses_model_on: Option<usize>,
 }
 
 impl Stub<'_> {
@@ -95,10 +96,12 @@ impl Stub<'_> {
         }
         let content = format!("reply {}", self.requests.len());
         if api == ModelApi::Responses {
+            let reported = (self.omit_responses_model_on != Some(self.requests.len()))
+                .then_some("served-model");
             return crate::responses::parse_fixture_response(
                 json!({
                     "status":"completed", "id":format!("resp_{}", self.requests.len()),
-                    "model":"served-model", "usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18},
+                    "model":reported, "usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18},
                     "output":[
                         {"type":"reasoning", "encrypted_content":OPAQUE},
                         {"type":"message", "status":"completed", "role":"assistant",
@@ -385,6 +388,10 @@ async fn execute(
                 // The retry sees this Entry, but must resolve the original pin.
                 let mut revised = agent.read_config().await?;
                 revised.system_prompt = B.into();
+                let mut profile = serde_json::to_value(&revised.inference)?;
+                profile["aliases"][0]["default_reasoning"] = json!({"effort":"none"});
+                profile["candidates"][1]["wire_model"] = json!("revised-t");
+                revised.inference = Some(serde_json::from_value(profile)?);
                 agent.write_config(&revised).await?;
                 ensure!(
                     Box::pin(Session::update_agent_pin(&db, agent))
@@ -638,7 +645,10 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
         update_meta_on_db(&db, |meta| meta.description = Some(description.into())).await?;
     }
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
-    let mut stub = Stub::default();
+    let mut stub = Stub {
+        omit_responses_model_on: Some(3),
+        ..Default::default()
+    };
     let mut results = Vec::new();
     for (i, question) in ["first", "second", "third"].into_iter().enumerate() {
         let submission = intent::Submission {
@@ -720,7 +730,7 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             Snapshot::from(db.get_entry(&result).await?.parents()?),
             before
         );
-        results.push((result, recorder.call_id(0), attempt.attempt_id, slots));
+        let key = recorder.call_id(0);
         let mut guard = session.lock().await;
         Box::pin(recorder.complete(
             &mut guard,
@@ -728,13 +738,16 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             None,
         ))
         .await?;
+        results.push((result, key, attempt.attempt_id, slots, db.snapshot().await?));
     }
     let signer = SigKey::from_pubkey(x.executor());
     let root = db.root_id().clone();
+    let agent_id = agent.id();
     drop((session, x, agent, db, shared));
     let shared = reopen(&disk).await;
     let user = shared.login_account("test", "test-password").await?;
     let db = user.open_database(&root).await?;
+    let agent = AgentDb::from_database(user.open_database(&agent_id).await?);
     assert_eq!(
         crate::session::try_read_meta_from_db(&db)
             .await?
@@ -748,7 +761,8 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
         .await?;
     assert_eq!(accounting.len(), 3);
     assert_eq!(stub.requests.len(), 3);
-    for (i, ((entry, key, attempt, slots), wire)) in
+    let mut previous_send = None;
+    for (i, ((entry, key, attempt, slots, published_at), wire)) in
         results.into_iter().zip(stub.requests).enumerate()
     {
         let raw = db.get_entry(&entry).await?;
@@ -762,6 +776,10 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
         result_settings::assert_compact_provenance(&raw);
         let history = Session::history_at(&db, &Snapshot::from([entry.clone()])).await?;
         let call = history.recorded_call_entry(&entry).await?.unwrap();
+        let before_publication = Box::pin(history.pinned_client_snapshot(&agent))
+            .await?
+            .context("expected native snapshot")?;
+        assert_eq!(before_publication.published_send, previous_send);
         assert_eq!(call.messages, slots);
         assert_eq!(slots.len(), 2 + 2 * i);
         assert_sent_input(binding, &wire, i);
@@ -777,7 +795,15 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
         assert_eq!(measured.requested_model, call.requested_model);
         assert!(measured.responded);
         let metadata = measured.metadata.as_ref().unwrap();
-        assert_eq!(metadata.model, "served-model");
+        let missing_report = matches!(binding, Binding::Responses) && i == 2;
+        assert_eq!(
+            metadata.model,
+            if missing_report {
+                call.requested_model.as_str()
+            } else {
+                "served-model"
+            }
+        );
         if matches!(binding, Binding::Responses) {
             assert_eq!(metadata.response_id, Some(format!("resp_{}", i + 1)));
             assert_eq!(
@@ -797,6 +823,34 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             );
         }
         assert_eq!(history.recorded_call(&key, &attempt).await?, Some(call));
+        let published_history = Box::pin(Session::history_at(&db, &published_at)).await?;
+        let projected = Box::pin(published_history.pinned_client_snapshot(&agent))
+            .await?
+            .context("expected native snapshot")?;
+        let sent = projected.published_send.context("missing published send")?;
+        let row = projected.rows.last().context("missing published row")?;
+        assert_eq!(row.representation_id.as_ref(), Some(&sent.answer));
+        assert_eq!(row.content, format!("reply {}", i + 1));
+        assert_eq!(sent.call, key);
+        assert_eq!(sent.attempt, attempt);
+        assert_eq!(sent.ordinal, 0);
+        assert_eq!(sent.requested_model, wire["model"]);
+        assert_eq!(sent.candidate, if i == 0 { "o" } else { "t" });
+        assert_eq!(
+            sent.provider_model.as_deref(),
+            (!missing_report).then_some("served-model")
+        );
+        let control = if i == 0 {
+            None
+        } else {
+            Some(match binding {
+                Binding::OpenRouter => ReasoningControl::Object(ReasoningEffort::None),
+                Binding::TopLevel => ReasoningControl::TopLevel(ReasoningEffort::High),
+                Binding::Responses => ReasoningControl::Object(ReasoningEffort::High),
+            })
+        };
+        assert_eq!(sent.reasoning, control);
+        previous_send = Some(sent);
     }
     Ok(())
 }

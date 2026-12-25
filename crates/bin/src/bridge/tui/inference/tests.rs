@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use chaz_core::bridge::ApprovalExchange;
-use chaz_core::config::ReasoningEffort;
+use chaz_core::config::{ReasoningControl, ReasoningEffort};
 use chaz_core::session::{
-    DefaultIntent, DisplayRow, EntryType, PinnedClientSnapshot, PinnedDefaults, RepresentationId,
-    SessionEntry,
+    CallId, DefaultIntent, DisplayRow, EntryType, PinnedClientSnapshot, PinnedDefaults,
+    RepresentationId, SessionEntry,
 };
 use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -26,7 +26,7 @@ pub(super) fn observe(app: &mut App, mode: Mode) {
     client::install(app, &target, Some(&agent), Ok(Some(snapshot)), mode).unwrap();
 }
 
-fn fixture_snapshot(app: &App, agent: ID) -> PinnedClientSnapshot {
+pub(super) fn fixture_snapshot(app: &App, agent: ID) -> PinnedClientSnapshot {
     let defaults = PinnedDefaults {
         binding: ComposerBinding {
             session: app.active().session_db.root_id().clone(),
@@ -78,6 +78,7 @@ fn fixture_snapshot(app: &App, agent: ID) -> PinnedClientSnapshot {
             reply_to: Some("prior question".into()),
         }],
         defaults,
+        published_send: None,
     }
 }
 
@@ -87,16 +88,22 @@ pub(super) fn refresh(app: &mut App, change: impl FnOnce(&mut Observation)) {
     app.inference.install(next);
 }
 
-fn recorded(obs: &Observation) -> RecordedSend {
+pub(super) fn recorded(binding: &ComposerBinding) -> RecordedSend {
     RecordedSend {
-        session: obs.binding.session.clone(),
-        agent: obs.binding.agent.clone(),
+        answer: RepresentationId {
+            database: binding.session.to_string(),
+            operation: "publication".into(),
+            index: 0,
+        },
+        agent: binding.agent.clone(),
+        accepted_pin: binding.pin.clone(),
         call: CallId {
             request: "req-8".into(),
             branch: "main".into(),
             model_sequence: 2,
         },
         attempt: "try-1".into(),
+        ordinal: 1,
         candidate: "old-candidate".into(),
         requested_model: "requested-old".into(),
         reasoning: Some(ReasoningControl::Object(ReasoningEffort::None)),
@@ -532,10 +539,10 @@ async fn status_keeps_recorded_send_and_provider_evidence_separate_from_pending(
     let mut app = App::new(Default::default(), test_tab().await);
     observe(&mut app, Mode::Require);
     chat(&mut app, KeyCode::BackTab);
-    refresh(&mut app, |obs| obs.recorded = Some(recorded(obs)));
+    refresh(&mut app, |obs| obs.recorded = Some(recorded(&obs.binding)));
     let drawn = has(
         &mut app,
-        "Actually sent: reasoning.effort=none · requested-old (old-candidate) · call req-8/main/2 attempt try-1",
+        "Actually sent: reasoning.effort=none · requested-old (old-candidate) · transport 1 · call req-8/main/2 attempt try-1",
     );
     assert!(drawn.contains("Provider-reported model: reported-other"));
     assert!(drawn.contains("Pending (require): reasoning provider default"));
@@ -561,10 +568,9 @@ async fn status_keeps_recorded_send_and_provider_evidence_separate_from_pending(
     assert!(drawn.contains("Provider-reported model: unavailable"));
     assert!(!drawn.contains("requested-old") && !drawn.contains("foreign-model"));
     refresh(&mut app, |obs| {
-        obs.recorded = Some(RecordedSend {
-            session: ID::from_bytes("foreign-session"),
-            ..recorded(obs)
-        });
+        let mut sent = recorded(&obs.binding);
+        sent.answer.database = ID::from_bytes("foreign-session").to_string();
+        obs.recorded = Some(sent);
     });
     has(&mut app, "Actually sent: unavailable");
 

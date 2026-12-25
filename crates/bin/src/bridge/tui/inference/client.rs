@@ -11,11 +11,47 @@ pub(in crate::bridge::tui) struct Projection {
     snapshot: PinnedClientSnapshot,
     session_name: Option<String>,
     agent_name: String,
+    answer_number: Option<usize>,
 }
 
 impl Projection {
+    fn new(
+        snapshot: PinnedClientSnapshot,
+        session_name: Option<String>,
+        agent_name: String,
+    ) -> Self {
+        let answer_number = snapshot.published_send.as_ref().and_then(|sent| {
+            let binding = &snapshot.defaults.binding;
+            if sent.agent != binding.agent || sent.answer.database != binding.session.to_string() {
+                return None;
+            }
+            let mut matched = snapshot
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.representation_id.as_ref() == Some(&sent.answer));
+            let (index, _) = matched.next()?;
+            matched.next().is_none().then_some(index + 1)
+        });
+        Self {
+            snapshot,
+            session_name,
+            agent_name,
+            answer_number,
+        }
+    }
+
     pub(in crate::bridge::tui) fn rows(&self) -> &[DisplayRow] {
         &self.snapshot.rows
+    }
+
+    fn recorded_answer(&self) -> Option<(usize, &RecordedSend)> {
+        self.answer_number
+            .zip(self.snapshot.published_send.as_ref())
+    }
+
+    pub(in crate::bridge::tui) fn recorded_answer_number(&self) -> Option<usize> {
+        self.answer_number
     }
 
     #[cfg(test)]
@@ -50,11 +86,7 @@ pub(in crate::bridge::tui) async fn read(
     let agent_name = index
         .find_by_id(target)
         .map_or_else(|| target.to_string(), |entry| entry.display_name);
-    Ok(Projection {
-        snapshot,
-        session_name: meta.name,
-        agent_name,
-    })
+    Ok(Projection::new(snapshot, meta.name, agent_name))
 }
 
 pub(in crate::bridge::tui) fn apply(tab: &mut Tab, result: Result<Projection, String>) {
@@ -80,38 +112,41 @@ pub(in crate::bridge::tui) fn apply(tab: &mut Tab, result: Result<Projection, St
 }
 
 pub(super) fn status(tab: &Tab) -> Vec<String> {
-    let mut label =
-        if tab.live.unbound || tab.live.observation.is_none() || tab.live.error.is_some() {
-            "Next default: unavailable · pinned observation blocked".into()
-        } else if tab.live.covered.is_none() || tab.live.snapshot_started().is_some() {
-            "Next default: waiting for pinned observation".into()
-        } else {
-            tab.live
-                .pinned_view
-                .as_ref()
-                .map(|view| {
-                    let defaults = &view.snapshot.defaults;
-                    match &defaults.intent {
-                        DefaultIntent::Agreed(value) => default_status(
-                            &defaults.profile,
-                            value.intent(),
-                        )
-                        .map_or_else(|| "Next default: unavailable".into(), |(_, label)| label),
-                        DefaultIntent::Divergent(_) => {
-                            "Next default: unavailable · divergent pinned choices".into()
-                        }
-                    }
-                })
-                .unwrap_or_else(|| "Next default: unavailable".into())
-        };
+    let blocked = tab.live.unbound || tab.live.observation.is_none() || tab.live.error.is_some();
+    let loading = tab.live.covered.is_none()
+        || tab
+            .live
+            .observation
+            .as_ref()
+            .is_some_and(|obs| obs.watch.has_unapplied());
+    let view = tab.live.pinned_view.as_ref().filter(|view| {
+        !blocked && !loading && tab.live.covered.as_ref() == Some(&view.snapshot.defaults.frontier)
+    });
+    let mut label = if blocked {
+        "Next default: unavailable · pinned observation blocked".into()
+    } else if loading {
+        "Next default: waiting for pinned observation".into()
+    } else {
+        view.map(|view| {
+            let defaults = &view.snapshot.defaults;
+            match &defaults.intent {
+                DefaultIntent::Agreed(value) => default_status(&defaults.profile, value.intent())
+                    .map_or_else(|| "Next default: unavailable".into(), |(_, label)| label),
+                DefaultIntent::Divergent(_) => {
+                    "Next default: unavailable · divergent pinned choices".into()
+                }
+            }
+        })
+        .unwrap_or_else(|| "Next default: unavailable".into())
+    };
     if !tab.current_agent.is_empty() {
         label.push_str(&format!(" · agent {}", tab.current_agent));
     }
-    vec![
-        label,
-        "Actually sent: unavailable".into(),
-        "Provider-reported model: unavailable".into(),
-    ]
+    let (number, sent) = view
+        .and_then(Projection::recorded_answer)
+        .map_or((None, None), |(number, sent)| (Some(number), Some(sent)));
+    let [sent, provider] = recorded_status(sent, number);
+    vec![label, sent, provider]
 }
 
 #[cfg(test)]
@@ -211,7 +246,7 @@ pub(super) fn install(
         frontier: snapshot.defaults.frontier,
         profile: snapshot.defaults.profile,
         mode,
-        recorded: None,
+        recorded: snapshot.published_send,
     });
     Ok(Hydration::Observed(snapshot.rows))
 }

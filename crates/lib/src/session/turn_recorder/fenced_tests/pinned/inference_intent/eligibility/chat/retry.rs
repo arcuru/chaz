@@ -102,7 +102,8 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     let expected_slots = if succeeded {
         let slots = run?;
         let mut guard = live.lock().await;
-        Box::pin(recorder.complete(&mut guard, Some(message(AGENT, "reply 2")), None)).await?;
+        // An edited publication is still associated with the native retry.
+        Box::pin(recorder.complete(&mut guard, Some(message(AGENT, "edited reply")), None)).await?;
         Some(slots)
     } else {
         let err = run.unwrap_err();
@@ -124,17 +125,41 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     };
     assert!(recorder.begin_turn(false).is_err());
     assert!(recorder.begin_turn(true).is_err());
+    let answer_cut = db.snapshot().await?;
+    let other_id = if succeeded {
+        let mut account = shared.login_account("test", "test-password").await?;
+        let (other, _) = create_agent_db(
+            &mut account,
+            AGENT,
+            &agent.read_config().await?,
+            &AgentMeta::default(),
+        )
+        .await?;
+        Box::pin(Session::fixture_join_agent(&live, &other)).await?;
+        Some(other.id())
+    } else {
+        None
+    };
     let requests = stub.requests;
     drop((recorder, live, writer, x, agent, db, shared));
 
     let shared = reopen(&disk).await;
     let account = shared.login_account("test", "test-password").await?;
     let db = account.open_database(&root).await?;
+    let agent = AgentDb::from_database(account.open_database(&agent_id).await?);
     let history = Session::history(&db).await?;
+    let live_cut = db.snapshot().await?;
+    let reader = &account;
+    let projected = Box::pin(
+        history.pinned_client_snapshot_with(Some(&agent_id.to_string()), |id| async move {
+            Ok(AgentDb::from_database(reader.open_database(&id).await?))
+        }),
+    )
+    .await?;
     if matches!(case, Case::RevokeAfterReceipt) {
-        let agent = account.open_database(&agent_id).await?;
         assert!(
             !agent
+                .database()
                 .get_settings()
                 .await?
                 .get_auth_key(&executor)
@@ -158,6 +183,7 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     let second = history.recorded_transport(&key, &attempt, 1).await?;
     let rejection = history.transport_observation(&key, &attempt, 0).await?;
     if !succeeded {
+        assert!(projected.published_send.is_none(), "{case:?}");
         assert!(accounting.is_empty(), "{case:?}");
         assert_eq!(
             second.is_some(),
@@ -250,7 +276,7 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
         return Ok(());
     }
     assert_eq!(expected_slots.as_deref(), Some(slots.as_slice()));
-    let publication = db.get_entry(&history.snapshot().tips()[0]).await?;
+    let publication = db.get_entry(&answer_cut.tips()[0]).await?;
     let fact =
         serde_json::from_value(observation(&publication)?["completion"]["response"].clone())?;
     assert_eq!(
@@ -261,7 +287,48 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     assert!(earlier.response_transport(&fact).await?.is_none());
     assert_eq!(earlier.recorded_call_entry(receipt).await?, Some(first));
     assert_eq!(rows[1].sender, AGENT);
-    assert_eq!(rows[1].content, "reply 2");
+    assert_eq!(rows[1].content, "edited reply");
+    assert_eq!(projected.rows, rows);
+    let sent = projected
+        .published_send
+        .context("expected the published answering transport")?;
+    assert_eq!(sent.answer, rows[1].representation_id.clone().unwrap());
+    assert_eq!(sent.agent, agent_id);
+    assert_eq!(
+        &sent.accepted_pin,
+        history.accepted_agent_pin(&input).await?.unwrap().0
+    );
+    assert_ne!(sent.accepted_pin, projected.defaults.binding.pin);
+    let profile = projected.defaults.profile;
+    assert_eq!(
+        profile.alias("flash").unwrap().default_reasoning,
+        Effort(ReasoningEffort::None)
+    );
+    assert_eq!(profile.candidate("t").unwrap().wire_model, "revised-t");
+    assert_eq!(sent.call, key);
+    assert_eq!(sent.attempt, attempt);
+    assert_eq!(sent.ordinal, 1);
+    assert_eq!(sent.candidate, "t");
+    assert_eq!(sent.requested_model, requests[1]["model"]);
+    assert_eq!(
+        sent.reasoning,
+        Some(ReasoningControl::Object(ReasoningEffort::High))
+    );
+    assert_eq!(sent.provider_model.as_deref(), Some("served-model"));
+
+    let other = AgentDb::from_database(account.open_database(&other_id.unwrap()).await?);
+    let foreign = Box::pin(history.pinned_client_snapshot(&other))
+        .await?
+        .unwrap();
+    assert_eq!(
+        foreign.rows, projected.rows,
+        "the foreign answer is still displayed"
+    );
+    assert!(
+        foreign.published_send.is_none(),
+        "same names/settings do not establish authorship"
+    );
+    assert_eq!(db.snapshot().await?, live_cut, "the read does not write");
     let [evidence] = accounting.as_slice() else {
         anyhow::bail!("expected only the responding transport in accounting");
     };

@@ -309,6 +309,11 @@ impl SessionWatch {
         self.latest.started()
     }
 
+    pub(super) fn has_unapplied(&self) -> bool {
+        let state = self.latest.state.lock().expect("projection lock poisoned");
+        state.0.is_some() || state.1.is_some()
+    }
+
     pub(super) fn take(&self) -> Option<Loaded> {
         if self.pinned {
             self.latest.take_current()
