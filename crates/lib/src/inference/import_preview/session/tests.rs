@@ -5,11 +5,12 @@ use serde_json::{json, to_value};
 
 const PEER: &str = "legacy-peer";
 const GLOBAL: &str = "first:team/common:v1";
-const OVERRIDE: &str = "second:team/special";
+const SPECIAL: &str = "anthropic/special";
+const OVERRIDE: &str = "second:anthropic/special";
 const RAW_REASONING: &str =
-    r#"{"[\"first\",\"team/common:v1\"]":null,"[\"second\",\"team/special\"]":"none"}"#;
+    r#"{"[\"first\",\"team/common:v1\"]":null,"[\"second\",\"anthropic/special\"]":"none"}"#;
 
-mod sqlite;
+pub(super) mod sqlite;
 
 fn preview(
     source: &Source<'_>,
@@ -77,7 +78,8 @@ fn choice(root: &ID, backend: &str, wire: &str, alias: &str) -> Route {
         agent_root: root,
         legacy_backend: backend,
         wire_model: wire,
-        backend_id: alias,
+        // Match the existing recording serializer for the special route.
+        backend_id: if wire == SPECIAL { "openrouter" } else { alias },
         alias_id: alias,
         alias_label: alias,
         candidate_id: &candidate,
@@ -125,9 +127,9 @@ impl Fixture {
     fn with_roots(a: ID, b: ID) -> Self {
         let routes = vec![
             choice(&a, "first", "team/common:v1", "a-common"),
-            choice(&a, "second", "team/special", "a-special"),
+            choice(&a, "second", SPECIAL, "a-special"),
             choice(&b, "first", "team/common:v1", "b-common"),
-            choice(&b, "second", "team/special", "b-special"),
+            choice(&b, "second", SPECIAL, "b-special"),
         ];
         let profiles = profiles(&routes);
         let root = ID::from_bytes(b"session-root");

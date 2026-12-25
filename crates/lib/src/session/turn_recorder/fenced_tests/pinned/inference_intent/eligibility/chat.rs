@@ -17,6 +17,7 @@ mod legacy_writes;
 mod pairing;
 mod prefer;
 mod retry;
+mod reviewed_import;
 mod tools;
 
 const O: &str = "anthropic/o";

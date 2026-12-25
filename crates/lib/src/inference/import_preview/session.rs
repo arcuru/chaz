@@ -189,7 +189,7 @@ impl Route {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Refusal {
+pub(crate) enum Refusal {
     MissingIdentity,
     WrongSessionRoot,
     SessionSnapshotUnavailable,
@@ -215,27 +215,27 @@ enum Refusal {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct AgentReview {
-    config: RecordRef,
+pub(crate) struct AgentReview {
+    pub(crate) config: RecordRef,
     default_alias: String,
     routes: BTreeMap<String, Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_model: Option<String>,
-    intent: Intent,
+    pub(crate) intent: Intent,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct Review {
+pub(crate) struct Review {
     version: u32,
     source_peer: String,
     session_root: ID,
     at: Snapshot,
-    agents: BTreeMap<ID, AgentReview>,
+    pub(crate) agents: BTreeMap<ID, AgentReview>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Preview {
+pub(crate) enum Preview {
     NeedsReview(Review),
     Proposed(Review),
     Unchanged(Review),
@@ -433,3 +433,5 @@ fn apply_reasoning(
 }
 
 mod tests;
+#[cfg(unix)]
+pub(crate) use tests::sqlite::{SqliteFixture, entries};

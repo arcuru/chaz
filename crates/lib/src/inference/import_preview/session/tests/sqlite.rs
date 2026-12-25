@@ -22,7 +22,7 @@ async fn write_raw(database: &Database, field: &str, value: &str) -> anyhow::Res
     Ok(txn.commit().await?)
 }
 
-async fn entries(engine: &dyn BackendImpl, root: &ID) -> anyhow::Result<BTreeSet<ID>> {
+pub(crate) async fn entries(engine: &dyn BackendImpl, root: &ID) -> anyhow::Result<BTreeSet<ID>> {
     Ok(engine
         .get_tree(root)
         .await?
@@ -31,25 +31,28 @@ async fn entries(engine: &dyn BackendImpl, root: &ID) -> anyhow::Result<BTreeSet
         .collect())
 }
 
-struct SqliteFixture {
-    database: Database,
-    account: AccountSession,
-    instance: Instance,
+pub(crate) struct SqliteFixture {
+    pub(crate) database: Database,
+    pub(crate) account: AccountSession,
+    pub(crate) instance: Instance,
     actor: DatabaseKey,
-    agents: [AgentDb; 2],
+    pub(crate) agents: [AgentDb; 2],
     fixture: Fixture,
-    _disk: tempfile::TempDir,
+    pub(crate) disk: tempfile::TempDir,
+}
+
+fn sqlite_url(disk: &tempfile::TempDir, mode: &str) -> String {
+    format!(
+        "sqlite://{}?mode={mode}",
+        disk.path().join("legacy.db").display()
+    )
 }
 
 impl SqliteFixture {
-    async fn reopen() -> anyhow::Result<Self> {
+    pub(crate) async fn reopen() -> anyhow::Result<Self> {
         let disk = tempfile::tempdir()?;
-        let url = format!(
-            "sqlite://{}?mode=rwc",
-            disk.path().join("legacy.db").display()
-        );
         let (instance, mut account) = Instance::create_backend(
-            Box::new(Sqlite::connect(&url).await?),
+            Box::new(Sqlite::connect(&sqlite_url(&disk, "rwc")).await?),
             NewAccount::with_password("test", "test-password"),
         )
         .await?;
@@ -100,7 +103,7 @@ impl SqliteFixture {
         fixture.at = Snapshot::from([write_raw(&db, "reasoning_overrides", RAW_REASONING).await?]);
         drop((db, agents, account, instance));
 
-        let instance = Instance::connect(&url).await?;
+        let instance = Instance::connect(&sqlite_url(&disk, "rw")).await?;
         let account = instance.login_account("test", "test-password").await?;
         // Deliberately use the owner handle with an independent Read-only actor.
         let database = account.open_database(&root).await?;
@@ -118,8 +121,32 @@ impl SqliteFixture {
             actor,
             agents,
             fixture,
-            _disk: disk,
+            disk,
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn reconnect(
+        self,
+    ) -> anyhow::Result<(Instance, AccountSession, tempfile::TempDir)> {
+        let Self {
+            disk,
+            instance,
+            account,
+            database,
+            agents,
+            ..
+        } = self;
+        drop((instance, account, database, agents));
+        let instance = Instance::connect(&sqlite_url(&disk, "rw")).await?;
+        let account = instance.login_account("test", "test-password").await?;
+        Ok((instance, account, disk))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn preview(&self, reviewed: Option<&Review>) -> Result<Preview, Refusal> {
+        // Preview the source alone. A separate target must read its own intent.
+        self.run(self.source(), reviewed).await
     }
 
     fn source(&self) -> LegacySession<'_> {
@@ -447,7 +474,7 @@ async fn reopened_session_preview_refuses_unauthorized_or_invalid_source_without
         ),
         (
             "agent_models",
-            r#"{"historic-second":"first:team/common:v1","historic-\u0073econd":"second:team/special"}"#,
+            r#"{"historic-second":"first:team/common:v1","historic-\u0073econd":"second:anthropic/special"}"#,
         ),
         ("agent_models", "[]"),
         ("agents", "{}"),

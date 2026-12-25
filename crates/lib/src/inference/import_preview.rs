@@ -412,5 +412,9 @@ mod fixture_import;
 mod private_import;
 #[cfg(test)]
 mod session;
+#[cfg(all(test, unix))]
+pub(crate) use session::{
+    Preview as SessionPreview, Review as SessionReview, SqliteFixture, entries,
+};
 #[cfg(test)]
 mod tests;
