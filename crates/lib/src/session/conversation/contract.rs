@@ -121,8 +121,34 @@ impl Descriptor {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/session_descriptor.rs"]
+mod wire_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{Session, conversation::staging, test_helpers::test_session_db};
+
+    #[tokio::test]
+    async fn compatible_reader_accepts_the_same_alias_settings_descriptor() -> anyhow::Result<()> {
+        let (_instance, _account, db) = test_session_db().await;
+        let root = db.snapshot().await?;
+        let txn = db.new_transaction_at(&root).await?;
+        staging::stage_settings_descriptor(&txn, &db, &root).await?;
+        let cut = Snapshot::from([txn.commit().await?]);
+
+        let history = Session::history(&db).await?;
+        assert_eq!(history.snapshot(), &cut);
+        let inspection = history.inspect_conversation().await?.unwrap();
+        assert!(inspection.issues.is_empty(), "{:?}", inspection.issues);
+        assert_eq!(
+            inspection.descriptor.atoms,
+            [wire_fixture::pinned_descriptor(db.root_id(), true)].into()
+        );
+        assert!(history.context().await?.groups.is_empty());
+        assert!(history.agent_pin(db.root_id()).await?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn alias_call_settings_requires_exact_pinned_capabilities() {
