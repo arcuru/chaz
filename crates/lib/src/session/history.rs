@@ -457,6 +457,54 @@ impl HistoryRead<'_> {
         })
     }
 
+    /// Reconstruct only the choice, not permission to run or retry. The input
+    /// itself may have changed (or resolved) the default at its parents.
+    #[cfg(test)]
+    pub(super) async fn accepted_selection(
+        &self,
+        input: &ID,
+        agent: &crate::agent_db::AgentDb,
+        call: &CallId,
+    ) -> anyhow::Result<(
+        crate::agent_db::AgentDbConfig,
+        conversation::intent::Value,
+        Option<conversation::intent::Request>,
+    )> {
+        use anyhow::Context;
+        let (pin, reference) = self
+            .accepted_agent_pin(input)
+            .await?
+            .context("missing accepted pin")?;
+        let accepted = self
+            .conversation()
+            .await?
+            .context("missing conversation")?
+            .addressed_input(input, pin, call)?;
+        let config = agent.read_config_ref(reference).await?;
+        let at = Snapshot::from([input.clone()]);
+        let defaults = Box::pin(conversation::intent::read_at(
+            self.database,
+            &at,
+            &agent.id(),
+        ))
+        .await?
+        .agreed()?;
+        defaults.validate_selection(
+            config
+                .inference
+                .as_ref()
+                .context("missing pinned profile")?,
+            accepted.one_call.as_ref(),
+        )?;
+        // Attempt number is deliberately not part of the logical CallId.
+        let request = if call.model_sequence == 0 {
+            accepted.one_call.clone()
+        } else {
+            None
+        };
+        Ok((config, defaults, request))
+    }
+
     /// Obtain an immutable preparation at this frontier. The Store validates
     /// its selection against the original observed snapshot, not this head.
     pub async fn recorded_call(

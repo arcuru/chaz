@@ -18,6 +18,10 @@ pub(in crate::session) struct AcceptedInput {
     pub attempt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<ID>,
+    // The signed local input is addressed by its pin, never a display name.
+    #[cfg(test)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_call: Option<super::intent::Request>,
 }
 
 impl AcceptedInput {
@@ -218,6 +222,10 @@ pub(super) async fn validate_input(
                 ));
             }
             read.pins.bound(pin, parents)?;
+        }
+        #[cfg(test)]
+        None if input.one_call.is_some() => {
+            return Err(Error::Integrity("unaddressed call request".into()));
         }
         None if !read.pinned_executions => {}
         _ => {

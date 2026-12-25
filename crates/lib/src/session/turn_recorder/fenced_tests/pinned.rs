@@ -639,7 +639,7 @@ async fn pinned_fixture_refuses_inherited_attempt_row_and_nonlocal_input() {
     let staged = Staging::at(&db, &tip, &draft, "fixture").await.unwrap();
     let (pin, _) = staged.agent_pin(&first.id()).unwrap();
     let (op, accepted, attempt) = staged
-        .accept_pinned_input(message("user", "must be atomic"), &first.id(), pin)
+        .accept_pinned_input(message("user", "must be atomic"), &first.id(), pin, None)
         .await
         .unwrap();
     drop(staged);

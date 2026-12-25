@@ -211,6 +211,8 @@ impl<'a> Staging<'a> {
             branch: self.branch.into(),
             attempt: op.op_id.clone(),
             pin: None,
+            #[cfg(test)]
+            one_call: None,
         };
         self.stage(&op).await?;
         self.observe(Observation::InputAccepted {
@@ -347,6 +349,7 @@ impl Staging<'_> {
         entry: crate::session::SessionEntry,
         agent: &eidetica::entry::ID,
         pin: eidetica::entry::ID,
+        one_call: Option<super::intent::Request>,
     ) -> Result<(Operation, AcceptedInput, crate::session::TurnAttempt)> {
         use crate::session::{TURN_ATTEMPTS_STORE, TurnAttempt, TurnAttemptStatus};
         super::turn::require_local_input(&entry)?;
@@ -380,6 +383,7 @@ impl Staging<'_> {
             branch: op.branch_id.clone(),
             attempt: op.op_id.clone(),
             pin: Some(pin),
+            one_call,
         };
         let attempt = TurnAttempt {
             attempt_id: accepted.attempt.clone(),

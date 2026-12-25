@@ -176,6 +176,26 @@ impl Session {
         display: String,
         cancel: TurnCancel,
     ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+        Box::pin(Self::submit_pinned_fixture(
+            session,
+            agent,
+            entry,
+            display,
+            cancel,
+            Default::default(),
+        ))
+        .await
+    }
+
+    pub(in crate::session) async fn submit_pinned_fixture(
+        session: Arc<Mutex<Self>>,
+        agent: AgentDb,
+        entry: SessionEntry,
+        display: String,
+        cancel: TurnCancel,
+        submission: crate::session::conversation::intent::Submission,
+    ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+        use crate::session::conversation::intent;
         ensure!(
             entry.sender != display,
             "an Agent's own reply is not input it owes a response to"
@@ -197,7 +217,35 @@ impl Session {
                 && config.system_prompt_files.is_empty(),
             "fixture only reads inline pinned instructions"
         );
-        let (_, accepted, attempt) = staged.accept_pinned_input(entry, &agent.id(), pin).await?;
+        // All reads and the optional edit share the input's parents. Never
+        // re-read the merged projection to obtain a just-staged default.
+        let defaults = match submission.edit {
+            Some((observed, edit)) => {
+                ensure!(config.inference.is_some(), "missing pinned profile");
+                Box::pin(intent::stage(
+                    db,
+                    &exec.at,
+                    &exec.txn,
+                    &agent.id(),
+                    &observed,
+                    edit,
+                ))
+                .await?
+            }
+            None => Box::pin(intent::read_at(db, &exec.at, &agent.id()))
+                .await?
+                .agreed()?,
+        };
+        match &config.inference {
+            Some(profile) => defaults.validate_selection(profile, submission.one_call.as_ref())?,
+            None => ensure!(
+                defaults == intent::Value::default() && submission.one_call.is_none(),
+                "missing pinned profile"
+            ),
+        }
+        let (_, accepted, attempt) = staged
+            .accept_pinned_input(entry, &agent.id(), pin, submission.one_call)
+            .await?;
         drop(staged);
         let entry = exec.txn.commit().await?;
         drop(guard);

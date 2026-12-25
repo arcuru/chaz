@@ -174,6 +174,182 @@ async fn sparse_defaults_reopen_and_reset_without_touching_another_session() {
 }
 
 #[tokio::test]
+async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
+    use crate::{inference::Mode, session::CallId};
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let first = agent(&instance, "first", A).await;
+    let other = agent(&instance, "other", OTHER).await;
+    let session = session(&db).await;
+    let revision = |model| AgentDbConfig {
+        inference: Some(profile(model)),
+        ..config(A)
+    };
+    first.write_config(&revision("old")).await.unwrap();
+    other.write_config(&revision("peer")).await.unwrap();
+    let pin = Session::fixture_join_agent(&session, &first).await.unwrap();
+    Session::fixture_join_agent(&session, &other).await.unwrap();
+    let base = db.snapshot().await.unwrap();
+    // Today's Agent head has no aliases. Only the accepted pin can validate this.
+    first.write_config(&config(B)).await.unwrap();
+    let send = |observed, alias, request| {
+        Box::pin(Session::submit_pinned_fixture(
+            session.clone(),
+            first.clone(),
+            message("user", "answer"),
+            AGENT.into(),
+            TurnCancel::new(),
+            intent::Submission {
+                edit: Some((observed, select(alias))),
+                one_call: Some(request),
+            },
+        ))
+    };
+    let mut request = intent::Request {
+        mode: Mode::Require,
+        alias: None,
+        candidate: Some("o".into()),
+        reasoning: Some(Effort(ReasoningEffort::None)),
+    };
+    // o belongs to the old default flash but not the newly staged small.
+    let failure = send(base.clone(), "small", request.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        failure.downcast_ref::<ConversationError>(),
+        Some(ConversationError::Malformed(_))
+    ));
+    assert_eq!(db.snapshot().await.unwrap(), base);
+    // o cannot honor this effort. That is a route refusal, not malformed input.
+    request.alias = Some("flash".into());
+    let (input, attempt, recorder) = send(base.clone(), "small", request.clone()).await.unwrap();
+    let accepted = db.snapshot().await.unwrap();
+    assert_eq!(accepted, Snapshot::from([input.clone()]));
+    let entry = db.get_entry(&input).await.unwrap();
+    assert_eq!(Snapshot::from(entry.parents().unwrap()), base);
+    for store in [
+        intent::STORE,
+        "conversation_v1",
+        "conversation_provenance_v1",
+        crate::session::TURN_ATTEMPTS_STORE,
+    ] {
+        assert!(entry.in_subtree(store), "missing {store}");
+    }
+    let call = CallId {
+        request: attempt.request_id.as_str().into(),
+        branch: recorder.identity.execution_id.unwrap(),
+        model_sequence: 0,
+    };
+    // An unsettled attempt blocks even after successfully staging a new edit.
+    let duplicate = send(accepted.clone(), "flash", request.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        duplicate.downcast_ref::<ConversationError>(),
+        Some(ConversationError::IdentityConflict(_))
+    ));
+    assert_eq!(db.snapshot().await.unwrap(), accepted);
+    submit(&db, &accepted, &first.id(), select("flash"), true).await;
+    first.write_config(&revision("new")).await.unwrap();
+    assert!(
+        Session::update_agent_pin(&db, &first)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let history = Session::history(&db).await.unwrap();
+    assert_eq!(
+        history.accepted_agent_pin(&input).await.unwrap().unwrap().0,
+        &pin
+    );
+    for sequence in [0, 0, 1] {
+        let logical = CallId {
+            model_sequence: sequence,
+            ..call.clone()
+        };
+        let (config, defaults, one_call) =
+            Box::pin(history.accepted_selection(&input, &first, &logical))
+                .await
+                .unwrap();
+        assert_eq!(default_model(&config), "old");
+        assert_eq!(defaults.alias.as_deref(), Some("small"));
+        assert_eq!(one_call.as_ref(), (sequence == 0).then_some(&request));
+    }
+    assert!(
+        Box::pin(history.accepted_selection(&input, &other, &call))
+            .await
+            .is_err()
+    );
+    for unrelated in [
+        CallId {
+            branch: "child".into(),
+            ..call.clone()
+        },
+        CallId {
+            request: "steer".into(),
+            ..call
+        },
+    ] {
+        assert!(
+            Box::pin(history.accepted_selection(&input, &first, &unrelated))
+                .await
+                .is_err()
+        );
+    }
+    let at = db.snapshot().await.unwrap();
+    let prior = submit(&db, &at, &other.id(), select("small"), true).await;
+    // With no edit the request inherits small, not the profile default flash.
+    request.mode = Mode::Prefer;
+    request.alias = None;
+    let invalid = Box::pin(Session::submit_pinned_fixture(
+        session.clone(),
+        other.clone(),
+        message("user", "prefer o"),
+        AGENT.into(),
+        TurnCancel::new(),
+        intent::Submission {
+            edit: None,
+            one_call: Some(request),
+        },
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        invalid.downcast_ref::<ConversationError>(),
+        Some(ConversationError::Malformed(_))
+    ));
+    assert_eq!(db.snapshot().await.unwrap(), Snapshot::from([prior]));
+    let (ordinary, attempt, recorder) = Box::pin(Session::start_pinned_fixture(
+        session,
+        other.clone(),
+        message("user", "ordinary"),
+        AGENT.into(),
+        TurnCancel::new(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        !db.get_entry(&ordinary)
+            .await
+            .unwrap()
+            .in_subtree(intent::STORE)
+    );
+    let next = CallId {
+        request: attempt.request_id.as_str().into(),
+        branch: recorder.identity.execution_id.unwrap(),
+        model_sequence: 0,
+    };
+    let history = Session::history(&db).await.unwrap();
+    let (_, defaults, one_call) = Box::pin(history.accepted_selection(&ordinary, &other, &next))
+        .await
+        .unwrap();
+    assert_eq!(defaults.alias.as_deref(), Some("small"));
+    assert_eq!(one_call, None);
+}
+
+#[tokio::test]
 async fn malformed_signed_value_is_not_an_inherited_default() {
     let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
     let first = agent(&instance, "first", A).await;

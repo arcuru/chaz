@@ -102,6 +102,30 @@ async fn read_observed(
     Ok(heads)
 }
 
+#[derive(Default)]
+pub(in crate::session) struct Submission {
+    pub(in crate::session) edit: Option<(Snapshot, Edit)>,
+    pub(in crate::session) one_call: Option<Request>,
+}
+
+impl super::ConversationRead {
+    pub(in crate::session) fn addressed_input(
+        &self,
+        entry: &ID,
+        pin: &ID,
+        call: &super::CallId,
+    ) -> Result<&super::turn::AcceptedInput> {
+        self.provenance
+            .inputs
+            .get(&call.request)
+            .and_then(|(id, input)| {
+                (id == entry && input.pin.as_ref() == Some(pin) && input.branch == call.branch)
+                    .then_some(input)
+            })
+            .ok_or_else(|| Error::InvalidScope("call does not answer this input".into()))
+    }
+}
+
 pub(in crate::session) enum Edit {
     Patch(Patch),
     // Never apply a partial patch to an arbitrary winner of a conflict.
