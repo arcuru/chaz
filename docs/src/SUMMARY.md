@@ -47,6 +47,7 @@
 - [Checkpointed Job Waits](design/checkpointed_waits.md)
 - [Job Clarification](design/job_clarification.md)
 - [Structured Spawn Results](design/spawn_output.md)
+- [Exact Spawn Evidence and Isolated Child Admission](design/isolated_spawn_evidence.md)
 - [Automatic Compaction](design/autocompaction.md)
 - [Nested Tool Activity](design/tool_activity.md)
 - [Inspecting Worker Sessions](design/worker_sessions.md)
