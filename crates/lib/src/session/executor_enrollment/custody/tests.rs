@@ -269,7 +269,7 @@ async fn shared_history_copy_has_public_grants_but_no_private_custody() -> Resul
             &request(),
         )
         .await?;
-    let (signer, _, _) = local.location.reopen(&UNLOCK).await?;
+    let (signer, tx, _) = local.location.reopen(&UNLOCK).await?;
     let raw_key = signer.to_bytes();
     let private = [
         BASE.as_bytes(),
@@ -278,6 +278,7 @@ async fn shared_history_copy_has_public_grants_but_no_private_custody() -> Resul
         UNLOCK.login.as_bytes(),
         raw_key.as_slice(),
     ];
+    let mut scanned_db = false;
     for file in fs::read_dir(&path)? {
         let file = file?;
         if file.file_type()?.is_file() {
@@ -285,8 +286,12 @@ async fn shared_history_copy_has_public_grants_but_no_private_custody() -> Resul
             for value in private {
                 excludes(&bytes, value);
             }
+            scanned_db |= file.file_name() == "private.db";
         }
     }
+    assert!(scanned_db);
+    // Keep SQLite open until all enumerated sidecars have been read.
+    drop(tx);
     let (dst, recipient) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::with_password("recipient", "test-password"),
