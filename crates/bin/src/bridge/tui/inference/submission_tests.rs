@@ -1,7 +1,7 @@
 use super::{super::*, *};
 use anyhow::Result;
 use chaz_core::{
-    config::ReasoningEffort,
+    config::{ModelApi, ReasoningEffort},
     inference::{AnswerRequest, SettingsPatch, Submission},
     session::{DefaultIntent, InferenceFixture, Session, try_read_meta_from_db, update_meta_on_db},
 };
@@ -9,7 +9,26 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use eidetica::store::DocStore;
 use serde_json::json;
 
+const PINNED_PROMPT: &str = "Use the instructions from this pinned Agent revision, not the settings dialog or the latest Agent state.";
+
 async fn fixture(app: &mut App) -> Result<InferenceFixture> {
+    Box::pin(fixture_with_route(app, ModelApi::ChatCompletions, 8192)).await
+}
+
+async fn fixture_with_route(
+    app: &mut App,
+    api: ModelApi,
+    context_window: usize,
+) -> Result<InferenceFixture> {
+    let (backend, model, dialect) = match api {
+        ModelApi::ChatCompletions => ("openai-chat-fixture", "synthetic-chat-o", "top_level"),
+        ModelApi::Responses => (
+            "openai-responses-fixture",
+            "synthetic-responses-o",
+            "object",
+        ),
+        ModelApi::AnthropicMessages => unreachable!("fixture only exercises OpenAI APIs"),
+    };
     let profile = serde_json::from_value(json!({
         "version": 2, "default_alias": "quick",
         "aliases": [
@@ -17,13 +36,13 @@ async fn fixture(app: &mut App) -> Result<InferenceFixture> {
             {"id": "second", "display_name": "Second", "default_reasoning": "provider_default", "candidates": ["t"]}
         ],
         "candidates": [
-            {"id": "o", "backend_id": "openai-chat-fixture", "wire_model": "synthetic-chat-o",
-             "api": "chat-completions", "reasoning_dialect": "top_level", "supported_efforts": ["none", "low"]},
+            {"id": "o", "backend_id": backend, "wire_model": model,
+             "api": api, "reasoning_dialect": dialect, "supported_efforts": ["none", "low"], "context_window": context_window},
             {"id": "t", "backend_id": "openai-chat-fixture", "wire_model": "synthetic-chat-t",
              "api": "chat-completions", "reasoning_dialect": "top_level", "supported_efforts": ["none"]}
         ]
     }))?;
-    let fixture = Box::pin(InferenceFixture::fresh(profile)).await?;
+    let fixture = Box::pin(InferenceFixture::fresh(profile, PINNED_PROMPT.into())).await?;
     let tab = app.active_mut();
     tab.session_db = fixture.database().clone();
     tab.session_db_id = tab.session_db.root_id().to_string();
@@ -167,8 +186,11 @@ async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> 
     assert!(wire.get("max_output_tokens").is_none());
     assert!(wire.get("reasoning").is_none());
     assert_eq!(
-        wire["messages"].as_array().unwrap().last().unwrap()["content"],
-        app.input
+        wire["messages"],
+        json!([
+            {"role": "system", "content": PINNED_PROMPT},
+            {"role": "user", "content": app.input}
+        ])
     );
 
     // The retained choice was made before this edit wrote a new intent head.
@@ -244,6 +266,90 @@ async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<
             assert!(wire.get("reasoning_effort").is_none(), "{wire}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_record_pinned_responses_with_omitted_or_explicit_none_effort() -> Result<()> {
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    for explicit_none in [false, true] {
+        let mut target = Box::pin(fixture_with_route(&mut app, ModelApi::Responses, 8192)).await?;
+        let original = Box::pin(install(&mut app, &target)).await?;
+        app.input = "Responses draft".into();
+        shift_tab(&mut app); // provider default
+        if explicit_none {
+            shift_tab(&mut app);
+        }
+        let choice = fixture_submission(&app)?;
+        assert_eq!(target.database().snapshot().await?, original.frontier);
+        let id = Box::pin(target.submit(app.input.clone(), choice)).await?;
+        let cut = Box::pin(target.observe()).await?.defaults;
+        assert_eq!(cut.frontier, Snapshot::from([id]));
+        assert_eq!(cut.binding.intent_heads, original.binding.intent_heads);
+
+        let [wire] = target.requests() else {
+            panic!("expected exactly one recorded request");
+        };
+        assert_eq!(wire["model"], "synthetic-responses-o");
+        assert_eq!(wire["instructions"], PINNED_PROMPT);
+        assert_eq!(
+            wire["input"],
+            json!([{
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": app.input}]
+            }])
+        );
+        assert_eq!(wire["max_output_tokens"], 4000);
+        assert!(wire.get("max_completion_tokens").is_none());
+        assert!(wire.get("reasoning_effort").is_none());
+        assert_eq!(
+            wire["reasoning"],
+            if explicit_none {
+                json!({"effort": "none", "summary": "auto"})
+            } else {
+                // Responses still asks for its default summary, not an effort.
+                json!({"summary": "auto"})
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_accept_input_but_do_not_record_when_pinned_prompt_exceeds_budget() -> Result<()> {
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    // Reserving 4000 output tokens leaves 16: enough for the draft alone,
+    // but not for the draft and the instructions pinned at acceptance.
+    let mut target = Box::pin(fixture_with_route(
+        &mut app,
+        ModelApi::ChatCompletions,
+        4016,
+    ))
+    .await?;
+    let original = Box::pin(install(&mut app, &target)).await?;
+    app.input = "Hi".into();
+    shift_tab(&mut app);
+    let choice = fixture_submission(&app)?;
+    let refusal = Box::pin(target.submit(app.input.clone(), choice))
+        .await
+        .expect_err("request with pinned prompt must not fit");
+    assert!(
+        refusal.to_string().contains("over the 16-token budget"),
+        "{refusal}"
+    );
+    assert!(target.requests().is_empty());
+
+    let snapshot = Box::pin(target.observe()).await?;
+    let [row] = snapshot.rows.as_slice() else {
+        panic!("expected only the accepted input");
+    };
+    assert_eq!(row.content, app.input);
+    assert!(snapshot.published_send.is_none());
+    assert_ne!(snapshot.defaults.frontier, original.frontier);
+    assert_eq!(
+        snapshot.defaults.binding.intent_heads,
+        original.binding.intent_heads
+    );
     Ok(())
 }
 

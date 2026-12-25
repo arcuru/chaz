@@ -62,6 +62,9 @@ impl TurnRecorder {
         let db = session.database();
         let exec = Box::pin(Execution::current(db)).await?;
         let call = self.call_id(0);
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+        let staged = Box::pin(Staging::at_pinned(db, &exec.at, &exec.txn, &call.branch)).await?;
+        #[cfg(not(any(test, all(feature = "tui-inference-fixture", unix))))]
         let staged = Box::pin(Staging::at(db, &exec.at, &exec.txn, &call.branch)).await?;
         let mut fresh = crate::runtime::CallContext {
             messages: Vec::new(),
@@ -292,7 +295,7 @@ impl Session {
             "cannot accept input without live writer"
         );
         let exec = Execution::current(db).await?;
-        let staged = Box::pin(Staging::for_pinned_input(db, &exec.at, &exec.txn)).await?;
+        let staged = Box::pin(Staging::at_pinned(db, &exec.at, &exec.txn, "fixture")).await?;
         let (pin, reference) = staged.agent_pin(&agent.id())?;
         let config = agent.read_config_ref(&reference).await?;
         ensure!(

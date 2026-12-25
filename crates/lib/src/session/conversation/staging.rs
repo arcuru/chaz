@@ -169,15 +169,16 @@ impl<'a> Staging<'a> {
     }
 
     #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
-    pub async fn for_pinned_input(
+    pub async fn at_pinned(
         db: &Database,
         at: &Snapshot,
         txn: &'a Transaction,
+        branch: &'a str,
     ) -> anyhow::Result<Self> {
         let input = db.new_transaction_at(at).await?;
         let read = Box::pin(super::open_fixture(db, at, &input)).await?;
         read.effective()?;
-        Ok(Self::new(db, at, txn, "fixture", None, read))
+        Ok(Self::new(db, at, txn, branch, None, read))
     }
 
     fn new(

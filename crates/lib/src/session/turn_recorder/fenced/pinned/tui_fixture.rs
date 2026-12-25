@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
+    config::ModelApi,
+    extension::projection::{self, ProjectedRequest},
     inference::{AgentInference, RouteLimits, Selection, Submission},
+    runtime::RuntimeRecorder,
     security::SecretStore,
     session::{
         EntryType, PinnedClientSnapshot,
@@ -26,7 +29,7 @@ pub struct InferenceFixture {
 impl InferenceFixture {
     pub const AGENT: &str = "inference-fixture";
 
-    pub async fn fresh(profile: AgentInference) -> anyhow::Result<Self> {
+    pub async fn fresh(profile: AgentInference, system_prompt: String) -> anyhow::Result<Self> {
         let (instance, mut account) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password(Self::AGENT, "fixture-only"),
@@ -36,6 +39,7 @@ impl InferenceFixture {
         let db = account.create_database(Doc::new(), &key).await?;
         let config = AgentDbConfig {
             inference: Some(profile),
+            system_prompt,
             ..Default::default()
         };
         let (agent, _) =
@@ -88,6 +92,11 @@ impl InferenceFixture {
             choice,
         ))
         .await?;
+        let fresh = recorder
+            .fresh_call_context(&[], &[])
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("no pinned execution")?;
         let history = Box::pin(Session::history(&self.db)).await?;
         let (config, defaults, request) =
             Box::pin(history.preflight_selection(&input, &self.agent, &recorder.call_id(0)))
@@ -108,29 +117,27 @@ impl InferenceFixture {
                 output: None,
             })
         })?;
-        let context = Box::pin(history.fixture_read())
-            .await?
-            .context_for(&self.agent.id().to_string())?;
-        let mut messages = Vec::new();
-        for group in context.groups {
-            let HistoryBody::Recorded {
-                messages: recorded, ..
-            } = group.body
-            else {
-                anyhow::bail!("fixture requires signed context");
-            };
-            messages.extend(recorded.into_iter().map(|(message, _)| message));
-        }
-        let cache = crate::cache::CacheOptions::default();
-        let wire = crate::openai::serialize_pinned_chat_fixture(
-            &resolved,
-            "http://unused.invalid",
-            &messages,
-            &cache,
-            &[],
-            &SecretStore::new(self.db.clone()).await,
-        )?;
-        Settings::from_serialized(&resolved, &cache, &wire)
+        let pack = ProjectedRequest {
+            messages: fresh.messages,
+            tools: vec![],
+            cache: Default::default(),
+        };
+        projection::check_budget(&pack, Some(resolved.input_budget()))?;
+        let wire = match resolved.candidate.api {
+            ModelApi::ChatCompletions => crate::openai::serialize_pinned_chat_fixture(
+                &resolved,
+                "http://unused.invalid",
+                &pack.messages,
+                &pack.cache,
+                &pack.tools,
+                &SecretStore::new(self.db.clone()).await,
+            )?,
+            ModelApi::Responses => {
+                crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
+            }
+            ModelApi::AnthropicMessages => anyhow::bail!("unsupported pinned fixture API"),
+        };
+        Settings::from_serialized(&resolved, &pack.cache, &wire)
             .context("serialized request controls")?;
         self.requests.push(wire);
         Ok(input)

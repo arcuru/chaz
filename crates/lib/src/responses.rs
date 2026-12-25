@@ -460,7 +460,7 @@ impl Responses {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
 pub(crate) fn pinned_responses_fixture(
     resolved: &crate::inference::Resolved<'_>,
     messages: &[RuntimeMessage],
