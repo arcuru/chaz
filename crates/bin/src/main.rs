@@ -1,5 +1,6 @@
 mod bridge;
 mod inspect_model;
+mod preview_agent_import;
 
 use chaz_core::bridge::Bridge;
 use chaz_core::commands::{self, Parsed};
@@ -65,6 +66,10 @@ enum Subcommand {
     /// Compare one Agent's default and its effective model in an existing session.
     /// Reads local metadata only; does not create a session or run an Agent.
     InspectModel(inspect_model::Args),
+
+    /// Preview one legacy model route for an existing local Agent, as review-only JSON.
+    /// Requires explicit --config and a closed SQLite backup; never applies an import.
+    PreviewAgentImport(preview_agent_import::Args),
 
     /// Show or explicitly record this login's bookkeeping-root references.
     ///
@@ -193,6 +198,13 @@ fn resolve_state_dir(config: &Config) -> Option<PathBuf> {
 async fn main() -> anyhow::Result<()> {
     let mut args = ChazArgs::parse();
     validate_session_scope(&args)?;
+    if let Some(Subcommand::PreviewAgentImport(preview)) = &args.subcommand {
+        anyhow::ensure!(
+            !args.print,
+            "--print does not apply to preview-agent-import"
+        );
+        return preview_agent_import::run(preview, args.config.as_deref()).await;
+    }
 
     let config_path = resolve_config_path(args.config.as_deref())?;
 
@@ -277,7 +289,9 @@ async fn main() -> anyhow::Result<()> {
                 return run_roots_subcommand(roots_args, &config).await;
             }
             Subcommand::Cmd(a) => cmd_args = Some(a),
-            Subcommand::InspectModel(_) => unreachable!("handled before runtime startup"),
+            Subcommand::InspectModel(_) | Subcommand::PreviewAgentImport(_) => {
+                unreachable!("handled before runtime startup")
+            }
         }
     }
 

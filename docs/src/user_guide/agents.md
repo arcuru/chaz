@@ -87,6 +87,45 @@ The Agent must be unambiguously recorded in the session roster. The report doesn
 3. If the command exits with `Error: Session unavailable to this login`, check the full ID and use a config whose login already holds the session locally. `Error: Session read denied` means the selected login's access was refused. Retry only after authorized access is restored; the command won't create a replacement or fall back to a different credential.
 4. To follow a job, open the existing [Jobs monitor](tui.md#jobs-observe-without-taking-over). Use the Agent and session DB IDs to match visible work; `d` or `F2` shows technical IDs. Jobs has its own access requirements. A successful model comparison doesn't imply that a job exists, is visible, or is still running.
 
+## Preview one legacy Agent model for import
+
+| CLI                                                                                                                                                                                      | What it does                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chaz --config FILE preview-agent-import --agent-db ID --source-peer LABEL --legacy-backend NAME --wire-model MODEL --backend-id ID --alias-id ID --alias-label LABEL --candidate-id ID` | Print one JSON review artifact from an explicitly selected route and the Agent's current verified config. On refusal, write a safe error to stderr, leave stdout empty, and exit nonzero. |
+
+The explicit YAML supplies the legacy backend and model list, plus an Eidetica login for an existing direct SQLite backup. The login must already have a mapped key with Read access to the full Agent DB ID. The preview reads the Agent config at one verified tip; it doesn't verify pending revisions or read managed-folder drafts. It will not choose between duplicate models or backends, or replace a conflicting saved model or profile.
+
+The report is for review, not an import. `source_peer` is a public label you supply, not proof of the source's identity. The portable profile describes the selected wire model, API and configured reasoning; `review` flags choices that need confirmation, and `unknown` lists capabilities the preview could not establish. A configured effort does not prove provider support. The report excludes endpoints, credentials and unrelated config. Local endpoint and secret binding still need separate confirmation.
+
+Use a **closed, checkpointed backup** with no `-wal`, `-shm` or `-journal` sidecars, not a running store. The command reads the backup file into a private temporary directory so SQLite and login bookkeeping cannot modify the source. It cleans up that directory on exit; choose a trusted temporary location (`TMPDIR` on Unix) and handle backups as sensitive data. The command doesn't start Chaz, connect to a service or provider, sync, or apply changes to any Agent or session.
+
+### Walkthrough: review a route, then resolve an ambiguity
+
+1. Make a closed SQLite backup on the source peer. In a private copy of that peer's YAML, set `eidetica.connection` to the backup's path, for example `sqlite:///absolute/path/to/backup.db?mode=rw`. Keep the existing `execution` and `eidetica.login` settings. Obtain the full Agent DB ID from `/agent hosted` on the source peer. The preview doesn't look up names or fall back to a default config.
+2. Select one backend and one configured wire model exactly. Supply public IDs and labels for the graph you want to review; never pass secrets in these arguments. For a legacy `chosen` backend with `example/model:v1` already saved for the Agent and configured with explicit reasoning effort `none`:
+
+   ```sh
+   printf 'Agent DB ID: '; read -r agent_db
+   chaz --config preview.yaml preview-agent-import \
+     --agent-db "$agent_db" --source-peer source-peer \
+     --legacy-backend chosen --wire-model example/model:v1 \
+     --backend-id portable-backend --alias-id primary \
+     --alias-label 'Primary Model' --candidate-id primary-route > preview.json
+   jq -c '{review, requires_local_endpoint_and_secret_confirmation}' preview.json
+   ```
+
+   ```text
+   {"review":["confirm_configured_effort_support"],"requires_local_endpoint_and_secret_confirmation":true}
+   ```
+
+3. If two backends in the YAML use `chosen`, the command exits nonzero with:
+
+   ```text
+   Error: Agent import preview refused: "ambiguous_backend"
+   ```
+
+   Check the source peer's configuration and use a YAML that unambiguously describes the saved route. Rerun the preview and check `review` and `unknown`; a successful preview does not confirm the mapping, import a session, or enable the route.
+
 ## Startup and the first agent
 
 Startup builds the runtime agent list from the Agent DBs this peer hosts — the account's key/index machinery, not a YAML list.
