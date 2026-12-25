@@ -1124,6 +1124,27 @@ Worker scoping replaces the previous cross-Agent `can_spawn` permission system:
 
 Spawn depth is bounded by the call-depth cap (a hard recursion limit), set by `max_spawn_depth` (default 10): an Agent's value is the depth ceiling for its sessions, and a Worker's resolved `max_spawn_depth` (template → preset → inline override) is the ceiling for that Worker's child session. `spawn_agent` targets are further limited by the lower of the caller's and target's ceilings. None of these values limit how many tool calls a turn makes; see [How a turn ends](#how-a-turn-ends).
 
+## Discovering peer Agents
+
+`AgentMeta.description` is optional public metadata, not a role binding or an instruction. Chaz displays existing descriptions; there is no command, TUI editor, or managed-folder setting for them. In shared sessions, the room note quotes descriptions only for locally hosted peers whose identity, membership, and home match the session roster. Other peers keep their bare `@name`. Single-agent prompts don't get a room note.
+
+Use [`list_agents`](tools.md#list_agents) to discover other Agents eligible for a local job. The caller must be the sole authenticated home Agent of a broad job-capable session, be answering a persisted turn, have access to both `list_agents` and `spawn_agent`, and have spawn depth remaining. Scheduled turns without a persisted parent turn return `[]`. Targets must be hosted on this executor, have no conflicting execution home, and allow that child depth. Discovery never returns prompts, skills, private memory, or credentials. Admission rechecks authority when a job is actually submitted.
+
+**Upgrade note:** Completed and unfinished jobs accepted before `list_agents` was added remain recoverable if their other authority still matches. The new tool is not added to their pinned scope. Other changes to accepted tool or grant ceilings still fail exact revalidation; draining active work does not remove completed job records.
+
+1. From a permitted single-Agent session, call `list_agents` with `{}`. Example (shortened DB ID):
+   ```json
+   [
+     {
+       "display_name": "researcher",
+       "db_id": "<agent DB ID>",
+       "description": null
+     }
+   ]
+   ```
+2. Use the returned DB ID as `agent_ref` in `spawn_agent` when you're ready to delegate. Until then no job exists.
+3. If you try discovery from a shared session, the result is `[]`. Use a broad session with only your Agent attached and retry there. `[]` can also mean no eligible targets; it doesn't disclose why any particular peer was omitted.
+
 ## How a turn ends
 
 A turn keeps calling tools for as long as the model asks for them, the same way Pi's agent loop does. The runtime offers the tools in scope for the turn, and the turn ends when:
