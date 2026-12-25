@@ -738,7 +738,7 @@ async fn hub_return_from_settings_rebinds_the_picker_and_rejects_retired_deliver
         .await
         .unwrap();
     app.open_settings(SettingsScope::Peer, TuiMode::SessionPicker);
-    watches.retire_picker_if_hidden(&app);
+    watches.retire_picker_if_hidden(&mut app);
     app.close_settings();
     watches.sync_picker(&mut app, &server);
     watches.apply(&mut app, &server, &backend, retired);

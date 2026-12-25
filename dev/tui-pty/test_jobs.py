@@ -312,13 +312,14 @@ context:
                 process.send("\x17")
                 process.expect("unsent-parent-draft")
                 process.open_session_hub()
+                process.expect("Newest created [o]")
                 process.expect("New session")
                 process.expect_absent("Loading sessions")
                 job_label = f"…{job_id[-8:]}"
                 process.expect(job_label)
                 process.screen_capture(evidence, "job-hub-before")
-                # Recency can refresh while the hub is open. Read the cursor
-                # and target from each frame; wait for each arrow to take effect.
+                # Worker ancestry can settle while the hub is open. Read the
+                # cursor and target from each frame, not a fixed row number.
                 deadline = time.monotonic() + 5
                 previous_selection = None
                 while time.monotonic() < deadline and process.child.poll() is None:

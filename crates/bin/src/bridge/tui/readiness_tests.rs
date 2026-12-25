@@ -11,6 +11,8 @@ use eidetica::{
     snapshot::Snapshot,
 };
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
 
 struct Probe {
@@ -19,6 +21,10 @@ struct Probe {
     blocked: Mutex<Option<ID>>,
     entered: Notify,
     release: Notify,
+    activity_reads: AtomicUsize,
+    block_activity: AtomicBool,
+    activity_started: Notify,
+    activity_dropped: Notify,
 }
 impl Default for Probe {
     fn default() -> Self {
@@ -28,6 +34,10 @@ impl Default for Probe {
             blocked: Mutex::new(None),
             entered: Notify::new(),
             release: Notify::new(),
+            activity_reads: AtomicUsize::new(0),
+            block_activity: AtomicBool::new(false),
+            activity_started: Notify::new(),
+            activity_dropped: Notify::new(),
         }
     }
 }
@@ -118,6 +128,20 @@ impl BackendImpl for Storage {
         tree: &ID,
         store: &str,
     ) -> eidetica::Result<Option<(Snapshot, Snapshot)>> {
+        if store == "content_recency" {
+            self.probe.activity_reads.fetch_add(1, Ordering::Relaxed);
+            if self.probe.block_activity.load(Ordering::Relaxed) {
+                struct NotifyOnDrop<'a>(&'a Notify);
+                impl Drop for NotifyOnDrop<'_> {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _on_drop = NotifyOnDrop(&self.probe.activity_dropped);
+                self.probe.activity_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
         self.inner.try_verified_store_boundary(tree, store).await
     }
     async fn store_snapshot_at(
@@ -308,9 +332,10 @@ async fn update(watches: &mut components::Watches) -> components::Update {
 }
 
 #[tokio::test]
-async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
+async fn picker_recency_opt_in_reanchors_selection_and_retires_batches() {
     let dir = tempfile::tempdir().unwrap();
-    let built = runtime(dir.path(), Arc::new(Probe::default())).await;
+    let probe = Arc::new(Probe::default());
+    let built = runtime(dir.path(), probe.clone()).await;
     let server = &built.server;
     let backend = BackendManager::new(&None, built.secret_store.clone());
     let registry = server.registry();
@@ -334,16 +359,16 @@ async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
         })
         .await
         .unwrap();
-    assert!(
-        registry
-            .session_content_recency(&older.0)
-            .await
-            .unwrap()
-            .is_some()
-    );
-
+    probe.activity_reads.store(0, Ordering::Relaxed);
     let mut app = App::hub(HashSet::new());
     let mut watches = components::Watches::new();
+    let no_batch = async |watches: &components::Watches| {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), watches.next())
+                .await
+                .is_err()
+        );
+    };
     let next_batch = async |watches: &components::Watches| {
         let next = tokio::time::timeout(std::time::Duration::from_secs(2), watches.next())
             .await
@@ -355,18 +380,92 @@ async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
     let catalog = update(&mut watches).await;
     assert!(catalog.is_catalog());
     watches.apply(&mut app, server, &backend, catalog);
+    assert_eq!(app.picker_order, PickerOrder::NewestCreated);
     assert_eq!(app.session_list[0].session_db_id, newer.0);
+    assert!(!app.picker_activity_pending);
+    no_batch(&watches).await;
+    assert_eq!(probe.activity_reads.load(Ordering::Relaxed), 0);
     app.picker_index = 1;
+    watches.toggle_picker_order(&mut app, server);
+    assert!(app.picker_activity_pending);
+    assert!(frame(&mut app, server, &backend).contains("Checking activity…"));
+    app.picker_visible_rows = 0..0; // Keep this test on catalog and activity watches.
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
     let batch = next_batch(&watches).await;
     watches.apply(&mut app, server, &backend, batch);
+    assert!(!app.picker_activity_pending);
+    assert!(probe.activity_reads.load(Ordering::Relaxed) > 0);
     assert_eq!(app.session_list[0].session_db_id, older.0);
     assert_eq!(app.picker_selection(), newer.0);
     assert_eq!(app.picker_index, 2);
+
+    watches.toggle_picker_order(&mut app, server);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+    assert_eq!(app.picker_index, 1);
+
+    // Cancel the actual blocked read, not merely its result. Pausing the
+    // clock keeps this deadline distinct from the normal per-probe timeout.
+    tokio::time::pause();
+    probe.block_activity.store(true, Ordering::Relaxed);
+    watches.toggle_picker_order(&mut app, server);
+    tokio::time::timeout(Duration::from_secs(2), probe.activity_started.notified())
+        .await
+        .unwrap();
+    let reads = probe.activity_reads.load(Ordering::Relaxed);
+    watches.toggle_picker_order(&mut app, server);
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        probe.activity_dropped.notified(),
+    )
+    .await
+    .expect("toggle did not drop the blocked activity read");
+    assert!(!app.picker_activity_pending);
+    probe.block_activity.store(false, Ordering::Relaxed);
+    tokio::time::resume();
+    no_batch(&watches).await;
+    assert_eq!(probe.activity_reads.load(Ordering::Relaxed), reads);
+
+    // Take a real delivery out of the watch before a rapid off/on pair.
+    watches.toggle_picker_order(&mut app, server);
+    let stale = next_batch(&watches).await;
+    watches.toggle_picker_order(&mut app, server);
+    watches.toggle_picker_order(&mut app, server);
+    watches.apply(&mut app, server, &backend, stale);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+    assert_eq!(app.picker_selection(), newer.0);
+    assert!(app.picker_activity_pending);
+    let batch = next_batch(&watches).await;
+    watches.apply(&mut app, server, &backend, batch);
+    assert_eq!(app.session_list[0].session_db_id, older.0);
+
+    // A parent-filtered visit uses its existing ordering and can't change
+    // the main hub preference. No observer from the old view survives.
+    let reads = probe.activity_reads.load(Ordering::Relaxed);
+    enter_session_picker(&mut app, Some(older.0.clone()));
+    watches.toggle_picker_order(&mut app, server);
+    watches.sync_picker(&mut app, server);
+    let catalog = update(&mut watches).await;
+    watches.apply(&mut app, server, &backend, catalog);
+    no_batch(&watches).await;
+    assert_eq!(probe.activity_reads.load(Ordering::Relaxed), reads);
+    assert_eq!(app.picker_order, PickerOrder::RecentlyUpdated);
 
     open_session_picker(&mut app);
     watches.sync_picker(&mut app, server);
     let catalog = update(&mut watches).await;
     watches.apply(&mut app, server, &backend, catalog);
+    assert!(app.picker_activity_pending);
+    let stale = next_batch(&watches).await;
+    reconnect::disconnect(&mut app, "fixture disconnect");
+    watches.disconnect();
+    reconnect::connected(&mut app);
+    watches.sync_picker(&mut app, server);
+    let catalog = update(&mut watches).await;
+    watches.apply(&mut app, server, &backend, catalog);
+    watches.apply(&mut app, server, &backend, stale);
+    assert!(app.picker_activity_pending);
+    assert_eq!(app.session_list[0].session_db_id, newer.0);
+
     let stale = next_batch(&watches).await;
     registry.mark_session_closed(&older.0).await.unwrap();
     let catalog = update(&mut watches).await;
@@ -380,6 +479,10 @@ async fn picker_recency_reanchors_selection_and_rejects_a_replaced_batch() {
     let batch = next_batch(&watches).await;
     watches.apply(&mut app, server, &backend, batch);
     assert_eq!(app.session_list[0].session_db_id, newer.0);
+    assert_eq!(
+        App::hub(HashSet::new()).picker_order,
+        PickerOrder::NewestCreated
+    );
     watches.shutdown().await;
     drop(app);
     built.shutdown().await;
@@ -572,7 +675,7 @@ async fn new_session_preempts_a_blocked_historical_open_without_history_growth()
                 .contains("already pending")
         );
         // The event loop retires picker routes as soon as creation owns navigation.
-        watches.retire_picker_if_hidden(&app);
+        watches.retire_picker_if_hidden(&mut app);
         watches.sync_picker(&mut app, server);
         settle(&mut app).await;
         assert_eq!(app.mode, TuiMode::Chat);
@@ -663,7 +766,7 @@ async fn creation_survives_navigation_without_replay_or_focus_theft() {
     assert!(app.operations.is_creating_session());
     app.open_settings(SettingsScope::Peer, TuiMode::SessionPicker);
     app.navigation_generation += 1;
-    watches.retire_picker_if_hidden(&app);
+    watches.retire_picker_if_hidden(&mut app);
     // View cancellation does not undo or retry an accepted create write.
     release.send(()).unwrap();
     settle(&mut app).await;
@@ -1122,7 +1225,7 @@ async fn ordinary_rows_are_usable_while_worker_ancestry_is_pending() {
     settle(&mut app).await;
     assert_eq!(app.active().session_db_id, ordinary);
     release();
-    watches.retire_picker_if_hidden(&app);
+    watches.retire_picker_if_hidden(&mut app);
     watches.shutdown().await;
     notify.drain().await;
     drop(app);

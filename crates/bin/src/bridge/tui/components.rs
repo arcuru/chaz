@@ -313,6 +313,45 @@ impl GroupWatch {
     fn is_current(&self, app: &App) -> bool {
         self.generation == app.session_generation && group_view(app).as_ref() == Some(&self.view)
     }
+
+    fn refresh_recency(&mut self, app: &mut App, server: &Arc<Server>, wake: &Arc<Notify>) {
+        self.recency = None;
+        app.picker_activity_pending = false;
+        if app.picker_order == PickerOrder::NewestCreated {
+            self.stamps.clear();
+            return;
+        }
+
+        let ids: HashSet<_> = app
+            .session_indices
+            .values()
+            .filter(|index| {
+                index.status == chaz_core::session::SessionStatus::Active
+                    && row_kind(index) == Some(false)
+            })
+            .map(|index| index.session_db_id.clone())
+            .collect();
+        self.stamps.retain(|id, _| ids.contains(id));
+        if !ids.is_empty() {
+            let server = server.clone();
+            self.recency = Some(Watch::recency(
+                ids,
+                move |id| {
+                    let server = server.clone();
+                    async move {
+                        server
+                            .registry()
+                            .session_content_recency(&id)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                },
+                wake.clone(),
+            ));
+            app.picker_activity_pending = true;
+        }
+    }
 }
 
 pub(super) struct Watches {
@@ -397,7 +436,30 @@ impl Watches {
         }
     }
 
-    pub(super) fn retire_picker_if_hidden(&mut self, app: &App) {
+    /// Handle every toggle before the next batched input or watch delivery.
+    pub(super) fn toggle_picker_order(&mut self, app: &mut App, server: &Arc<Server>) {
+        if app.mode != TuiMode::SessionPicker || app.workers_filter.is_some() {
+            return;
+        }
+        self.retire_picker_if_hidden(app);
+        app.hub_notice = None;
+        app.picker_order = match app.picker_order {
+            PickerOrder::NewestCreated => PickerOrder::RecentlyUpdated,
+            PickerOrder::RecentlyUpdated => PickerOrder::NewestCreated,
+        };
+        if let Some(group) = self.group.as_mut()
+            && (app.picker_order == PickerOrder::NewestCreated
+                || (!app.session_catalog_loading && app.session_picker_error.is_none()))
+        {
+            group.refresh_recency(app, server, &self.wake);
+        }
+        if app.picker_order == PickerOrder::NewestCreated {
+            let groups = std::mem::take(&mut app.worker_groups);
+            workers::group(app, groups, &HashMap::new());
+        }
+    }
+
+    pub(super) fn retire_picker_if_hidden(&mut self, app: &mut App) {
         if self
             .group
             .as_ref()
@@ -405,6 +467,7 @@ impl Watches {
         {
             self.group = None;
             self.rows.clear();
+            app.picker_activity_pending = false;
         }
     }
 
@@ -544,9 +607,6 @@ impl Watches {
                     workers::group(app, groups, &group.stamps);
                 }
                 (GroupView::Picker(None), Ok(Value::Group(indices, None))) => {
-                    group.recency = None;
-                    let eligible = recency_ids(&indices);
-                    group.stamps.retain(|id, _| eligible.contains(id));
                     let ids = workers::worker_ids(&indices);
                     // Grouping this view already accepted stays until its
                     // replacement settles; another view's is never inherited.
@@ -556,30 +616,13 @@ impl Watches {
                     };
                     workers::mark_pending(&mut groups, &ids);
                     apply_session_catalog(app, indices);
+                    group.refresh_recency(app, server, &self.wake);
                     workers::group(app, groups, &group.stamps);
                     group.ancestry = (!ids.is_empty()).then(|| {
                         Watch::ancestry(
                             ids,
                             server.clone(),
                             self.ancestry_pool.clone(),
-                            self.wake.clone(),
-                        )
-                    });
-                    group.recency = (!eligible.is_empty()).then(|| {
-                        let server = server.clone();
-                        Watch::recency(
-                            eligible,
-                            move |id| {
-                                let server = server.clone();
-                                async move {
-                                    server
-                                        .registry()
-                                        .session_content_recency(&id)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                }
-                            },
                             self.wake.clone(),
                         )
                     });
@@ -609,9 +652,12 @@ impl Watches {
                 _ => unreachable!(),
             }
         } else if let Some(group) = self.group.as_mut().filter(|group| {
-            group.recency.as_ref().is_some_and(|w| w.id == update.id) && group.is_current(app)
+            app.picker_order == PickerOrder::RecentlyUpdated
+                && group.recency.as_ref().is_some_and(|w| w.id == update.id)
+                && group.is_current(app)
         }) {
             group.recency = None;
+            app.picker_activity_pending = false;
             group.stamps = match update.result {
                 Ok(Value::Recency(stamps)) => stamps,
                 Err(error) => {
@@ -661,17 +707,6 @@ impl Watches {
             }
         }
     }
-}
-
-fn recency_ids(indices: &[SessionIndex]) -> HashSet<String> {
-    indices
-        .iter()
-        .filter(|index| {
-            index.status == chaz_core::session::SessionStatus::Active
-                && row_kind(index) == Some(false)
-        })
-        .map(|index| index.session_db_id.clone())
-        .collect()
 }
 
 fn group_view(app: &App) -> Option<GroupView> {

@@ -109,6 +109,22 @@ pub(super) enum TuiMode {
     Settings(SettingsScope),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PickerOrder {
+    #[default]
+    NewestCreated,
+    RecentlyUpdated,
+}
+
+impl PickerOrder {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NewestCreated => "Newest created",
+            Self::RecentlyUpdated => "Recently updated",
+        }
+    }
+}
+
 /// Which DB / domain a Settings page is editing. Two distinct surfaces:
 /// `Peer` edits `chaz_peer` + config-derived globals; `Session` edits the
 /// active tab's `SessionMeta`.
@@ -733,6 +749,8 @@ pub(super) struct App {
     row_fields: HashMap<String, components::RowFields>,
     pub(super) session_generation: u64,
     pub(super) session_catalog_loading: bool,
+    picker_order: PickerOrder,
+    picker_activity_pending: bool,
     pub(super) session_picker_error: Option<String>,
     /// One-shot result shown in the hub footer (a failed open or create);
     /// cleared by the next hub key.
@@ -946,6 +964,8 @@ impl App {
             row_fields: HashMap::new(),
             session_generation: 0,
             session_catalog_loading: false,
+            picker_order: PickerOrder::default(),
+            picker_activity_pending: false,
             session_picker_error: None,
             hub_notice: None,
             drafts: HashMap::new(),
@@ -1331,6 +1351,7 @@ impl App {
     /// Retire the current hub route and any deliveries queued for it.
     pub(super) fn retire_picker(&mut self) {
         self.session_catalog_loading = false;
+        self.picker_activity_pending = false;
         self.session_generation = self.session_generation.wrapping_add(1);
     }
 
