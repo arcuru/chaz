@@ -924,6 +924,7 @@ dependencies = [
  "cron",
  "dirs",
  "eidetica",
+ "eventsource-stream",
  "futures",
  "getrandom 0.3.4",
  "lazy_static",

@@ -678,6 +678,9 @@ pub struct Backend {
     /// Wire field for bounded Chat Completions output. Normal turns are unchanged.
     #[serde(default)]
     pub chat_token_limit: ChatTokenLimit,
+    /// Request streamed Chat Completions for embedded TUI drafts only.
+    #[serde(default)]
+    pub stream_drafts: bool,
 }
 
 /// Explicit Chat Completions dialect; never inferred from a URL or model name.
@@ -704,6 +707,7 @@ impl std::fmt::Debug for Backend {
             .field("max_retries", &self.max_retries)
             .field("max_tokens", &self.max_tokens)
             .field("chat_token_limit", &self.chat_token_limit)
+            .field("stream_drafts", &self.stream_drafts)
             .finish()
     }
 }
@@ -723,6 +727,7 @@ impl Backend {
             max_retries: None,
             max_tokens: None,
             chat_token_limit: ChatTokenLimit::default(),
+            stream_drafts: false,
         }
     }
 
@@ -1284,6 +1289,7 @@ fn known_config_keys() -> HashSet<&'static str> {
         "backends[].max_retries",
         "backends[].max_tokens",
         "backends[].chat_token_limit",
+        "backends[].stream_drafts",
     ] {
         keys.insert(k);
     }

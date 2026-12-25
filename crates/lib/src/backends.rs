@@ -26,8 +26,9 @@ pub(crate) enum SendPolicy {
     SingleAdmission,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ChatCallOptions {
+    pub(crate) draft: Option<TurnSender>,
     pub(crate) send_policy: SendPolicy,
     /// A spawn output contract must validate even an explicitly empty final reply.
     pub(crate) require_final_reply: bool,
@@ -295,14 +296,21 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
 }
 
-type ActiveToolSender = tokio::sync::watch::Sender<Option<Arc<str>>>;
+/// Ephemeral status for one embedded executor. Never part of session history.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnStatus {
+    Tool(String),
+    Draft(String),
+}
+
+pub(crate) type TurnSender = tokio::sync::watch::Sender<Option<Arc<TurnStatus>>>;
 
 #[derive(Clone)]
 pub struct BackendManager {
     backends: Vec<Backend>,
     secrets: SecretStore,
     session_scope: Option<(String, String)>,
-    active_tool: Option<(String, ActiveToolSender)>,
+    turn_feed: Option<(String, TurnSender)>,
     /// Optional override used by integration tests to bypass the OpenAI dispatch
     /// path. When set, `chat_with_tools_for_model` and `supports_tools_for_model`
     /// route through this trait object instead of constructing an `OpenAI` from
@@ -323,17 +331,33 @@ pub struct BackendManager {
 }
 
 /// Clear the local status on completion, error, timeout or cancellation.
-pub(crate) struct ActiveTool {
-    sender: ActiveToolSender,
-    name: Arc<str>,
+pub(crate) struct LiveStatus {
+    sender: TurnSender,
+    status: Arc<TurnStatus>,
 }
 
-impl Drop for ActiveTool {
+impl LiveStatus {
+    fn show(sender: &TurnSender, value: TurnStatus) -> Option<Self> {
+        let status = Arc::new(value);
+        sender.send(Some(status.clone())).ok()?;
+        Some(Self {
+            sender: sender.clone(),
+            status,
+        })
+    }
+
+    pub(crate) fn draft(sender: &TurnSender, prose: &str) -> Option<Self> {
+        let start = prose.ceil_char_boundary(prose.len().saturating_sub(4096));
+        Self::show(sender, TurnStatus::Draft(prose[start..].to_owned()))
+    }
+}
+
+impl Drop for LiveStatus {
     fn drop(&mut self) {
         self.sender.send_if_modified(|current| {
             if current
                 .as_ref()
-                .is_some_and(|name| Arc::ptr_eq(name, &self.name))
+                .is_some_and(|status| Arc::ptr_eq(status, &self.status))
             {
                 *current = None;
                 true
@@ -400,7 +424,7 @@ impl BackendManager {
             backends: backends.as_ref().cloned().unwrap_or_default(),
             secrets,
             session_scope: None,
-            active_tool: None,
+            turn_feed: None,
             mock: None,
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -414,19 +438,18 @@ impl BackendManager {
         }
     }
 
-    /// Attach a local presentation feed to this session registration. No
-    /// arguments, output or provider request options are part of the feed.
-    pub fn observe_active_tool(
+    /// Attach a presentation feed only on the embedded TUI executor.
+    pub fn observe_turns(
         &mut self,
         session_id: String,
-    ) -> tokio::sync::watch::Receiver<Option<Arc<str>>> {
+    ) -> tokio::sync::watch::Receiver<Option<Arc<TurnStatus>>> {
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        self.active_tool = Some((session_id, sender));
+        self.turn_feed = Some((session_id, sender));
         receiver
     }
 
-    pub(crate) fn show_active_tool(&self, name: &str, call_depth: usize) -> Option<ActiveTool> {
-        let (session, sender) = self.active_tool.as_ref()?;
+    fn local_feed(&self, call_depth: usize) -> Option<&TurnSender> {
+        let (session, sender) = self.turn_feed.as_ref()?;
         if call_depth != 0
             || self
                 .session_scope
@@ -435,12 +458,25 @@ impl BackendManager {
         {
             return None;
         }
-        let name = Arc::<str>::from(name);
-        sender.send(Some(name.clone())).ok()?;
-        Some(ActiveTool {
-            sender: sender.clone(),
-            name,
-        })
+        (!sender.is_closed()).then_some(sender)
+    }
+
+    pub(crate) fn show_active_tool(&self, name: &str, call_depth: usize) -> Option<LiveStatus> {
+        LiveStatus::show(self.local_feed(call_depth)?, TurnStatus::Tool(name.into()))
+    }
+
+    pub(crate) fn draft_feed(
+        &self,
+        model: Option<&str>,
+        resolved: &str,
+        call_depth: usize,
+        policy: SendPolicy,
+    ) -> Option<TurnSender> {
+        let sender = self.local_feed(call_depth)?;
+        (policy == SendPolicy::Ordinary
+            && self.model_api(model, resolved) == Some(ModelApi::ChatCompletions)
+            && self.select_backend_for_model(model).stream_drafts)
+            .then(|| sender.clone())
     }
 
     /// Construct a BackendManager that dispatches all LLM calls to `mock`.
@@ -452,7 +488,7 @@ impl BackendManager {
             backends: Vec::new(),
             secrets,
             session_scope: None,
-            active_tool: None,
+            turn_feed: None,
             mock: Some(mock),
             model_windows: Arc::new(RwLock::new(HashMap::new())),
             model_info: Arc::new(RwLock::new(HashMap::new())),
@@ -998,7 +1034,7 @@ mod tests {
     #[tokio::test]
     async fn active_tool_feed_is_scoped_and_clears_on_drop() {
         let mut backend = BackendManager::new(&None, empty_secrets().await);
-        let mut feed = backend.observe_active_tool("local".into());
+        let mut feed = backend.observe_turns("local".into());
         assert!(backend.show_active_tool("not-scoped", 0).is_none());
         let other = backend.for_session("other", "agent");
         assert!(other.show_active_tool("other-tool", 0).is_none());
@@ -1008,9 +1044,151 @@ mod tests {
         {
             let _guard = local.show_active_tool("fixture-tool", 0).unwrap();
             feed.changed().await.unwrap();
-            assert_eq!(feed.borrow().as_deref(), Some("fixture-tool"));
+            assert_eq!(
+                feed.borrow().as_deref(),
+                Some(&TurnStatus::Tool("fixture-tool".into()))
+            );
         }
         feed.changed().await.unwrap();
+        assert!(feed.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn draft_feed_requires_opted_in_local_chat_executor() {
+        let mut config: Backend = serde_yaml::from_str("type: openaicompatible").unwrap();
+        assert!(!config.stream_drafts);
+        for (api, enabled, eligible) in [
+            (ModelApi::ChatCompletions, false, false),
+            (ModelApi::ChatCompletions, true, true),
+            (ModelApi::Responses, true, false),
+            (ModelApi::AnthropicMessages, true, false),
+        ] {
+            config.api = Some(api);
+            config.stream_drafts = enabled;
+            let mut manager =
+                BackendManager::new(&Some(vec![config.clone()]), empty_secrets().await);
+            let draft = |manager: &BackendManager, depth, policy| {
+                manager.draft_feed(None, "model", depth, policy).is_some()
+            };
+            assert!(!draft(
+                &manager.for_session("local", "agent"),
+                0,
+                SendPolicy::Ordinary
+            ));
+            let feed = manager.observe_turns("local".into());
+            let local = manager.for_session("local", "agent");
+            assert_eq!(draft(&local, 0, SendPolicy::Ordinary), eligible);
+            assert!(!draft(&local, 1, SendPolicy::Ordinary));
+            assert!(!draft(&local, 0, SendPolicy::SingleAdmission));
+            assert!(!draft(
+                &manager.for_session("other", "agent"),
+                0,
+                SendPolicy::Ordinary
+            ));
+            drop(feed);
+            assert!(!draft(&local, 0, SendPolicy::Ordinary));
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_opt_in_changes_only_ordinary_local_chat_requests() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]
+            })))
+            .expect(3).mount(&server).await;
+        for (enabled, send_policy) in [
+            (false, SendPolicy::Ordinary),
+            (true, SendPolicy::SingleAdmission),
+            (true, SendPolicy::Ordinary),
+        ] {
+            let mut config = backend("local", &["model"]);
+            config.api_base = Some(server.uri());
+            config.api_key = Some("test".into());
+            config.stream_drafts = enabled;
+            let mut manager = BackendManager::new(&Some(vec![config]), empty_secrets().await);
+            let feed = manager.observe_turns("local".into());
+            let local = manager.for_session("local", "agent");
+            let response = local
+                .chat_with_options(
+                    None,
+                    &[RuntimeMessage::User("question".into())],
+                    &[],
+                    "model",
+                    &crate::extensions::context::default_cache_options(),
+                    ChatCallOptions {
+                        draft: local.draft_feed(None, "model", 0, send_policy),
+                        send_policy,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(response, LLMResponse::Text {content, ..} if content == "answer"));
+            assert!(!feed.has_changed().unwrap());
+        }
+        let requests = server.received_requests().await.unwrap();
+        let body = |i: usize| requests[i].body_json::<serde_json::Value>().unwrap();
+        assert_eq!(body(0), body(1));
+        assert!(body(0).get("stream").is_none());
+        let mut expected = body(0);
+        expected["stream"] = true.into();
+        expected["stream_options"] = serde_json::json!({"include_usage": true});
+        assert_eq!(expected, body(2));
+    }
+
+    #[tokio::test]
+    async fn draft_stream_is_visible_before_completion_and_drop_cancels_reader() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = backend("local", &["model"]);
+        config.api_base = Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.api_key = Some("test".into());
+        config.stream_drafts = true;
+        let mut manager = BackendManager::new(&Some(vec![config]), empty_secrets().await);
+        let mut feed = manager.observe_turns("local".into());
+        let local = manager.for_session("local", "agent");
+        let prose = format!("{}end", "🌱".repeat(1100));
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":prose, "reasoning_content":"hidden"}}]});
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n").as_bytes()).await.unwrap();
+            // Leave the stream open until the consumer cancels the attempt.
+            while socket.read(&mut buf).await.unwrap() != 0 {}
+        };
+        let consume = async {
+            let messages = [RuntimeMessage::User("question".into())];
+            let cache = crate::extensions::context::default_cache_options();
+            let call = local.chat_with_options(
+                None,
+                &messages,
+                &[],
+                "model",
+                &cache,
+                ChatCallOptions {
+                    draft: local.draft_feed(None, "model", 0, SendPolicy::Ordinary),
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("completion without a finish"),
+                changed = feed.changed() => changed.unwrap(),
+            }
+            assert_eq!(
+                feed.borrow().as_deref(),
+                Some(&TurnStatus::Draft(prose[prose.len() - 4095..].into()))
+            );
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, consume)
+        })
+        .await
+        .unwrap();
         assert!(feed.borrow().is_none());
     }
 

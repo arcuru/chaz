@@ -1,7 +1,7 @@
 //! Ratatui rendering for the two TUI modes (chat + session picker).
 //! Pure view functions — no mutation, no async.
 
-use chaz_core::backends::BackendManager;
+use chaz_core::backends::{BackendManager, TurnStatus};
 use chaz_core::config::Config;
 use chaz_core::mcp::{McpRegistryEntry, McpServerStatus};
 use chaz_core::server::Server;
@@ -839,8 +839,35 @@ fn ui_rename_overlay(f: &mut ratatui::Frame, app: &mut App) {
     f.set_cursor_position((cursor_x, cursor_y));
 }
 
+const DRAFT_LABEL: &str = "draft · Esc stop";
+
+/// Plain text only: the draft stays out of transcript wrapping, copy and hits.
+fn draft_preview(text: &str, width: u16, available: u16) -> Option<(Paragraph<'static>, u16)> {
+    // Leave at least one transcript row plus room for the preview's title.
+    let body_cap = available.saturating_sub(2).min(3);
+    if width == 0 || body_cap == 0 || text.is_empty() {
+        return None;
+    }
+    let lines: Vec<_> = display_lines(text, None)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = body.line_count(width);
+    let height = total.min(body_cap as usize) as u16;
+    let skip = total.saturating_sub(height as usize).min(u16::MAX as usize) as u16;
+    let panel = body.scroll((skip, 0)).style(theme::dim()).block(
+        Block::new()
+            .borders(ratatui::widgets::Borders::TOP)
+            .border_style(theme::border())
+            .title(DRAFT_LABEL),
+    );
+    Some((panel, height + 1))
+}
+
 pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[String]) {
     let has_approval = app.has_pending_approval();
+    let turn_status = app.active().turn_status();
     // Dedicated 1-line strip for extension-contributed status segments,
     // sitting just above the core status bar so it never fights the
     // `agent | model | messages` line. Hidden (height 0) when no
@@ -890,7 +917,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         widgets::status_strip(f, chunks[4], &status);
     }
 
-    let messages_area = if app.active().live.worker_observer {
+    let mut messages_area = if app.active().live.worker_observer {
         let observer =
             Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).split(chunks[1]);
         let parent = if app.active().live.workers.data.parent.is_some() {
@@ -955,7 +982,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let top_pad = u16::from(messages_area.height > 1);
     let inner_y = messages_area.y.saturating_add(top_pad);
     let inner_width = messages_area.width.saturating_sub(2);
-    let messages_height = messages_area.height.saturating_sub(top_pad);
+    let available = messages_area.height.saturating_sub(top_pad);
+    let files_open = super::input::files_eligible(app) && app.files.is_open();
+    let unobstructed =
+        !has_approval && app.overlay.is_none() && app.completion.is_none() && !files_open;
+    let draft = match turn_status.as_deref() {
+        Some(TurnStatus::Draft(text)) if unobstructed => {
+            draft_preview(text, inner_width, available)
+        }
+        _ => None,
+    };
+    let draft_rows = draft.as_ref().map_or(0, |(_, height)| *height);
+    messages_area.height -= draft_rows;
+    let messages_height = available - draft_rows;
 
     let active_tab = app.active_tab;
     let (debug_mode, expand_all) = (app.debug_mode, app.tabs[active_tab].expand_all);
@@ -1073,6 +1112,14 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // the new top. Persist the clamp so down-scroll responds immediately rather
     // than paying off thousands of invisible rows before the viewport moves.
     let max_scroll = content_height.saturating_sub(messages_height);
+    if scroll_offset != 0 && tab.live.draft_rows != draft_rows {
+        // The preview steals rows below the transcript. Keep the top visible
+        // row anchored when scrolled back, but still follow at the bottom.
+        let old_height = available.saturating_sub(tab.live.draft_rows) as usize;
+        let old_max = content_height.saturating_sub(old_height);
+        let anchor = old_max.saturating_sub(scroll_offset as usize);
+        scroll_offset = max_scroll.saturating_sub(anchor).min(u16::MAX as usize) as u16;
+    }
     if let Some(reply) = jump_reply
         && let Some(offset) = cache.message_offsets.get(&reply)
     {
@@ -1150,6 +1197,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let operation_indicator = app.operations.indicator_with_status(refresh_indicator);
     let _ = tab;
     app.tabs[active_tab].scroll_offset = scroll_offset;
+    app.tabs[active_tab].live.draft_rows = draft_rows;
     app.click_regions.extend(clicks);
 
     let messages = Paragraph::new(visible)
@@ -1171,6 +1219,12 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     );
     app.selection
         .highlight(&tab.live.render.copy_text, f.buffer_mut());
+    if let Some((panel, height)) = draft {
+        f.render_widget(
+            panel,
+            Rect::new(inner_x, messages_area.bottom(), inner_width, height),
+        );
+    }
 
     let debug_indicator = if app.debug_mode { " | DEBUG" } else { "" };
     let expand_indicator = if app.active().expand_all {
@@ -1333,10 +1387,16 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .branch
         .as_ref()
         .map(super::branches::View::prompt);
-    let active_tool = app.active().active_tool().map(|name| {
-        let safe = chaz_core::security::approval_display::quarantine(&name);
-        format!(" > running {} · Esc stop ", safe.text)
-    });
+    let turn_title = match turn_status.as_deref() {
+        Some(TurnStatus::Tool(name)) => {
+            let safe = chaz_core::security::approval_display::quarantine(name);
+            Some(format!(" > running {} · Esc stop ", safe.text))
+        }
+        Some(TurnStatus::Draft(_)) if draft_rows == 0 && unobstructed => {
+            Some(format!(" > {DRAFT_LABEL} "))
+        }
+        _ => None,
+    };
     render_composer(
         f,
         chunks[5],
@@ -1345,7 +1405,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             prompt
         } else if app.active().job.is_some() {
             super::jobs::composer_title(app.active())
-        } else if let Some(status) = &active_tool {
+        } else if let Some(status) = &turn_title {
             status
         } else if app.active().active_turns > 0 {
             " > next-call input "
@@ -1357,7 +1417,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     );
     // Keep the draft and completion state, but don't cover an approval with
     // the popup or publish completion hit regions while it is hidden.
-    if super::input::files_eligible(app) && app.files.is_open() {
+    if files_open {
         composer::file_popup(f, app, chunks[1].y, chunks[5]);
     } else if !has_approval && app.overlay.is_none() {
         render_completion_popup(f, app, chunks[1], chunks[5]);
@@ -3532,6 +3592,163 @@ mod transcript_tests {
                     .collect()
             })
             .collect()
+    }
+
+    async fn draft_feed(tab: &mut Tab) -> tokio::sync::watch::Sender<Option<Arc<TurnStatus>>> {
+        let (notify, _) = super::super::presentation::channel();
+        let watch = super::super::presentation::SessionWatch::open(&tab.session_db, notify, false)
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tab.live.observation = Some(super::super::Observation {
+            id: super::super::presentation::next_id(),
+            turn_status: Some(rx),
+            watch,
+            _forwarder: None,
+        });
+        tx
+    }
+
+    fn publish_draft(tx: &tokio::sync::watch::Sender<Option<Arc<TurnStatus>>>, text: &str) {
+        tx.send(Some(Arc::new(TurnStatus::Draft(text.into()))))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drafts_render_stop_and_clear_only_in_their_own_tab() {
+        use super::super::{ChatAction, input};
+        use chaz_core::commands::Command;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (_first, mut app) = app_with(Vec::new()).await;
+        let (_second, mut other) = app_with(Vec::new()).await;
+        app.push_tab(other.tabs.pop().unwrap());
+        app.tabs.iter_mut().for_each(|tab| tab.active_turns = 0);
+        let first = draft_feed(&mut app.tabs[0]).await;
+        let second = draft_feed(&mut app.tabs[1]).await;
+        publish_draft(&first, "alpha draft prose");
+        publish_draft(&second, "beta draft prose");
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        for (idx, visible, hidden) in [(0, "alpha", "beta"), (1, "beta", "alpha")] {
+            app.set_active_tab(idx);
+            terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+            let screen = rows(&terminal, 0, 24).join("\n");
+            assert!(screen.contains(DRAFT_LABEL));
+            assert!(screen.contains(&format!("{visible} draft prose")));
+            assert!(!screen.contains(&format!("{hidden} draft prose")));
+            assert!(matches!(
+                input::handle_chat_key(&mut app, esc),
+                Some(ChatAction::Dispatch(Command::Stop))
+            ));
+            assert!(!app.should_quit);
+        }
+
+        second.send(None).unwrap();
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        let screen = rows(&terminal, 0, 24).join("\n");
+        assert!(!screen.contains(DRAFT_LABEL));
+        assert!(!screen.contains("draft prose"));
+        assert!(input::handle_chat_key(&mut app, esc).is_none());
+        assert!(app.should_quit, "the background draft must not handle Esc");
+        app.set_active_tab(0);
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        assert!(
+            rows(&terminal, 0, 24)
+                .join("\n")
+                .contains("alpha draft prose")
+        );
+        assert!(app.tabs.iter().all(|tab| tab.entries.is_empty()));
+        drop(first);
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        assert!(!rows(&terminal, 0, 24).join("\n").contains(DRAFT_LABEL));
+    }
+
+    #[tokio::test]
+    async fn draft_growth_overlay_and_clear_preserve_scrolled_transcript_top() {
+        use super::super::input::{OverlayKey, handle_overlay_key};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (_instance, mut app) = app_with(transcript(40)).await;
+        let tx = draft_feed(app.active_mut()).await;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            app.click_regions.clear();
+            // TestBackend retains overlay symbols underneath wide graphemes'
+            // continuation cells. Compare whole frames, not those stale cells.
+            *terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| ui_chat(f, app, &[])).unwrap();
+            rows(terminal, 2, 8)
+        };
+        app.active_mut().scroll_offset = 25;
+        let anchor = draw(&mut terminal, &mut app);
+        assert!(anchor.iter().any(|line| !line.trim().is_empty()));
+        publish_draft(&tx, "short preview");
+        assert_eq!(draw(&mut terminal, &mut app), anchor);
+        publish_draft(&tx, "short preview\nsecond line\nthird line\nfourth line");
+        assert_eq!(draw(&mut terminal, &mut app), anchor);
+        let screen = rows(&terminal, 0, 24).join("\n");
+        assert!(screen.contains("fourth line"));
+        assert!(
+            !screen.contains("short preview"),
+            "only the tail should fit"
+        );
+
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        assert_eq!(draw(&mut terminal, &mut app), anchor);
+        assert!(!rows(&terminal, 0, 24).join("\n").contains(DRAFT_LABEL));
+        terminal
+            .draw(|f| {
+                app.click_regions.clear();
+                ui_chat(f, &mut app, &[]);
+                ui_overlay(f, &mut app);
+            })
+            .unwrap();
+        assert!(
+            rows(&terminal, 0, 24)
+                .join("\n")
+                .contains("Help — Esc close")
+        );
+        assert!(matches!(
+            handle_overlay_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            OverlayKey::Consumed
+        ));
+        assert!(app.overlay.is_none());
+        assert_eq!(draw(&mut terminal, &mut app), anchor);
+        tx.send(None).unwrap();
+        assert_eq!(draw(&mut terminal, &mut app), anchor);
+        assert_eq!(app.active().scroll_offset, 25);
+    }
+
+    #[tokio::test]
+    async fn draft_preserves_blank_paragraphs_without_hits_or_terminal_controls() {
+        let (_instance, mut app) = app_with(transcript(40)).await;
+        let entry_count = app.active().entries.len();
+        app.active_mut().scroll_offset = 25;
+        let tx = draft_feed(app.active_mut()).await;
+        publish_draft(&tx, "first\r\n\r\nlast\u{1b}[31m");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| ui_chat(f, &mut app, &[])).unwrap();
+        let screen = rows(&terminal, 0, 24);
+        let label = screen
+            .iter()
+            .position(|row| row.contains(DRAFT_LABEL))
+            .unwrap();
+        assert_eq!(screen[label + 1].trim(), "first");
+        assert_eq!(screen[label + 2].trim(), "");
+        assert_eq!(screen[label + 3].trim(), "last�[31m");
+        let prose_row = (label + 1) as u16;
+        assert!(
+            !app.click_regions
+                .iter()
+                .any(|r| r.y <= prose_row && prose_row < r.y + r.h)
+        );
+        assert!(
+            !app.selection
+                .begin(&app.tabs[0].live.render.copy_text, 1, prose_row)
+        );
+        assert_eq!(app.active().entries.len(), entry_count);
     }
 
     /// Reference: the pre-windowing algorithm — wrap every line, scroll the
