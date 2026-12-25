@@ -277,7 +277,6 @@ pub(super) async fn accept_fixture_input(
         branch: branch.into(),
         attempt: uuid::Uuid::new_v4().to_string(),
         pin: None,
-        #[cfg(test)]
         one_call: None,
     };
     let attempt = TurnAttempt {

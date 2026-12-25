@@ -53,8 +53,25 @@ pub struct Descriptor {
     pub legacy: LegacyBoundary,
 }
 
+/// Only the uncached defaults projection admits v2 in production. Ordinary
+/// inspection is also used to authorize staging at the writer's parents.
+#[derive(Clone, Copy)]
+pub(super) enum Reader {
+    Ordinary,
+    PinnedDefaults,
+}
+
 impl Descriptor {
     pub fn require_supported(&self) -> Result<()> {
+        self.check(Reader::Ordinary)
+    }
+
+    fn check(&self, reader: Reader) -> Result<()> {
+        if matches!(reader, Reader::PinnedDefaults) && !self.alias_call_settings() {
+            return Err(ConversationError::Unsupported(
+                "expected pinned alias-call-settings-v2 descriptor".into(),
+            ));
+        }
         if self.version != 1
             || self.encoding != 1
             || self.context_semantics != 1
@@ -74,8 +91,9 @@ impl Descriptor {
                 supported.insert(FENCED_COMPACTION.into());
             } else if self.pinned_executions() {
                 supported.insert(PINNED_EXECUTIONS.into());
-                #[cfg(test)]
-                if self.alias_call_settings() {
+                if (matches!(reader, Reader::PinnedDefaults) || cfg!(test))
+                    && self.alias_call_settings()
+                {
                     supported.insert(ALIAS_CALL_SETTINGS.into());
                 }
             } else if self.fenced_input_appends() {
@@ -274,6 +292,16 @@ pub(super) async fn inspect_at(
     txn: &Transaction,
     ancestry: &Ancestry,
 ) -> Result<(Option<Descriptor>, BTreeSet<ID>, Originals)> {
+    inspect_for(db, frontier, txn, ancestry, Reader::Ordinary).await
+}
+
+pub(super) async fn inspect_for(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+    ancestry: &Ancestry,
+    reader: Reader,
+) -> Result<(Option<Descriptor>, BTreeSet<ID>, Originals)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = Originals::default();
     let mut descriptor = None;
@@ -282,7 +310,10 @@ pub(super) async fn inspect_at(
         for text in originals.delta(&entry, STORE)?.into_values() {
             let check = async {
                 let desc: Descriptor = atom::decode_v1(&text)?;
-                desc.require_supported()?;
+                match reader {
+                    Reader::Ordinary => desc.require_supported()?,
+                    Reader::PinnedDefaults => desc.check(reader)?,
+                }
                 let parents = ancestry.prefix(&Snapshot::from(entry.parents()?))?;
                 if desc.legacy.database != db.root_id().to_string()
                     || !desc
@@ -366,8 +397,8 @@ const FORMAT_STORES: &[&str] = &[
     super::STORE,
     super::provenance::STORE,
     super::pins::STORE,
-    #[cfg(test)]
     super::settings::STORE,
+    super::intent::STORE,
     "conversation_call_telemetry_v1",
 ];
 

@@ -1,12 +1,17 @@
-//! An integration target links ordinary chaz-core (without its `cfg(test)`
-//! alias-settings reader). Author only synthetic data in disposable databases.
+//! Link ordinary chaz-core without fixture writer or execution support.
+//! Author synthetic data in disposable databases.
 
 #[path = "support/session_descriptor.rs"]
 mod wire;
 
 use anyhow::Result;
-use chaz_core::session::{
-    ConversationError, HistoryRead, Session, try_read_meta_from_db, update_meta_on_db,
+use chaz_core::{
+    agent_db::{AgentDb, AgentDbConfig, AgentMeta, BoundConfigError, create_agent_db},
+    inference::{AgentInference, ComposerBinding, Reasoning},
+    session::{
+        ConversationError, DefaultIntent, HistoryRead, RecordRef, Session, try_read_meta_from_db,
+        update_meta_on_db,
+    },
 };
 use eidetica::{
     AccountSession, Database, Instance, NewAccount, Snapshot, Transaction,
@@ -15,36 +20,46 @@ use eidetica::{
     entry::ID,
     store::DocStore,
 };
+use serde_json::json;
 
 const STORE: &str = "conversation_contract_v1";
 const PASSWORD: &str = "test-password";
 
-// Register the real wire type; a plain DocStore registration would test a
-// Store type mismatch instead of the required capability check.
-struct DescriptorStore(DocStore);
+// Register the real wire types so a Store type mismatch cannot stand in for
+// an unsupported capability or an invalid binding.
+macro_rules! wire_store {
+    ($name:ident, $type_id:literal) => {
+        struct $name(DocStore);
 
-impl eidetica::Registered for DescriptorStore {
-    fn type_id() -> &'static str {
-        "chaz/conversation-contract:v1"
-    }
+        impl eidetica::Registered for $name {
+            fn type_id() -> &'static str {
+                $type_id
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl eidetica::Store for $name {
+            type Data = Doc;
+
+            async fn load(txn: &Transaction, name: String) -> eidetica::Result<Self> {
+                Ok(Self(DocStore::load(txn, name).await?))
+            }
+
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+
+            fn transaction(&self) -> &Transaction {
+                self.0.transaction()
+            }
+        }
+    };
 }
 
-#[async_trait::async_trait]
-impl eidetica::Store for DescriptorStore {
-    type Data = Doc;
-
-    async fn load(txn: &Transaction, name: String) -> eidetica::Result<Self> {
-        Ok(Self(DocStore::load(txn, name).await?))
-    }
-
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn transaction(&self) -> &Transaction {
-        self.0.transaction()
-    }
-}
+wire_store!(DescriptorStore, "chaz/conversation-contract:v1");
+wire_store!(PinStore, "chaz/conversation-agent-pins:v1");
+wire_store!(IntentStore, "chaz/conversation-inference-intent:v1");
+wire_store!(SettingsStore, "chaz/fixture-call-settings:v1");
 
 async fn fresh_session(account: &mut AccountSession) -> Result<Database> {
     Ok(account
@@ -54,9 +69,56 @@ async fn fresh_session(account: &mut AccountSession) -> Result<Database> {
 
 async fn author(db: &Database, descriptor: &(String, String)) -> Result<Snapshot> {
     let txn = db.new_transaction().await?;
+    stage_descriptor(&txn, descriptor).await?;
+    Ok(Snapshot::from([txn.commit().await?]))
+}
+
+async fn stage_descriptor(txn: &Transaction, descriptor: &(String, String)) -> Result<()> {
     let store = txn.get_store::<DescriptorStore>(STORE).await?;
     store.0.set(&descriptor.0, descriptor.1.as_str()).await?;
-    Ok(Snapshot::from([txn.commit().await?]))
+    Ok(())
+}
+
+fn atom(text: String) -> (String, String) {
+    (format!("h{}", blake3::hash(text.as_bytes()).to_hex()), text)
+}
+
+async fn author_pinned(
+    db: &Database,
+    descriptor: &(String, String),
+    config: &RecordRef,
+) -> Result<ID> {
+    let txn = db.new_transaction().await?;
+    stage_descriptor(&txn, descriptor).await?;
+    let (key, text) = atom(json!({ "version": 1, "update": false, "config": config }).to_string());
+    txn.get_store::<PinStore>("conversation_agent_pins_v1")
+        .await?
+        .0
+        .set(&key, text)
+        .await?;
+    Ok(txn.commit().await?)
+}
+
+async fn profiled_agent(account: &mut AccountSession) -> Result<(AgentDb, AgentInference)> {
+    let profile: AgentInference = serde_json::from_value(json!({
+        "version": 2,
+        "default_alias": "main",
+        "aliases": [{
+            "id": "main", "display_name": "Main",
+            "default_reasoning": { "effort": "low" }, "candidates": ["route"]
+        }],
+        "candidates": [{
+            "id": "route", "backend_id": "fixture", "wire_model": "pinned-model",
+            "api": "chat-completions", "reasoning_dialect": "object",
+            "supported_efforts": ["low"]
+        }]
+    }))?;
+    let config = AgentDbConfig {
+        inference: Some(profile.clone()),
+        ..Default::default()
+    };
+    let (agent, _) = create_agent_db(account, "fixture", &config, &AgentMeta::default()).await?;
+    Ok((agent, profile))
 }
 
 fn unsupported_capabilities() -> ConversationError {
@@ -146,6 +208,181 @@ async fn assert_refuses_legacy_model_edit(db: &Database, cut: &Snapshot) -> Resu
     assert_eq!(&db.snapshot().await?, cut);
     let meta = try_read_meta_from_db(db).await?;
     assert!(meta.model.is_none() && meta.description.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers() -> Result<()> {
+    let (instance, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("test", PASSWORD),
+    )
+    .await?;
+    let (agent, profile) = profiled_agent(&mut account).await?;
+    let agent_at_pin = agent.database().snapshot().await?;
+    let (_, reference) = agent.read_config_bound(&agent_at_pin).await?;
+    let db = fresh_session(&mut account).await?;
+
+    let legacy = Session::history(&db).await?;
+    assert!(Box::pin(legacy.pinned_defaults(&agent)).await?.is_none());
+    assert_eq!(&db.snapshot().await?, legacy.snapshot());
+    assert_eq!(agent.database().snapshot().await?, agent_at_pin);
+
+    let pin = author_pinned(
+        &db,
+        &wire::pinned_descriptor(db.root_id(), true),
+        &reference,
+    )
+    .await?;
+    let head = {
+        let txn = db
+            .new_transaction_at(&Snapshot::from([pin.clone()]))
+            .await?;
+        txn.get_store::<IntentStore>("conversation_inference_intent_v1")
+            .await?
+            .0
+            .set(
+                &agent.id().to_string(),
+                r#"{"alias":"main","by_alias":{"main":{"candidate":"route","reasoning":"provider_default"}}}"#,
+            )
+            .await?;
+        txn.commit().await?
+    };
+    let cut = Snapshot::from([head.clone()]);
+    // The current Agent config no longer has a profile; only the pin does.
+    agent.write_config(&AgentDbConfig::default()).await?;
+    let agent_tips = agent.database().snapshot().await?;
+    assert_ne!(agent_tips, agent_at_pin);
+
+    let history = Session::history(&db).await?;
+    let defaults = Box::pin(history.pinned_defaults(&agent))
+        .await?
+        .expect("expected pinned defaults");
+    assert_eq!(defaults.frontier, cut);
+    assert_eq!(defaults.profile, profile);
+    assert_eq!(
+        defaults.binding,
+        ComposerBinding {
+            session: db.root_id().clone(),
+            agent: agent.id(),
+            pin,
+            intent_heads: [head].into(),
+        }
+    );
+    let DefaultIntent::Agreed(value) = defaults.intent else {
+        panic!("one intent head should agree");
+    };
+    let intent = value.intent();
+    assert_eq!(intent.alias, Some("main"));
+    assert_eq!(intent.by_alias.len(), 1);
+    assert_eq!(intent.by_alias["main"].candidate, Some("route"));
+    assert_eq!(
+        intent.by_alias["main"].reasoning,
+        Some(Reasoning::ProviderDefault)
+    );
+
+    assert_refuses(&history, &agent.id()).await;
+    assert_refuses_legacy_model_edit(&db, &cut).await?;
+    assert_eq!(db.snapshot().await?, cut);
+    assert_eq!(agent.database().snapshot().await?, agent_tips);
+
+    // An open handle must not keep granting a now-unverified cut.
+    instance
+        .demote_to_unverified(db.root_id(), &cut.tips()[0])
+        .await?;
+    let error = history.pinned_defaults(&agent).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not in the accepted session history"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_defaults_rejects_unsupported_descriptors_and_invalid_bindings() -> Result<()> {
+    let (_instance, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("test", PASSWORD),
+    )
+    .await?;
+    let (agent, _) = profiled_agent(&mut account).await?;
+    let agent_tips = agent.database().snapshot().await?;
+    let (_, reference) = agent.read_config_bound(&agent_tips).await?;
+
+    for mixed in [false, true] {
+        let db = fresh_session(&mut account).await?;
+        let mut descriptor = wire::pinned_descriptor(db.root_id(), mixed);
+        if mixed {
+            let mut value: serde_json::Value = serde_json::from_str(&descriptor.1)?;
+            let operations = value["required_operations"].as_array_mut().unwrap();
+            operations.insert(3, json!("fenced-input-appends-v1"));
+            descriptor = atom(value.to_string());
+        }
+        let pin = author_pinned(&db, &descriptor, &reference).await?;
+        let history = Session::history(&db).await?;
+        if !mixed {
+            // This is a real, readable v1 pin, not a missing membership.
+            assert_eq!(
+                history.agent_pin(&agent.id()).await?,
+                Some((&pin, &reference))
+            );
+        }
+        let error = Box::pin(history.pinned_defaults(&agent))
+            .await
+            .expect_err("unsupported descriptor must not project defaults");
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(ConversationError::Unsupported(_))
+            ),
+            "mixed={mixed}: {error:#}"
+        );
+        assert_eq!(db.snapshot().await?, Snapshot::from([pin]));
+    }
+
+    let db = fresh_session(&mut account).await?;
+    let mut bad = reference.clone();
+    // Preserve the pin's wire shape but break its binding to the Agent record.
+    bad.record_digest = "0".repeat(64);
+    let pin = author_pinned(&db, &wire::pinned_descriptor(db.root_id(), true), &bad).await?;
+    let history = Session::history(&db).await?;
+    let error = Box::pin(history.pinned_defaults(&agent))
+        .await
+        .expect_err("invalid Agent config binding must not fall back");
+    assert!(
+        matches!(error.downcast_ref(), Some(BoundConfigError::Integrity(_))),
+        "{error:#}"
+    );
+    assert_eq!(db.snapshot().await?, Snapshot::from([pin]));
+
+    // Even a valid pin cannot bypass native result validation.
+    let db = fresh_session(&mut account).await?;
+    author_pinned(
+        &db,
+        &wire::pinned_descriptor(db.root_id(), true),
+        &reference,
+    )
+    .await?;
+    let txn = db.new_transaction().await?;
+    txn.get_store::<SettingsStore>("fixture_call_settings")
+        .await?
+        .0
+        .set("orphan", "1")
+        .await?;
+    let orphan = txn.commit().await?;
+    let error = Session::history(&db)
+        .await?
+        .pinned_defaults(&agent)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("standalone settings"),
+        "{error:#}"
+    );
+    assert_eq!(db.snapshot().await?, Snapshot::from([orphan]));
+    assert_eq!(agent.database().snapshot().await?, agent_tips);
     Ok(())
 }
 

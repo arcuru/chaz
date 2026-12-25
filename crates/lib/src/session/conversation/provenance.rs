@@ -255,9 +255,7 @@ impl Observation {
 
 #[derive(Default)]
 pub(super) struct Evidence {
-    #[cfg(test)]
     pub settings: super::settings::Rows,
-    #[cfg(test)]
     pub transports: super::settings::Transports,
     // The response FactId, not a display sender or a partial call key,
     // associates usage with the one responding transport.
@@ -286,7 +284,6 @@ pub(super) async fn read(
 ) -> Result<(super::Originals, Evidence)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = super::Originals::default();
-    #[cfg(test)]
     if conversation.alias_call_settings {
         let evidence = Box::pin(super::settings::read(
             db,
@@ -327,7 +324,6 @@ pub(super) async fn read(
         conversation,
         ancestry,
         authored,
-        #[cfg(test)]
         None,
         &mut originals.issues,
     )
@@ -340,7 +336,7 @@ pub(super) async fn validate(
     conversation: &super::ConversationRead,
     ancestry: &Ancestry,
     authored: Vec<LocatedRecord<'_>>,
-    #[cfg(test)] settings: Option<&BTreeMap<eidetica::entry::ID, super::settings::Settings>>,
+    settings: Option<&BTreeMap<eidetica::entry::ID, super::settings::Settings>>,
     issues: &mut Vec<Error>,
 ) -> Result<Evidence> {
     let mut records = BTreeMap::new();
@@ -351,8 +347,6 @@ pub(super) async fn validate(
     for (entry, hash, record) in authored {
         let observations = match record.observation {
             Observation::ModelExecuted { result } if conversation.pinned_executions => {
-                let api = ModelApi::ChatCompletions;
-                #[cfg(test)]
                 let api = if conversation.alias_call_settings && record.version == 2 {
                     settings
                         .and_then(|rows| rows.get(entry.id_ref()))
@@ -361,7 +355,7 @@ pub(super) async fn validate(
                         })?
                         .api()?
                 } else {
-                    api
+                    ModelApi::ChatCompletions
                 };
                 match result.read(entry, conversation, api) {
                     Ok(pair) => pair.into_iter().collect(),
@@ -796,9 +790,7 @@ pub(super) fn validate_input(
         ));
     }
     if fenced {
-        let supported_api = input.api == ModelApi::ChatCompletions.as_str();
-        #[cfg(test)]
-        let supported_api = supported_api
+        let supported_api = input.api == ModelApi::ChatCompletions.as_str()
             || (conversation.alias_call_settings
                 && conversation.pinned_executions
                 && input.api == ModelApi::Responses.as_str()

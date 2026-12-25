@@ -1,13 +1,12 @@
-//! Sparse defaults in the disposable pinned fixture. The mutable Doc is not
+//! Sparse defaults for pinned Agents. The mutable Doc is not
 //! authoritative: two offline peers can replace the same Agent's entire value.
 //! Only the signed writes maximal in the selected main ancestry count.
 mod value;
 
 use super::{Ancestry, ConversationError as Error, Result, atom};
-use crate::{
-    native_doc::{decode_field_key, field_key},
-    session::Session,
-};
+use crate::native_doc::{decode_field_key, field_key};
+#[cfg(test)]
+use crate::session::Session;
 use eidetica::{
     Database, Snapshot, Transaction,
     crdt::Doc,
@@ -15,8 +14,12 @@ use eidetica::{
     store::DocStore,
 };
 use std::collections::BTreeMap;
-pub(in crate::session) use value::{Change, Patch, Request, SettingsPatch};
-pub(crate) use value::{Settings, Value};
+pub(in crate::session) use value::Request;
+#[cfg(test)]
+pub(crate) use value::Settings;
+pub use value::Value;
+#[cfg(test)]
+pub(in crate::session) use value::{Change, Patch, SettingsPatch};
 
 pub(in crate::session) const STORE: &str = "conversation_inference_intent_v1";
 pub(in crate::session) struct IntentStore(pub(in crate::session) DocStore);
@@ -64,10 +67,12 @@ impl Heads {
     }
 }
 
+#[cfg(test)]
 pub(in crate::session) async fn read_at(db: &Database, at: &Snapshot, agent: &ID) -> Result<Heads> {
     read_observed(db, at, agent, at).await
 }
 
+#[cfg(test)]
 async fn read_observed(
     db: &Database,
     at: &Snapshot,
@@ -79,6 +84,22 @@ async fn read_observed(
         return Err(Error::Missing("Agent is not pinned in this Session".into()));
     }
     let ancestry = Ancestry::load(db, at).await?;
+    let heads = heads(db, at, agent, &ancestry).await?;
+    if observed != at {
+        let seen = ancestry.prefix(observed)?;
+        if heads.alternatives().keys().any(|id| !seen.contains(id)) {
+            return Err(Error::InvalidScope("stale Agent intent edit".into()));
+        }
+    }
+    Ok(heads)
+}
+
+pub(super) async fn heads(
+    db: &Database,
+    at: &Snapshot,
+    agent: &ID,
+    ancestry: &Ancestry,
+) -> Result<Heads> {
     if !ancestry.intent_entries.is_empty() {
         // Check registration on a scratch transaction, not the input writer.
         let scratch = db.new_transaction_at(at).await?;
@@ -98,21 +119,17 @@ async fn read_observed(
     // order and without rescanning a long shared history for every write.
     let superseded = ancestry.prefix(&Snapshot::from(parents))?;
     heads.0.retain(|id, _| !superseded.contains(id));
-    if observed != at {
-        let seen = ancestry.prefix(observed)?;
-        if heads.alternatives().keys().any(|id| !seen.contains(id)) {
-            return Err(Error::InvalidScope("stale Agent intent edit".into()));
-        }
-    }
     Ok(heads)
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(in crate::session) struct Submission {
     pub(in crate::session) edit: Option<(Snapshot, Edit)>,
     pub(in crate::session) one_call: Option<Request>,
 }
 
+#[cfg(test)]
 impl super::ConversationRead {
     pub(in crate::session) fn addressed_input(
         &self,
@@ -131,6 +148,7 @@ impl super::ConversationRead {
     }
 }
 
+#[cfg(test)]
 pub(in crate::session) enum Edit {
     Patch(Patch),
     // Never apply a partial patch to an arbitrary winner of a conflict.
@@ -140,6 +158,7 @@ pub(in crate::session) enum Edit {
 /// Stage once in the host's input transaction at `at`, returning the default
 /// for that input. The caller owns the commit. Compare only the addressed
 /// Agent's writes: unrelated intervening messages need not stale the edit.
+#[cfg(test)]
 pub(in crate::session) async fn stage(
     db: &Database,
     at: &Snapshot,

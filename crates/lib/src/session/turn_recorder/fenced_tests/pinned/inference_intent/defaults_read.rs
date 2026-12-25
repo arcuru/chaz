@@ -233,7 +233,7 @@ async fn pinned_defaults_refuse_blocked_bindings_instead_of_inheriting() -> anyh
     assert!(
         error
             .to_string()
-            .contains("wrong fixture settings descriptor"),
+            .contains("expected pinned alias-call-settings-v2 descriptor"),
         "{error:#}"
     );
 

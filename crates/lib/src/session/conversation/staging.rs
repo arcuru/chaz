@@ -233,7 +233,6 @@ impl<'a> Staging<'a> {
             branch: self.branch.into(),
             attempt: op.op_id.clone(),
             pin: None,
-            #[cfg(test)]
             one_call: None,
         };
         self.stage(&op).await?;

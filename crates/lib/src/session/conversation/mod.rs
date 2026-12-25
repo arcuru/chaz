@@ -3,14 +3,12 @@
 pub(in crate::session) mod atom;
 mod compaction;
 pub(super) mod contract;
-#[cfg(test)]
 pub(super) mod intent;
 mod legacy;
 pub(super) mod paths;
 pub(super) mod pins;
 mod provenance;
 mod record;
-#[cfg(test)]
 pub(super) mod settings;
 mod turn;
 mod view;
@@ -185,7 +183,6 @@ pub(super) struct ConversationRead {
     fenced_compaction: bool,
     fenced_input_appends: bool,
     pinned_executions: bool,
-    #[cfg(test)]
     alias_call_settings: bool,
     frozen_paths: bool,
     pins: pins::Pins,
@@ -202,18 +199,19 @@ impl ConversationRead {
         &self.inspection
     }
 
-    #[cfg(test)]
-    pub(super) fn fixture_settings_activation(&self) -> anyhow::Result<&ID> {
+    pub(super) fn settings_activation(&self) -> anyhow::Result<&ID> {
         if let Some(error) = self.inspection.issues.first() {
             return Err(error.clone().into());
         }
+        // The defaults reader already requires v2 at descriptor inspection.
+        // Fixture execution can also arrive here through an ordinary v1 read.
         anyhow::ensure!(
             self.alias_call_settings,
             "wrong fixture settings descriptor"
         );
         anyhow::ensure!(
             self.descriptor_entries.len() == 1,
-            "ambiguous fixture activation"
+            "ambiguous settings activation"
         );
         Ok(self.descriptor_entries.iter().next().unwrap())
     }
@@ -454,9 +452,7 @@ struct Ancestry {
     parents: BTreeMap<ID, Vec<ID>>,
     path_entries: BTreeMap<String, Vec<Entry>>,
     has_flat_stores: bool,
-    #[cfg(test)]
     intent_entries: Vec<Entry>,
-    #[cfg(test)]
     settings_entries: BTreeSet<ID>,
 }
 
@@ -473,13 +469,11 @@ impl Ancestry {
                 let parents = entry.parents()?;
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
-                #[cfg(test)]
                 if entry.in_subtree(settings::STORE) {
                     ancestry.settings_entries.insert(entry.id());
                     ancestry.has_flat_stores = true;
                 }
                 for name in entry.subtrees() {
-                    #[cfg(test)]
                     if name == intent::STORE {
                         ancestry.intent_entries.push(entry.clone());
                     }
@@ -519,8 +513,43 @@ pub(super) async fn open(
     txn: &Transaction,
 ) -> Result<ConversationRead> {
     let ancestry = Ancestry::load(db, frontier).await?;
+    open_for(db, frontier, txn, &ancestry, contract::Reader::Ordinary).await
+}
+
+/// Never return a v2-capable ConversationRead to history caches or staging.
+pub(super) async fn defaults_at(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+    agent: &ID,
+) -> anyhow::Result<(ID, RecordRef, intent::Heads)> {
+    use anyhow::Context;
+    let ancestry = Ancestry::load(db, frontier).await?;
+    let read = Box::pin(open_for(
+        db,
+        frontier,
+        txn,
+        &ancestry,
+        contract::Reader::PinnedDefaults,
+    ))
+    .await?;
+    read.settings_activation()?;
+    let (pin, reference) = read
+        .agent_pin(&agent.to_string())?
+        .context("missing Agent pin at this Session frontier")?;
+    let heads = intent::heads(db, frontier, agent, &ancestry).await?;
+    Ok((pin.clone(), reference.clone(), heads))
+}
+
+async fn open_for(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+    ancestry: &Ancestry,
+    reader: contract::Reader,
+) -> Result<ConversationRead> {
     let (descriptor, descriptor_entries, mut contract) =
-        contract::inspect_at(db, frontier, txn, &ancestry).await?;
+        contract::inspect_for(db, frontier, txn, ancestry, reader).await?;
     if descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::frozen_paths)
@@ -543,15 +572,13 @@ pub(super) async fn open(
     let pinned_executions = descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::pinned_executions);
-    #[cfg(test)]
     let alias_call_settings = contract.issues.is_empty()
         && descriptor
             .as_ref()
             .is_some_and(contract::Descriptor::alias_call_settings);
     let legacy_frontier = descriptor.as_ref().map(|d| d.legacy.frontier.clone());
     let mut legacy = if let Some(descriptor) = descriptor.filter(|_| contract.issues.is_empty()) {
-        match contract::require_unchanged_legacy(db, frontier, &descriptor.legacy, &ancestry).await
-        {
+        match contract::require_unchanged_legacy(db, frontier, &descriptor.legacy, ancestry).await {
             Ok(()) => match Box::pin(legacy::at(db, &descriptor.legacy)).await {
                 Ok(legacy) => legacy,
                 Err(error) => {
@@ -584,14 +611,13 @@ pub(super) async fn open(
         fenced_compaction,
         fenced_input_appends,
         pinned_executions,
-        #[cfg(test)]
         alias_call_settings,
         pins: Default::default(),
         legacy_frontier,
         descriptor_entries,
         ..Default::default()
     };
-    let (pins, pin_originals) = pins::read(db, frontier, txn, &ancestry, &read).await?;
+    let (pins, pin_originals) = pins::read(db, frontier, txn, ancestry, &read).await?;
     read.pins = pins;
     read.inspection.pins = pin_originals.data;
     read.inspection.issues.extend(pin_originals.issues);
@@ -624,15 +650,14 @@ pub(super) async fn open(
     read.inspection.issues.extend(originals.issues);
     if read.inspection.issues.is_empty() {
         for (entry, id) in occurrences {
-            if let Err(error) =
-                read.validate_operation(entry, &id, db, &ancestry, pinned_executions)
+            if let Err(error) = read.validate_operation(entry, &id, db, ancestry, pinned_executions)
             {
                 read.inspection.issues.push(error);
             }
         }
     }
     let (provenance, evidence) =
-        Box::pin(provenance::read(db, frontier, txn, &read, &ancestry)).await?;
+        Box::pin(provenance::read(db, frontier, txn, &read, ancestry)).await?;
     read.inspection.provenance = provenance.data;
     read.inspection.issues.extend(provenance.issues);
     read.provenance = evidence;

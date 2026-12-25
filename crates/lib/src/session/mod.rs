@@ -92,9 +92,8 @@ pub use context_compaction::{
 };
 pub(crate) use conversation::canonical_json;
 #[cfg(test)]
-pub(crate) use conversation::intent::{
-    Settings as InferenceIntentSettings, Value as InferenceIntentValue,
-};
+pub(crate) use conversation::intent::Settings as InferenceIntentSettings;
+pub use conversation::intent::Value as InferenceIntentValue;
 pub use conversation::paths::{
     ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint,
 };
@@ -103,8 +102,8 @@ pub use conversation::{
     ConversationOriginals, FactId, Fidelity, ObservedBinding, RecordRef, RepresentationId,
 };
 pub use history::{
-    ContextGroup, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead, SessionContextView,
-    TranscriptRow,
+    ContextGroup, DefaultIntent, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead,
+    PinnedDefaults, SessionContextView, TranscriptRow,
 };
 
 /// Type of session entry. Participants (users and agents alike) write entries

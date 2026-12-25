@@ -19,9 +19,18 @@ pub(in crate::session) struct AcceptedInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<ID>,
     // The signed local input is addressed by its pin, never a display name.
-    #[cfg(test)]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_request",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub one_call: Option<super::intent::Request>,
+}
+
+fn present_request<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<super::intent::Request>, D::Error> {
+    super::intent::Request::deserialize(d).map(Some)
 }
 
 impl AcceptedInput {
@@ -212,6 +221,14 @@ pub(super) async fn validate_input(
             "input lacks its atomic fact or attempt".into(),
         ));
     }
+    // The older pinned fixture exercises one-call staging without v2. That
+    // field remains unsupported on ordinary production descriptors.
+    #[cfg(not(test))]
+    if !read.alias_call_settings && input.one_call.is_some() {
+        return Err(Error::Unsupported(
+            "one-call request without v2 descriptor".into(),
+        ));
+    }
     match &input.pin {
         Some(pin) if read.pinned_executions => {
             if op.observed.frontier != Snapshot::from(entry.parents()?)
@@ -223,7 +240,6 @@ pub(super) async fn validate_input(
             }
             read.pins.bound(pin, parents)?;
         }
-        #[cfg(test)]
         None if input.one_call.is_some() => {
             return Err(Error::Integrity("unaddressed call request".into()));
         }

@@ -1,18 +1,23 @@
-//! Fixture-only v2 native results. Resolve sparse fields from signed writes,
+//! Validate v2 native results. Resolve sparse fields from signed writes,
 //! never from the current Agent or a sibling's materialized settings.
+#[cfg(test)]
 mod tests;
 mod transport;
 use super::{CallId, CallInput};
+#[cfg(test)]
+use super::{record::NativeResponse, staging};
+pub(super) use transport::Transports;
+#[cfg(test)]
+pub(super) use transport::stage_rejection;
 use transport::{Outcome, Rejection, Transport};
-pub(super) use transport::{Transports, stage_rejection};
 
 use super::{
     Ancestry, CallMessageBinding, ConversationRead, FactId, Originals, atom,
     provenance::{
         self, Accounting, Evidence, ModelExecution, Observation, ProvenanceStore, Record,
     },
-    record::{Fact, NativeResponse, Payload},
-    staging, turn,
+    record::{Fact, Payload},
+    turn,
 };
 use crate::{
     cache::CacheOptions,
@@ -418,10 +423,16 @@ pub(super) async fn read(
                     true,
                 )?;
                 provenance::own_exchanges(conversation, &inputs, &rejected.input)?;
-                Outcome::Rejected(Box::new(rejected))
+                Outcome::Rejected(
+                    #[cfg(test)]
+                    Box::new(rejected),
+                )
             }
             Native::ModelExecuted { result } | Native::RetryExecuted { result } => {
-                let outcome = Outcome::Responded(result.response.clone());
+                let outcome = Outcome::Responded(
+                    #[cfg(test)]
+                    result.response.clone(),
+                );
                 authored.push((entry, hash, result.project(&used)?));
                 projections.insert(entry.id(), used);
                 outcome
@@ -471,6 +482,7 @@ pub(super) async fn read(
     Ok(evidence)
 }
 
+#[cfg(test)]
 pub(super) async fn stage(
     txn: &Transaction,
     read: &ConversationRead,
@@ -504,6 +516,7 @@ pub(super) async fn stage(
     Ok(retry)
 }
 
+#[cfg(test)]
 pub(super) async fn stage_result(
     txn: &Transaction,
     response: FactId,

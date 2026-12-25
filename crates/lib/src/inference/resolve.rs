@@ -33,9 +33,8 @@ pub struct Preference<'a> {
     pub reasoning: Option<Reasoning>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug, serde::Serialize, serde::Deserialize))]
-#[cfg_attr(test, serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Prefer,
     Require,

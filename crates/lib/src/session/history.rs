@@ -43,19 +43,18 @@ enum Format {
 }
 
 /// Defaults for the next ordinary answer, not an accepted input or a claim
-/// about executor availability. Kept behind the alias-settings fixture gate.
-#[cfg(test)]
+/// about executor availability.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct PinnedDefaults {
-    pub(super) binding: crate::inference::ComposerBinding,
-    pub(super) frontier: Snapshot,
-    pub(super) profile: crate::inference::AgentInference,
-    pub(super) intent: DefaultIntent,
+pub struct PinnedDefaults {
+    pub binding: crate::inference::ComposerBinding,
+    pub frontier: Snapshot,
+    pub profile: crate::inference::AgentInference,
+    pub intent: DefaultIntent,
 }
 
-#[cfg(test)]
+/// Divergent signed heads have no implicit winner.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum DefaultIntent {
+pub enum DefaultIntent {
     Agreed(conversation::intent::Value),
     Divergent(std::collections::BTreeMap<ID, conversation::intent::Value>),
 }
@@ -371,9 +370,21 @@ impl HistoryRead<'_> {
         if matches!(self.format, Format::Legacy) {
             return Ok(None);
         }
+        self.require_verified_read().await?;
+        Ok(self
+            .paths
+            .get_or_try_init(|| Paths::open(self.database, &self.snapshot, &self.txn))
+            .await?
+            .as_ref())
+    }
+
+    async fn require_verified_read(&self) -> anyhow::Result<()> {
         // The service checks current membership on each remote read. The
         // local backend does not, and a cached frontier is not a read grant.
         if self.database.backend()?.local_engine().is_some() {
+            // As for AgentDb::read_config_bound, current_permission may
+            // verify pending writes. Check the selected cut first.
+            Session::require_accepted_history_frontier(self.database, &self.snapshot).await?;
             self.database.current_permission().await?;
         } else {
             // A diagnostics handle may have selected an unverified snapshot.
@@ -392,14 +403,10 @@ impl HistoryRead<'_> {
             anyhow::ensure!(
                 self.snapshot == verified
                     || remote_reaches(self.database, &verified, &self.snapshot).await?,
-                "path snapshot is not in the verified Session history"
+                "snapshot is not in the verified Session history"
             );
         }
-        Ok(self
-            .paths
-            .get_or_try_init(|| Paths::open(self.database, &self.snapshot, &self.txn))
-            .await?
-            .as_ref())
+        Ok(())
     }
 
     /// Check whether the verified read uses the opt-in path format. An invalid
@@ -483,44 +490,43 @@ impl HistoryRead<'_> {
         self.conversation()
             .await?
             .context("missing fixture conversation")?
-            .fixture_settings_activation()
+            .settings_activation()
     }
 
     /// Project settings at this verified Session cut using the addressed
     /// Agent handle. Only a legacy cut has no projection; a blocked pinned
     /// read must not start a draft using legacy model fields.
-    #[cfg(test)]
-    pub(super) async fn pinned_defaults(
+    pub async fn pinned_defaults(
         &self,
         agent: &crate::agent_db::AgentDb,
     ) -> anyhow::Result<Option<PinnedDefaults>> {
         use anyhow::Context;
-        use conversation::{ConversationError, intent};
+        use conversation::ConversationError;
 
+        self.require_verified_read().await?;
         if matches!(self.format, Format::Legacy) {
             return Ok(None);
         }
-        if self.database.backend()?.local_engine().is_some() {
-            self.database.current_permission().await?;
-        }
-        Box::pin(self.fixture_settings_activation()).await?;
         let root = agent.id();
-        let (pin, reference) = Box::pin(self.agent_pin(&root))
-            .await?
-            .context("missing Agent pin at this Session frontier")?;
+        let (pin, reference, heads) = Box::pin(conversation::defaults_at(
+            self.database,
+            &self.snapshot,
+            &self.txn,
+            &root,
+        ))
+        .await?;
         let profile = agent
-            .read_config_ref(reference)
+            .read_config_ref(&reference)
             .await?
             .inference
             .context("missing pinned profile")?;
-        let heads = Box::pin(intent::read_at(self.database, &self.snapshot, &root)).await?;
         for value in heads.alternatives().values() {
             value.validate_selection(&profile, None)?;
         }
         let binding = crate::inference::ComposerBinding {
             session: self.database.root_id().clone(),
             agent: root,
-            pin: pin.clone(),
+            pin,
             intent_heads: heads.alternatives().keys().cloned().collect(),
         };
         let intent = match heads.agreed() {

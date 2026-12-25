@@ -1,10 +1,9 @@
 //! Disposable text-only Chat transport. The signed tag is positive evidence
 //! from the fixture executor, never inferred from an error or missing return.
 use super::*;
-use crate::session::{
-    conversation::{Fidelity, ObservedBinding},
-    usage::CallObservation,
-};
+use crate::session::conversation::{Fidelity, ObservedBinding};
+#[cfg(test)]
+use crate::session::usage::CallObservation;
 
 pub(in crate::session::conversation) type Transports = BTreeMap<(CallId, String, u8), Transport>;
 
@@ -14,13 +13,16 @@ pub(in crate::session::conversation) struct Transport {
     pub(super) outcome: Outcome,
 }
 
+// Defaults need the validated outcome tag for retry ordering, but only
+// the recorded-call fixture retains the payload for display.
 pub(super) enum Outcome {
-    Responded(FactId),
-    Rejected(Box<Rejected>),
+    Responded(#[cfg(test)] FactId),
+    Rejected(#[cfg(test)] Box<Rejected>),
 }
 
 pub(super) struct Rejected {
     pub(super) input: CallInput,
+    #[cfg(test)]
     observation: CallObservation,
 }
 
@@ -168,6 +170,7 @@ impl Rejection {
                 fidelity: Fidelity::Approximate,
                 reasons: vec!["Rejected before execution; no provider response".into()],
             },
+            #[cfg(test)]
             observation: CallObservation {
                 model_sequence: 0,
                 timestamp: self.timestamp,
@@ -183,6 +186,7 @@ impl Rejection {
     }
 }
 
+#[cfg(test)]
 pub(in crate::session::conversation) async fn stage_rejection(
     txn: &Transaction,
     read: &ConversationRead,
@@ -228,6 +232,7 @@ pub(in crate::session::conversation) async fn stage_rejection(
     Ok(retry)
 }
 
+#[cfg(test)]
 impl ConversationRead {
     pub(in crate::session::conversation) fn retry_receipt(
         &self,

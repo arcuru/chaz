@@ -7,7 +7,7 @@ use crate::inference::{AgentInference, CallRequest, Intent, Mode, Preference, Re
 
 #[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Value {
+pub struct Value {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) alias: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -48,18 +48,21 @@ impl Request {
     }
 }
 
+#[cfg(test)]
 #[derive(Default, Clone, Debug)]
 pub(in crate::session) struct Patch {
     pub(in crate::session) alias: Option<Change<String>>,
     pub(in crate::session) by_alias: BTreeMap<String, SettingsPatch>,
 }
 
+#[cfg(test)]
 #[derive(Default, Clone, Debug)]
 pub(in crate::session) struct SettingsPatch {
     pub(in crate::session) candidate: Option<Change<String>>,
     pub(in crate::session) reasoning: Option<Change<Reasoning>>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(in crate::session) enum Change<T> {
     Set(T),
@@ -67,6 +70,7 @@ pub(in crate::session) enum Change<T> {
 }
 
 impl Value {
+    #[cfg(test)]
     pub(in crate::session) fn patched(&self, patch: Patch) -> Result<Self> {
         let mut value = self.clone();
         apply(&mut value.alias, patch.alias);
@@ -143,7 +147,7 @@ impl Value {
         Ok(())
     }
 
-    pub(in crate::session) fn intent(&self) -> Intent<'_> {
+    pub fn intent(&self) -> Intent<'_> {
         Intent {
             alias: self.alias.as_deref(),
             by_alias: self
@@ -169,6 +173,7 @@ impl Settings {
     }
 }
 
+#[cfg(test)]
 fn apply<T>(value: &mut Option<T>, change: Option<Change<T>>) {
     match change {
         Some(Change::Set(new)) => *value = Some(new),
