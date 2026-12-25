@@ -233,6 +233,8 @@ Choose the direction deliberately:
 | `/agent project <ref>`                     | Accepted DB settings and sources                                             | Overwrite the local projection; **do not import files**          |
 | Start/restart or receive a DB notification | Accepted DB config/source revision                                           | Project if changed or pending; never import the draft            |
 
+If the Agent has ever had an inference profile, `/agent set` and `/agent reload` cannot change or clear its legacy `model`, even if an older writer removed the profile. Keep the accepted model in `agent.yaml` to reload unrelated edits. If an old writer removed a profile, stop using that writer on every peer. An unrelated edit does not repair the missing profile or make the old writer safe.
+
 **Accepted DB updates may overwrite pending local edits.** Save drafts elsewhere before changing settings through commands, the TUI or another peer.
 
 There is no file watcher. Restarting at the same successfully projected revision leaves even an invalid local draft alone. A changed DB configuration arriving while this peer was offline projects outward on startup. Memory, session-index and other unrelated DB writes do not overwrite drafts, and a no-op setting update does not export again.

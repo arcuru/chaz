@@ -299,6 +299,7 @@ impl Server {
         &self,
         entry: &DbEntry,
         db: &AgentDb,
+        at: &eidetica::Snapshot,
         old: &AgentDbConfig,
         cfg: &mut AgentDbConfig,
         folders: Option<&AgentFolders>,
@@ -317,10 +318,34 @@ impl Server {
             old.inference.is_none() || cfg.model == old.model,
             "Agent has an inference profile; leave the legacy model unchanged"
         );
+        if cfg.model != old.model {
+            db.require_legacy_model_history(at).await?;
+        }
         crate::agent_bundle::validate(cfg)?;
+        // Even a prompt-only replacement could erase a newly arrived profile.
+        // Never rebase the checked whole record onto parents we haven't read.
+        let current = || async {
+            ensure!(
+                db.database().snapshot().await? == *at,
+                "Agent changed during edit; retry"
+            );
+            anyhow::Ok(())
+        };
         if mode == ProjectionMode::LegacyPromptEdit {
+            current().await?;
             self.refresh_prompt_ref(cfg).await?;
         }
+        let changed = cfg != old;
+        let txn = if changed {
+            let txn = db.database().new_transaction_at(at).await?;
+            crate::agent_record::stage(&txn, crate::agent_db::CONFIG_STORE, cfg).await?;
+            Some(txn)
+        } else {
+            None
+        };
+        // Not a cross-peer fence: a concurrent commit after this check forks
+        // from the same cut instead of becoming an unchecked parent.
+        current().await?;
         if mode == ProjectionMode::Import
             && let Some(folders) = folders
         {
@@ -328,9 +353,8 @@ impl Server {
                 "reload recovery intent could not be recorded; configuration not committed",
             )?;
         }
-        let changed = cfg != old;
-        if changed {
-            db.write_config(cfg).await?;
+        if let Some(txn) = txn {
+            txn.commit().await?;
         }
         let mut runtime = self.agents.build_from_db_config(name, cfg);
         runtime.system_prompt = self.resolve_db_prompt(cfg).await;
@@ -384,7 +408,8 @@ impl Server {
         } else {
             None
         };
-        let old = db.read_config().await?;
+        let at = db.database().snapshot().await?;
+        let old = db.read_config_at(&at).await?;
         let (mut cfg, flattened) = if folders.is_some() {
             self.portable_config(&old).await?
         } else {
@@ -405,15 +430,16 @@ impl Server {
         } else {
             ProjectionMode::Changed
         };
-        self.commit_and_project(
+        Box::pin(self.commit_and_project(
             &entry,
             &db,
+            &at,
             &old,
             &mut cfg,
             folders.as_deref(),
             flattened,
             mode,
-        )
+        ))
         .await
     }
 
@@ -427,21 +453,23 @@ impl Server {
         let lock = self.config_lock(&id).await;
         let _guard = lock.lock().await;
         let _file_lock = folders.lock_wait(&id).await?;
-        let old = db.read_config().await?;
+        let at = db.database().snapshot().await?;
+        let old = db.read_config_at(&at).await?;
         ensure!(
             old.prompt_sources.is_some(),
             "agent has not migrated; use /agent project {id} first"
         );
         let mut cfg = folders.read_locked(&entry.display_name, &id, &old)?;
-        self.commit_and_project(
+        Box::pin(self.commit_and_project(
             &entry,
             &db,
+            &at,
             &old,
             &mut cfg,
             Some(&folders),
             false,
             ProjectionMode::Import,
-        )
+        ))
         .await
     }
 
@@ -461,11 +489,13 @@ impl Server {
         let lock = self.config_lock(&id).await;
         let _guard = lock.lock().await;
         let _file_lock = folders.lock_wait(&id).await?;
-        let old = db.read_config().await?;
+        let at = db.database().snapshot().await?;
+        let old = db.read_config_at(&at).await?;
         let (mut cfg, flattened) = self.portable_config(&old).await?;
-        self.commit_and_project(
+        Box::pin(self.commit_and_project(
             &entry,
             &db,
+            &at,
             &old,
             &mut cfg,
             Some(&folders),
@@ -475,7 +505,7 @@ impl Server {
             } else {
                 ProjectionMode::Changed
             },
-        )
+        ))
         .await
     }
 

@@ -2,7 +2,7 @@
 //! recorded by MockBackend (no provider fallback) and roots are disposable.
 
 use super::*;
-use crate::agent_db::WorkerDbConfig;
+use crate::agent_db::{AgentDb, WorkerDbConfig};
 use crate::tool::Tool;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ async fn portable_agent(
     server: &Arc<Server>,
     registry: &crate::session::SessionRegistry,
     sources: &std::path::Path,
-) -> (DbEntry, crate::agent_db::AgentDb) {
+) -> (DbEntry, AgentDb) {
     let (entry, db) = seed_agent(server, registry, "alpha").await;
     let first = sources.join("first.md");
     let second = sources.join("second.md");
@@ -439,8 +439,35 @@ async fn folder_reload_drives_parent_and_worker_recorded_model_prompts() {
     server.shutdown().await;
 }
 
+async fn strip_profile_and_reopen(
+    registry: &SessionRegistry,
+    entry: &DbEntry,
+    db: AgentDb,
+) -> AgentDb {
+    let mut stripped = db.read_config().await.unwrap();
+    assert!(stripped.inference.take().is_some());
+    db.write_config(&stripped).await.unwrap();
+    drop(db);
+    let db = registry
+        .open_agent_db(&entry.db_id, Some(&entry.pubkey))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.read_config().await.unwrap(), stripped);
+    db
+}
+
 #[tokio::test]
 async fn profiled_agent_config_rejects_managed_model_replacement_and_clear() {
+    managed_model_refusal(false).await;
+}
+
+#[tokio::test]
+async fn profiled_agent_config_rejects_managed_model_edits_after_profile_removal() {
+    managed_model_refusal(true).await;
+}
+
+async fn managed_model_refusal(mixed: bool) {
     let (_instance, server, registry) = server_fixture().await;
     let external = tempfile::tempdir().unwrap();
     let local = tempfile::tempdir().unwrap();
@@ -458,12 +485,31 @@ async fn profiled_agent_config_rejects_managed_model_replacement_and_clear() {
     let folder = folder(&server, &entry);
     let yaml_path = folder.join("agent.yaml");
     let journal_path = folder.join(".projection.json");
+    let source = folder.join(&accepted.system_prompt_files[0]);
+    let db = if mixed {
+        let db = strip_profile_and_reopen(&registry, &entry, db).await;
+        std::fs::write(&source, "ACCEPTED PROMPT\n").unwrap();
+        let outcome = server.reload_agent_folder(&entry.db_id).await.unwrap();
+        assert!(outcome.changed && outcome.projection_error.is_none());
+        let after = db.read_config().await.unwrap();
+        assert!(after.inference.is_none());
+        assert_eq!(after.model, accepted.model);
+        assert_eq!(
+            server.agents().get("alpha").unwrap().system_prompt,
+            "ACCEPTED PROMPT\n\nSECOND\n\nINLINE"
+        );
+        accepted = after;
+        db
+    } else {
+        db
+    };
     let yaml = std::fs::read_to_string(&yaml_path).unwrap();
     let journal = std::fs::read(&journal_path).unwrap();
     let status = server.agent_folder_status(&entry.db_id);
+    let peer = registry.chaz_peer();
+    let peer_tips = peer.snapshot().await.unwrap();
     let tips = db.database().snapshot().await.unwrap();
     let runtime = server.agents().get("alpha").unwrap();
-    let source = folder.join(&accepted.system_prompt_files[0]);
     std::fs::write(&source, "DRAFT PROMPT\n").unwrap();
 
     for model in [Some("replacement-model"), None] {
@@ -475,6 +521,7 @@ async fn profiled_agent_config_rejects_managed_model_replacement_and_clear() {
         std::fs::write(&yaml_path, &draft).unwrap();
         let err = server.reload_agent_folder(&entry.db_id).await.unwrap_err();
         assert!(err.to_string().contains("legacy model"), "{err:#}");
+        assert_eq!(peer.snapshot().await.unwrap(), peer_tips);
         assert_eq!(db.database().snapshot().await.unwrap(), tips);
         assert_eq!(db.read_config().await.unwrap(), accepted);
         let actual = server.agents().get("alpha").unwrap();
@@ -502,32 +549,57 @@ async fn profiled_agent_config_rejects_managed_model_replacement_and_clear() {
 
 #[tokio::test]
 async fn profiled_agent_config_rejects_direct_legacy_edits_before_prompt_store_write() {
+    direct_model_refusal(false).await;
+}
+
+#[tokio::test]
+async fn profiled_agent_config_rejects_direct_model_edits_after_profile_removal() {
+    direct_model_refusal(true).await;
+}
+
+async fn direct_model_refusal(mixed: bool) {
     let (_instance, server, registry) = server_fixture().await;
     let (entry, db) = seed_agent(&server, &registry, "alpha").await;
-    let profile = crate::inference::selection_tests::profile("profile-model");
     let mut accepted = db.read_config().await.unwrap();
-    accepted.inference = Some(profile.clone());
+    accepted.inference = Some(crate::inference::selection_tests::profile("profile-model"));
     db.write_config(&accepted).await.unwrap();
     let outcome = server
         .update_agent_config(&entry.db_id, false, false, |_| Ok(()))
         .await
         .unwrap();
     assert!(!outcome.changed);
+    let db = if mixed {
+        let db = strip_profile_and_reopen(&registry, &entry, db).await;
+        accepted = db.read_config().await.unwrap();
+        db
+    } else {
+        db
+    };
 
+    accepted = edit_direct_prompt(&server, &entry, &db, &accepted).await;
     let peer = registry.chaz_peer();
     let peer_tips = peer.snapshot().await.unwrap();
     let tips = db.database().snapshot().await.unwrap();
     let runtime = server.agents().get("alpha").unwrap();
-    for (model, inference, message) in [
-        (Some("replacement-model"), Some(profile), "legacy model"),
-        (None, accepted.inference.clone(), "legacy model"),
-        (Some("test-model"), None, "inference profile"),
+    let mut edits = vec![
         (
-            Some("test-model"),
-            Some(crate::inference::selection_tests::profile("replacement")),
-            "inference profile",
+            Some("replacement-model"),
+            accepted.inference.clone(),
+            "legacy model",
         ),
-    ] {
+        (None, accepted.inference.clone(), "legacy model"),
+    ];
+    if !mixed {
+        edits.extend([
+            (Some("test-model"), None, "inference profile"),
+            (
+                Some("test-model"),
+                Some(crate::inference::selection_tests::profile("replacement")),
+                "inference profile",
+            ),
+        ]);
+    }
+    for (model, inference, message) in edits {
         let err = server
             .update_agent_config(&entry.db_id, false, true, |cfg| {
                 cfg.inference = inference;
@@ -546,6 +618,15 @@ async fn profiled_agent_config_rejects_direct_legacy_edits_before_prompt_store_w
         assert_eq!(actual.default_model, runtime.default_model);
     }
 
+    server.shutdown().await;
+}
+
+async fn edit_direct_prompt(
+    server: &Server,
+    entry: &DbEntry,
+    db: &AgentDb,
+    accepted: &AgentDbConfig,
+) -> AgentDbConfig {
     let outcome = server
         .update_agent_config(&entry.db_id, false, true, |cfg| {
             cfg.system_prompt = "allowed prompt edit".into();
@@ -562,6 +643,67 @@ async fn profiled_agent_config_rejects_direct_legacy_edits_before_prompt_store_w
         server.agents().get("alpha").unwrap().system_prompt,
         "allowed prompt edit"
     );
+    after
+}
+
+#[tokio::test]
+async fn profiled_agent_config_refuses_unreadable_ancestor_after_join() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (entry, db) = seed_agent(&server, &registry, "alpha").await;
+    let legacy = db.read_config().await.unwrap();
+    let branch = db.database().new_transaction().await.unwrap();
+    crate::agent_record::stage(
+        &branch,
+        crate::agent_db::CONFIG_STORE,
+        &serde_json::json!({"inference": null}),
+    )
+    .await
+    .unwrap();
+    db.write_config(&legacy).await.unwrap();
+    let malformed = branch.commit().await.unwrap();
+    assert_eq!(db.database().snapshot().await.unwrap().tips().len(), 2);
+    db.write_config(&legacy).await.unwrap();
+    assert_eq!(db.read_config().await.unwrap(), legacy);
+    let joined = db.database().snapshot().await.unwrap();
+    let err = server
+        .update_agent_config(&entry.db_id, false, false, |cfg| {
+            cfg.model = None;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(&malformed.to_string()), "{err:#}");
+    assert_eq!(db.database().snapshot().await.unwrap(), joined);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profiled_agent_config_rejects_stale_unrelated_edit() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (entry, db) = seed_agent(&server, &registry, "alpha").await;
+    let mut concurrent = db.read_config().await.unwrap();
+    concurrent.inference = Some(crate::inference::selection_tests::profile("other-peer"));
+    let mut committed = None;
+    let peer = registry.chaz_peer();
+    let peer_tips = peer.snapshot().await.unwrap();
+    let result = server
+        .update_agent_config(&entry.db_id, false, true, |cfg| {
+            // Deliver a profile after reading the original but before staging the edit.
+            committed = Some(tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    db.write_config(&concurrent).await.unwrap();
+                    db.database().snapshot().await.unwrap()
+                })
+            }));
+            cfg.system_prompt = "stale".into();
+            Ok(())
+        })
+        .await;
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("changed"), "{err:#}");
+    assert_eq!(db.database().snapshot().await.unwrap(), committed.unwrap());
+    assert_eq!(db.read_config().await.unwrap(), concurrent);
+    assert_eq!(peer.snapshot().await.unwrap(), peer_tips);
     server.shutdown().await;
 }
 

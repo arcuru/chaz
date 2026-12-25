@@ -211,20 +211,7 @@ impl HistoryRead<'_> {
         .await?
         {
             let id = entry.id_ref();
-            let delta = atom::decode_doc(entry.data(CONFIG_STORE)?)
-                .with_context(|| format!("invalid Agent config delta at {id}"))?;
-            ensure!(!delta.is_atomic(), "atomic Agent config store at {id}");
-            if let Some(value) = delta.get_literal(KEY) {
-                // A singleton Entry cut sees this whole replacement, not a later
-                // restore or the winner at a joined frontier.
-                ensure!(
-                    value.as_text().is_some() || value.as_doc().is_some_and(|doc| doc.is_atomic()),
-                    "invalid Agent config replacement at {id}"
-                );
-                let (config, _) = agent
-                    .read_config_bound(&Snapshot::from([id.clone()]))
-                    .await
-                    .with_context(|| format!("invalid Agent config replacement at {id}"))?;
+            if let Some(config) = agent.config_replacement(&entry).await? {
                 ensure!(
                     config.inference.is_some(),
                     "legacy Agent config replacement at {id}"
@@ -232,11 +219,6 @@ impl HistoryRead<'_> {
                 ensure!(
                     config.model == baseline.model,
                     "legacy Agent model drift at {id}"
-                );
-            } else {
-                ensure!(
-                    !delta.is_tombstone_literal(KEY),
-                    "deleted Agent config at {id}"
                 );
             }
         }
@@ -246,6 +228,67 @@ impl HistoryRead<'_> {
             "missing current versioned Agent profile"
         );
         Ok(())
+    }
+}
+
+impl AgentDb {
+    /// No Session or activation marker is needed: a legacy writer can drop
+    /// the profile, but not the earlier replacement in accepted Agent history.
+    pub(crate) async fn require_legacy_model_history(&self, at: &Snapshot) -> anyhow::Result<()> {
+        let db = self.database();
+        let verified = if db.backend()?.local_engine().is_some() {
+            accepted_frontier(db).await?
+        } else {
+            super::verified_remote_frontier(db).await?
+        };
+        ensure!(
+            !at.is_empty() && at == &verified,
+            "Agent changed or unverified; retry the edit"
+        );
+        for entry in store_entries_at(db, CONFIG_STORE, at).await? {
+            // ensure_stores touches the subtree without writing a record.
+            // Only this entry-local absence is harmless, not missing history.
+            if entry.in_subtree(CONFIG_STORE)
+                && entry
+                    .data(CONFIG_STORE)
+                    .is_err_and(|err| err.is_not_found())
+            {
+                continue;
+            }
+            if let Some(config) = self.config_replacement(&entry).await? {
+                ensure!(
+                    config.inference.is_none(),
+                    "Agent history contains an inference profile at {}; leave the legacy model unchanged",
+                    entry.id_ref()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn config_replacement(&self, entry: &Entry) -> anyhow::Result<Option<AgentDbConfig>> {
+        let id = entry.id_ref();
+        let delta = atom::decode_doc(entry.data(CONFIG_STORE)?)
+            .with_context(|| format!("invalid Agent config delta at {id}"))?;
+        ensure!(!delta.is_atomic(), "atomic Agent config store at {id}");
+        let Some(value) = delta.get_literal(KEY) else {
+            ensure!(
+                !delta.is_tombstone_literal(KEY),
+                "deleted Agent config at {id}"
+            );
+            return Ok(None);
+        };
+        // A singleton Entry cut sees this whole replacement, not a later
+        // restore or the winner at a joined frontier.
+        ensure!(
+            value.as_text().is_some() || value.as_doc().is_some_and(|doc| doc.is_atomic()),
+            "invalid Agent config replacement at {id}"
+        );
+        let (config, _) = self
+            .read_config_bound(&Snapshot::from([id.clone()]))
+            .await
+            .with_context(|| format!("invalid Agent config replacement at {id}"))?;
+        Ok(Some(config))
     }
 }
 
