@@ -39,6 +39,7 @@ pub enum Refusal {
     AgentNeedsSingleTip,
     NotAgentDatabase,
     AgentConfigUnavailable,
+    AgentNeedsReconciliation,
     RootAgentDefinitions,
     MissingBackend,
     AmbiguousBackend,
@@ -134,6 +135,7 @@ impl Selection<'_> {
 /// database handle selects the target; the supplied key selects the reader.
 /// This neither runs verification nor opens a provider, changes an Agent, or
 /// confirms an import. The source label is supplied by the caller, not attested.
+/// A record without inference is eligible only if its accepted history is legacy.
 pub async fn observe(
     source: &Config,
     target: &AgentDb,
@@ -160,6 +162,12 @@ pub async fn observe(
         .map_err(|_| Refusal::AgentConfigUnavailable)?;
     let config =
         AgentDb::decode_config_record(record).map_err(|_| Refusal::AgentConfigUnavailable)?;
+    if config.inference.is_none() {
+        target
+            .require_legacy_model_history(at)
+            .await
+            .map_err(|_| Refusal::AgentNeedsReconciliation)?;
+    }
     project(source, &config, selection).map(|(mapping, _)| mapping)
 }
 

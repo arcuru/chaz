@@ -183,6 +183,62 @@ async fn sqlite_preview_reads_only_the_verified_agent_and_survives_reopen() -> R
 }
 
 #[tokio::test]
+async fn sqlite_preview_refuses_stripped_profile_after_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("preview.db").display()
+    );
+    let (instance, mut account) = Instance::create_backend(
+        Box::new(Sqlite::connect(&url).await?),
+        NewAccount::with_password("test", PASSWORD),
+    )
+    .await?;
+    let legacy = AgentDbConfig {
+        model: Some("chosen:example/model:v1".into()),
+        ..Default::default()
+    };
+    let (agent, key) =
+        create_agent_db(&mut account, "agent", &legacy, &AgentMeta::default()).await?;
+    let root = agent.id();
+    let actor = DatabaseKey::new(account.get_signing_key(&key)?);
+    let source: Config = serde_yaml::from_str(SOURCE)?;
+    let chosen = selection(&root);
+    let clean = observe(&source, &agent, &actor, &chosen).await.unwrap();
+    agent
+        .write_config(&AgentDbConfig {
+            inference: Some(clean.profile.clone()),
+            ..legacy.clone()
+        })
+        .await?;
+    let profiled = verified(agent.database()).await?;
+    assert_eq!(observe(&source, &agent, &actor, &chosen).await, Ok(clean));
+    assert_eq!(verified(agent.database()).await?, profiled);
+
+    // An older writer can drop inference during an unrelated edit while
+    // keeping exactly the saved route the operator wants to preview.
+    let stripped = AgentDbConfig {
+        system_prompt: "updated-prompt-sentinel".into(),
+        ..legacy
+    };
+    agent.write_config(&stripped).await?;
+    let before = verified(agent.database()).await?;
+    assert_ne!(before, profiled);
+    drop((agent, account, instance));
+
+    let instance = Instance::open_backend(Box::new(Sqlite::connect(&url).await?)).await?;
+    let reopened = AgentDb::from_database(Database::open(&instance, &root).await?);
+    assert_eq!(verified(reopened.database()).await?, before);
+    assert_eq!(reopened.read_config_at(&before).await?, stripped);
+    assert_eq!(
+        observe(&source, &reopened, &actor, &chosen).await,
+        Err(Refusal::AgentNeedsReconciliation)
+    );
+    assert_eq!(verified(reopened.database()).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn preview_refuses_wrong_targets_conflicting_profiles_and_sibling_tips() -> Result<()> {
     let (_instance, mut account) = Instance::create_backend(
         Box::new(InMemory::new()),

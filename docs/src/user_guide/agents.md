@@ -93,7 +93,7 @@ The Agent must be unambiguously recorded in the session roster. The report doesn
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `chaz --config FILE preview-agent-import --agent-db ID --source-peer LABEL --legacy-backend NAME --wire-model MODEL --backend-id ID --alias-id ID --alias-label LABEL --candidate-id ID` | Print one JSON review artifact from an explicitly selected route and the Agent's current verified config. On refusal, write a safe error to stderr, leave stdout empty, and exit nonzero. |
 
-The explicit YAML supplies the legacy backend and model list, plus an Eidetica login for an existing direct SQLite backup. The login must already have a mapped key with Read access to the full Agent DB ID. The preview reads the Agent config at one verified tip; it doesn't verify pending revisions or read managed-folder drafts. It will not choose between duplicate models or backends, or replace a conflicting saved model or profile.
+The explicit YAML supplies the legacy backend and model list, plus an Eidetica login for an existing direct SQLite backup. The login must already have a mapped key with Read access to the full Agent DB ID. The preview reads the Agent config at one verified tip; it doesn't verify pending revisions or read managed-folder drafts. It will not choose between duplicate models or backends, or replace a conflicting saved model or profile. An identical current profile is still reviewable. If the current record has no profile, the command must be able to confirm from verified Agent history that the Agent never had one. An older writer can drop a profile during an unrelated edit without changing the saved legacy route.
 
 The report is for review, not an import. `source_peer` is a public label you supply, not proof of the source's identity. The portable profile describes the selected wire model, API and configured reasoning; `review` flags choices that need confirmation, and `unknown` lists capabilities the preview could not establish. A configured effort does not prove provider support. The report excludes endpoints, credentials and unrelated config. Local endpoint and secret binding still need separate confirmation.
 
@@ -125,6 +125,14 @@ Use a **closed, checkpointed backup** with no `-wal`, `-shm` or `-journal` sidec
    ```
 
    Check the source peer's configuration and use a YAML that unambiguously describes the saved route. Rerun the preview and check `review` and `unknown`; a successful preview does not confirm the mapping, import a session, or enable the route.
+
+4. If the current profile is missing and the command can't establish that the Agent is still legacy, it exits nonzero without printing a report:
+
+   ```text
+   Error: Agent import preview refused: "agent_needs_reconciliation"
+   ```
+
+   Keep the backup and check the Agent's verified config history on the source peer. If an older writer removed the profile, stop using that writer and reconcile the current config with the last accepted profile before taking a fresh backup. Don't rerun the import as if the Agent had never had a profile; changing the legacy YAML won't resolve this refusal.
 
 ## Startup and the first agent
 

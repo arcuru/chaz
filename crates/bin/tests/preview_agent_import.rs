@@ -127,6 +127,34 @@ async fn preview_agent_import_reads_verified_agent_without_mutating_sqlite_sourc
         system_prompt: "prompt-sentinel".into(),
         ..Default::default()
     };
+    let profile = json!({
+        "version": 2,
+        "default_alias": "primary",
+        "aliases": [{"id": "primary", "display_name": "Primary Model", "default_reasoning": {"effort": "none"}, "candidates": ["primary-route"]}],
+        "candidates": [{
+            "id": "primary-route", "backend_id": "portable-backend", "wire_model": "example/model:v1", "api": "chat-completions",
+            "reasoning_dialect": "top_level", "supported_efforts": ["none"], "context_window": null, "max_output": null, "modalities": null, "tools": null
+        }],
+    });
+    let profiled = AgentDbConfig {
+        inference: Some(serde_json::from_value(profile.clone())?),
+        ..cfg.clone()
+    };
+    let (stripped, _) = create_agent_db(
+        &mut account,
+        "stripped-agent-sentinel",
+        &profiled,
+        &AgentMeta::default(),
+    )
+    .await?;
+    stripped
+        .write_config(&AgentDbConfig {
+            system_prompt: "updated-prompt-sentinel".into(),
+            ..cfg.clone()
+        })
+        .await?;
+    let stripped_id = stripped.id();
+    let stripped_before = cuts(stripped.database()).await?;
     let (agent, key) = create_agent_db(
         &mut account,
         "agent-name-sentinel",
@@ -164,7 +192,9 @@ async fn preview_agent_import_reads_verified_agent_without_mutating_sqlite_sourc
     assert_ne!(agent_before.0, agent_before.1);
 
     let (denied_id, unmapped_id) = (denied.root_id().clone(), unmapped.root_id().clone());
-    drop((denied, unmapped, session, agent, account, instance));
+    drop((
+        denied, unmapped, session, agent, stripped, account, instance,
+    ));
     // SQLx can retain idle WAL connections during teardown. Checkpoint under
     // exclusive Eidetica ownership before making the closed source backup.
     let mut fixture = Sqlite::connect(&fixture_url).await?;
@@ -196,15 +226,7 @@ async fn preview_agent_import_reads_verified_agent_without_mutating_sqlite_sourc
             "source_peer": "retained-peer",
             "agent_root": root_arg,
             "legacy_backend": "chosen",
-            "profile": {
-                "version": 2,
-                "default_alias": "primary",
-                "aliases": [{"id": "primary", "display_name": "Primary Model", "default_reasoning": {"effort": "none"}, "candidates": ["primary-route"]}],
-                "candidates": [{
-                    "id": "primary-route", "backend_id": "portable-backend", "wire_model": "example/model:v1", "api": "chat-completions",
-                    "reasoning_dialect": "top_level", "supported_efforts": ["none"], "context_window": null, "max_output": null, "modalities": null, "tools": null
-                }],
-            },
+            "profile": profile,
             "review": ["confirm_configured_effort_support"],
             "unknown": ["other_supported_efforts", "modalities", "tools", "context_window", "max_output"],
             "requires_local_endpoint_and_secret_confirmation": true,
@@ -212,6 +234,11 @@ async fn preview_agent_import_reads_verified_agent_without_mutating_sqlite_sourc
     );
 
     for (selected, source, reason) in [
+        (
+            stripped_id.to_string(),
+            "retained-peer",
+            r#"Agent import preview refused: "agent_needs_reconciliation""#,
+        ),
         (
             session_id.to_string(),
             "retained-peer",
@@ -271,6 +298,10 @@ async fn preview_agent_import_reads_verified_agent_without_mutating_sqlite_sourc
     assert_eq!(
         cuts(&Database::open(&reopened, &root).await?).await?,
         agent_before
+    );
+    assert_eq!(
+        cuts(&Database::open(&reopened, &stripped_id).await?).await?,
+        stripped_before
     );
     assert_eq!(
         cuts(&Database::open(&reopened, &session_id).await?).await?,

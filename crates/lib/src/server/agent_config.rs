@@ -319,6 +319,11 @@ impl Server {
             "Agent has an inference profile; leave the legacy model unchanged"
         );
         if cfg.model != old.model {
+            // Embedded reads are otherwise unchecked. Preserve the live key
+            // check before reaching prompt or projection side effects.
+            if db.database().backend()?.local_engine().is_some() {
+                db.database().current_permission().await?;
+            }
             db.require_legacy_model_history(at).await?;
         }
         crate::agent_bundle::validate(cfg)?;

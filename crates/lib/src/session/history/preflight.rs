@@ -234,6 +234,7 @@ impl HistoryRead<'_> {
 impl AgentDb {
     /// No Session or activation marker is needed: a legacy writer can drop
     /// the profile, but not the earlier replacement in accepted Agent history.
+    /// The caller is responsible for authorizing the read at `at`.
     pub(crate) async fn require_legacy_model_history(&self, at: &Snapshot) -> anyhow::Result<()> {
         let db = self.database();
         let verified = if db.backend()?.local_engine().is_some() {
@@ -284,10 +285,15 @@ impl AgentDb {
             value.as_text().is_some() || value.as_doc().is_some_and(|doc| doc.is_atomic()),
             "invalid Agent config replacement at {id}"
         );
-        let (config, _) = self
-            .read_config_bound(&Snapshot::from([id.clone()]))
-            .await
-            .with_context(|| format!("invalid Agent config replacement at {id}"))?;
+        // Callers have already authorized the cut and obtained this entry
+        // from its accepted store history. Do not consult current_permission
+        // here: it uses the handle's key and can verify newer entries.
+        let config = async {
+            let record = self.config_record_at(&Snapshot::from([id.clone()])).await?;
+            Self::decode_config_record(record)
+        }
+        .await
+        .with_context(|| format!("invalid Agent config replacement at {id}"))?;
         Ok(Some(config))
     }
 }
