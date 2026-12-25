@@ -34,8 +34,8 @@ pub(super) async fn require_compatible(
         let delta = atom::decode_doc(entry.data(META_STORE)?)
             .with_context(|| format!("invalid Session metadata delta at {id}"))?;
         ensure!(!delta.is_atomic(), "atomic Session metadata delta at {id}");
-        // update_meta_on_db serializes many fields but an unset legacy field
-        // has no delta: DocStore::delete on an absent key is a no-op.
+        // A signed write or tombstone matters even if a later edit restores
+        // the effective value.
         for key in ["model", "agent_models"] {
             ensure!(
                 delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key),
@@ -112,6 +112,19 @@ enum Drift {
     SessionAgentModels,
 }
 
+// Model a signed write from an older client, not today's guarded helper.
+async fn raw_session_edit(db: &Database, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let txn = db.new_transaction().await?;
+    let store = txn.get_store::<DocStore>(META_STORE).await?;
+    if let Some(value) = value {
+        store.set_string(key, value).await?;
+    } else {
+        assert!(store.delete(key).await?);
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_restored_legacy_agent_config() -> anyhow::Result<()> {
     Box::pin(exercise_drift(Drift::AgentConfig)).await
@@ -153,15 +166,12 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
             )
         }
         Drift::SessionModel => {
-            update_meta_on_db(&db, |meta| meta.model = Some("legacy-model".into())).await?;
+            raw_session_edit(&db, "model", Some("legacy-model")).await?;
             (&db, META_STORE, "legacy Session model write")
         }
         Drift::SessionAgentModels => {
-            update_meta_on_db(&db, |meta| {
-                meta.agent_models
-                    .insert(AGENT.into(), "legacy-agent-model".into());
-            })
-            .await?;
+            let models = serde_json::json!({ AGENT: "legacy-agent-model" }).to_string();
+            raw_session_edit(&db, "agent_models", Some(&models)).await?;
             (&db, META_STORE, "legacy Session agent_models write")
         }
     };
@@ -185,10 +195,8 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
                     .is_some()
             );
         }
-        Drift::SessionModel => update_meta_on_db(&db, |meta| meta.model = None).await?,
-        Drift::SessionAgentModels => {
-            update_meta_on_db(&db, |meta| meta.agent_models.clear()).await?
-        }
+        Drift::SessionModel => raw_session_edit(&db, "model", None).await?,
+        Drift::SessionAgentModels => raw_session_edit(&db, "agent_models", None).await?,
     }
     drop((agent, db, shared));
 

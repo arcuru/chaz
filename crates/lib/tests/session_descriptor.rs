@@ -5,7 +5,9 @@
 mod wire;
 
 use anyhow::Result;
-use chaz_core::session::{ConversationError, HistoryRead, Session};
+use chaz_core::session::{
+    ConversationError, HistoryRead, Session, try_read_meta_from_db, update_meta_on_db,
+};
 use eidetica::{
     AccountSession, Database, Instance, NewAccount, Snapshot, Transaction,
     backend::database::{InMemory, Sqlite},
@@ -124,7 +126,58 @@ async fn ordinary_reader_accepts_pinned_v1_but_refuses_alias_settings() -> Resul
     assert_eq!(inspection.descriptor.atoms, [descriptor].into());
     assert!(inspection.descriptor.invalid_deltas.is_empty());
     assert_refuses(&history, v2.root_id()).await;
+    assert_refuses_legacy_model_edit(&v2, &cut).await?;
     assert_eq!(v2.snapshot().await?, cut);
+    Ok(())
+}
+
+async fn assert_refuses_legacy_model_edit(db: &Database, cut: &Snapshot) -> Result<()> {
+    let error = update_meta_on_db(db, |meta| {
+        meta.description = Some("must not commit either".into());
+        meta.model = Some("legacy".into());
+    })
+    .await
+    .expect_err("committed a legacy model edit despite alias descriptor history");
+    assert_eq!(
+        error.downcast_ref::<ConversationError>(),
+        Some(&unsupported_capabilities()),
+        "{error:#}"
+    );
+    assert_eq!(&db.snapshot().await?, cut);
+    let meta = try_read_meta_from_db(db).await?;
+    assert!(meta.model.is_none() && meta.description.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_model_edits_and_clears_work_without_alias_settings() -> Result<()> {
+    let (_instance, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("test", PASSWORD),
+    )
+    .await?;
+    for pinned in [false, true] {
+        let db = fresh_session(&mut account).await?;
+        if pinned {
+            author(&db, &wire::pinned_descriptor(db.root_id(), false)).await?;
+        }
+        update_meta_on_db(&db, |meta| {
+            meta.model = Some("legacy".into());
+            meta.agent_models.insert("agent".into(), "override".into());
+        })
+        .await?;
+        let meta = try_read_meta_from_db(&db).await?;
+        assert_eq!(meta.model.as_deref(), Some("legacy"));
+        assert_eq!(meta.agent_models["agent"], "override");
+
+        update_meta_on_db(&db, |meta| {
+            meta.model = None;
+            meta.agent_models.clear();
+        })
+        .await?;
+        let meta = try_read_meta_from_db(&db).await?;
+        assert!(meta.model.is_none() && meta.agent_models.is_empty());
+    }
     Ok(())
 }
 
@@ -190,6 +243,7 @@ async fn ordinary_reader_refuses_descriptor_rollback_after_reopen() -> Result<()
             Some(entry.data(STORE)?.as_slice())
         );
         assert_refuses(&history, db.root_id()).await;
+        assert_refuses_legacy_model_edit(&db, &cut).await?;
         assert_eq!(db.snapshot().await?, cut);
     }
     Ok(())

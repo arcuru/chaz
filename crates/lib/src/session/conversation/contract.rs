@@ -12,7 +12,6 @@ pub(super) const FENCED_COMPACTION: &str = "fenced-compaction-v1";
 pub(super) const FENCED_INPUT_APPENDS: &str = "fenced-input-appends-v1";
 pub(super) const PINNED_EXECUTIONS: &str = "pinned-executions-v1";
 pub(super) const FROZEN_PATHS: &str = "frozen-paths-v1";
-#[cfg(test)]
 pub(super) const ALIAS_CALL_SETTINGS: &str = "alias-call-settings-v2";
 
 /// Context-owned legacy semantic stores covered by this reader increment.
@@ -110,7 +109,6 @@ impl Descriptor {
         self.required_operations.contains(PINNED_EXECUTIONS)
     }
 
-    #[cfg(test)]
     pub(super) fn alias_call_settings(&self) -> bool {
         self.required_operations.contains(ALIAS_CALL_SETTINGS)
     }
@@ -127,7 +125,10 @@ mod wire_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Session, conversation::staging, test_helpers::test_session_db};
+    use crate::session::{
+        META_STORE, Session, conversation::staging, test_helpers::test_session_db,
+        try_read_meta_from_db, update_meta_on_db,
+    };
 
     #[tokio::test]
     async fn compatible_reader_accepts_the_same_alias_settings_descriptor() -> anyhow::Result<()> {
@@ -147,6 +148,67 @@ mod tests {
         );
         assert!(history.context().await?.groups.is_empty());
         assert!(history.agent_pin(db.root_id()).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_meta_preserves_legacy_fields_under_alias_settings() -> anyhow::Result<()> {
+        let (_instance, _account, db) = test_session_db().await;
+        let root = db.snapshot().await?;
+        let retained_map = r#"{ "agent": "override" }"#;
+        let txn = db.new_transaction_at(&root).await?;
+        let store = txn.get_store::<DocStore>(META_STORE).await?;
+        store.set_string("model", "legacy").await?;
+        store.set_string("agent_models", retained_map).await?;
+        let seeded = Snapshot::from([txn.commit().await?]);
+        let txn = db.new_transaction_at(&seeded).await?;
+        staging::stage_settings_descriptor(&txn, &db, &root).await?;
+        let cut = Snapshot::from([txn.commit().await?]);
+
+        // Each field independently triggers the guard, even for clears.
+        for clear_map in [false, true] {
+            let error = update_meta_on_db(&db, |meta| {
+                meta.description = Some("must not commit either".into());
+                if clear_map {
+                    meta.agent_models.clear();
+                } else {
+                    meta.model = None;
+                }
+            })
+            .await
+            .expect_err("committed a mixed legacy edit under alias settings");
+            assert!(
+                error.to_string().contains("alias-call-settings-v2"),
+                "{error:#}"
+            );
+            assert_eq!(db.snapshot().await?, cut);
+            let meta = try_read_meta_from_db(&db).await?;
+            assert!(meta.description.is_none());
+            assert_eq!(meta.model.as_deref(), Some("legacy"));
+            assert_eq!(meta.agent_models["agent"], "override");
+        }
+
+        update_meta_on_db(&db, |meta| {
+            meta.description = Some("unrelated".into());
+            // Explicitly assigning the same semantic value isn't a change.
+            meta.agent_models = [("agent".into(), "override".into())].into();
+        })
+        .await?;
+        let after = db.snapshot().await?;
+        let [tip] = after.tips() else {
+            panic!("expected one edited tip");
+        };
+        let entry = db.get_entry(tip).await?;
+        assert_eq!(entry.parents()?, cut.tips());
+        let delta = atom::decode_doc(entry.data(META_STORE)?)?;
+        for key in ["model", "agent_models"] {
+            assert!(delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key));
+        }
+        let txn = db.new_transaction_at(&after).await?;
+        let store = txn.get_store::<DocStore>(META_STORE).await?;
+        assert_eq!(store.get_string("description").await?, "unrelated");
+        assert_eq!(store.get_string("model").await?, "legacy");
+        assert_eq!(store.get_string("agent_models").await?, retained_map);
         Ok(())
     }
 
@@ -261,6 +323,39 @@ pub(super) async fn inspect_at(
         originals.issues.push(error);
     }
     Ok((descriptor, locations, originals))
+}
+
+/// Check only the descriptor contract at the actual write parents. Unlike
+/// browsing or editing unrelated metadata, an inference edit must not fall
+/// back to legacy based on a missing or replaced projected marker.
+pub(in crate::session) async fn require_legacy_model_edit(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> Result<()> {
+    match probe_traces(db, frontier, txn).await? {
+        Some(false) => return Ok(()),
+        Some(true) => {}
+        None => {
+            return Err(ConversationError::InvalidScope(
+                "session frontier changed while checking legacy model edit".into(),
+            ));
+        }
+    }
+    let ancestry = Ancestry::load(db, frontier).await?;
+    let (descriptor, _, originals) = inspect_at(db, frontier, txn, &ancestry).await?;
+    if let Some(issue) = originals.issues.into_iter().next() {
+        return Err(issue);
+    }
+    let descriptor = descriptor.ok_or_else(|| {
+        ConversationError::Unsupported("v1 Store traces without a valid descriptor".into())
+    })?;
+    if descriptor.alias_call_settings() {
+        return Err(ConversationError::Unsupported(format!(
+            "legacy Session model metadata edits under {ALIAS_CALL_SETTINGS}"
+        )));
+    }
+    Ok(())
 }
 
 // Registry metadata is checked too: a declared but empty or mistyped Store
