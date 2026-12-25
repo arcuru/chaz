@@ -17,6 +17,14 @@ pub struct AgentFolders {
     root: PathBuf,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum DraftStatus {
+    Matches,
+    Changed,
+    ProjectionPending,
+    Unknown,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Projection {
@@ -126,6 +134,78 @@ impl AgentFolders {
             Ok(_) => format!("{} (not projected)", folder.display()),
             Err(e) => format!("{} (unavailable: {e:#})", folder.display()),
         }
+    }
+
+    /// Best-effort byte comparison against the accepted projection, not a
+    /// reload preflight. Missing or unreadable managed files give `Unknown`.
+    /// Does not parse draft files or acquire a lock.
+    pub fn draft_status(&self, name: &str, id: &str, cfg: &AgentDbConfig) -> DraftStatus {
+        self.inspect_draft(name, id, cfg)
+            .unwrap_or(DraftStatus::Unknown)
+    }
+
+    fn inspect_draft(
+        &self,
+        name: &str,
+        id: &str,
+        cfg: &AgentDbConfig,
+    ) -> anyhow::Result<DraftStatus> {
+        let folder = self.folder(name, id);
+        let state = self.read_state(&folder, id)?;
+        if state.pending.is_some() {
+            return Ok(DraftStatus::ProjectionPending);
+        }
+
+        crate::agent_bundle::validate(cfg)?;
+        let sources = cfg
+            .prompt_sources
+            .as_ref()
+            .context("missing source bundle")?;
+        let document = AgentDocument::from_config(id, cfg);
+        let accepted = revision(&document, sources)?;
+        let matches_projection = |state: &Projection| {
+            state.completed.as_ref() == Some(&accepted)
+                && state.pending_files.is_empty()
+                && state.managed.len() == sources.files.len() + 1
+                && state.managed.contains("agent.yaml")
+                && sources
+                    .files
+                    .keys()
+                    .all(|path| state.managed.contains(path))
+        };
+        if !matches_projection(&state) {
+            return Ok(DraftStatus::Unknown);
+        }
+
+        let yaml = folder.join("agent.yaml");
+        regular_file(&yaml)?;
+        let different_yaml = std::fs::read(yaml)? != serde_yaml::to_string(&document)?.as_bytes();
+        // HashMap iteration order can change after a restart. Different bytes
+        // alone don't establish an edit when mappings can be reordered.
+        let ambiguous = different_yaml
+            && (document.grants.len() > 1
+                || document.presets.len() > 1
+                || document
+                    .workers
+                    .iter()
+                    .any(|worker| worker.presets.len() > 1));
+        let mut changed = false;
+        for (relative, expected) in &sources.files {
+            let path = crate::agent_bundle::source_path(&folder, relative)?;
+            changed |= std::fs::read(path)? != expected.as_bytes();
+        }
+
+        // A separate projector can run during this unlocked observation.
+        let state = self.read_state(&folder, id)?;
+        Ok(if state.pending.is_some() {
+            DraftStatus::ProjectionPending
+        } else if !matches_projection(&state) || (ambiguous && !changed) {
+            DraftStatus::Unknown
+        } else if changed || different_yaml {
+            DraftStatus::Changed
+        } else {
+            DraftStatus::Matches
+        })
     }
 
     fn read_state(&self, folder: &Path, id: &str) -> anyhow::Result<Projection> {
@@ -427,11 +507,20 @@ mod tests {
         let folders = AgentFolders::new(root.path().join("agents"));
         let cfg = config();
         let folder = folders.folder("helper", "stable");
-        let _lock = folders.lock("stable").unwrap();
+        assert_eq!(
+            folders.draft_status("helper", "stable", &cfg),
+            DraftStatus::Unknown
+        );
+        assert!(!folders.root().exists());
+        let lock = folders.lock("stable").unwrap();
         assert!(
             folders
                 .project_locked("helper", "stable", &cfg, false)
                 .unwrap()
+        );
+        assert_eq!(
+            folders.draft_status("helper", "stable", &cfg),
+            DraftStatus::Matches
         );
         let mut newer = cfg.clone();
         newer.model = Some("new DB revision not yet exported".into());
@@ -442,6 +531,29 @@ mod tests {
         std::fs::write(folder.join("prompts/one.md"), "PENDING\n").unwrap();
         std::fs::write(folder.join("agent.yaml"), "invalid: [").unwrap();
         let restarted = AgentFolders::new(folders.root.clone());
+        drop(lock);
+        let lock_path = folders.lock_path("stable");
+        std::fs::remove_file(&lock_path).unwrap();
+        let journal = std::fs::read(folder.join(STATE)).unwrap();
+        assert_eq!(
+            restarted.draft_status("helper", "stable", &cfg),
+            DraftStatus::Changed
+        );
+        assert_eq!(
+            restarted.draft_status("helper", "stable", &newer),
+            DraftStatus::Unknown
+        );
+        assert!(!lock_path.exists());
+        assert_eq!(std::fs::read(folder.join(STATE)).unwrap(), journal);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("agent.yaml")).unwrap(),
+            "invalid: ["
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("prompts/one.md")).unwrap(),
+            "PENDING\n"
+        );
+        let _lock = restarted.lock("stable").unwrap();
         assert!(
             !restarted
                 .project_locked("helper", "stable", &cfg, false)
@@ -458,6 +570,10 @@ mod tests {
                 .unwrap()
         );
         std::fs::write(folder.join("prompts/one.md"), "EDITED\n").unwrap();
+        assert_eq!(
+            restarted.draft_status("helper", "stable", &cfg),
+            DraftStatus::Changed
+        );
         let imported = restarted.read_locked("helper", "stable", &cfg).unwrap();
         assert_eq!(
             imported.prompt_sources.as_ref().unwrap().files["prompts/one.md"],
@@ -506,6 +622,10 @@ mod tests {
         std::fs::write(folder.join("prompts/half-written.md"), "PARTIAL").unwrap();
         std::fs::write(folder.join("agent.yaml"), "partial").unwrap();
         assert!(folders.status("helper", "stable").contains("pending"));
+        assert_eq!(
+            folders.draft_status("helper", "stable", &cfg),
+            DraftStatus::ProjectionPending
+        );
         assert!(folders.read_locked("helper", "stable", &cfg).is_err());
         folders
             .project_locked("helper", "stable", &cfg, false)

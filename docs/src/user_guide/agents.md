@@ -87,6 +87,22 @@ The Agent must be unambiguously recorded in the session roster. The report doesn
 3. If the command exits with `Error: Session unavailable to this login`, check the full ID and use a config whose login already holds the session locally. `Error: Session read denied` means the selected login's access was refused. Retry only after authorized access is restored; the command won't create a replacement or fall back to a different credential.
 4. To follow a job, open the existing [Jobs monitor](tui.md#jobs-observe-without-taking-over). Use the Agent and session DB IDs to match visible work; `d` or `F2` shows technical IDs. Jobs has its own access requirements. A successful model comparison doesn't imply that a job exists, is visible, or is still running.
 
+### Reading Agent and assignment evidence
+
+The library's `inspect_agents` report distinguishes three questions. It adds no CLI command; use `inspect-model` above for model names and `/jobs` for job status.
+
+| Evidence         | Interpretation                                                                                                                                                                                                                                                          |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Accepted Agent   | Individual prompt sources, model source, configured tools, capability limits and bank references. A changed managed file is a draft, not an override. Unknown draft status does not mean clean.                                                                         |
+| Local access     | Visible members of an adopted Role and direct grants on readable banks. The scan checks up to 64 local database roots per Role and 32 references per bank kind. Incomplete counts are lower bounds. Neither the member list nor a grant implies routing consent or use. |
+| Existing session | The primary Agent's session model source and limits. For jobs, the recorded direct or Role selection, exact pin and any matching acceptance ceiling. Actual resource use is unknown.                                                                                    |
+
+For example, consider two Agents that adopted the same revision:
+
+1. A job selects the first Agent through the Role. Its request and acceptance both pin revision 1.
+2. Publish revision 2 and adopt it only on the first Agent. Comparing the two now shows current revision 2 for both, adopted revisions 2 and 1 respectively, and revision 1 for the job. A pending edit to either addendum does not change those results.
+3. Revoke the job's Role reader. The pin now reports `Denied`, not revision 2. A stale roster pairing reports `Stale` rather than borrowing another Agent's override. Check the original IDs and existing access before comparing again. Inspection never repairs access or resubmits the job.
+
 ## Startup and the first agent
 
 Startup builds the runtime agent list from the Agent DBs this peer hosts — the account's key/index machinery, not a YAML list.
