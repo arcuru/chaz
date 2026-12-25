@@ -1,6 +1,10 @@
 //! Fixture-only v2 native results. Resolve sparse fields from signed writes,
 //! never from the current Agent or a sibling's materialized settings.
 mod tests;
+mod transport;
+use super::{CallId, CallInput};
+use transport::{Outcome, Rejection, Transport};
+pub(super) use transport::{Transports, stage_rejection};
 
 use super::{
     Ancestry, CallMessageBinding, ConversationRead, FactId, Originals, atom,
@@ -118,6 +122,12 @@ impl Settings {
         Ok(settings)
     }
 
+    fn controls(&self) -> Result<BTreeMap<String, serde_json::Value>> {
+        let mut fields: BTreeMap<_, _> = serde_json::from_value(serde_json::to_value(self)?)?;
+        fields.remove("requested_model");
+        Ok(fields)
+    }
+
     fn budget(&self) -> usize {
         self.context_ceiling - self.output_reserve
     }
@@ -139,13 +149,12 @@ fn signer(key: &SigKey) -> Result<PublicKey> {
 fn lane(
     read: &ConversationRead,
     input: &turn::AcceptedInput,
-    response: &NativeResponse,
+    call: &CallId,
+    attempt: &str,
     key: &PublicKey,
 ) -> Result<String> {
     ensure!(
-        input.request() == response.call.request
-            && input.branch == response.call.branch
-            && input.attempt == response.attempt,
+        input.request() == call.request && input.branch == call.branch && input.attempt == attempt,
         "wrong accepted call or attempt"
     );
     let config = input
@@ -200,12 +209,14 @@ fn inherited(writes: &[Write], cut: &BTreeSet<ID>) -> Result<Fields> {
     Ok(row)
 }
 
-// Only ModelExecuted changes wire version. Input and completion atoms retain
-// their v1 codec. This is not an untagged fallback to ModelExecution.
+// Input and completion atoms retain their v1 codec. Single responses retain
+// their v2 bytes; only a retry uses the explicit ordinal-one result tag.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum Native {
     ModelExecuted { result: ResultV2 },
+    RetryExecuted { result: ResultV2 },
+    RejectedBeforeExecution { receipt: Rejection },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,9 +318,10 @@ pub(super) async fn read(
                 }
                 Some(2) => {
                     let record: Record<Native> = serde_json::from_value(envelope)?;
-                    let Native::ModelExecuted { result } = record.observation;
                     ensure!(
-                        results.insert(entry.id(), (hash, result)).is_none(),
+                        results
+                            .insert(entry.id(), (hash, record.observation))
+                            .is_none(),
                         "multiple native results"
                     );
                 }
@@ -329,6 +341,7 @@ pub(super) async fn read(
     // for inheritance. A sibling may have finished before this response.
     let mut lanes: BTreeMap<String, Vec<Write>> = BTreeMap::new();
     let mut projections = BTreeMap::new();
+    let mut transports = Transports::default();
     for entry in entries {
         let Some((hash, result)) = results.remove(entry.id_ref()) else {
             continue;
@@ -340,23 +353,27 @@ pub(super) async fn read(
                 && db.verify_entry_signature(entry.id()).await?,
             "invalid result signature"
         );
-        let op = turn::operation_in(conversation, entry, &result.response.operation)?;
-        let Some(Fact {
-            payload: Payload::NativeModelResponse { response },
-            ..
-        }) = op.facts.get(result.response.index as usize)
-        else {
-            anyhow::bail!("missing native response")
-        };
+        let (call, attempt, ordinal) = result.identity(conversation, entry, &inputs)?;
         let parents = ancestry.prefix(&Snapshot::from(entry.parents()?))?;
         let (owner, input) = inputs
-            .get(&response.call.request)
+            .get(&call.request)
             .context("missing accepted input")?;
         ensure!(
             parents.contains(owner.id_ref()),
             "unobserved accepted input"
         );
-        let address = lane(conversation, input, response, &key)?;
+        let address = lane(conversation, input, &call, &attempt, &key)?;
+        if ordinal == 1 {
+            let prior = transports
+                .get(&(call.clone(), attempt.clone(), 0))
+                .context("retry without receipt")?;
+            ensure!(
+                parents.contains(&prior.entry)
+                    && prior.signer == key
+                    && matches!(prior.outcome, Outcome::Rejected(..)),
+                "retry lacks same-executor ancestral rejection"
+            );
+        }
         let writes = lanes.entry(address.clone()).or_default();
         let mut row = inherited(writes, &parents)?;
         if entry.in_subtree(STORE) {
@@ -369,7 +386,7 @@ pub(super) async fn read(
             }
             writes.push(Write {
                 entry: entry.id(),
-                parents,
+                parents: parents.clone(),
                 fields,
             });
         }
@@ -385,8 +402,44 @@ pub(super) async fn read(
             actual == row,
             "settings materialization disagrees with signed history"
         );
-        authored.push((entry, hash, result.project(&used)?));
-        projections.insert(entry.id(), used);
+        if ordinal == 1 || matches!(result, Native::RejectedBeforeExecution { .. }) {
+            transport::validate_route(input, &used, ordinal)?;
+        }
+        let outcome = match result {
+            Native::RejectedBeforeExecution { receipt } => {
+                let rejected = receipt.project(db, entry, input, &used)?;
+                provenance::validate_input(
+                    db,
+                    entry,
+                    &parents,
+                    &rejected.input,
+                    conversation,
+                    ancestry,
+                    true,
+                )?;
+                provenance::own_exchanges(conversation, &inputs, &rejected.input)?;
+                Outcome::Rejected(Box::new(rejected))
+            }
+            Native::ModelExecuted { result } | Native::RetryExecuted { result } => {
+                let outcome = Outcome::Responded(result.response.clone());
+                authored.push((entry, hash, result.project(&used)?));
+                projections.insert(entry.id(), used);
+                outcome
+            }
+        };
+        ensure!(
+            transports
+                .insert(
+                    (call, attempt, ordinal),
+                    Transport {
+                        entry: entry.id(),
+                        signer: key,
+                        outcome
+                    }
+                )
+                .is_none(),
+            "duplicate transport outcome"
+        );
     }
     // Reuse the normal accepted-pin, attempt, selection, native FactId and
     // accounting checks. Never expose a projection if any link failed.
@@ -402,15 +455,14 @@ pub(super) async fn read(
     if !originals.issues.is_empty() || !conversation.inspection.issues.is_empty() {
         return Ok(Evidence::default());
     }
+    evidence.transports = transports;
     for (id, used) in projections {
         let key = evidence.model_entries.get(&id).context("unbound result")?;
         let input = evidence
             .calls
             .get_mut(key)
             .context("missing validated call")?;
-        let mut fields: BTreeMap<_, _> = serde_json::from_value(serde_json::to_value(used)?)?;
-        fields.remove("requested_model");
-        input.effective_nonsecret_settings = fields;
+        input.effective_nonsecret_settings = used.controls()?;
     }
     let all = ancestry.parents.keys().cloned().collect();
     for (lane, writes) in lanes {
@@ -424,16 +476,21 @@ pub(super) async fn stage(
     read: &ConversationRead,
     db: &Database,
     used: &Settings,
-    response: &NativeResponse,
-) -> Result<()> {
+    call: &CallId,
+    attempt: &str,
+) -> Result<bool> {
     ensure!(read.alias_call_settings, "expected v2 settings descriptor");
     let (_, input) = read
         .provenance
         .inputs
-        .get(&response.call.request)
+        .get(&call.request)
         .context("missing accepted input")?;
     let key = signer(db.auth_identity().context("missing executor")?)?;
-    let address = lane(read, input, response, &key)?;
+    let address = lane(read, input, call, attempt, &key)?;
+    let retry = read.retry_receipt(call, attempt, &key)?.is_some();
+    if retry {
+        transport::validate_route(input, used, 1)?;
+    }
     let mut changes = used.fields()?;
     if let Some(prior) = read.provenance.settings.get(&address) {
         changes.retain(|name, value| prior.get(name) != Some(value));
@@ -444,7 +501,7 @@ pub(super) async fn stage(
             store.0.set(format!("{address}{name}"), text).await?;
         }
     }
-    Ok(())
+    Ok(retry)
 }
 
 pub(super) async fn stage_result(
@@ -454,6 +511,7 @@ pub(super) async fn stage_result(
     tools: Vec<FactId>,
     measured: Accounting,
     used: &Settings,
+    retry: bool,
 ) -> Result<()> {
     ensure!(
         measured.request_budget_tokens == Some(used.budget()),
@@ -475,7 +533,11 @@ pub(super) async fn stage_result(
         &txn.get_store::<ProvenanceStore>(provenance::STORE).await?,
         &Record {
             version: 2,
-            observation: Native::ModelExecuted { result },
+            observation: if retry {
+                Native::RetryExecuted { result }
+            } else {
+                Native::ModelExecuted { result }
+            },
         },
     )
     .await?;

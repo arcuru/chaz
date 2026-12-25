@@ -128,6 +128,7 @@ async fn check_results(v2: bool) -> Result<()> {
         ("malformed", "invalid type"),
         ("standalone", "standalone settings"),
         ("attempt", "wrong accepted call"),
+        ("orphan-retry", "retry without receipt"),
         ("mixed", "unknown field"),
     ] {
         if !v2 && !matches!(case, "v1" | "v2") {
@@ -178,6 +179,7 @@ async fn check_results(v2: bool) -> Result<()> {
                     vec![],
                     measured.clone(),
                     &used,
+                    case == "orphan-retry",
                 )
                 .await?;
             }

@@ -7,6 +7,8 @@ use super::{
     TurnTranscriptRecord, index_attempt_states, is_turn_request, read_turn_baseline_from,
 };
 use crate::extension::durable_context::{self, CommittedContribution};
+#[cfg(all(test, unix))]
+use anyhow::Context;
 use conversation::paths::{
     ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint, Paths,
 };
@@ -518,7 +520,44 @@ impl HistoryRead<'_> {
         })
     }
 
-    /// Read a completed pinned execution by its native result Entry ID.
+    #[cfg(all(test, unix))]
+    pub(super) async fn recorded_transport(
+        &self,
+        call: &CallId,
+        attempt: &str,
+        ordinal: u8,
+    ) -> anyhow::Result<Option<&CallInput>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .recorded_transport(call, attempt, ordinal)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn transport_observation(
+        &self,
+        call: &CallId,
+        attempt: &str,
+        ordinal: u8,
+    ) -> anyhow::Result<Option<&super::usage::CallObservation>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .transport_observation(call, attempt, ordinal)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn response_transport(
+        &self,
+        fact: &conversation::FactId,
+    ) -> anyhow::Result<Option<(&CallId, &str, u8)>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .response_transport(fact)
+    }
+
+    /// Read a pinned execution by its signed outcome Entry ID.
     pub async fn recorded_call_entry(&self, entry: &ID) -> anyhow::Result<Option<&CallInput>> {
         Ok(match self.conversation().await? {
             Some(read) => read.recorded_call_entry(entry)?,

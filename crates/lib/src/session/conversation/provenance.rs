@@ -257,6 +257,12 @@ impl Observation {
 pub(super) struct Evidence {
     #[cfg(test)]
     pub settings: super::settings::Rows,
+    #[cfg(test)]
+    pub transports: super::settings::Transports,
+    // The response FactId, not a display sender or a partial call key,
+    // associates usage with the one responding transport.
+    #[cfg(test)]
+    pub response_usage: BTreeMap<FactId, usize>,
     pub inputs: BTreeMap<String, (eidetica::entry::ID, turn::AcceptedInput)>,
     pub calls: BTreeMap<(CallId, String), CallInput>,
     pub model_entries: BTreeMap<eidetica::entry::ID, (CallId, String)>,
@@ -568,6 +574,14 @@ pub(super) async fn validate(
                                 // The same atom can be imported by multiple branches.
                                 responses.extend(response.iter().cloned());
                                 if accounted.insert((call, attempt)) {
+                                    #[cfg(test)]
+                                    if conversation.alias_call_settings
+                                        && let Some(id) = response
+                                    {
+                                        evidence
+                                            .response_usage
+                                            .insert(id.clone(), evidence.accounting.len());
+                                    }
                                     evidence.accounting.push(CallEvidence {
                                         local_estimate: true,
                                         invocation: attempt.clone(),
@@ -691,7 +705,7 @@ pub(super) async fn validate(
     Ok(evidence)
 }
 
-fn validate_input(
+pub(super) fn validate_input(
     db: &Database,
     entry: &eidetica::entry::Entry,
     parents: &BTreeSet<eidetica::entry::ID>,
@@ -836,7 +850,7 @@ fn validate_input(
 
 /// A pinned call may replay only its own Agent's native model/tool rows.
 /// Another Agent's execution is visible to it as a publication only.
-fn own_exchanges(
+pub(super) fn own_exchanges(
     conversation: &super::ConversationRead,
     inputs: &BTreeMap<String, (&eidetica::entry::Entry, turn::AcceptedInput)>,
     input: &CallInput,

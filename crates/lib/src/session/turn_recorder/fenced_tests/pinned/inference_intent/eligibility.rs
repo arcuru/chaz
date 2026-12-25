@@ -44,16 +44,33 @@ async fn observe<'a>(
     pinned: &'a AgentDbConfig,
     selection: &Selection<'_>,
 ) -> anyhow::Result<Resolved<'a>> {
+    Box::pin(observe_excluding(
+        shared, db, agent, local, pinned, selection, None,
+    ))
+    .await
+}
+
+async fn observe_excluding<'a>(
+    shared: &Instance,
+    db: &Database,
+    agent: &ID,
+    local: &Installation,
+    pinned: &'a AgentDbConfig,
+    selection: &Selection<'_>,
+    rejected: Option<&str>,
+) -> anyhow::Result<Resolved<'a>> {
     // Probe in resolver order, not profile order. Never touch a fallback
     // slot for a requirement. Only denials survive a probe, and only inside
     // this observation: a binding refusal excludes the entire candidate.
     let mut denied = Vec::new();
     loop {
         let proposed = pinned.resolve_inference(selection, |candidate, _| {
-            (!denied.contains(&candidate.id)).then_some(RouteLimits {
-                context: None,
-                output: None,
-            })
+            (Some(candidate.id.as_str()) != rejected && !denied.contains(&candidate.id)).then_some(
+                RouteLimits {
+                    context: None,
+                    output: None,
+                },
+            )
         })?;
         let c = proposed.candidate;
         let request = route(c)?;

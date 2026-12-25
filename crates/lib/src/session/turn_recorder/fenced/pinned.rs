@@ -12,6 +12,8 @@ pub(super) struct PinnedTurn {
     pub(super) selection: Option<crate::session::CallInput>,
     #[cfg(test)]
     pub(super) applied: Option<crate::session::conversation::settings::Settings>,
+    #[cfg(all(test, unix))]
+    pub(super) retry: Option<ID>,
     pub(super) tool: Option<(u64, usize, Execution)>,
     pub(super) terminal: Option<ID>,
 }
@@ -132,6 +134,39 @@ impl TurnRecorder {
 
 #[cfg(all(test, unix))]
 impl TurnRecorder {
+    // Only the still-running in-memory adapter can supply a positive refusal.
+    // Never reconstruct a permit from history or an ambiguous transport error.
+    pub(in crate::session::turn_recorder) async fn rejected_fixture(
+        &self,
+        authorize: bool,
+        refuse_commit: bool,
+    ) -> anyhow::Result<()> {
+        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+        let db = session.database();
+        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        ensure!(
+            state.next_model == 1 && state.terminal.is_none(),
+            "wrong rejection sequence"
+        );
+        let observed = state.pending.take().context("no pending transport")?;
+        let pin = state.pinned.as_mut().context("missing pin")?;
+        let exec = pin.model.take().context("missing execution")?;
+        let used = pin.applied.take().context("missing controls")?;
+        let input = pin.selection.take().context("missing selection")?;
+        let call = self.call_id(0);
+        ensure!(
+            input.call == call && input.attempt == self.attempt.attempt_id,
+            "wrong rejected call"
+        );
+        let staged = Box::pin(self.staging(db, &exec.at, &exec.txn, &call.branch)).await?;
+        let retry = Box::pin(staged.stage_rejection(db, &used, input, observed)).await?;
+        ensure!(!refuse_commit, "injected rejection commit refusal");
+        let receipt = Box::pin(state.commit(&session, &self.attempt, exec.txn)).await?;
+        ensure!(!retry && authorize, "no further transport authorized");
+        state.pinned.as_mut().unwrap().retry = Some(receipt);
+        Ok(())
+    }
+
     /// Bind the adapter's actual controls to the retained execution before
     /// releasing the serialized request to the in-memory recorder.
     pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
@@ -288,6 +323,8 @@ impl Session {
                 model: None,
                 selection: None,
                 applied: None,
+                #[cfg(unix)]
+                retry: None,
                 tool: None,
                 terminal: None,
             }),

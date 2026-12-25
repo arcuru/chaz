@@ -322,6 +322,40 @@ impl<'a> Staging<'a> {
         self.read.alias_call_settings
     }
 
+    #[cfg(all(test, unix))]
+    pub async fn stage_rejection(
+        &self,
+        db: &Database,
+        used: &super::settings::Settings,
+        input: super::CallInput,
+        observed: crate::session::usage::CallObservation,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            input.observed == self.observed && input.call.branch == self.branch,
+            "wrong rejection cut"
+        );
+        super::settings::stage_rejection(self.txn, &self.read, db, used, input, observed).await
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn check_retry(
+        &self,
+        db: &Database,
+        call: &super::CallId,
+        attempt: &str,
+        receipt: &eidetica::entry::ID,
+    ) -> anyhow::Result<()> {
+        let key = db
+            .auth_identity()
+            .and_then(|id| id.hint().pubkey.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("missing executor"))?;
+        anyhow::ensure!(
+            self.read.retry_receipt(call, attempt, key)? == Some(receipt),
+            "missing validated safe rejection"
+        );
+        Ok(())
+    }
+
     pub fn validate_preparation(&self, input: &super::CallInput) -> Result<()> {
         provenance::validate_selection(
             &self.read.effective()?,
@@ -365,15 +399,31 @@ impl Staging<'_> {
                 && self.observed.database == db.root_id().to_string(),
             "wrong result scope"
         );
-        super::settings::stage(self.txn, &self.read, db, used, &response).await?;
+        let retry = super::settings::stage(
+            self.txn,
+            &self.read,
+            db,
+            used,
+            &response.call,
+            &response.attempt,
+        )
+        .await?;
         let op = self
             .append(vec![(
                 Payload::NativeModelResponse { response },
                 View::NativeExchange,
             )])
             .await?;
-        super::settings::stage_result(self.txn, op.fact_id(0), messages, tools, accounting, used)
-            .await?;
+        super::settings::stage_result(
+            self.txn,
+            op.fact_id(0),
+            messages,
+            tools,
+            accounting,
+            used,
+            retry,
+        )
+        .await?;
         Ok(op)
     }
 

@@ -303,6 +303,21 @@ impl ConversationRead {
         }
         // Even if later concurrent replacements make the current view
         // ambiguous, an independently validated call input is still evidence.
+        #[cfg(test)]
+        if self.alias_call_settings {
+            if self
+                .provenance
+                .transports
+                .contains_key(&(call.clone(), attempt.to_owned(), 1))
+            {
+                return Err(ConversationError::IdentityConflict(
+                    "transport ordinal required".into(),
+                ));
+            }
+            return self
+                .recorded_transport(call, attempt, 0)
+                .map_err(Into::into);
+        }
         Ok(self
             .provenance
             .calls
@@ -312,6 +327,10 @@ impl ConversationRead {
     pub(super) fn recorded_call_entry(&self, entry: &ID) -> Result<Option<&CallInput>> {
         if let Some(issue) = self.inspection.issues.first() {
             return Err(issue.clone());
+        }
+        #[cfg(test)]
+        if let Some(input) = self.rejected_entry(entry) {
+            return Ok(Some(input));
         }
         Ok(self
             .provenance

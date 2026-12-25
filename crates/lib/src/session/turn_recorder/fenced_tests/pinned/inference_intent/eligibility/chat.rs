@@ -1,4 +1,4 @@
-//! One text-only, all-or-refuse pack per accepted input. The only transport
+//! One text-only, all-or-refuse pack per send. The only transport
 //! consumes the real adapter's JSON in memory; no HTTP client exists.
 use super::*;
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{PublicKey, auth::SigKey};
+mod retry;
 
 const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
@@ -37,20 +38,51 @@ enum InFlight<'a> {
     Revoke(&'a AgentDb, &'a PublicKey),
 }
 
+enum First<'a> {
+    Rejected,
+    Uncertain,
+    RefuseReceipt,
+    RevokeAfterReceipt(&'a AgentDb, &'a PublicKey),
+    RepinAfterReceipt,
+    RejectedAgain,
+}
+
+enum Return {
+    RejectedBeforeExecution,
+    Response(Box<LLMResponse>),
+}
+
+// A provider response is never itself authority to send again.
+enum Admission {
+    Single,
+    WrongPreparationApi,
+    AllowChatFallback,
+}
+
 #[derive(Default)]
 struct Stub<'a> {
     requests: Vec<Value>,
     in_flight: Option<InFlight<'a>>,
+    first: Option<First<'a>>,
 }
 
 impl Stub<'_> {
-    async fn send(&mut self, api: ModelApi, wire: Value) -> anyhow::Result<LLMResponse> {
+    async fn send(&mut self, api: ModelApi, wire: Value) -> anyhow::Result<Return> {
         self.requests.push(wire);
         // Inject after delivery to the stub, before the caller receives the reply.
         match self.in_flight.take() {
             Some(InFlight::Cancel(cancel)) => assert!(cancel.cancel()),
             Some(InFlight::Revoke(agent, executor)) => revoke(agent, executor).await?,
             None => {}
+        }
+        if let Some(first) = &self.first {
+            ensure!(
+                !matches!(first, First::Uncertain),
+                "uncertain transport effect"
+            );
+            if self.requests.len() == 1 || matches!(first, First::RejectedAgain) {
+                return Ok(Return::RejectedBeforeExecution);
+            }
         }
         let content = format!("reply {}", self.requests.len());
         if api == ModelApi::Responses {
@@ -67,16 +99,16 @@ impl Stub<'_> {
                 self.requests.last().unwrap()["model"]
                     .as_str()
                     .context("missing stub model")?,
-            );
+            ).map(Box::new).map(Return::Response);
         }
-        Ok(LLMResponse::Text {
+        Ok(Return::Response(Box::new(LLMResponse::Text {
             content,
             provider_extra: Default::default(),
             metadata: Some(ResponseMetadata {
                 model: "served-model".into(),
                 ..Default::default()
             }),
-        })
+        })))
     }
 }
 
@@ -183,7 +215,7 @@ async fn execute(
     input: &ID,
     recorder: &TurnRecorder,
     stub: &mut Stub<'_>,
-    prepare_api_override: Option<ModelApi>,
+    admission: Admission,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
     recorder.begin_turn(false).map_err(anyhow::Error::msg)?;
     let db = recorder.session.lock().await.database().clone();
@@ -191,116 +223,157 @@ async fn execute(
         db.auth_identity() == Some(&SigKey::from_pubkey(local.executor())),
         "wrong executor"
     );
-    let fresh = recorder
-        .fresh_call_context(&[], &[])
-        .await
-        .map_err(anyhow::Error::msg)?
-        .context("no pinned execution")?;
-    let history = Session::history(&db).await?;
-    let (config, defaults, request) =
-        Box::pin(history.accepted_selection(input, agent, &recorder.call_id(0))).await?;
-    let selection = Selection {
-        intent: &defaults.intent(),
-        request: request.as_ref().map(intent::Request::borrowed),
-        worker_or_preset: None,
-        needs_tools: false,
-        modalities: &[],
-        required_input: None,
-        requested_output: 4000,
-        fallback_context: 8192,
-    };
-    let id = agent.id();
-    let resolved = Box::pin(observe(shared, &db, &id, local, &config, &selection)).await?;
-    let budget = Some(resolved.input_budget());
-    let pack = ProjectedRequest {
-        cache: CacheOptions {
-            anchors: if resolved.candidate.backend_id == "openrouter" {
-                vec![CacheAnchor::LatestUser]
-            } else {
-                vec![]
+    for ordinal in 0..=1 {
+        let fresh = recorder
+            .fresh_call_context(&[], &[])
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("no pinned execution")?;
+        let history = Session::history(&db).await?;
+        let (accepted, defaults, request) =
+            Box::pin(history.accepted_selection(input, agent, &recorder.call_id(0))).await?;
+        let selection = Selection {
+            intent: &defaults.intent(),
+            request: request.as_ref().map(intent::Request::borrowed),
+            worker_or_preset: None,
+            needs_tools: false,
+            modalities: &[],
+            required_input: None,
+            requested_output: 4000,
+            fallback_context: 8192,
+        };
+        let id = agent.id();
+        let resolved = Box::pin(observe_excluding(
+            shared,
+            &db,
+            &id,
+            local,
+            &accepted,
+            &selection,
+            (ordinal == 1).then_some("o"),
+        ))
+        .await?;
+        if matches!(admission, Admission::AllowChatFallback) {
+            ensure!(
+                resolved.candidate.api == ModelApi::ChatCompletions
+                    && resolved.candidate.id == if ordinal == 0 { "o" } else { "t" },
+                "wrong Chat transport"
+            );
+        }
+        let budget = Some(resolved.input_budget());
+        let pack = ProjectedRequest {
+            cache: CacheOptions {
+                anchors: if resolved.candidate.backend_id == "openrouter" {
+                    vec![CacheAnchor::LatestUser]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-        messages: fresh.messages,
-        tools: vec![],
-    };
-    projection::check_budget(&pack, budget)?;
-    let slots = fresh
-        .sources
-        .iter()
-        .map(|source| match source {
-            ContextSource::Instructions => Ok(CallMessageBinding::PinnedInstructions),
-            ContextSource::ConversationRepresentation { id } => {
-                Ok(CallMessageBinding::Representation(id.clone()))
-            }
-            _ => anyhow::bail!("not a signed input slot"),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let route = route(resolved.candidate)?;
-    let api = resolved.candidate.api;
-    let wire = if api == ModelApi::Responses {
-        crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
-    } else {
-        crate::openai::pinned_chat_fixture(&resolved, route.base, &pack.messages, &pack.cache)
-            .await?
-    };
-    let used = applied(&resolved, pack.cache.clone(), &wire)?;
-    let mut observation = usage::CallObservation {
-        model_sequence: 0,
-        timestamp: Utc::now(),
-        requested_model: used.requested_model.clone(),
-        request_budget_tokens: budget,
-        input_tokens: crate::context::estimate_request_tokens(&pack.messages, &[]) as u64,
-        output_tokens: None,
-        prices: None,
-        metadata: None,
-        responded: false,
-    };
-    let check = || local.check(&UNLOCK, shared, &id, db.root_id(), &route);
-    Box::pin(check()).await?;
-    recorder.bind_adapter_fixture(used).await?;
-    recorder
-        .prepare_call(CallPreparation {
-            observation: observation.clone(),
-            messages: &pack.messages,
-            baseline: &pack.messages,
-            sources: Some(&fresh.sources),
-            tools: &[],
-            cache: &pack.cache,
-            max_retries: 0,
-            api: Some(prepare_api_override.unwrap_or(api)),
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let reply = Box::pin(stub.send(api, wire)).await?;
-    Box::pin(check())
-        .await
-        .context("fixture result authority")?;
-    observation.response(&reply);
-    recorder
-        .observe_call(observation)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let LLMResponse::Text {
-        content,
-        provider_extra,
-        metadata,
-    } = reply
-    else {
-        anyhow::bail!("unexpected tools")
-    };
-    recorder
-        .record(RuntimeRecord::ModelResponse {
+            messages: fresh.messages,
+            tools: vec![],
+        };
+        projection::check_budget(&pack, budget)?;
+        let slots = fresh
+            .sources
+            .iter()
+            .map(|source| match source {
+                ContextSource::Instructions => Ok(CallMessageBinding::PinnedInstructions),
+                ContextSource::ConversationRepresentation { id } => {
+                    Ok(CallMessageBinding::Representation(id.clone()))
+                }
+                _ => anyhow::bail!("not a signed input slot"),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let route = route(resolved.candidate)?;
+        let api = resolved.candidate.api;
+        let wire = if api == ModelApi::Responses {
+            crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
+        } else {
+            crate::openai::pinned_chat_fixture(&resolved, route.base, &pack.messages, &pack.cache)
+                .await?
+        };
+        let used = applied(&resolved, pack.cache.clone(), &wire)?;
+        let mut observation = usage::CallObservation {
             model_sequence: 0,
-            content: Some(content),
-            tool_calls: vec![],
+            timestamp: Utc::now(),
+            requested_model: used.requested_model.clone(),
+            request_budget_tokens: budget,
+            input_tokens: crate::context::estimate_request_tokens(&pack.messages, &[]) as u64,
+            output_tokens: None,
+            prices: None,
+            metadata: None,
+            responded: false,
+        };
+        let check = || local.check(&UNLOCK, shared, &id, db.root_id(), &route);
+        Box::pin(check()).await?;
+        recorder.bind_adapter_fixture(used).await?;
+        recorder
+            .prepare_call(CallPreparation {
+                observation: observation.clone(),
+                messages: &pack.messages,
+                baseline: &pack.messages,
+                sources: Some(&fresh.sources),
+                tools: &[],
+                cache: &pack.cache,
+                max_retries: 0,
+                api: Some(match admission {
+                    Admission::WrongPreparationApi => ModelApi::ChatCompletions,
+                    _ => api,
+                }),
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let reply = Box::pin(stub.send(api, wire)).await?;
+        Box::pin(check())
+            .await
+            .context("fixture result authority")?;
+        let Return::Response(reply) = reply else {
+            Box::pin(recorder.rejected_fixture(
+                matches!(admission, Admission::AllowChatFallback),
+                matches!(stub.first, Some(First::RefuseReceipt)),
+            ))
+            .await?;
+            if let Some(First::RevokeAfterReceipt(agent, executor)) = &stub.first {
+                revoke(agent, executor).await?;
+            } else if matches!(stub.first, Some(First::RepinAfterReceipt)) {
+                // The retry sees this Entry, but must resolve the original pin.
+                agent.write_config(&config(B)).await?;
+                ensure!(
+                    Box::pin(Session::update_agent_pin(&db, agent))
+                        .await?
+                        .is_some()
+                );
+            }
+            continue;
+        };
+        observation.response(&reply);
+        recorder
+            .observe_call(observation)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let LLMResponse::Text {
+            content,
             provider_extra,
             metadata,
-            terminal: true,
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-    Ok(slots)
+        } = *reply
+        else {
+            anyhow::bail!("unexpected tools")
+        };
+        recorder
+            .record(RuntimeRecord::ModelResponse {
+                model_sequence: 0,
+                content: Some(content),
+                tool_calls: vec![],
+                provider_extra,
+                metadata,
+                terminal: true,
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
+        return Ok(slots);
+    }
+    anyhow::bail!("no further transport authorized")
 }
 
 #[tokio::test]
@@ -392,6 +465,10 @@ async fn setup_fixture(
         }
     }
     profile["candidates"][1]["wire_model"] = json!(t);
+    if problem == Some("retry-budget") {
+        // A one-token input budget exercises the real fit check without a huge prompt.
+        profile["candidates"][1]["context_window"] = json!(4001);
+    }
     if matches!(binding, Binding::Responses) {
         profile["candidates"][1]["max_output"] = json!(1024);
     }
@@ -503,15 +580,13 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             i == 1
         );
         let before = db.snapshot().await?;
-        let prepare_api = (problem == Some("prepare-api")).then_some(ModelApi::ChatCompletions);
+        let admission = if problem == Some("prepare-api") {
+            Admission::WrongPreparationApi
+        } else {
+            Admission::Single
+        };
         let run = Box::pin(execute(
-            &shared,
-            &agent,
-            &x,
-            &input,
-            &recorder,
-            &mut stub,
-            prepare_api,
+            &shared, &agent, &x, &input, &recorder, &mut stub, admission,
         ))
         .await;
         if let Some(problem) = problem {
@@ -824,7 +899,13 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
             ..Default::default()
         };
         let run = Box::pin(execute(
-            &shared, &agent, &x, &input, &recorder, &mut stub, None,
+            &shared,
+            &agent,
+            &x,
+            &input,
+            &recorder,
+            &mut stub,
+            Admission::Single,
         ));
         if matches!(fault, Fault::LoseResultAck) {
             let (ack, caller) = tokio::sync::oneshot::channel();

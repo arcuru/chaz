@@ -371,9 +371,22 @@ impl TurnRecorder {
                 *api == ModelApi::ChatCompletions
             })
             .context("fenced turn only accepts the Chat Completions serializer")?;
+        let expected = state.next_model;
+        #[cfg(all(test, unix))]
+        let retry = state.pinned.as_mut().and_then(|pin| pin.retry.take());
+        #[cfg(all(test, unix))]
+        let expected = if retry.is_some() {
+            ensure!(
+                expected == 1 && fixture_api == Some(ModelApi::ChatCompletions),
+                "invalid retry preparation"
+            );
+            0
+        } else {
+            expected
+        };
         ensure!(
             call.max_retries == 0
-                && sequence == state.next_model
+                && sequence == expected
                 && state.pending.is_none()
                 && state.terminal.is_none(),
             "fenced call cannot retry, overtake or extend a terminal response"
@@ -399,6 +412,10 @@ impl TurnRecorder {
         };
         let txn = &exec.txn;
         let staged = self.staging(db, &exec.at, txn, &id.branch).await?;
+        #[cfg(all(test, unix))]
+        if let Some(receipt) = retry {
+            staged.check_retry(db, &id, &self.attempt.attempt_id, &receipt)?;
+        }
         #[cfg(test)]
         {
             let applied = state.pinned.as_ref().and_then(|p| p.applied.as_ref());
@@ -586,7 +603,7 @@ impl TurnRecorder {
             .await?;
             Box::pin(state.commit(&session, &self.attempt, intent)).await?;
         }
-        state.next_model += 1;
+        state.next_model = sequence + 1;
         state.pending = Some(call.observation);
         Ok(())
     }
