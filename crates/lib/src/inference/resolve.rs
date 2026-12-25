@@ -1,7 +1,7 @@
 //! Selection for one already-addressed logical call. These are borrowed views,
 //! not session records. No backend lookup, discovery, credentials or I/O.
 
-use super::{Alias, Candidate, Dialect, Reasoning};
+use super::{AgentInference, Alias, Candidate, Dialect, Reasoning};
 use crate::{agent_db::AgentDbConfig, config::ReasoningControl};
 use std::collections::HashMap;
 
@@ -9,6 +9,22 @@ use std::collections::HashMap;
 pub struct Intent<'a> {
     pub alias: Option<&'a str>,
     pub by_alias: HashMap<&'a str, Preference<'a>>,
+}
+
+impl<'a> Intent<'a> {
+    pub(super) fn inherited_alias<'b>(
+        &'b self,
+        profile: &'b AgentInference,
+        worker_or_preset: Option<&'b str>,
+    ) -> &'b str {
+        self.alias
+            .or(worker_or_preset)
+            .unwrap_or(profile.default_alias())
+    }
+
+    pub(super) fn preference(&self, alias: &str) -> Preference<'a> {
+        self.by_alias.get(alias).copied().unwrap_or_default()
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -92,17 +108,10 @@ impl AgentDbConfig {
         let profile = self.inference.as_ref().ok_or(Refusal::Legacy)?;
         let inherited = selection
             .intent
-            .alias
-            .or(selection.worker_or_preset)
-            .unwrap_or(profile.default_alias());
+            .inherited_alias(profile, selection.worker_or_preset);
         let choose = |id: &str, settings: Preference<'_>| {
             let alias = profile.alias(id).ok_or(Refusal::UnknownSelection)?;
-            let defaults = selection
-                .intent
-                .by_alias
-                .get(id)
-                .copied()
-                .unwrap_or_default();
+            let defaults = selection.intent.preference(id);
             let reasoning = settings
                 .reasoning
                 .or(defaults.reasoning)

@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{PublicKey, auth::SigKey};
+mod composer;
 mod legacy_writes;
 mod retry;
 mod tools;

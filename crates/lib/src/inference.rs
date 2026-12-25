@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ModelApi, ReasoningEffort};
 
+mod compose;
 mod resolve;
+pub use compose::*;
 pub use resolve::*;
 
 #[cfg(test)]

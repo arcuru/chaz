@@ -1,0 +1,216 @@
+//! Local staging for one answer. Nothing here reads or writes a database,
+//! resolves an executor, or describes what was actually sent.
+
+use std::collections::BTreeSet;
+
+use eidetica::entry::ID;
+
+use super::{AgentInference, Alias, CallRequest, Intent, Mode, Preference, Reasoning};
+use crate::config::ReasoningEffort as Effort;
+
+#[cfg(test)]
+mod tests;
+
+/// Identity of the observations the draft was composed against. Use the
+/// addressed Agent's intent-writing heads, not the whole Session frontier:
+/// unrelated messages and other Agents' edits don't change these choices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerBinding {
+    pub session: ID,
+    pub agent: ID,
+    pub pin: ID,
+    pub intent_heads: BTreeSet<ID>,
+}
+
+/// Inherited intent for the next ordinary answer, not a resolved route.
+pub struct NextDefault<'a> {
+    pub alias: &'a Alias,
+    pub candidate_preference: Option<&'a str>,
+    pub reasoning: Reasoning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ComposerError {
+    #[error("the draft's Session, Agent, pin or intent changed")]
+    StaleBinding,
+    #[error("alias or candidate is not in the pinned selection")]
+    UnknownSelection,
+}
+
+pub struct Composer {
+    binding: ComposerBinding,
+    mode: Mode,
+    alias: Option<String>,
+    candidate: Option<String>,
+    reasoning: Option<Reasoning>,
+}
+
+impl Composer {
+    pub fn new(binding: ComposerBinding, mode: Mode) -> Self {
+        Self {
+            binding,
+            mode,
+            alias: None,
+            candidate: None,
+            reasoning: None,
+        }
+    }
+
+    /// Observe again before editing or extracting the request for submission.
+    /// The caller supplies the agreed intent and profile from this binding.
+    /// This comparison doesn't replace host validation at the acceptance cut.
+    pub fn observe<'a>(
+        &'a mut self,
+        binding: &ComposerBinding,
+        profile: &'a AgentInference,
+        intent: &Intent<'a>,
+    ) -> Result<Draft<'a>, ComposerError> {
+        if *binding != self.binding {
+            self.clear();
+            return Err(ComposerError::StaleBinding);
+        }
+        let alias = profile
+            .alias(intent.inherited_alias(profile, None))
+            .ok_or(ComposerError::UnknownSelection)?;
+        let preference = intent.preference(&alias.id);
+        if let Some(id) = preference.candidate {
+            check_candidate(alias, id)?;
+        }
+        Ok(Draft {
+            composer: self,
+            profile,
+            next_default: NextDefault {
+                alias,
+                candidate_preference: preference.candidate,
+                reasoning: preference.reasoning.unwrap_or(alias.default_reasoning),
+            },
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.alias = None;
+        self.candidate = None;
+        self.reasoning = None;
+    }
+}
+
+pub struct Draft<'a> {
+    composer: &'a mut Composer,
+    profile: &'a AgentInference,
+    next_default: NextDefault<'a>,
+}
+
+impl Draft<'_> {
+    pub fn next_default(&self) -> &NextDefault<'_> {
+        &self.next_default
+    }
+
+    pub fn pending(&self) -> Option<CallRequest<'_>> {
+        let alias = self.composer.alias.as_deref();
+        let candidate = self.composer.candidate.as_deref();
+        let reasoning = self.composer.reasoning;
+        (alias.is_some() || candidate.is_some() || reasoning.is_some()).then_some(CallRequest {
+            mode: self.composer.mode,
+            alias,
+            settings: Preference {
+                candidate,
+                reasoning,
+            },
+        })
+    }
+
+    pub fn select_alias(&mut self, id: Option<&str>) -> Result<(), ComposerError> {
+        let alias = match id {
+            Some(id) => self
+                .profile
+                .alias(id)
+                .ok_or(ComposerError::UnknownSelection)?,
+            None => self.next_default.alias,
+        };
+        self.composer.alias = id.map(str::to_owned);
+        if let Some(candidate) = &self.composer.candidate
+            && check_candidate(alias, candidate).is_err()
+        {
+            self.composer.candidate = None;
+        }
+        self.clear_unsupported_reasoning();
+        Ok(())
+    }
+
+    pub fn select_candidate(&mut self, id: Option<&str>) -> Result<(), ComposerError> {
+        if let Some(id) = id {
+            check_candidate(self.selected_alias(), id)?;
+        }
+        self.composer.candidate = id.map(str::to_owned);
+        self.clear_unsupported_reasoning();
+        Ok(())
+    }
+
+    /// Capability choices only. A session candidate preference is not exact;
+    /// a staged candidate is. Neither mode derives support from its fallback.
+    pub fn reasoning_choices(&self) -> impl Iterator<Item = Option<Reasoning>> + '_ {
+        [None, Some(Reasoning::ProviderDefault)].into_iter().chain(
+            [
+                Effort::None,
+                Effort::Minimal,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::XHigh,
+                Effort::Max,
+            ]
+            .into_iter()
+            .map(Reasoning::Effort)
+            .filter(|&choice| self.supports(choice))
+            .map(Some),
+        )
+    }
+
+    pub fn cycle_reasoning(&mut self) {
+        let next = self
+            .reasoning_choices()
+            .skip_while(|choice| *choice != self.composer.reasoning)
+            .nth(1)
+            .flatten();
+        self.composer.reasoning = next;
+    }
+
+    fn selected_alias(&self) -> &Alias {
+        self.composer
+            .alias
+            .as_deref()
+            .and_then(|id| self.profile.alias(id))
+            .unwrap_or(self.next_default.alias)
+    }
+
+    fn supports(&self, reasoning: Reasoning) -> bool {
+        self.selected_alias().candidates.iter().any(|id| {
+            self.composer
+                .candidate
+                .as_ref()
+                .is_none_or(|exact| id == exact)
+                && self
+                    .profile
+                    .candidate(id)
+                    .is_some_and(|candidate| candidate.control(reasoning).is_some())
+        })
+    }
+
+    fn clear_unsupported_reasoning(&mut self) {
+        if self
+            .composer
+            .reasoning
+            .is_some_and(|reasoning| !self.supports(reasoning))
+        {
+            self.composer.reasoning = None;
+        }
+    }
+}
+
+fn check_candidate(alias: &Alias, id: &str) -> Result<(), ComposerError> {
+    if alias.candidates.iter().any(|key| key == id) {
+        Ok(())
+    } else {
+        Err(ComposerError::UnknownSelection)
+    }
+}
