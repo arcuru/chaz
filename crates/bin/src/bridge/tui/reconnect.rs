@@ -220,6 +220,7 @@ pub(super) async fn rebuild(
 
 pub(super) fn disconnect(app: &mut App, reason: &str) {
     app.backend_available = false;
+    app.inference = Default::default();
     app.backend_notice = Some(format!("{reason} · cached data stale"));
     operations::cancel_unstarted(app);
     jobs::cancel(app);

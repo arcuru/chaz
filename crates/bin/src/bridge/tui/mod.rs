@@ -48,6 +48,7 @@ mod creation;
 mod field_sheet;
 mod file_completion;
 mod forks;
+mod inference;
 mod input;
 mod jobs;
 mod operations;
@@ -705,6 +706,7 @@ pub(super) struct App {
     creation: Option<creation::View>,
     pub(super) cursor: usize,
     paste: paste::Paste,
+    inference: inference::State,
     files: file_completion::Files,
     /// Active slash-command completion popup, if any. Recomputed on every
     /// input edit (see `input::recompute_completion`).
@@ -926,6 +928,7 @@ impl App {
             creation: None,
             cursor: 0,
             paste: paste::Paste::default(),
+            inference: inference::State::default(),
             files: file_completion::Files::default(),
             completion: None,
             completion_dismissed: false,
@@ -1216,6 +1219,7 @@ impl App {
         if i >= self.tabs.len() || (i == self.active_tab && self.current().is_some()) {
             return;
         }
+        self.inference = Default::default();
         if let Some(id) = self.current().map(|tab| tab.session_db_id.clone()) {
             let draft = (
                 std::mem::take(&mut self.input),
@@ -1279,6 +1283,7 @@ impl App {
         let closed = self.tabs.remove(i);
         self.drafts.remove(&closed.session_db_id);
         if i == self.active_tab {
+            self.inference = Default::default();
             self.input.clear();
             self.cursor = 0;
             self.active_tab = i.min(self.tabs.len().saturating_sub(1));
@@ -2596,7 +2601,7 @@ mod session_picker_tests {
         test_tab_with_instance().await.1
     }
 
-    async fn test_tab_with_instance() -> (Instance, Tab) {
+    pub(super) async fn test_tab_with_instance() -> (Instance, Tab) {
         let (instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password("lazy-picker", "test-password"),

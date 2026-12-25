@@ -989,6 +989,7 @@ fn scroll_approval(app: &mut App, key: KeyEvent, composing: bool) -> bool {
 }
 
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
+    super::inference::reconcile(app);
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p') => return Some(ChatAction::OpenParent),
@@ -1077,7 +1078,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 || app.has_pending_approval())
         {
             return Some(ChatAction::Dispatch(chaz_core::commands::Command::Stop));
-        } else {
+        } else if !super::inference::cancel(app) {
             app.should_quit = app.operations.request_exit();
         }
         return None;
@@ -1203,6 +1204,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                     return None;
                 }
                 app.paste = Default::default();
+                if matches!(action, Some(ChatAction::SendMessage(_))) {
+                    // This path still submits legacy text only. Never carry an
+                    // unsubmitted inference choice over to the next draft.
+                    app.inference.clear_pending();
+                }
                 app.command_input = matches!(action, Some(ChatAction::Dispatch(_))).then_some(text);
                 return action;
             }
@@ -1225,6 +1231,10 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 if n > 0 {
                     c.selected = (c.selected + n - 1) % n;
                 }
+            } else if !app.files.is_open()
+                && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            {
+                super::inference::cycle(app);
             }
         }
         KeyCode::Up if app.completion.is_none() || !app.has_pending_approval() => {
@@ -1366,6 +1376,7 @@ pub(super) fn paste_draft(app: &mut App, text: String) {
         app.completion_dismissed = false;
         recompute_completion(app);
         sync_files(app, true);
+        super::inference::reconcile(app);
     }
 }
 
@@ -1384,6 +1395,9 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
     }
     if edited {
         sync_files(app, changes_text);
+        if changes_text {
+            super::inference::reconcile(app);
+        }
     }
     edited
 }

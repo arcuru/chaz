@@ -848,6 +848,17 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let ext_status_h: u16 = if ext_segments.is_empty() { 0 } else { 1 };
     let backend_status = backend_status(app);
     let backend_status_h = u16::from(backend_status.is_some());
+    let inference = super::inference::status(app);
+    // Leave room for chat, the core status and the editor before historical
+    // details. If short, keep the pending choice ahead of the other rows.
+    let inference_h = inference.as_ref().map_or(0, |rows| {
+        (rows.len() as u16).min(
+            f.area()
+                .height
+                .saturating_sub(7 + ext_status_h + backend_status_h),
+        )
+    });
+    let strips_h = ext_status_h + inference_h;
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
     let composer = composer::draft(
@@ -862,15 +873,15 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + ext_status_h + backend_status_h)
+                .saturating_sub(3 + strips_h + backend_status_h)
                 .max(3),
         );
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(ext_status_h),
+        Constraint::Length(strips_h),
         Constraint::Length(
-            if composer_h + 4 + ext_status_h + backend_status_h > f.area().height {
+            if composer_h + 4 + strips_h + backend_status_h > f.area().height {
                 1
             } else {
                 2
@@ -1189,7 +1200,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     // Keep the host visible when the full roster won't fit beside context.
     let multi_agent = roster.len() > 1;
-    let agent_segment = if multi_agent {
+    let agent_segment = if inference_h > 0 {
+        format!("agent: {current_agent}")
+    } else if multi_agent {
         let list = roster
             .iter()
             .map(|r| {
@@ -1228,21 +1241,22 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     }
     primary.push_span(ctx_segment);
     let available = width.saturating_sub(primary.width() + 2) as u16;
-    let agent_segment = if multi_agent && agent_segment.width() > available as usize {
-        if let Some(host) = roster.iter().find(|r| r.is_host) {
-            let label = format!("{} agents · host {}", roster.len(), host.name);
-            let with_model = format!("{label}→{}", model_slug(&host.model));
-            if !host.model.is_empty() && with_model.width() <= usize::from(available) {
-                with_model
+    let agent_segment =
+        if inference_h == 0 && multi_agent && agent_segment.width() > available as usize {
+            if let Some(host) = roster.iter().find(|r| r.is_host) {
+                let label = format!("{} agents · host {}", roster.len(), host.name);
+                let with_model = format!("{label}→{}", model_slug(&host.model));
+                if !host.model.is_empty() && with_model.width() <= usize::from(available) {
+                    with_model
+                } else {
+                    label
+                }
             } else {
-                label
+                format!("{} agents", roster.len())
             }
         } else {
-            format!("{} agents", roster.len())
-        }
-    } else {
-        agent_segment
-    };
+            agent_segment
+        };
     primary.push_span(Span::styled(
         format!("  {}", content::clipped(&agent_segment, available)),
         theme::accent_bold(),
@@ -1299,7 +1313,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         vec![primary, secondary]
     };
     // Extension status strip — only drawn when an extension contributed a
-    // segment (otherwise `ext_status_h` is 0 and `chunks[2]` is empty).
+    // segment (otherwise `ext_status_h` is 0).
     // Segments are already ordered alphabetically by key (BTreeMap on the
     // hub side); join with a separator, width-truncate, and render dim on
     // the same dark background as the core status bar below it.
@@ -1307,7 +1321,24 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         let joined = format!(" {}", ext_segments.join(" │ "));
         let ext_text = truncate_chars(&joined, chunks[2].width as usize);
         let ext_status = Paragraph::new(content::safe_line(ext_text)).style(theme::dim_on_bar());
-        f.render_widget(ext_status, chunks[2]);
+        let area = Rect {
+            height: ext_status_h.min(chunks[2].height),
+            ..chunks[2]
+        };
+        f.render_widget(ext_status, area);
+    }
+    if let Some(rows) = inference {
+        let area = Rect {
+            y: chunks[2].y + ext_status_h.min(chunks[2].height),
+            height: chunks[2].height.saturating_sub(ext_status_h),
+            ..chunks[2]
+        };
+        let lines = rows
+            .iter()
+            .take(area.height as usize)
+            .map(|row| Line::from(content::clipped(row, area.width)))
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(lines).style(theme::text_on_bar()), area);
     }
 
     let status = Paragraph::new(status_lines).style(theme::text_on_bar());

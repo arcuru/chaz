@@ -509,6 +509,7 @@ pub(super) fn derive_tab(app: &mut App, server: &Server, backend: &BackendManage
     }
     let (name, entry) = components::select_agent(server, &tab.live.meta, &tab.live.writer_keys);
     let agent_id = entry.as_ref().map(|entry| &entry.db_id);
+    app.inference.retain_target(tab.live.incarnation, agent_id);
     tab.live.agent_config_stale =
         agent_id.is_some_and(|id| app.agent_config_errors.contains_key(id));
     let Resolved {
