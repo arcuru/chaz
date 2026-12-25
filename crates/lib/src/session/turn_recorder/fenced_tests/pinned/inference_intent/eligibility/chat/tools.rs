@@ -273,7 +273,7 @@ async fn exercise(case: Case) -> anyhow::Result<()> {
         assert_eq!(call.tools.len(), 1);
         assert_eq!(call.accepted_additions, call.tools);
         let (_, _, one_call) = Box::pin(at.accepted_selection(&input, &agent, key)).await?;
-        assert_eq!(one_call, (i == 0).then(|| request.clone()));
+        assert_eq!(one_call, (i == 0).then(|| request.clone().into()));
         retry::assert_controls(call, &stub.requests[i], false, i == 0);
         let fact: FactId =
             serde_json::from_value(observation(entry)?["result"]["response"].clone())?;

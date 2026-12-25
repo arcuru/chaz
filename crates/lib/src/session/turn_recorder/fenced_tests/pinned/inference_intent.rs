@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     config::ReasoningEffort,
-    inference::Reasoning::{Effort, ProviderDefault},
+    inference::{
+        AnswerRequest,
+        Reasoning::{Effort, ProviderDefault},
+    },
     session::conversation::{
         ConversationError,
         intent::{
@@ -216,7 +219,7 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
             },
         ))
     };
-    let mut request = intent::Request {
+    let mut request = AnswerRequest {
         mode: Mode::Require,
         alias: None,
         candidate: Some("o".into()),
@@ -292,7 +295,7 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
                 .unwrap();
         assert_eq!(default_model(&config), "old");
         assert_eq!(defaults.alias.as_deref(), Some("small"));
-        assert_eq!(one_call.as_ref(), (sequence == 0).then_some(&request));
+        assert_eq!(one_call, (sequence == 0).then(|| request.clone().into()));
     }
     assert!(
         Box::pin(history.accepted_selection(&input, &other, &call))
@@ -403,7 +406,7 @@ async fn pinned_fixture_rejects_stale_edit_even_after_compatible_repin() -> anyh
     wrong_session.binding.session = first.id();
     let mut foreign_cut = fresh.clone();
     foreign_cut.frontier = first.database().snapshot().await?;
-    let request = intent::Request {
+    let request = AnswerRequest {
         mode: Mode::Require,
         alias: Some("flash".into()),
         candidate: Some("o".into()),

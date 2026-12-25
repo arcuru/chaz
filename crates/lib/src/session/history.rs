@@ -396,6 +396,16 @@ impl HistoryRead<'_> {
         }
     }
 
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub(super) async fn fixture_read(&self) -> anyhow::Result<conversation::ConversationRead> {
+        Box::pin(conversation::open_fixture(
+            self.database,
+            &self.snapshot,
+            &self.txn,
+        ))
+        .await
+    }
+
     async fn paths(&self) -> anyhow::Result<Option<&Paths>> {
         if matches!(self.format, Format::Legacy) {
             return Ok(None);
@@ -657,7 +667,7 @@ impl HistoryRead<'_> {
 
     /// Reconstruct only the choice, not permission to run or retry. The input
     /// itself may have changed (or resolved) the default at its parents.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub(super) async fn accepted_selection(
         &self,
         input: &ID,
@@ -669,15 +679,11 @@ impl HistoryRead<'_> {
         Option<conversation::intent::Request>,
     )> {
         use anyhow::Context;
-        let (pin, reference) = self
-            .accepted_agent_pin(input)
-            .await?
+        let read = Box::pin(self.fixture_read()).await?;
+        let (pin, reference) = read
+            .accepted_agent_pin(input)?
             .context("missing accepted pin")?;
-        let accepted = self
-            .conversation()
-            .await?
-            .context("missing conversation")?
-            .addressed_input(input, pin, call)?;
+        let accepted = read.addressed_input(input, pin, call)?;
         let config = agent.read_config_ref(reference).await?;
         let at = Snapshot::from([input.clone()]);
         let defaults = Box::pin(conversation::intent::read_at(

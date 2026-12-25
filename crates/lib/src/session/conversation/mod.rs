@@ -237,7 +237,7 @@ impl ConversationRead {
     }
 
     /// Attempt IDs of every input accepted under one of this Agent's pins.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub(super) fn agent_attempts<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = &'a str> {
         self.provenance
             .inputs
@@ -564,7 +564,7 @@ impl PinnedRead {
     }
 }
 
-/// Never return a v2-capable ConversationRead to history caches or staging.
+/// Never return a v2-capable ConversationRead to production history caches or staging.
 pub(super) async fn pinned_at(
     db: &Database,
     frontier: &Snapshot,
@@ -581,6 +581,20 @@ pub(super) async fn pinned_at(
     .await?;
     read.settings_activation()?;
     Ok(PinnedRead { read, ancestry })
+}
+
+/// The disposable writer uses an uncached reader. The cross-crate fixture
+/// accepts only v2; core unit tests also exercise the older pinned format.
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+pub(super) async fn open_fixture(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> anyhow::Result<ConversationRead> {
+    #[cfg(test)]
+    return Ok(Box::pin(open(db, frontier, txn)).await?);
+    #[cfg(not(test))]
+    Ok(Box::pin(pinned_at(db, frontier, txn)).await?.read)
 }
 
 async fn open_for(

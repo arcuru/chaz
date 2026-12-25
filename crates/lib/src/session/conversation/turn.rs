@@ -185,7 +185,7 @@ pub(super) async fn attempt_at(db: &Database, at: &Snapshot, id: &str) -> Result
         .await?)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(super) fn require_local_input(entry: &crate::session::SessionEntry) -> Result<()> {
     if entry.entry_type != crate::session::EntryType::Message
         || entry.sender.is_empty()

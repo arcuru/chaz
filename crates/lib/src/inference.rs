@@ -8,8 +8,10 @@ use crate::config::{ModelApi, ReasoningEffort};
 
 mod compose;
 mod resolve;
+mod submission;
 pub use compose::*;
 pub use resolve::*;
+pub use submission::*;
 
 #[cfg(test)]
 mod import_preview;

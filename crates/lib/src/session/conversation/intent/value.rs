@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{ConversationError as Error, Result};
 use crate::inference::{AgentInference, CallRequest, Intent, Mode, Preference, Reasoning};
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+use crate::inference::{AnswerRequest, Change, DefaultsPatch};
 
 #[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,30 +50,21 @@ impl Request {
     }
 }
 
-#[cfg(test)]
-#[derive(Default, Clone, Debug)]
-pub(in crate::session) struct Patch {
-    pub(in crate::session) alias: Option<Change<String>>,
-    pub(in crate::session) by_alias: BTreeMap<String, SettingsPatch>,
-}
-
-#[cfg(test)]
-#[derive(Default, Clone, Debug)]
-pub(in crate::session) struct SettingsPatch {
-    pub(in crate::session) candidate: Option<Change<String>>,
-    pub(in crate::session) reasoning: Option<Change<Reasoning>>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(in crate::session) enum Change<T> {
-    Set(T),
-    Reset,
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+impl From<AnswerRequest> for Request {
+    fn from(request: AnswerRequest) -> Self {
+        Self {
+            mode: request.mode,
+            alias: request.alias,
+            candidate: request.candidate,
+            reasoning: request.reasoning,
+        }
+    }
 }
 
 impl Value {
-    #[cfg(test)]
-    pub(in crate::session) fn patched(&self, patch: Patch) -> Result<Self> {
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub(in crate::session) fn patched(&self, patch: DefaultsPatch) -> Result<Self> {
         let mut value = self.clone();
         apply(&mut value.alias, patch.alias);
         for (alias, patch) in patch.by_alias {
@@ -173,7 +166,7 @@ impl Settings {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 fn apply<T>(value: &mut Option<T>, change: Option<Change<T>>) {
     match change {
         Some(Change::Set(new)) => *value = Some(new),
@@ -196,6 +189,7 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use super::*;
+    use crate::inference::SettingsPatch;
     use crate::inference::selection_tests::profile;
 
     #[test]
@@ -274,7 +268,7 @@ mod tests {
         }))
         .unwrap();
         let value = original
-            .patched(Patch {
+            .patched(DefaultsPatch {
                 by_alias: BTreeMap::from([
                     (
                         "main".into(),

@@ -1,8 +1,6 @@
 //! Local Settings editor for a fixture-observed Agent. Keeping changes only
 //! stages them beside the chat draft; this page has no submission path.
 
-use std::collections::BTreeMap;
-
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::super::{SessionSettingsCategory, SettingsFocus, SettingsScope};
@@ -10,22 +8,6 @@ use super::*;
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Change<T> {
-    Set(T),
-    Reset,
-}
-
-impl<T: PartialEq> Change<T> {
-    fn between(observed: Option<T>, desired: Option<T>) -> Option<Self> {
-        if observed == desired {
-            None
-        } else {
-            Some(desired.map_or(Self::Reset, Self::Set))
-        }
-    }
-}
 
 fn value<'a, T, V>(
     observed: Option<V>,
@@ -39,41 +21,6 @@ fn value<'a, T, V>(
     }
 }
 
-#[derive(Clone, Default)]
-struct AliasEdit {
-    candidate: Option<Change<String>>,
-    reasoning: Option<Change<Reasoning>>,
-}
-
-#[derive(Clone)]
-pub(super) struct DefaultEdit {
-    binding: ComposerBinding,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "retained for a later explicit submission")
-    )]
-    frontier: Snapshot,
-    alias: Option<Change<String>>,
-    by_alias: BTreeMap<String, AliasEdit>,
-}
-
-impl DefaultEdit {
-    fn new(obs: &Observation) -> Self {
-        Self {
-            binding: obs.binding.clone(),
-            frontier: obs.frontier.clone(),
-            alias: None,
-            by_alias: BTreeMap::new(),
-        }
-    }
-
-    fn prune(&mut self) -> bool {
-        self.by_alias
-            .retain(|_, edit| edit.candidate.is_some() || edit.reasoning.is_some());
-        self.alias.is_some() || !self.by_alias.is_empty()
-    }
-}
-
 impl Observation {
     pub(super) fn preference(&self, alias: &str) -> Preference<'_> {
         self.by_alias
@@ -84,7 +31,7 @@ impl Observation {
             })
     }
 
-    fn default_alias_at<'a>(&'a self, edit: Option<&'a DefaultEdit>) -> Option<&'a str> {
+    fn default_alias_at<'a>(&'a self, edit: Option<&'a DefaultsPatch>) -> Option<&'a str> {
         value(
             self.default_alias.as_deref(),
             edit.and_then(|e| e.alias.as_ref()),
@@ -92,7 +39,7 @@ impl Observation {
         )
     }
 
-    fn preference_at<'a>(&'a self, id: &str, edit: Option<&'a DefaultEdit>) -> Preference<'a> {
+    fn preference_at<'a>(&'a self, id: &str, edit: Option<&'a DefaultsPatch>) -> Preference<'a> {
         let observed = self.preference(id);
         let Some(edit) = edit.and_then(|e| e.by_alias.get(id)) else {
             return observed;
@@ -105,8 +52,7 @@ impl Observation {
         }
     }
 
-    pub(super) fn intent<'a>(&'a self, edit: Option<&'a DefaultEdit>) -> Intent<'a> {
-        let edit = edit.filter(|edit| edit.binding == self.binding);
+    pub(super) fn intent<'a>(&'a self, edit: Option<&'a DefaultsPatch>) -> Intent<'a> {
         Intent {
             alias: self.default_alias_at(edit),
             by_alias: self
@@ -243,11 +189,7 @@ impl Editor {
             return;
         }
 
-        let mut edit = self
-            .pending
-            .defaults
-            .clone()
-            .unwrap_or_else(|| DefaultEdit::new(obs));
+        let mut edit = self.pending.defaults.clone().unwrap_or_default();
         let mut alias_changed = false;
         match row {
             Row::DefaultAlias => {
@@ -294,6 +236,7 @@ impl Editor {
             composer.clear();
         }
         self.pending.defaults = edit.prune().then_some(edit);
+        self.pending.track(obs);
     }
 
     fn step_answer(&mut self, obs: &Observation, row: Row, reset: bool) {
@@ -331,6 +274,7 @@ impl Editor {
             Row::AnswerReasoning => draft.cycle_reasoning(),
             _ => unreachable!("not an answer field"),
         }
+        self.pending.track(obs);
     }
 }
 

@@ -1,4 +1,5 @@
 use chaz_core::config::ReasoningEffort;
+use chaz_core::inference::Submission;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -114,9 +115,16 @@ async fn models_settings_stages_sparse_defaults_at_observed_cut_and_keeps_siblin
     assert!(draw(&mut app).contains("›   Keep staged for draft"));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.mode, TuiMode::Chat);
-    let defaults = app.inference.pending.defaults.as_ref().unwrap();
-    assert_eq!(defaults.binding, binding);
-    assert_eq!(defaults.frontier, frontier);
+    let Submission::Edit {
+        observed,
+        edit: defaults,
+        one_call: None,
+    } = fixture_submission(&app).unwrap()
+    else {
+        panic!("expected only a sparse default edit");
+    };
+    assert_eq!(observed.binding, binding);
+    assert_eq!(observed.frontier, frontier);
     assert!(defaults.alias.is_none());
     assert_eq!(defaults.by_alias.len(), 1);
     assert_eq!(defaults.by_alias["quick"].candidate, Some(Change::Reset));
@@ -125,7 +133,7 @@ async fn models_settings_stages_sparse_defaults_at_observed_cut_and_keeps_siblin
         Some(Change::Set(Reasoning::Effort(ReasoningEffort::None)))
     );
     let obs = app.inference.observation.as_ref().unwrap();
-    let proposal = obs.intent(Some(defaults));
+    let proposal = obs.intent(Some(&defaults));
     assert_eq!(proposal.by_alias["second"].candidate, Some("a"));
     assert_eq!(obs.preference("quick").candidate, Some("b"));
     let drawn = screen(&mut app);

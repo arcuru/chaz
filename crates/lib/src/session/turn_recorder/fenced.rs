@@ -26,6 +26,8 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{Transaction, store::Table};
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use pinned::InferenceFixture;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

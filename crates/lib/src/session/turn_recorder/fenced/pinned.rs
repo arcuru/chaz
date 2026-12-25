@@ -4,6 +4,11 @@ use super::*;
 use crate::agent_db::AgentDb;
 use eidetica::entry::ID;
 
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+mod tui_fixture;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use tui_fixture::InferenceFixture;
+
 pub(super) struct PinnedTurn {
     pub(super) agent: AgentDb,
     /// Read once, at acceptance, from the exact pinned revision.
@@ -197,9 +202,10 @@ impl TurnRecorder {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl Session {
     /// Create the fixture's pinned Session or join another Agent to it.
+    #[cfg(test)]
     pub(in crate::session) async fn fixture_join_agent(
         session: &Arc<Mutex<Self>>,
         agent: &AgentDb,
@@ -238,6 +244,7 @@ impl Session {
     /// history read resolves the Agent's unique pin, the exact config is read
     /// once, and the input commits with its Started attempt only if the Agent
     /// owes a response. Unavailable or ambiguous pins accept nothing.
+    #[cfg(test)]
     pub(in crate::session) async fn start_pinned_fixture(
         session: Arc<Mutex<Self>>,
         agent: AgentDb,
@@ -251,7 +258,7 @@ impl Session {
             entry,
             display,
             cancel,
-            Default::default(),
+            crate::session::conversation::intent::Submission::Ordinary,
         ))
         .await
     }
@@ -262,9 +269,11 @@ impl Session {
         entry: SessionEntry,
         display: String,
         cancel: TurnCancel,
-        submission: crate::session::conversation::intent::Submission,
+        submission: crate::inference::Submission<
+            impl Into<crate::session::conversation::intent::Edit>,
+        >,
     ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
-        use crate::session::conversation::intent;
+        use crate::{inference::Submission, session::conversation::intent};
         ensure!(
             entry.sender != display,
             "an Agent's own reply is not input it owes a response to"
@@ -277,7 +286,7 @@ impl Session {
             "cannot accept input without live writer"
         );
         let exec = Execution::current(db).await?;
-        let staged = Staging::at(db, &exec.at, &exec.txn, "fixture").await?;
+        let staged = Box::pin(Staging::for_pinned_input(db, &exec.at, &exec.txn)).await?;
         let (pin, reference) = staged.agent_pin(&agent.id())?;
         let config = agent.read_config_ref(&reference).await?;
         ensure!(
@@ -289,30 +298,37 @@ impl Session {
         // All reads and the optional edit share the input's parents. Never
         // re-read the merged projection to obtain a just-staged default.
         let (defaults, one_call) = match submission {
-            intent::Submission::Edit {
+            Submission::Edit {
                 observed,
                 edit,
                 one_call,
             } => {
                 ensure!(config.inference.is_some(), "missing pinned profile");
                 let heads = Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin)).await?;
-                let defaults =
-                    Box::pin(intent::stage(db, &exec.txn, &agent.id(), heads, edit)).await?;
+                let defaults = Box::pin(intent::stage(
+                    db,
+                    &exec.txn,
+                    &agent.id(),
+                    heads,
+                    edit.into(),
+                ))
+                .await?;
                 (defaults, one_call)
             }
-            intent::Submission::OneCall { observed, request } => (
+            Submission::OneCall { observed, request } => (
                 Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin))
                     .await?
                     .agreed()?,
                 Some(request),
             ),
-            intent::Submission::Ordinary => (
+            Submission::Ordinary => (
                 Box::pin(intent::read_at(db, &exec.at, &agent.id()))
                     .await?
                     .agreed()?,
                 None,
             ),
         };
+        let one_call = one_call.map(intent::Request::from);
         match &config.inference {
             Some(profile) => defaults.validate_selection(profile, one_call.as_ref())?,
             None => ensure!(
@@ -343,8 +359,9 @@ impl Session {
                 instructions: config.system_prompt,
                 model: None,
                 selection: None,
+                #[cfg(test)]
                 applied: None,
-                #[cfg(unix)]
+                #[cfg(all(test, unix))]
                 retry: None,
                 tool: None,
                 terminal: None,
@@ -359,7 +376,9 @@ impl Session {
             tools: Vec::new(),
             exchanges: Default::default(),
             terminal: None,
+            #[cfg(test)]
             fail: None,
+            #[cfg(any(test, feature = "tui-path-fixture"))]
             path_permit: None,
         }));
         Ok((entry, attempt, recorder))

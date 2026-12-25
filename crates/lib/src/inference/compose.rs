@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use eidetica::entry::ID;
 
-use super::{AgentInference, Alias, CallRequest, Intent, Mode, Preference, Reasoning};
+use super::{
+    AgentInference, Alias, AnswerRequest, CallRequest, Intent, Mode, Preference, Reasoning,
+};
 use crate::config::ReasoningEffort as Effort;
 
 #[cfg(test)]
@@ -93,6 +95,31 @@ impl Composer {
         self.candidate = None;
         self.reasoning = None;
     }
+
+    pub fn has_request(&self) -> bool {
+        self.alias.is_some() || self.candidate.is_some() || self.reasoning.is_some()
+    }
+
+    pub fn owned_request(
+        &self,
+        binding: &ComposerBinding,
+    ) -> Result<Option<AnswerRequest>, ComposerError> {
+        if *binding != self.binding {
+            return Err(ComposerError::StaleBinding);
+        }
+        Ok(self.pending().map(AnswerRequest::from))
+    }
+
+    fn pending(&self) -> Option<CallRequest<'_>> {
+        self.has_request().then_some(CallRequest {
+            mode: self.mode,
+            alias: self.alias.as_deref(),
+            settings: Preference {
+                candidate: self.candidate.as_deref(),
+                reasoning: self.reasoning,
+            },
+        })
+    }
 }
 
 pub struct Draft<'a> {
@@ -115,17 +142,7 @@ impl Draft<'_> {
     }
 
     pub fn pending(&self) -> Option<CallRequest<'_>> {
-        let alias = self.composer.alias.as_deref();
-        let candidate = self.composer.candidate.as_deref();
-        let reasoning = self.composer.reasoning;
-        (alias.is_some() || candidate.is_some() || reasoning.is_some()).then_some(CallRequest {
-            mode: self.composer.mode,
-            alias,
-            settings: Preference {
-                candidate,
-                reasoning,
-            },
-        })
+        self.composer.pending()
     }
 
     pub fn select_alias(&mut self, id: Option<&str>) -> Result<(), ComposerError> {

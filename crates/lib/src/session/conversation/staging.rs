@@ -1,6 +1,10 @@
 //! Staging for the synthetic writer. The session host supplies and commits
 //! each transaction; the Store never executes a turn or an effect.
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 use super::contract;
 use super::{
     ConversationError, ConversationRead, ConversationStore, ReadAtoms, Result, STORE, atom, open,
@@ -18,7 +22,11 @@ use serde::Serialize;
 use super::record::{
     Fact, FactId, ObservedBinding, Operation, OperationKind, Representation, RepresentationId,
 };
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(in crate::session) use super::turn::AcceptedInput;
 pub(in crate::session) use super::{
     compaction::{Intent as CompactionIntent, Settlement as CompactionSettlement},
@@ -62,7 +70,7 @@ pub(in crate::session) async fn stage_pinned_descriptor(
     stage_contract(txn, db, at, contract::PINNED_EXECUTIONS).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(in crate::session) async fn stage_settings_descriptor(
     txn: &Transaction,
     db: &Database,
@@ -71,7 +79,11 @@ pub(in crate::session) async fn stage_settings_descriptor(
     stage_contract(txn, db, at, contract::ALIAS_CALL_SETTINGS).await
 }
 
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(super) async fn stage_contract(
     txn: &Transaction,
     db: &Database,
@@ -84,7 +96,6 @@ pub(super) async fn stage_contract(
         contract::FENCED_TURN.into(),
     ]);
     required_operations.insert(capability.into());
-    #[cfg(test)]
     if capability == contract::ALIAS_CALL_SETTINGS {
         required_operations.insert(contract::PINNED_EXECUTIONS.into());
     }
@@ -155,6 +166,18 @@ impl<'a> Staging<'a> {
         let history = Box::pin(Session::history_at(db, at)).await?;
         let read = Box::pin(history.conversation_path(path)).await?.read;
         Ok(Self::new(db, at, txn, branch, Some(&path.store), read))
+    }
+
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub async fn for_pinned_input(
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+    ) -> anyhow::Result<Self> {
+        let input = db.new_transaction_at(at).await?;
+        let read = Box::pin(super::open_fixture(db, at, &input)).await?;
+        read.effective()?;
+        Ok(Self::new(db, at, txn, "fixture", None, read))
     }
 
     fn new(
@@ -432,7 +455,7 @@ impl Staging<'_> {
     }
 
     /// This Agent's unique pin at the observed tips.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub fn agent_pin(
         &self,
         agent: &eidetica::entry::ID,
@@ -448,7 +471,7 @@ impl Staging<'_> {
     /// while any input accepted under this Agent's pins has an unsettled
     /// attempt, the Agent owes nothing new. Its own reply, a repeated wake or
     /// a retry after a lost acknowledgement finds that attempt and stops.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub async fn accept_pinned_input(
         &self,
         entry: crate::session::SessionEntry,

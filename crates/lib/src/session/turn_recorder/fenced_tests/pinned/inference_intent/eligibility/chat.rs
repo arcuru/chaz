@@ -508,8 +508,8 @@ async fn pinned_fixture_chat_refuses_wrong_binding_controls_and_budget() -> anyh
     Ok(())
 }
 
-fn require_o() -> intent::Request {
-    intent::Request {
+fn require_o() -> AnswerRequest {
+    AnswerRequest {
         mode: Mode::Require,
         alias: None,
         candidate: Some("o".into()),
@@ -1120,7 +1120,7 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     );
     let (config, defaults, request) =
         Box::pin(history.accepted_selection(&input, &agent, &key)).await?;
-    assert_eq!(request, Some(require_o()));
+    assert_eq!(request, Some(require_o().into()));
     assert_eq!(defaults, intent::Value::default());
     if matches!(fault, Fault::RevokeBeforeSend | Fault::RevokeInFlight) {
         assert!(

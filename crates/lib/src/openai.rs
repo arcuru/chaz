@@ -1160,7 +1160,6 @@ fn convert_chat_context(
     (model, messages)
 }
 
-/// Serialize the supported pinned test binding without constructing an HTTP client.
 #[cfg(all(test, unix))]
 pub(crate) async fn pinned_chat_fixture(
     resolved: &crate::inference::Resolved<'_>,
@@ -1168,6 +1167,20 @@ pub(crate) async fn pinned_chat_fixture(
     messages: &[RuntimeMessage],
     cache: &CacheOptions,
     tools: &[ToolDefinition],
+) -> anyhow::Result<Value> {
+    let secrets = crate::test_support::empty_secrets().await;
+    serialize_pinned_chat_fixture(resolved, base, messages, cache, tools, &secrets)
+}
+
+/// Serialize the supported pinned test binding without constructing an HTTP client.
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+pub(crate) fn serialize_pinned_chat_fixture(
+    resolved: &crate::inference::Resolved<'_>,
+    base: &str,
+    messages: &[RuntimeMessage],
+    cache: &CacheOptions,
+    tools: &[ToolDefinition],
+    secrets: &SecretStore,
 ) -> anyhow::Result<Value> {
     use crate::{
         config::{BackendType, ModelApi},
@@ -1262,8 +1275,7 @@ pub(crate) async fn pinned_chat_fixture(
     backend.name = Some(candidate.backend_id.clone());
     backend.api_base = Some(base.into());
     backend.chat_token_limit = token_limit;
-    let secrets = crate::test_support::empty_secrets().await;
-    let adapter = OpenAI::new(&backend, &secrets);
+    let adapter = OpenAI::new(&backend, secrets);
     let mut request = adapter.build_chat_request(messages, tools, model, cache, resolved.reasoning);
     request.set_output_limit(backend.chat_token_limit, Some(max_tokens));
 

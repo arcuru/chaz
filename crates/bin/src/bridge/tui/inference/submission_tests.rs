@@ -1,0 +1,245 @@
+use super::{super::*, *};
+use anyhow::Result;
+use chaz_core::{
+    config::ReasoningEffort,
+    inference::{AnswerRequest, SettingsPatch, Submission},
+    session::{DefaultIntent, InferenceFixture, Session, update_meta_on_db},
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+
+async fn fixture(app: &mut App) -> Result<InferenceFixture> {
+    let profile = serde_json::from_value(json!({
+        "version": 2, "default_alias": "quick",
+        "aliases": [
+            {"id": "quick", "display_name": "Quick", "default_reasoning": {"effort": "low"}, "candidates": ["o"]},
+            {"id": "second", "display_name": "Second", "default_reasoning": "provider_default", "candidates": ["t"]}
+        ],
+        "candidates": [
+            {"id": "o", "backend_id": "openai-chat-fixture", "wire_model": "synthetic-chat-o",
+             "api": "chat-completions", "reasoning_dialect": "top_level", "supported_efforts": ["none", "low"]},
+            {"id": "t", "backend_id": "openai-chat-fixture", "wire_model": "synthetic-chat-t",
+             "api": "chat-completions", "reasoning_dialect": "top_level", "supported_efforts": ["none"]}
+        ]
+    }))?;
+    let fixture = Box::pin(InferenceFixture::fresh(profile)).await?;
+    let tab = app.active_mut();
+    tab.session_db = fixture.database().clone();
+    tab.session_db_id = tab.session_db.root_id().to_string();
+    tab.current_agent = InferenceFixture::AGENT.into();
+    Ok(fixture)
+}
+
+async fn install(app: &mut App, fixture: &InferenceFixture) -> Result<ObservedChoice> {
+    let snapshot = Box::pin(fixture.observe()).await?;
+    let observed = ObservedChoice {
+        binding: snapshot.defaults.binding.clone(),
+        frontier: snapshot.defaults.frontier.clone(),
+    };
+    let target = client::ClientTarget::capture(app.active(), observed.binding.agent.clone());
+    assert!(matches!(
+        client::install(
+            app,
+            &target,
+            Some(&observed.binding.agent),
+            Ok(Some(snapshot)),
+            Mode::Prefer
+        )?,
+        client::Hydration::Observed(_)
+    ));
+    Ok(observed)
+}
+
+fn settings(app: &mut App, code: KeyCode) {
+    assert!(matches!(
+        input::handle_settings_key(
+            app,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            SettingsScope::Session,
+        ),
+        input::SettingsKey::None
+    ));
+}
+
+fn shift_tab(app: &mut App) {
+    assert!(
+        input::handle_chat_key(app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)).is_none()
+    );
+}
+
+#[tokio::test]
+async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> Result<()> {
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    let mut target = Box::pin(fixture(&mut app)).await?;
+    let original = Box::pin(install(&mut app, &target)).await?;
+    let history = Box::pin(Session::history(target.database())).await?;
+    let Err(error) = history.agent_pin(&original.binding.agent).await else {
+        panic!("fixture feature enabled v2 on the ordinary reader");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("required conversation operation capabilities")
+    );
+    drop(history);
+    app.input = "combined draft".into();
+    app.open_settings(SettingsScope::Session, TuiMode::Chat);
+    settings(&mut app, KeyCode::Char('3'));
+    assert!(models_rows(&mut app).is_some());
+    settings(&mut app, KeyCode::Enter); // list
+    settings(&mut app, KeyCode::Enter); // default inherit -> quick
+    settings(&mut app, KeyCode::Enter); // default quick -> second
+    for _ in 0..2 {
+        settings(&mut app, KeyCode::Down);
+    }
+    settings(&mut app, KeyCode::Enter); // default candidate t under second
+    for _ in 0..2 {
+        settings(&mut app, KeyCode::Down);
+    }
+    settings(&mut app, KeyCode::Enter); // require
+    settings(&mut app, KeyCode::Down);
+    settings(&mut app, KeyCode::Enter); // explicit answer alias quick
+    for _ in 0..3 {
+        settings(&mut app, KeyCode::Down);
+    }
+    settings(&mut app, KeyCode::Enter); // keep
+    shift_tab(&mut app); // provider default
+    shift_tab(&mut app); // explicit none
+    assert_eq!(target.database().snapshot().await?, original.frontier);
+    assert!(target.requests().is_empty());
+
+    update_meta_on_db(target.database(), |meta| {
+        meta.name = Some("unrelated extension".into())
+    })
+    .await?;
+    let latest = Box::pin(install(&mut app, &target)).await?;
+    assert_ne!(latest.frontier, original.frontier);
+    assert_eq!(latest.binding, original.binding);
+    let choice = fixture_submission(&app)?;
+    assert_eq!(
+        choice,
+        Submission::Edit {
+            observed: original,
+            edit: DefaultsPatch {
+                alias: Some(Change::Set("second".into())),
+                by_alias: [(
+                    "second".into(),
+                    SettingsPatch {
+                        candidate: Some(Change::Set("t".into())),
+                        reasoning: None,
+                    }
+                )]
+                .into(),
+            },
+            one_call: Some(AnswerRequest {
+                mode: Mode::Require,
+                alias: Some("quick".into()),
+                candidate: None,
+                reasoning: Some(Reasoning::Effort(ReasoningEffort::None)),
+            }),
+        }
+    );
+    assert_eq!(app.input, "combined draft");
+    assert_eq!(target.database().snapshot().await?, latest.frontier);
+    app.active_mut().current_agent = "wrong target".into();
+    assert!(fixture_submission(&app).is_err());
+    app.active_mut().current_agent = InferenceFixture::AGENT.into();
+
+    let input = Box::pin(target.submit(app.input.clone(), choice.clone())).await?;
+    let cut = Box::pin(target.observe()).await?.defaults;
+    assert_eq!(cut.frontier, Snapshot::from([input.clone()]));
+    assert_eq!(cut.binding.intent_heads, [input].into());
+    let DefaultIntent::Agreed(value) = cut.intent else {
+        panic!("expected agreed defaults")
+    };
+    let saved = value.intent();
+    assert_eq!(saved.alias, Some("second"));
+    assert_eq!(saved.by_alias.len(), 1);
+    assert_eq!(saved.by_alias["second"].candidate, Some("t"));
+    assert_eq!(saved.by_alias["second"].reasoning, None);
+    let [wire] = target.requests() else {
+        panic!("expected exactly one recorded request")
+    };
+    assert_eq!(wire["model"], "synthetic-chat-o");
+    assert_eq!(wire["reasoning_effort"], "none");
+    assert!(wire.get("reasoning").is_none());
+    assert_eq!(
+        wire["messages"].as_array().unwrap().last().unwrap()["content"],
+        app.input
+    );
+
+    // The retained choice was made before this edit wrote a new intent head.
+    let failure = Box::pin(target.submit("stale draft".into(), choice))
+        .await
+        .unwrap_err();
+    assert!(
+        failure.to_string().contains("stale composer binding"),
+        "{failure}"
+    );
+    assert_eq!(target.database().snapshot().await?, cut.frontier);
+    assert_eq!(target.requests().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<()> {
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    for cancel in [false, true] {
+        let mut target = Box::pin(fixture(&mut app)).await?;
+        let original = Box::pin(install(&mut app, &target)).await?;
+        app.input = "one answer draft".into();
+        shift_tab(&mut app);
+        if cancel {
+            assert!(
+                input::handle_chat_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                    .is_none()
+            );
+        } else {
+            // Only the frontier changes: the one-answer request must not be
+            // rebound to the newer observation at extraction.
+            update_meta_on_db(target.database(), |meta| {
+                meta.name = Some("unrelated extension".into())
+            })
+            .await?;
+            assert_ne!(
+                Box::pin(install(&mut app, &target)).await?.frontier,
+                original.frontier
+            );
+        }
+        let before = target.database().snapshot().await?;
+        let choice = fixture_submission(&app)?;
+        assert_eq!(
+            choice,
+            if cancel {
+                Submission::Ordinary
+            } else {
+                Submission::OneCall {
+                    observed: original.clone(),
+                    request: AnswerRequest {
+                        mode: Mode::Prefer,
+                        alias: None,
+                        candidate: None,
+                        reasoning: Some(Reasoning::ProviderDefault),
+                    },
+                }
+            }
+        );
+        assert!(target.requests().is_empty());
+        assert_eq!(target.database().snapshot().await?, before);
+        assert_eq!(app.input, "one answer draft");
+        let input = Box::pin(target.submit(app.input.clone(), choice)).await?;
+        let cut = Box::pin(target.observe()).await?.defaults;
+        assert_eq!(cut.frontier, Snapshot::from([input]));
+        assert_eq!(cut.binding.intent_heads, original.binding.intent_heads);
+        let [wire] = target.requests() else {
+            panic!("expected exactly one recorded request")
+        };
+        assert_eq!(wire["model"], "synthetic-chat-o");
+        if cancel {
+            assert_eq!(wire["reasoning_effort"], "low");
+        } else {
+            assert!(wire.get("reasoning_effort").is_none(), "{wire}");
+        }
+    }
+    Ok(())
+}

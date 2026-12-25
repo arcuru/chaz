@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use chaz_core::inference::{
-    AgentInference, Composer, ComposerBinding, Draft, Intent, Mode, Preference, Reasoning,
+    AgentInference, Change, Composer, ComposerBinding, DefaultsPatch, Draft, Intent, Mode,
+    ObservedChoice, Preference, Reasoning,
 };
 use chaz_core::session::{PublishedSend as RecordedSend, parse_mentions};
 use eidetica::{Snapshot, entry::ID};
@@ -13,6 +14,8 @@ use super::{App, TuiMode};
 
 pub(super) mod client;
 mod models;
+#[cfg(all(test, unix))]
+mod submission_tests;
 #[cfg(test)]
 mod tests;
 pub(super) use models::{model_row_count, models_key, models_rows, scoped_models};
@@ -40,7 +43,8 @@ pub(super) struct State {
 #[derive(Clone, Default)]
 struct Pending {
     composer: Option<Composer>,
-    defaults: Option<models::DefaultEdit>,
+    defaults: Option<DefaultsPatch>,
+    observed: Option<ObservedChoice>,
 }
 
 impl State {
@@ -89,11 +93,31 @@ impl State {
 
 impl Pending {
     fn draft<'a>(&'a mut self, obs: &'a Observation) -> Option<Draft<'a>> {
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|o| o.binding != obs.binding)
+        {
+            return None;
+        }
         let intent = obs.intent(self.defaults.as_ref());
         let composer = self
             .composer
             .get_or_insert_with(|| Composer::new(obs.binding.clone(), obs.mode));
         composer.observe(&obs.binding, &obs.profile, &intent).ok()
+    }
+
+    fn track(&mut self, obs: &Observation) {
+        if self.defaults.is_some() || self.composer.as_ref().is_some_and(Composer::has_request) {
+            // Preserve the cut on which the explicit draft began, even if
+            // unrelated Session updates arrive before Keep or submission.
+            self.observed.get_or_insert_with(|| ObservedChoice {
+                binding: obs.binding.clone(),
+                frontier: obs.frontier.clone(),
+            });
+        } else {
+            self.observed = None;
+        }
     }
 }
 
@@ -112,6 +136,69 @@ fn editable(app: &App) -> bool {
         && ordinary_draft(app)
 }
 
+fn active_observation(app: &App, obs: &Observation) -> bool {
+    app.backend_available
+        && app.current().is_some_and(|tab| {
+            !tab.live.unbound
+                && !tab.live.worker_observer
+                && tab.job.is_none()
+                && tab.live.branch.is_none()
+                && tab.session_db.root_id() == &obs.binding.session
+                && tab.live.incarnation == obs.incarnation
+                && tab.current_agent == obs.target_name
+        })
+}
+
+/// Extract only in the disposable submission harness. No Enter path calls
+/// this; extracting does not consume the draft or touch the database.
+#[cfg(test)]
+fn fixture_submission(app: &App) -> anyhow::Result<chaz_core::inference::Submission> {
+    use anyhow::{Context, ensure};
+    use chaz_core::inference::Submission;
+
+    let state = &app.inference;
+    let obs = state
+        .observation
+        .as_ref()
+        .context("missing scoped observation")?;
+    ensure!(
+        editable(app) && active_observation(app, obs),
+        "draft is outside the observed Session or Agent"
+    );
+    let pending = &state.pending;
+    let one_call = pending
+        .composer
+        .as_ref()
+        .map(|composer| composer.owned_request(&obs.binding))
+        .transpose()?
+        .flatten();
+    match (&pending.defaults, one_call) {
+        (None, None) => Ok(Submission::Ordinary),
+        (edit, request) => {
+            let observed = pending
+                .observed
+                .clone()
+                .context("missing explicit draft binding")?;
+            ensure!(
+                observed.binding == obs.binding,
+                "stale explicit draft binding"
+            );
+            if let Some(edit) = edit {
+                Ok(Submission::Edit {
+                    observed,
+                    edit: edit.clone(),
+                    one_call: request,
+                })
+            } else {
+                Ok(Submission::OneCall {
+                    observed,
+                    request: request.context("missing answer request")?,
+                })
+            }
+        }
+    }
+}
+
 pub(super) fn reconcile(app: &mut App) {
     if app.mode == TuiMode::Settings(super::SettingsScope::Session)
         && !app.scoped_models_seen
@@ -125,17 +212,7 @@ pub(super) fn reconcile(app: &mut App) {
         app.inference.clear_pending();
         return;
     };
-    let valid = app.backend_available
-        && app.current().is_some_and(|tab| {
-            !tab.live.unbound
-                && !tab.live.worker_observer
-                && tab.job.is_none()
-                && tab.live.branch.is_none()
-                && tab.session_db.root_id() == &obs.binding.session
-                && tab.live.incarnation == obs.incarnation
-                && tab.current_agent == obs.target_name
-        });
-    if !valid {
+    if !active_observation(app, obs) {
         app.inference = State::default();
     } else if !ordinary_draft(app) {
         app.inference.clear_pending();
@@ -143,10 +220,15 @@ pub(super) fn reconcile(app: &mut App) {
 }
 
 pub(super) fn cycle(app: &mut App) {
-    if editable(app)
-        && let Some(mut draft) = app.inference.draft()
+    if !editable(app) {
+        return;
+    }
+    let state = &mut app.inference;
+    if let Some(obs) = state.observation.as_ref()
+        && let Some(mut draft) = state.pending.draft(obs)
     {
         draft.cycle_reasoning();
+        state.pending.track(obs);
     }
 }
 

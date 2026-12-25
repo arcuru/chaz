@@ -4,17 +4,11 @@ use crate::{
     session::history::DefaultIntent,
 };
 
-fn one_answer(draft: &mut Draft<'_>) -> anyhow::Result<intent::Request> {
+fn one_answer(draft: &mut Draft<'_>) -> anyhow::Result<AnswerRequest> {
     draft.select_candidate(Some("t"))?;
     draft.cycle_reasoning();
     draft.cycle_reasoning();
-    let request = draft.pending().context("missing composed request")?;
-    Ok(intent::Request {
-        mode: request.mode,
-        alias: request.alias.map(str::to_owned),
-        candidate: request.settings.candidate.map(str::to_owned),
-        reasoning: request.settings.reasoning,
-    })
+    Ok(draft.pending().context("missing composed request")?.into())
 }
 
 #[tokio::test]
@@ -82,7 +76,7 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
         one_answer(&mut draft)?
     };
     assert_eq!(
-        serde_json::to_value(&expected)?,
+        serde_json::to_value(intent::Request::from(expected.clone()))?,
         json!({
             "mode": "require", "candidate": "t", "reasoning": {"effort": "none"}
         })
@@ -178,7 +172,7 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
         let key = recorder.call_id(0);
         let (_, inherited, accepted_request) =
             Box::pin(history.accepted_selection(&input, &agent, &key)).await?;
-        assert_eq!(accepted_request, request);
+        assert_eq!(accepted_request, request.map(intent::Request::from));
         assert_eq!(inherited, defaults);
         Box::pin(execute(
             &shared,

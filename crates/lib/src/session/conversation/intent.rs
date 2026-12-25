@@ -4,8 +4,14 @@
 mod value;
 
 use super::{Ancestry, ConversationError as Error, Result, atom};
-use crate::native_doc::{decode_field_key, field_key};
 #[cfg(test)]
+pub(in crate::session) use crate::inference::Change;
+#[cfg(test)]
+pub(in crate::session) use crate::inference::SettingsPatch;
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+pub(in crate::session) use crate::inference::{DefaultsPatch as Patch, ObservedChoice};
+use crate::native_doc::{decode_field_key, field_key};
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 use crate::{inference::ComposerBinding, session::Session};
 use eidetica::{
     Database, Snapshot, Transaction,
@@ -18,8 +24,6 @@ pub(in crate::session) use value::Request;
 #[cfg(test)]
 pub(crate) use value::Settings;
 pub use value::Value;
-#[cfg(test)]
-pub(in crate::session) use value::{Change, Patch, SettingsPatch};
 
 pub(in crate::session) const STORE: &str = "conversation_inference_intent_v1";
 pub(in crate::session) struct IntentStore(pub(in crate::session) DocStore);
@@ -66,7 +70,7 @@ impl Heads {
         Ok(value)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     fn matches(&self, binding: &ComposerBinding, db: &Database, agent: &ID, pin: &ID) -> bool {
         &binding.session == db.root_id()
             && &binding.agent == agent
@@ -75,16 +79,17 @@ impl Heads {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(in crate::session) async fn read_at(db: &Database, at: &Snapshot, agent: &ID) -> Result<Heads> {
     Ok(read_choice_at(db, at, agent).await?.1)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 async fn read_choice_at(db: &Database, at: &Snapshot, agent: &ID) -> Result<(ID, Heads)> {
     let history = Box::pin(Session::history_at(db, at)).await?;
-    let (pin, _) = Box::pin(history.agent_pin(agent))
-        .await?
+    let read = Box::pin(history.fixture_read()).await?;
+    let (pin, _) = read
+        .agent_pin(&agent.to_string())?
         .ok_or_else(|| Error::Missing("Agent is not pinned in this Session".into()))?;
     let ancestry = Ancestry::load(db, at).await?;
     Ok((pin.clone(), heads(db, at, agent, &ancestry).await?))
@@ -119,32 +124,11 @@ pub(super) async fn heads(
 }
 
 #[cfg(test)]
-#[derive(Default)]
-pub(in crate::session) enum Submission {
-    #[default]
-    Ordinary,
-    Edit {
-        observed: ObservedChoice,
-        edit: Edit,
-        one_call: Option<Request>,
-    },
-    OneCall {
-        observed: ObservedChoice,
-        request: Request,
-    },
-}
+pub(in crate::session) type Submission = crate::inference::Submission<Edit>;
 
-/// The client's choice and the verified history cut it came from. Neither
-/// one alone authorizes substituting the client's pin for the host's pin.
-#[cfg(test)]
-#[derive(Clone)]
-pub(in crate::session) struct ObservedChoice {
-    pub(in crate::session) binding: ComposerBinding,
-    pub(in crate::session) frontier: Snapshot,
-}
-
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl ObservedChoice {
+    #[cfg(test)]
     pub(in crate::session) async fn read_at(
         db: &Database,
         at: &Snapshot,
@@ -188,7 +172,7 @@ impl ObservedChoice {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl super::ConversationRead {
     pub(in crate::session) fn addressed_input(
         &self,
@@ -207,17 +191,25 @@ impl super::ConversationRead {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(in crate::session) enum Edit {
     Patch(Patch),
     // Never apply a partial patch to an arbitrary winner of a conflict.
+    #[cfg(test)]
     Resolve(Value),
+}
+
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+impl From<Patch> for Edit {
+    fn from(patch: Patch) -> Self {
+        Self::Patch(patch)
+    }
 }
 
 /// Stage once in the host's input transaction at `at`, returning the default
 /// for that input. The caller owns the commit and supplies the addressed
 /// Agent's heads validated at the input's parents.
-#[cfg(test)]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 pub(in crate::session) async fn stage(
     db: &Database,
     txn: &Transaction,
@@ -239,6 +231,7 @@ pub(in crate::session) async fn stage(
             }
             next
         }
+        #[cfg(test)]
         Edit::Resolve(value) => {
             if heads.agreed().is_ok() {
                 return Err(Error::InvalidScope("no Agent intent conflict".into()));
