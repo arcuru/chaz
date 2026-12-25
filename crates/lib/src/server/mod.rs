@@ -304,12 +304,15 @@ pub(crate) fn bridge_home_to_migrate(
         .then(|| home_str.to_string())
 }
 
+pub(crate) mod worker_send;
+use worker_send::WorkerPrompt;
+
 /// Per-session runtime state needed for agent processing.
 /// Keyed by `session_db_id` in `Server::sessions`.
 struct SessionRuntime {
     backend: BackendManager,
     agent_override: Option<String>,
-    worker_prompt: Option<String>,
+    worker_prompt: Option<WorkerPrompt>,
     /// Resolved spawn-time model override for a Worker child session
     /// (template → preset → inline). `None` keeps the session/agent default.
     worker_model: Option<String>,
@@ -328,7 +331,7 @@ struct SessionRuntime {
 
 /// Context for spawned agent tasks (call depth, tool scope, completion signal).
 struct SpawnContext {
-    worker_prompt: Option<String>,
+    worker_prompt: Option<WorkerPrompt>,
     /// Resolved spawn-time model override for the Worker child
     /// (`register_worker_request` is the only producer).
     worker_model: Option<String>,
@@ -612,6 +615,7 @@ pub struct Server {
     prompt_cache: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Per-session runtime state keyed by session_db_id
     sessions: Arc<Mutex<HashMap<String, SessionRuntime>>>,
+    completed_workers: worker_send::CompletedWorkers,
     /// Serialize registration through initialization, including repeat callers
     /// that would otherwise skip an in-progress runtime claim under Auto.
     registration_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -792,6 +796,7 @@ impl Server {
             model_fetch_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             prompt_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            completed_workers: Default::default(),
             registration_locks: Mutex::new(HashMap::new()),
             watched: Arc::new(Mutex::new(std::collections::HashSet::new())),
             processing: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -1911,8 +1916,15 @@ impl Server {
     ) -> anyhow::Result<()> {
         let session_db_id = session_db.root_id().to_string();
 
+        Self::require_ordinary_session(session_db).await?;
         {
             let mut sessions = self.sessions.lock().await;
+            anyhow::ensure!(
+                sessions
+                    .get(&session_db_id)
+                    .is_none_or(|runtime| runtime.worker_prompt.is_none()),
+                "cannot replace a live Worker runtime"
+            );
             sessions.insert(
                 session_db_id.clone(),
                 SessionRuntime {
@@ -2045,7 +2057,16 @@ impl Server {
         if crate::session::jobs::is_job_session(session_db).await {
             anyhow::bail!("job session requires executor admission");
         }
+        Self::require_ordinary_session(session_db).await?;
         Session::ensure_turn_schema_baseline_from(session_db, None).await
+    }
+
+    async fn require_ordinary_session(session_db: &eidetica::Database) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !crate::session::workers::is_worker_session(session_db).await?,
+            "Worker session requires live executor admission; inspect its transcript instead"
+        );
+        Ok(())
     }
 
     /// Called with the per-session registration lock, after preparation and
@@ -2309,7 +2330,8 @@ impl Server {
         call_depth: usize,
         max_call_depth: usize,
         parent_tools: ScopedTools,
-        worker_prompt: String,
+        worker_system: String,
+        caller: &crate::tool::ToolContext,
         worker_model: Option<String>,
         worker_role_suffix: Option<String>,
     ) -> anyhow::Result<(
@@ -2342,6 +2364,7 @@ impl Server {
             let directive_id = Session::prepare_worker_directive_with_contract(
                 &child, parent, &spawn_id, directive, call.is_some(), contract,
             ).await?;
+            let worker_prompt = self.worker_scope(caller, &parent_tools, worker_system, parent, &spawn_id, &id, &directive_id, call.as_ref());
             if let Some(call) = call {
                 crate::session::worker_links::publish_spawn(parent, &child, &spawn_id, directive_id.clone(), call).await?;
             }
@@ -2349,7 +2372,7 @@ impl Server {
             info!(parent_session_db_id = %parent.root_id(), child_session_db_id = %id, "Published prepared Worker child");
             let result = self.install_child_runtime(
                 conversation, child.clone(), agent_name, backend, approval_tx,
-                call_depth, max_call_depth, parent_tools, Some(worker_prompt), worker_model, worker_role_suffix,
+                call_depth, max_call_depth, parent_tools.narrow(Some(&[])), Some(worker_prompt), worker_model, worker_role_suffix,
             ).await?;
             // Keep the explicit wake after setup. Generic resident adoption
             // always excludes spawn: sessions.
@@ -2374,7 +2397,7 @@ impl Server {
         call_depth: usize,
         max_call_depth: usize,
         parent_tools: ScopedTools,
-        worker_prompt: Option<String>,
+        worker_prompt: Option<WorkerPrompt>,
         worker_model: Option<String>,
         worker_role_suffix: Option<String>,
     ) -> anyhow::Result<(ConversationId, eidetica::Database, mpsc::Receiver<()>)> {
@@ -2545,8 +2568,29 @@ impl Server {
             .registry
             .open_session_with_signer(session_db_id)
             .await?;
+        // A durable Worker transcript (including a committed, unstarted
+        // Directive) cannot reconstruct its process-local issuance.
+        let marker = crate::db_kind::try_read_marker(&session_db).await?;
+        let source = marker.as_ref().and_then(|(kind, name)| {
+            (kind == crate::db_kind::KIND_SESSION).then_some(name.as_str())
+        });
+        let is_worker = crate::session::workers::is_worker_source(source);
+        let worker = if is_worker {
+            let Some(worker) = self
+                .sessions
+                .lock()
+                .await
+                .get(session_db_id)
+                .and_then(|runtime| runtime.worker_prompt.clone())
+            else {
+                return Ok(None);
+            };
+            Some(worker)
+        } else {
+            None
+        };
         Session::require_legacy_history(&session_db).await?;
-        let job_authority = if crate::session::jobs::is_job_session(&session_db).await {
+        let job_authority = if source.is_some_and(|name| name.starts_with("job-stage:")) {
             Some(
                 self.validate_accepted_job(&session_db)
                     .await?
@@ -2600,7 +2644,11 @@ impl Server {
             return Ok(None); // the lightweight waiter owns this reservation
         }
         let live_attempts = self.live_attempts.lock().await.clone();
-        let command = session.next_command_request(&live_attempts).await?;
+        let command = if is_worker {
+            None
+        } else {
+            session.next_command_request(&live_attempts).await?
+        };
         let queued = session
             .next_turn_request(|name| self.agents.get(name).is_some(), &live_attempts)
             .await?;
@@ -2609,7 +2657,8 @@ impl Server {
             .map(|(id, entry)| (id.clone(), entry.clone()));
         let agent_mention = match latest_session_entry {
             Some((entry_id, entry))
-                if entry.entry_type == EntryType::Message
+                if !is_worker
+                    && entry.entry_type == EntryType::Message
                     && self.agents.get(&entry.sender).is_some() =>
             {
                 match session
@@ -2665,7 +2714,8 @@ impl Server {
         }
         // An exact checkpointed wait from a previous process resumes before
         // newer work, just as its live turn would have kept the session busy.
-        if let Some((request, plan)) = self.find_resumable_wait(&session, &live_attempts).await
+        if !is_worker
+            && let Some((request, plan)) = self.find_resumable_wait(&session, &live_attempts).await
             && let Some(outcome) = self
                 .resume_checkpointed_wait(
                     session_db_id,
@@ -2683,6 +2733,12 @@ impl Server {
         let Some((request, existing_attempt_id)) = queued.or(agent_mention) else {
             return Ok(None);
         };
+        if let Some(worker) = &worker
+            && (request.entry.entry_type != EntryType::Directive
+                || !worker.permits(&request.id).await)
+        {
+            return Ok(None);
+        }
         if let Some(job) = &job_authority {
             let progress = crate::session::jobs::input::Progress::read(&session_db, job).await?;
             if progress.pending.is_some() {
@@ -2785,7 +2841,7 @@ impl Server {
         let (backend, agent_override, approval_tx, spawn_ctx) = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_db_id) {
-                Some(m) => (
+                Some(m) if !is_worker || m.worker_prompt.is_some() => (
                     m.backend.clone(),
                     m.agent_override.clone(),
                     m.approval_tx.clone(),
@@ -2807,7 +2863,7 @@ impl Server {
                         turns: self.turns.clone(),
                     },
                 ),
-                None => {
+                _ => {
                     // Session not registered for processing — clear lock and bail.
                     self.processing.lock().await.remove(session_db_id);
                     return Ok(None);
@@ -3814,7 +3870,10 @@ impl Server {
         // (possibly empty) from `spawn_worker`; a suffix without a prompt
         // still stands on its own rather than pulling the parent's prompt in.
         let mut system_prompt = match (
-            spawn.worker_prompt.clone(),
+            spawn
+                .worker_prompt
+                .as_ref()
+                .map(|worker| worker.system.clone()),
             spawn.worker_role_suffix.as_deref(),
         ) {
             (Some(prompt), Some(suffix)) if !suffix.trim().is_empty() => {
@@ -3829,11 +3888,23 @@ impl Server {
             (None, None) => agent.system_prompt.clone(),
         };
         let worker_model = spawn.worker_model.clone();
-        let default_model = agent.default_model.clone();
+        let default_model = if spawn.worker_prompt.is_some() {
+            None
+        } else {
+            agent.default_model.clone()
+        };
         let allowed_tools = agent.allowed_tools.clone();
         let session_capabilities = session.read_meta().await.capabilities;
         let agent_capabilities = agent.capabilities.clone();
         let mut agent_grants = agent.grants.clone();
+        let worker_scope = match &spawn.worker_prompt {
+            Some(worker) => {
+                worker
+                    .scope_for(&attempt.request_id, &mut agent_grants)
+                    .await
+            }
+            None => None,
+        };
         if let Some(job) = &spawn.job_authority {
             if job.parent_can_reply() {
                 system_prompt.push_str(r#"
@@ -4047,9 +4118,12 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             // when spawning a child, but `with_active_extensions` here
             // re-asserts the current session's set in case the parent was
             // built from a different lineage.
-            let mut scoped_tools = match spawn.parent_tools {
-                Some(parent) => parent.narrow(allowed_tools.as_deref()),
-                None => ScopedTools::new(tools, allowed_tools),
+            let mut scoped_tools = match (worker_scope.as_deref(), spawn.parent_tools) {
+                // Agent defaults (including opt-in exclusions) apply before the
+                // exact request ceiling. An omitted template still inherits.
+                (Some(names), _) => ScopedTools::new(tools, allowed_tools).narrow(Some(names)),
+                (None, Some(parent)) => parent.narrow(allowed_tools.as_deref()),
+                (None, None) => ScopedTools::new(tools, allowed_tools),
             }
             .with_matrix_history(matrix_history.is_some())
             .with_active_extensions(Some(active_extensions.clone()));
@@ -4091,6 +4165,12 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
             let allow_empty_reply;
             let require_final_reply;
             let result = 'dispatch: {
+            if spawn.worker_prompt.is_some() && worker_scope.is_none() {
+                recorder = make_recorder(None, None);
+                allow_empty_reply = false;
+                require_final_reply = false;
+                break 'dispatch Err(runtime::TurnError::Failed("Worker request no longer live".into()));
+            }
             let output_contract = if spawn.job_authority.is_some() || spawn.worker_prompt.is_some() {
                 let contract = async {
                     let txn = claim_db.new_transaction().await?;
@@ -4205,6 +4285,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 // that pins no model still budgets against its real window.
                 let session_model = meta
                     .resolve_model_for_agent(&agent_name)
+                    .filter(|_| spawn.worker_prompt.is_none())
                     .map(str::to_string);
                 let budget_model = budget_model_id(
                     &backend,
@@ -4229,6 +4310,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                     max_context_tokens,
                 );
                 let mut builder = ContextBuilder::from_history(&view, &agent_name, &system_prompt, &context_config);
+                if spawn.worker_prompt.is_some() {
+                    builder = builder.with_worker_directives();
+                }
                 if let Some(attachment) = &attachment {
                     builder = builder.with_attachment(attachment);
                 }
@@ -4476,7 +4560,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 );
             } else {
                 let late = branch_id.as_ref().and_then(|_| crate::session::jobs::job_terminal_for(final_entry.as_ref()));
-                if let Err(error) = recorder.complete(&mut s, final_entry, outbound).await {
+                // Settlement reads and writes job/Worker evidence through
+                // nested storage futures. Keep it off the executor poll stack.
+                if let Err(error) = Box::pin(recorder.complete(&mut s, final_entry, outbound)).await {
                     error!("Failed to complete turn attempt for {session_db_id}: {error}");
                     if let Some(terminal) = late
                         && let Err(error) = recorder.preserve_undelivered(&claim_db, terminal).await
@@ -4540,6 +4626,9 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 return;
             }
             live_attempts.lock().await.remove(&attempt.attempt_id);
+            if let Some(worker) = &spawn.worker_prompt && let Some(server) = server.upgrade() {
+                server.completed_workers.retain(worker, &attempt.request_id).await;
+            }
 
             spawn.turns.lock().await.remove(&session_db_id);
             {

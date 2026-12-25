@@ -1,7 +1,11 @@
 //! Nested rendering of the identified, snapshot-local tool projection.
 use super::*;
-use crate::bridge::tui::tool_activity::{ToolItem, ToolRun};
-use chaz_core::runtime::ToolResultOutcome;
+use crate::bridge::tui::{
+    Tab,
+    tool_activity::{ToolItem, ToolRun},
+    workers,
+};
+use chaz_core::{runtime::ToolResultOutcome, session::worker_links::WorkerSpawn};
 use serde_json::Value;
 
 type ToolLines = (
@@ -91,6 +95,64 @@ pub(super) fn payload(
     }
 }
 
+fn worker_request(item: &ToolItem) -> String {
+    let requested = serde_json::from_str::<Value>(&item.arguments).unwrap_or(Value::Null);
+    let text = |field| requested.get(field).and_then(Value::as_str);
+    if item.name == "worker_send" {
+        let mode = if requested.get("async").and_then(Value::as_bool) == Some(true) {
+            " (async)"
+        } else {
+            ""
+        };
+        let message = text("message").unwrap_or("message unavailable");
+        format!("Worker follow-up{mode} · requested: {message}")
+    } else {
+        let name = text("name").unwrap_or("unknown template");
+        let task = text("task").unwrap_or("assignment unavailable");
+        format!("Worker {name} · requested: {task}")
+    }
+}
+
+fn worker_status<'a>(tab: &'a Tab, turn: &WorkerSpawn) -> (String, Option<&'a str>) {
+    let evidence = tab
+        .live
+        .workers
+        .data
+        .evidence
+        .get(&workers::evidence_key(turn));
+    let (mut status, result) = match evidence {
+        Some(Ok(evidence)) => (
+            evidence.status(Utc::now()).to_string(),
+            evidence.result.as_ref().map(|e| e.content.as_str()),
+        ),
+        Some(Err(error)) => (format!("transcript unavailable: {error}"), None),
+        None => ("child evidence not loaded".into(), None),
+    };
+    if tab.live.workers.error.is_some() {
+        status.push_str(" · stale read");
+    }
+    (status, result)
+}
+
+pub(super) fn picker_turn_summary(tab: &Tab, turn: &WorkerSpawn) -> String {
+    let (mut summary, result) = worker_status(tab, turn);
+    if let Some(item) = tab
+        .live
+        .tool_activity
+        .items
+        .iter()
+        .find(|item| item.worker.as_ref() == Some(turn))
+    {
+        summary.push_str(" · ");
+        summary.push_str(&worker_request(item));
+    }
+    if let Some(result) = result {
+        summary.push_str(" · Child result: ");
+        summary.push_str(&preview(result, false));
+    }
+    summary.replace(['\n', '\r'], " ")
+}
+
 pub(super) fn render(
     tab: &super::super::Tab,
     index: usize,
@@ -123,7 +185,7 @@ pub(super) fn render(
                 run.lifecycle()
             ),
             if workers > 0 {
-                format!("  {workers} linked Workers · Open workers (Alt+W) · {counts}")
+                format!("  {workers} linked Worker turns · Open workers (Alt+W) · {counts}")
             } else {
                 format!("  {counts}")
             },
@@ -198,37 +260,15 @@ pub(super) fn render(
             Style::default().fg(theme::palette().tool)
         },
     )));
-    if let Some(spawn) = &item.worker {
-        let requested = serde_json::from_str::<Value>(&item.arguments).unwrap_or(Value::Null);
-        let name = requested
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown template");
-        let task = requested
-            .get("task")
-            .and_then(Value::as_str)
-            .unwrap_or("assignment unavailable");
+    if let Some(turn) = &item.worker {
         lines.push(Line::from(Span::styled(
-            clipped(&format!("    Worker {name} · requested: {task}"), width),
+            clipped(&format!("    {}", worker_request(item)), width),
             theme::dim(),
         )));
-        let evidence = tab.live.workers.data.evidence.get(&spawn.spawn_id);
-        let (status, result) = match evidence {
-            Some(Ok(evidence)) => (
-                evidence.status(Utc::now()).to_string(),
-                evidence.result.as_ref().map(|e| e.content.as_str()),
-            ),
-            Some(Err(error)) => (format!("transcript unavailable: {error}"), None),
-            None => ("child evidence not loaded".into(), None),
-        };
-        let stale = if tab.live.workers.error.is_some() {
-            " · stale read"
-        } else {
-            ""
-        };
+        let (status, result) = worker_status(tab, turn);
         clicks.push((lines.len(), ClickTarget::OpenWorker(index)));
         lines.push(Line::from(Span::styled(
-            clipped(&format!("    Open child · {status}{stale}"), width),
+            clipped(&format!("    Open child · {status}"), width),
             theme::accent(),
         )));
         if let Some(result) = result {

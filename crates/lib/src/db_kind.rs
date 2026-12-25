@@ -74,6 +74,25 @@ pub async fn read_marker(database: &Database) -> Option<(String, String)> {
     marker_in(&txn).await.ok()
 }
 
+/// Execution admission distinguishes an absent legacy marker from an
+/// unreadable or malformed marker. Read the pair from one store resolution.
+pub(crate) async fn try_read_marker(
+    database: &Database,
+) -> anyhow::Result<Option<(String, String)>> {
+    let txn = database.new_transaction().await?;
+    let doc = txn
+        .get_store::<DocStore>(META_STORE)
+        .await?
+        .get_all()
+        .await?;
+    let kind: Option<String> = doc.get(KIND_KEY).map(TryInto::try_into).transpose()?;
+    let name: Option<String> = doc
+        .get(DISPLAY_NAME_KEY)
+        .map(TryInto::try_into)
+        .transpose()?;
+    Ok(kind.zip(name))
+}
+
 /// Read the marker at the same frontier as the other inspected metadata.
 pub async fn read_marker_at(
     database: &Database,

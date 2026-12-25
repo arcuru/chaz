@@ -547,7 +547,7 @@ pub struct AgentConfig {
     pub tools: Option<Vec<String>>,
     /// Worker templates this Agent can invoke via `spawn_worker`. Lookup
     /// is per-Agent — Chaz's `researcher` is distinct from Scout's
-    /// `researcher`. A Worker is a configured one-shot LLM call with no
+    /// `researcher`. A Worker is a configured child session with no
     /// identity of its own; entries it writes are signed by this Agent's key.
     pub workers: Option<Vec<WorkerConfig>>,
     /// Maximum nested spawn depth (default: 10). Does not
@@ -586,7 +586,7 @@ pub struct AgentConfig {
 
 /// Configuration for a Worker template under an Agent.
 ///
-/// A **Worker** is a configured one-shot LLM call — a tool, from the
+/// A **Worker** is a configured child session — a tool, from the
 /// perspective of the Agent that invokes it. Workers have no identity,
 /// no keys, and no persistent state of their own; entries written
 /// during a Worker invocation are signed by the parent Agent's key.
@@ -604,7 +604,7 @@ pub struct WorkerConfig {
     /// Name of the Worker template. Unique within the parent Agent's
     /// `workers:` list. This is the name used as `spawn_worker(name=…)`.
     pub name: String,
-    /// System prompt string for this Worker's one-shot invocation.
+    /// System prompt for the initial Worker turn and follow-ups.
     pub system_prompt: Option<String>,
     /// Paths to files whose content is concatenated into the system prompt.
     pub system_prompt_files: Option<Vec<String>>,

@@ -65,19 +65,21 @@ Durable `job_wait` checkpoints keep their existing finite-policy wire format. Ex
 
 ```mermaid
 graph TD
-    REG[ToolRegistry<br/>9 tools] --> S1[ScopedTools: default<br/>all 9 tools]
+    REG[ToolRegistry<br/>10 tools] --> S1[ScopedTools: default<br/>9 tools, excluding worker_send]
     S1 -->|"narrow(['web_fetch', 'calculate', ...])"| S2[ScopedTools: researcher<br/>5 tools]
     S1 -->|"narrow(['shell', 'read_file', ...])"| S3[ScopedTools: coder<br/>4 tools]
 ```
 
-When agent A spawns agent B, B's tools are computed as the intersection of A's current scope and B's `allowed_tools`. This is transitive -- tools can only decrease down the spawn tree.
+An Agent with no explicit allowlist sees tools from active extensions and registered MCP tools, subject to the other scope filters, but not `worker_send`. That tool must be named explicitly and requires `core`. Resetting an Agent's `tools` to `null` restores the default scope; an omitted Worker template allowlist instead inherits its parent's effective scope.
+
+When agent A spawns agent B, B's tools are computed as the intersection of A's current scope and B's `allowed_tools`, with Agent jobs also excluding `spawn_worker` and `worker_send`. This is transitive: tools can only decrease down the spawn tree. A Worker follow-up applies the current parent invocation's restrictions as well as the concrete tool and grant ceilings captured at spawn.
 
 <!-- Code block ignored: struct definition for illustration -->
 
 ```rust,ignore
 struct ScopedTools {
     registry: Arc<ToolRegistry>,
-    allowed: Option<Vec<String>>,  // None = all tools; supports globs like "namespace__*"
+    allowed: Option<Vec<String>>,  // None = default scope; supports globs like "namespace__*"
 }
 
 impl ScopedTools {

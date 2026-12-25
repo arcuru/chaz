@@ -505,9 +505,7 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
             }
             if nav_valid {
                 if let Some(i) = app.tab_index_for(&tab.session_db_id) {
-                    if tab.scroll_offset == u16::MAX {
-                        app.tabs[i].scroll_offset = u16::MAX;
-                    }
+                    app.tabs[i].live.jump_worker_directive = tab.live.jump_worker_directive.take();
                     if let Some(call) = tab.live.jump_call.take() {
                         workers::focus(&mut app.tabs[i], call);
                     }

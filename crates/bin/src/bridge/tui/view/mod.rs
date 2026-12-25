@@ -967,7 +967,19 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         inner_width,
     );
     let jump_call = app.active_mut().live.jump_call.take();
-    let jump_reply = app.active_mut().live.jump_reply.take();
+    let tab = app.active_mut();
+    // A previously open Worker tab may still be catching up to the verified
+    // Directive. Keep the jump until that immutable row can be rendered.
+    let jump_entry = if tab
+        .live
+        .jump_worker_directive
+        .as_ref()
+        .is_some_and(|id| tab.live.render.entry_offsets.contains_key(id))
+    {
+        tab.live.jump_worker_directive.take()
+    } else {
+        tab.live.jump_reply.take()
+    };
     let tab = app.active();
     let activity = tab
         .job
@@ -1073,8 +1085,8 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     // the new top. Persist the clamp so down-scroll responds immediately rather
     // than paying off thousands of invisible rows before the viewport moves.
     let max_scroll = content_height.saturating_sub(messages_height);
-    if let Some(reply) = jump_reply
-        && let Some(offset) = cache.message_offsets.get(&reply)
+    if let Some(entry) = jump_entry
+        && let Some(offset) = cache.entry_offsets.get(&entry)
     {
         scroll_offset = max_scroll.saturating_sub(*offset).min(u16::MAX as usize) as u16;
     }
@@ -1561,7 +1573,7 @@ pub(super) struct TranscriptCache {
     /// trailing element holds the total. Mirrors ratatui's word wrap by
     /// probing each line on its own, which is how `Paragraph` wraps.
     offsets: Vec<usize>,
-    message_offsets: HashMap<String, usize>,
+    entry_offsets: HashMap<String, usize>,
     pub(super) copy_text: super::selection::CopyText,
     markdown: MarkdownCache,
 }
@@ -1710,14 +1722,14 @@ fn refresh_transcript(
         previous = HashMap::new();
     }
     let mut markdown = MarkdownCache::default();
-    let mut message_offsets = HashMap::new();
+    let mut entry_offsets = HashMap::new();
     let (lines, clicks, sources) = build_transcript(
         tab,
         agent_names,
         debug_mode,
         expand_all,
         width,
-        &mut message_offsets,
+        &mut entry_offsets,
         |index, source| markdown.project(&mut previous, index, source, width),
     );
     let mut offsets = Vec::with_capacity(lines.len() + 1);
@@ -1731,7 +1743,7 @@ fn refresh_transcript(
     for (line, indent, text) in sources {
         copy_text.add_indented(line, offsets[line], &text, width, indent);
     }
-    for line in message_offsets.values_mut() {
+    for line in entry_offsets.values_mut() {
         *line = offsets[*line];
     }
     tab.live.render = TranscriptCache {
@@ -1739,7 +1751,7 @@ fn refresh_transcript(
         lines,
         clicks,
         offsets,
-        message_offsets,
+        entry_offsets,
         copy_text,
         markdown,
     };
@@ -1752,7 +1764,7 @@ fn build_transcript(
     debug_mode: bool,
     expand_all: bool,
     inner_width: u16,
-    message_lines: &mut HashMap<String, usize>,
+    entry_lines: &mut HashMap<String, usize>,
     mut markdown: impl FnMut(usize, &str) -> MarkdownRows,
 ) -> (
     Vec<Line<'static>>,
@@ -1888,7 +1900,7 @@ fn build_transcript(
                 if entry.entry_type == EntryType::Message
                     && let Some(id) = tab.live.entry_ids.get(entry_idx).and_then(Option::as_ref)
                 {
-                    message_lines.insert(id.clone(), lines.len());
+                    entry_lines.insert(id.clone(), lines.len());
                 }
                 lines.push(Line::from(vec![Span::styled(label, sender_style)]));
 
@@ -1947,6 +1959,9 @@ fn build_transcript(
             // Directives, ToolCall, ToolResult are collapsible. Per-entry
             // override flips the session's default (`expand_all`).
             EntryType::Directive => {
+                if let Some(id) = tab.live.entry_ids.get(entry_idx).and_then(Option::as_ref) {
+                    entry_lines.insert(id.clone(), lines.len());
+                }
                 let expanded = expand_all != tab.expanded_entries.contains(&entry_idx);
                 let icon = if expanded { "▾" } else { "▸" };
                 let first = entry.content.lines().next().unwrap_or("");
@@ -2359,6 +2374,10 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         let current_session_db_id = app.current().map(|tab| tab.session_db_id.clone());
         let now = Utc::now();
+        let parent = app
+            .workers_filter
+            .as_deref()
+            .and_then(|id| app.tab_index_for(id));
         for i in window.rows() {
             let info = &app.session_list[i];
             let is_selected = i + 1 == app.picker_index;
@@ -2394,7 +2413,13 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
             // loaded only for rows visible in the picker viewport.
             let row_error = app.session_row_errors.contains_key(&info.session_db_id);
             let stale_suffix = if row_error { " ⚠ metadata stale" } else { "" };
-            let header = if info.loaded {
+            let turn = app.worker_groups.turns.get(i);
+            let header = if turn.is_some() {
+                format!(
+                    "{marker}Worker turn #{} · {title}{current_marker}{closed_suffix}{stale_suffix}",
+                    i + 1
+                )
+            } else if info.loaded {
                 format!(
                     "{marker}{branch}{title}{current_marker} [{bridge}] {agent_str} • {age}{closed_suffix}{stale_suffix}"
                 )
@@ -2441,7 +2466,11 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
             // The row's second line carries the browse-only description, if
             // any; it stays blank otherwise so row height is unchanged.
             let note = app.worker_groups.notes.get(&info.session_db_id);
-            match note.or(info.description.as_ref()) {
+            let summary = turn
+                .zip(parent)
+                .filter(|_| note.is_none())
+                .map(|(turn, parent)| tool_activity::picker_turn_summary(&app.tabs[parent], turn));
+            match summary.as_ref().or(note).or(info.description.as_ref()) {
                 Some(description) => {
                     // Clip by terminal cells after the indent so wide text
                     // still ends in an ellipsis instead of being cut silently.
@@ -4557,7 +4586,7 @@ mod transcript_tests {
             let fresh = &tab.live.render;
             assert_eq!(cached.lines, fresh.lines);
             assert_eq!(cached.offsets, fresh.offsets);
-            assert_eq!(cached.message_offsets, fresh.message_offsets);
+            assert_eq!(cached.entry_offsets, fresh.entry_offsets);
             assert_eq!(cached.copy_text, fresh.copy_text);
             tab.live.render = cached;
         };
