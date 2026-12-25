@@ -174,10 +174,14 @@ mod tests {
         let (_instance, _account, db) = test_session_db().await;
         let root = db.snapshot().await?;
         let retained_map = r#"{ "agent": "override" }"#;
+        let retained_reasoning = r#"{ "[\"openrouter\",\"anthropic/o\"]": "none", "[\"openrouter\",\"anthropic/t\"]": null }"#;
         let txn = db.new_transaction_at(&root).await?;
         let store = txn.get_store::<DocStore>(META_STORE).await?;
         store.set_string("model", "legacy").await?;
         store.set_string("agent_models", retained_map).await?;
+        store
+            .set_string("reasoning_overrides", retained_reasoning)
+            .await?;
         let seeded = Snapshot::from([txn.commit().await?]);
         let txn = db.new_transaction_at(&seeded).await?;
         staging::stage_settings_descriptor(&txn, &db, &root).await?;
@@ -219,7 +223,7 @@ mod tests {
         let entry = db.get_entry(tip).await?;
         assert_eq!(entry.parents()?, cut.tips());
         let delta = atom::decode_doc(entry.data(META_STORE)?)?;
-        for key in ["model", "agent_models"] {
+        for key in ["model", "agent_models", "reasoning_overrides"] {
             assert!(delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key));
         }
         let txn = db.new_transaction_at(&after).await?;
@@ -227,6 +231,10 @@ mod tests {
         assert_eq!(store.get_string("description").await?, "unrelated");
         assert_eq!(store.get_string("model").await?, "legacy");
         assert_eq!(store.get_string("agent_models").await?, retained_map);
+        assert_eq!(
+            store.get_string("reasoning_overrides").await?,
+            retained_reasoning
+        );
         Ok(())
     }
 

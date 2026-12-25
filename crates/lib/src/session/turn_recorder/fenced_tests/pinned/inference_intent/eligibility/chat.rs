@@ -21,6 +21,7 @@ mod tools;
 
 const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
+const RETAINED_REASONING: &str = r#"{ "[\"openrouter\",\"anthropic/o\"]": "high" }"#;
 const RESPONSES_O: &str = "synthetic-responses-o";
 const RESPONSES_T: &str = "synthetic-responses-t";
 use recording::{OPAQUE, Return, require_current_home};
@@ -424,17 +425,28 @@ async fn setup_fixture(
     let (agent, member) = create_agent_db(&mut user, AGENT, initial, &AgentMeta::default()).await?;
     drop(user);
     let missing_pin = problem == Some("missing-activation-pin");
-    if problem == Some("descriptor") || missing_pin || unprofiled {
-        // Keep the deliberately old or incomplete pairs for refusal tests.
+    let retained_reasoning = problem == Some("legacy-reasoning-baseline");
+    if problem == Some("descriptor") || missing_pin || unprofiled || retained_reasoning {
+        // Build special-case history without widening the fresh-root pairing API.
         let (_, reference) = agent
             .read_config_bound(&agent.database().snapshot().await?)
             .await?;
-        let at = db.snapshot().await?;
+        let root = db.snapshot().await?;
+        let at = if retained_reasoning {
+            let txn = db.new_transaction_at(&root).await?;
+            txn.get_store::<DocStore>(crate::session::META_STORE)
+                .await?
+                .set_string("reasoning_overrides", RETAINED_REASONING)
+                .await?;
+            Snapshot::from([txn.commit().await?])
+        } else {
+            root.clone()
+        };
         let txn = db.new_transaction_at(&at).await?;
         if problem == Some("descriptor") {
             crate::session::conversation::staging::stage_pinned_descriptor(&txn, &db, &at).await?;
         } else {
-            stage_settings_descriptor(&txn, &db, &at).await?;
+            stage_settings_descriptor(&txn, &db, &root).await?;
         }
         if !missing_pin {
             pins::stage(&txn, reference.clone(), false).await?;

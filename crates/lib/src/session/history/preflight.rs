@@ -180,8 +180,9 @@ impl HistoryRead<'_> {
                 .with_context(|| format!("invalid Session metadata delta at {id}"))?;
             ensure!(!delta.is_atomic(), "atomic Session metadata delta at {id}");
             // A signed write or tombstone matters even if a later edit restores
-            // the effective value.
-            for key in ["model", "agent_models"] {
+            // the effective value. Include reasoning pins authored by older
+            // clients even though the current metadata writer omits that field.
+            for key in ["model", "agent_models", "reasoning_overrides"] {
                 ensure!(
                     delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key),
                     "legacy Session {key} write at {id}"

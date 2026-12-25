@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agent_db::CONFIG_STORE, session::META_STORE};
+use crate::{
+    agent_db::CONFIG_STORE,
+    session::{META_STORE, conversation::atom},
+};
 
 #[derive(Clone, Copy)]
 enum Drift {
@@ -46,6 +49,124 @@ async fn pinned_fixture_chat_refuses_restored_legacy_session_model() -> anyhow::
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_restored_legacy_session_agent_models() -> anyhow::Result<()> {
     Box::pin(exercise_drift(Drift::SessionAgentModels)).await
+}
+
+enum LegacyReasoningEdit {
+    Set,
+    Delete,
+    Restore,
+    Unchanged,
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_set_legacy_session_reasoning() -> anyhow::Result<()> {
+    Box::pin(exercise_legacy_reasoning(LegacyReasoningEdit::Set)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_deleted_legacy_session_reasoning() -> anyhow::Result<()> {
+    Box::pin(exercise_legacy_reasoning(LegacyReasoningEdit::Delete)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_restored_legacy_session_reasoning() -> anyhow::Result<()> {
+    Box::pin(exercise_legacy_reasoning(LegacyReasoningEdit::Restore)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_allows_preboundary_legacy_session_reasoning() -> anyhow::Result<()> {
+    Box::pin(exercise_legacy_reasoning(LegacyReasoningEdit::Unchanged)).await
+}
+
+async fn exercise_legacy_reasoning(edit: LegacyReasoningEdit) -> anyhow::Result<()> {
+    const KEY: &str = "reasoning_overrides";
+    const REVISED: &str = r#"{ "[\"openrouter\",\"anthropic/o\"]": "none" }"#;
+    let disk = tempfile::tempdir()?;
+    let problem =
+        (!matches!(edit, LegacyReasoningEdit::Set)).then_some("legacy-reasoning-baseline");
+    let (shared, db, agent, x) =
+        Box::pin(setup_fixture(&disk, Binding::OpenRouter, problem)).await?;
+    let root = db.root_id().clone();
+    let agent_id = agent.id();
+
+    let offending = if matches!(edit, LegacyReasoningEdit::Unchanged) {
+        None
+    } else {
+        let value = (!matches!(edit, LegacyReasoningEdit::Delete)).then_some(REVISED);
+        raw_session_edit(&db, KEY, value).await?;
+        let entry = db.get_entry(&db.snapshot().await?.tips()[0]).await?;
+        let delta = atom::decode_doc(entry.data(META_STORE)?)?;
+        assert_eq!(delta.get_literal(KEY).and_then(|v| v.as_text()), value);
+        assert_eq!(delta.is_tombstone_literal(KEY), value.is_none());
+        for key in ["model", "agent_models"] {
+            assert!(delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key));
+        }
+        if matches!(edit, LegacyReasoningEdit::Restore) {
+            raw_session_edit(&db, KEY, Some(RETAINED_REASONING)).await?;
+        }
+        Some(entry)
+    };
+    update_meta_on_db(&db, |meta| meta.description = Some("unrelated edit".into())).await?;
+    drop((agent, db, shared));
+
+    let shared = reopen(&disk).await;
+    let user = shared.login_account("test", "test-password").await?;
+    let db = user.open_database(&root).await?;
+    let agent = AgentDb::from_database(user.open_database(&agent_id).await?);
+    let txn = db.new_transaction().await?;
+    let meta = txn.get_store::<DocStore>(META_STORE).await?;
+    assert_eq!(meta.get_string("description").await?, "unrelated edit");
+    match edit {
+        LegacyReasoningEdit::Set => assert_eq!(meta.get_string(KEY).await?, REVISED),
+        LegacyReasoningEdit::Delete => {
+            assert!(meta.get_string(KEY).await.unwrap_err().is_not_found())
+        }
+        LegacyReasoningEdit::Restore | LegacyReasoningEdit::Unchanged => {
+            assert_eq!(meta.get_string(KEY).await?, RETAINED_REASONING);
+        }
+    }
+    let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
+    if let Some(entry) = offending {
+        let id = entry.id_ref();
+        Box::pin(assert_dispatch_refused(
+            &shared,
+            &db,
+            &agent,
+            &x,
+            &input,
+            &recorder,
+            &format!("legacy Session {KEY} write at {id}"),
+        ))
+        .await?;
+        assert_eq!(
+            db.get_entry(id).await?.data(META_STORE)?,
+            entry.data(META_STORE)?
+        );
+    } else {
+        let mut stub = Stub::default();
+        Box::pin(execute(
+            &shared,
+            &agent,
+            &x,
+            &input,
+            &recorder,
+            &mut stub,
+            Admission::Single,
+        ))
+        .await?;
+        assert_eq!(stub.requests.len(), 1);
+        assert_eq!(stub.requests[0]["model"], O);
+        assert!(stub.requests[0].get("reasoning").is_none());
+        assert_eq!(
+            Session::history(&db)
+                .await?
+                .conversation_accounting()
+                .await?
+                .len(),
+            1
+        );
+    }
+    Ok(())
 }
 
 async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
