@@ -1167,6 +1167,7 @@ pub(crate) async fn pinned_chat_fixture(
     base: &str,
     messages: &[RuntimeMessage],
     cache: &CacheOptions,
+    tools: &[ToolDefinition],
 ) -> anyhow::Result<Value> {
     use crate::{
         config::{BackendType, ModelApi},
@@ -1179,6 +1180,39 @@ pub(crate) async fn pinned_chat_fixture(
         resolved.fallback.is_none(),
         "pinned fixture rejects fallback"
     );
+    let first_tool_message = messages.iter().position(|message| {
+        matches!(
+            message,
+            RuntimeMessage::AssistantToolCalls { .. } | RuntimeMessage::ToolResult { .. }
+        )
+    });
+    let tool = match tools {
+        [] => None,
+        [tool] => {
+            anyhow::ensure!(
+                candidate.backend_id == "openrouter"
+                    && model == "anthropic/o"
+                    && candidate.api == ModelApi::ChatCompletions
+                    && candidate.reasoning_dialect == Dialect::Object
+                    && candidate.tools == Some(true)
+                    && tool.strict,
+                "invalid tool replay: unsupported binding or non-strict tool"
+            );
+            if let Some(start) = first_tool_message {
+                anyhow::ensure!(
+                    matches!(
+                        &messages[start..],
+                        [RuntimeMessage::AssistantToolCalls { tool_calls, .. }, RuntimeMessage::ToolResult { call_id, .. }]
+                            if matches!(tool_calls.as_slice(), [call]
+                                if call.name == tool.name && !call_id.is_empty() && &call.id == call_id)
+                    ),
+                    "invalid tool replay: expected one trailing call and matching result"
+                );
+            }
+            Some(tool)
+        }
+        _ => anyhow::bail!("invalid tool replay: expected exactly one tool"),
+    };
     anyhow::ensure!(
         candidate.api == ModelApi::ChatCompletions,
         "unsupported pinned Chat fixture binding"
@@ -1221,10 +1255,7 @@ pub(crate) async fn pinned_chat_fixture(
         "wrong cache anchors for pinned Chat fixture binding"
     );
     anyhow::ensure!(
-        !messages.iter().any(|message| matches!(
-            message,
-            RuntimeMessage::AssistantToolCalls { .. } | RuntimeMessage::ToolResult { .. }
-        )),
+        tool.is_some() || first_tool_message.is_none(),
         "pinned fixture does not support tool messages"
     );
     let mut backend = Backend::new(BackendType::OpenAICompatible);
@@ -1233,10 +1264,25 @@ pub(crate) async fn pinned_chat_fixture(
     backend.chat_token_limit = token_limit;
     let secrets = crate::test_support::empty_secrets().await;
     let adapter = OpenAI::new(&backend, &secrets);
-    let mut request = adapter.build_chat_request(messages, &[], model, cache, resolved.reasoning);
+    let mut request = adapter.build_chat_request(messages, tools, model, cache, resolved.reasoning);
     request.set_output_limit(backend.chat_token_limit, Some(max_tokens));
 
     let wire = serde_json::to_value(request)?;
+    if let Some(tool) = tool {
+        anyhow::ensure!(
+            wire["tools"]
+                == serde_json::json!([{
+                    "type": "function",
+                    "function": {
+                        "strict": true,
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                }]),
+            "invalid tool replay: serialized tool does not match the strict definition"
+        );
+    }
     if !anchors.is_empty() {
         let latest_user = messages
             .iter()

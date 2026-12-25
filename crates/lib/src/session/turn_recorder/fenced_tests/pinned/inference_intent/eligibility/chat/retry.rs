@@ -250,13 +250,9 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
         return Ok(());
     }
     assert_eq!(expected_slots.as_deref(), Some(slots.as_slice()));
-    use crate::session::conversation::{FactId, atom};
     let publication = db.get_entry(&history.snapshot().tips()[0]).await?;
-    let delta = atom::decode_doc(publication.data("conversation_provenance_v1")?)?;
-    let (_, record) = delta.iter().next().unwrap();
-    let completion: Value = atom::decode(record.as_text().unwrap())?;
-    let fact: FactId =
-        serde_json::from_value(completion["observation"]["completion"]["response"].clone())?;
+    let fact =
+        serde_json::from_value(observation(&publication)?["completion"]["response"].clone())?;
     assert_eq!(
         history.response_transport(&fact).await?,
         Some((&key, attempt.as_str(), 1))
@@ -288,7 +284,12 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn assert_controls(call: &CallInput, wire: &Value, switched: bool, explicit_effort: bool) {
+pub(super) fn assert_controls(
+    call: &CallInput,
+    wire: &Value,
+    switched: bool,
+    explicit_effort: bool,
+) {
     let (candidate, model, window, ceiling) = if switched {
         ("t", T, 128_000, 128_000)
     } else {

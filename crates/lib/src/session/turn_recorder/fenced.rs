@@ -359,7 +359,7 @@ impl TurnRecorder {
             .pinned
             .as_ref()
             .and_then(|pin| pin.applied.as_ref())
-            .map(|used| used.api())
+            .map(|(used, _)| used.api())
             .transpose()?;
         let api = call
             .api
@@ -423,10 +423,10 @@ impl TurnRecorder {
                 staged.requires_call_settings() == applied.is_some(),
                 "wrong fixture settings descriptor"
             );
-            if let Some(used) = applied {
+            if let Some((used, serialized_tools)) = applied {
                 ensure!(
                     fixture_api == Some(api)
-                        && call.tools.is_empty()
+                        && call.tools == serialized_tools.as_slice()
                         && call.cache == &used.cache
                         && call.observation.requested_model == used.requested_model
                         && call.observation.request_budget_tokens
@@ -732,7 +732,7 @@ impl TurnRecorder {
                 let op = match &mut state.pinned {
                     #[cfg(test)]
                     Some(pin) if pin.applied.is_some() => {
-                        let used = pin.applied.take().unwrap();
+                        let (used, _) = pin.applied.take().unwrap();
                         let input = pin.selection.take().context("missing prepared input")?;
                         ensure!(
                             input.call == call && observed.requested_model == used.requested_model,

@@ -11,7 +11,10 @@ pub(super) struct PinnedTurn {
     pub(super) model: Option<Execution>,
     pub(super) selection: Option<crate::session::CallInput>,
     #[cfg(test)]
-    pub(super) applied: Option<crate::session::conversation::settings::Settings>,
+    pub(super) applied: Option<(
+        crate::session::conversation::settings::Settings,
+        Vec<crate::tool::ToolDefinition>,
+    )>,
     #[cfg(all(test, unix))]
     pub(super) retry: Option<ID>,
     pub(super) tool: Option<(u64, usize, Execution)>,
@@ -151,7 +154,8 @@ impl TurnRecorder {
         let observed = state.pending.take().context("no pending transport")?;
         let pin = state.pinned.as_mut().context("missing pin")?;
         let exec = pin.model.take().context("missing execution")?;
-        let used = pin.applied.take().context("missing controls")?;
+        let (used, tools) = pin.applied.take().context("missing controls")?;
+        ensure!(tools.is_empty(), "tool transport cannot retry");
         let input = pin.selection.take().context("missing selection")?;
         let call = self.call_id(0);
         ensure!(
@@ -172,6 +176,7 @@ impl TurnRecorder {
     pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
         &self,
         used: crate::session::conversation::settings::Settings,
+        tools: &[crate::tool::ToolDefinition],
     ) -> anyhow::Result<()> {
         let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
         let pin = state.pinned.as_mut().context("missing pin")?;
@@ -179,7 +184,15 @@ impl TurnRecorder {
             pin.model.is_some() && pin.applied.is_none() && pin.selection.is_none(),
             "wrong or repeated fixture preparation"
         );
-        pin.applied = Some(used);
+        ensure!(
+            tools.is_empty()
+                || (pin.retry.is_none()
+                    && used.api()? == crate::config::ModelApi::ChatCompletions
+                    && used.candidate_id == "o"
+                    && tools.len() == 1),
+            "unsupported fixture tools"
+        );
+        pin.applied = Some((used, tools.to_vec()));
         Ok(())
     }
 }
