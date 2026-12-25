@@ -315,6 +315,7 @@ fn portable_profile(
     Ok((profile, review, unknown))
 }
 
+mod fixture_import;
 mod private_import;
 mod session;
 mod tests;

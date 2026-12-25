@@ -22,7 +22,7 @@ type Selection = (AgentDbConfig, intent::Value, Option<intent::Request>);
 impl super::Session {
     /// Pair two disposable local databases. Only the Session is written; this
     /// is one Session commit, not a cross-database transaction or writer fence.
-    pub(in crate::session) async fn initialize_fixture_pair(
+    pub(crate) async fn initialize_fixture_pair(
         db: &Database,
         agent: &AgentDb,
     ) -> anyhow::Result<()> {
@@ -104,7 +104,7 @@ impl HistoryRead<'_> {
     /// Verify the original pair without accepting input or repairing history.
     /// Compatible repins are allowed, but cannot move the activation boundary.
     #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
-    pub(in crate::session) async fn verify_fixture_pair(
+    pub(crate) async fn verify_fixture_pair(
         &self,
         agent: &AgentDb,
     ) -> anyhow::Result<(ID, RecordRef)> {
