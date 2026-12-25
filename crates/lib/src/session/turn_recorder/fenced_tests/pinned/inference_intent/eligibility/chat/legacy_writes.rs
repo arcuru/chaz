@@ -164,7 +164,7 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn submit_probe(
+pub(super) async fn submit_probe(
     db: &Database,
     agent: &AgentDb,
     x: &Installation,
@@ -332,7 +332,7 @@ async fn preflight_selection_refuses_ordinary_session_history() -> anyhow::Resul
     Ok(())
 }
 
-async fn assert_dispatch_refused(
+pub(super) async fn assert_dispatch_refused(
     shared: &Instance,
     db: &Database,
     agent: &AgentDb,
@@ -423,6 +423,20 @@ async fn exercise_pairing(problem: &str, refusal: Option<&str>) -> anyhow::Resul
     let user = shared.login_account("test", "test-password").await?;
     let db = user.open_database(&root).await?;
     let agent = AgentDb::from_database(user.open_database(&agent_id).await?);
+    let before = db.snapshot().await?;
+    let agent_before = agent.database().snapshot().await?;
+    let history = Session::history_at(&db, &before).await?;
+    let pairing = Box::pin(history.verify_fixture_pair(&agent)).await;
+    if let Some(reason) = refusal {
+        assert_eq!(pairing.unwrap_err().to_string(), reason);
+    } else {
+        // A compatible later pin does not replace the verified original pair.
+        let (activation, reference) = pairing?;
+        assert_ne!(history.agent_pin(&agent_id).await?.unwrap().0, &activation);
+        assert_ne!(history.agent_pin(&agent_id).await?.unwrap().1, &reference);
+    }
+    assert_eq!(db.snapshot().await?, before);
+    assert_eq!(agent.database().snapshot().await?, agent_before);
     let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
     let history = Session::history(&db).await?;
     let fixture = Box::pin(history.fixture_read()).await?;

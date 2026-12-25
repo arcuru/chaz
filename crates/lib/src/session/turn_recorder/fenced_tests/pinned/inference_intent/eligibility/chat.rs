@@ -20,6 +20,7 @@ use anyhow::{Context, ensure};
 use eidetica::{PublicKey, auth::SigKey};
 mod composer;
 mod legacy_writes;
+mod pairing;
 mod retry;
 mod tools;
 
@@ -588,32 +589,47 @@ async fn setup_fixture(
     let initial = if unprofiled { &config(A) } else { &cfg };
     let (agent, member) = create_agent_db(&mut user, AGENT, initial, &AgentMeta::default()).await?;
     drop(user);
-    let (_, reference) = agent
-        .read_config_bound(&agent.database().snapshot().await?)
-        .await?;
-    let at = db.snapshot().await?;
-    let txn = db.new_transaction_at(&at).await?;
-    if problem == Some("descriptor") {
-        crate::session::conversation::staging::stage_pinned_descriptor(&txn, &db, &at).await?;
-    } else {
-        stage_settings_descriptor(&txn, &db, &at).await?;
-    }
     let missing_pin = problem == Some("missing-activation-pin");
-    if !missing_pin {
-        pins::stage(&txn, reference.clone(), false).await?;
-    }
-    let activation = txn.commit().await?;
-    if missing_pin {
-        let late = db.new_transaction_at(&Snapshot::from([activation])).await?;
-        pins::stage(&late, reference, false).await?;
-        late.commit().await?;
-    } else if unprofiled {
-        agent.write_config(&cfg).await?;
-        assert!(
-            Box::pin(Session::update_agent_pin(&db, &agent))
-                .await?
-                .is_some()
-        );
+    if problem == Some("descriptor") || missing_pin || unprofiled {
+        // Keep the deliberately old or incomplete pairs for refusal tests.
+        let (_, reference) = agent
+            .read_config_bound(&agent.database().snapshot().await?)
+            .await?;
+        let at = db.snapshot().await?;
+        let txn = db.new_transaction_at(&at).await?;
+        if problem == Some("descriptor") {
+            crate::session::conversation::staging::stage_pinned_descriptor(&txn, &db, &at).await?;
+        } else {
+            stage_settings_descriptor(&txn, &db, &at).await?;
+        }
+        if !missing_pin {
+            pins::stage(&txn, reference.clone(), false).await?;
+        }
+        let activation = txn.commit().await?;
+        if missing_pin {
+            let cut = Snapshot::from([activation]);
+            let history = Session::history_at(&db, &cut).await?;
+            assert_eq!(
+                Box::pin(history.verify_fixture_pair(&agent))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "missing Agent pin at fixture activation"
+            );
+            assert_eq!(db.snapshot().await?, cut);
+            let late = db.new_transaction_at(&cut).await?;
+            pins::stage(&late, reference, false).await?;
+            late.commit().await?;
+        } else if unprofiled {
+            agent.write_config(&cfg).await?;
+            assert!(
+                Box::pin(Session::update_agent_pin(&db, &agent))
+                    .await?
+                    .is_some()
+            );
+        }
+    } else {
+        Box::pin(Session::initialize_fixture_pair(&db, &agent)).await?;
     }
     attach(&db, &agent.id(), &member).await?;
     let models: &[&str] = if problem == Some("model") {

@@ -6,10 +6,7 @@ use crate::{
     agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
     inference::{AgentInference, RouteLimits, Selection, Submission},
     security::SecretStore,
-    session::{
-        EntryType, PinnedClientSnapshot,
-        conversation::{intent::Request, pins},
-    },
+    session::{EntryType, PinnedClientSnapshot, conversation::intent::Request},
     types::ConversationId,
 };
 use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
@@ -42,14 +39,7 @@ impl InferenceFixture {
             create_agent_db(&mut account, Self::AGENT, &config, &AgentMeta::default()).await?;
         let session =
             Session::try_new(ConversationId(db.root_id().to_string()), db.clone()).await?;
-        let (_, config) = agent
-            .read_config_bound(&agent.database().snapshot().await?)
-            .await?;
-        let at = db.snapshot().await?;
-        let txn = db.new_transaction_at(&at).await?;
-        stage_settings_descriptor(&txn, &db, &at).await?;
-        pins::stage(&txn, config, false).await?;
-        txn.commit().await?;
+        Box::pin(Session::initialize_fixture_pair(&db, &agent)).await?;
         let writer = Arc::new(Mutex::new(session));
         Ok(Self {
             _instance: instance,

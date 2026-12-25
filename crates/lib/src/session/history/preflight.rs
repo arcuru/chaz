@@ -6,7 +6,7 @@ use crate::{
     agent_record::KEY,
     session::{
         META_STORE,
-        conversation::{CallId, PinnedRead, RecordRef, atom, intent},
+        conversation::{CallId, RecordRef, atom, intent},
         execution::store_entries_at,
     },
 };
@@ -17,6 +17,65 @@ use eidetica::{
 };
 
 type Selection = (AgentDbConfig, intent::Value, Option<intent::Request>);
+
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+impl super::Session {
+    /// Pair two disposable local databases. Only the Session is written; this
+    /// is one Session commit, not a cross-database transaction or writer fence.
+    pub(in crate::session) async fn initialize_fixture_pair(
+        db: &Database,
+        agent: &AgentDb,
+    ) -> anyhow::Result<()> {
+        use crate::session::conversation::{pins, staging::stage_settings_descriptor};
+
+        ensure!(
+            db.backend()?.local_engine().is_some()
+                && agent.database().backend()?.local_engine().is_some()
+                && db.root_id() != agent.database().root_id(),
+            "fixture pairing requires separate local Session and Agent databases"
+        );
+        let root = Snapshot::from([db.root_id().clone()]);
+        ensure!(
+            accepted_frontier(db).await? == root,
+            "expected fresh fixture Session root"
+        );
+        let agent_cut = accepted_frontier(agent.database()).await?;
+        // The bound read decodes and validates the versioned profile and
+        // binds the reference to this Agent root and exact config bytes.
+        let (config, reference) = agent.read_config_bound(&agent_cut).await?;
+        ensure!(
+            config.inference.is_some(),
+            "missing versioned Agent profile for fixture pairing"
+        );
+        let txn = db.new_transaction_at(&root).await?;
+        stage_settings_descriptor(&txn, db, &root).await?;
+        pins::stage(&txn, reference.clone(), false).await?;
+        ensure!(
+            db.current_permission().await?.can_write(),
+            "no current Session write permission"
+        );
+        ensure!(
+            accepted_frontier(db).await? == root,
+            "expected fresh fixture Session root"
+        );
+        ensure!(
+            accepted_frontier(agent.database()).await? == agent_cut,
+            "Agent changed during fixture pairing"
+        );
+        let activation = txn.commit().await?;
+
+        let history = Box::pin(Self::history(db)).await?;
+        ensure!(
+            history.snapshot().tips() == std::slice::from_ref(&activation),
+            "fixture Session changed during pairing"
+        );
+        ensure!(
+            Box::pin(history.verify_fixture_pair(agent)).await? == (activation, reference),
+            "committed fixture pair differs from staged pair"
+        );
+        Ok(())
+    }
+}
 
 pub(super) async fn resolve(
     agent: &AgentDb,
@@ -42,6 +101,32 @@ pub(super) async fn resolve(
 }
 
 impl HistoryRead<'_> {
+    /// Verify the original pair without accepting input or repairing history.
+    /// Compatible repins are allowed, but cannot move the activation boundary.
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub(in crate::session) async fn verify_fixture_pair(
+        &self,
+        agent: &AgentDb,
+    ) -> anyhow::Result<(ID, RecordRef)> {
+        let read = Box::pin(self.open_pinned_client()).await?;
+        let activation = read.activation_pin(&agent.id())?;
+        ensure!(
+            Snapshot::from(self.database.get_entry(activation.0).await?.parents()?).tips()
+                == std::slice::from_ref(self.database.root_id()),
+            "fixture pair was not committed at the Session root"
+        );
+        let (_, current) = read.pin(&agent.id())?;
+        Box::pin(self.check_compatibility(agent, activation, current)).await?;
+        if current != activation.1 {
+            ensure!(
+                agent.read_config_ref(current).await?.inference.is_some(),
+                "missing versioned Agent profile at current fixture pin"
+            );
+        }
+        self.require_verified_read().await?;
+        Ok((activation.0.clone(), activation.1.clone()))
+    }
+
     /// Check this Session cut and current Agent history, not permission to
     /// run or retry. The caller must not reuse this as a future send permit.
     #[cfg_attr(
@@ -56,7 +141,8 @@ impl HistoryRead<'_> {
     ) -> anyhow::Result<Selection> {
         let read = Box::pin(self.open_pinned_client()).await?;
         let choice = read.accepted_choice(input, call)?;
-        Box::pin(self.check_compatibility(&read, agent, choice.0)).await?;
+        let activation = read.activation_pin(&agent.id())?;
+        Box::pin(self.check_compatibility(agent, activation, choice.0)).await?;
         // The input itself may have changed or resolved the defaults. Never
         // substitute the defaults at its parents or at the current tips.
         let at = Snapshot::from([input.clone()]);
@@ -71,13 +157,12 @@ impl HistoryRead<'_> {
 
     async fn check_compatibility(
         &self,
-        read: &PinnedRead,
         agent: &AgentDb,
+        (activation, reference): (&ID, &RecordRef),
         accepted: &RecordRef,
     ) -> anyhow::Result<()> {
         let db = self.database;
         // A later pin must not move the Agent boundary past bad writes.
-        let (activation, reference) = read.activation_pin(&agent.id())?;
         ensure!(
             accepted.database == reference.database,
             "wrong addressed Agent"
