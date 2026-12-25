@@ -34,7 +34,7 @@ system_prompt_files: [/tmp/prompt-path-sentinel]
 applied_config_hash: stale-digest-sentinel
 "#;
 
-fn fixture() -> (Config, AgentDbConfig, ID) {
+pub(super) fn fixture() -> (Config, AgentDbConfig, ID) {
     let mut runner: Config = serde_yaml::from_str(RUNNER).unwrap();
     // This field cannot be populated by YAML. It can be present in the typed
     // input after startup extraction and is just as private as the raw key.
@@ -50,7 +50,7 @@ fn chosen_model(config: &mut Config) -> &mut Model {
         .unwrap()[0]
 }
 
-fn selection(root: &ID) -> Selection<'_> {
+pub(super) fn selection(root: &ID) -> Selection<'_> {
     Selection {
         source_peer: "fixture-peer",
         agent_root: root,
@@ -63,7 +63,7 @@ fn selection(root: &ID) -> Selection<'_> {
     }
 }
 
-fn review(config: &Config, agent: &AgentDbConfig, selection: &Selection<'_>) -> Mapping {
+pub(super) fn review(config: &Config, agent: &AgentDbConfig, selection: &Selection<'_>) -> Mapping {
     let Preview::NeedsReview(mapping) = preview(config, agent, selection, None).unwrap() else {
         panic!("fresh preview did not require review");
     };

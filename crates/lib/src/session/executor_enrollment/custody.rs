@@ -82,7 +82,7 @@ impl Installation {
     }
 
     #[cfg(test)]
-    pub(in crate::session) fn lookups(&self) -> usize {
+    pub(crate) fn lookups(&self) -> usize {
         self.stub.lookups()
     }
 

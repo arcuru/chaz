@@ -18,6 +18,17 @@ pub(crate) mod custody;
 
 const PURPOSE: &str = "chaz-executor-v1";
 
+#[cfg(test)]
+pub(crate) async fn enroll_fixture(
+    agent: &Database,
+    session: &Database,
+    installation: &custody::Installation,
+) -> Result<()> {
+    let key = installation.executor();
+    tests::grant(agent, key, Some(PURPOSE), Permission::Read).await?;
+    tests::grant(session, key, None, Permission::Write(10)).await
+}
+
 /// Roots and expected key come from trusted local selection, never a job or
 /// roster label. The installation must provision a fresh, exclusive signer;
 /// public grants alone cannot attest to key isolation.

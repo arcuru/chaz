@@ -1,6 +1,6 @@
 use super::*;
 use crate::session::{
-    executor_enrollment::{PURPOSE, tests::grant},
+    executor_enrollment::{PURPOSE, enroll_fixture, tests::grant},
     test_helpers::{make_agent_entry, make_registry},
 };
 use eidetica::{auth::Permission, backend::database::InMemory};
@@ -67,9 +67,7 @@ pub(in crate::session) async fn enrolled_models(
         ..route()
     };
     let local = Installation::provision(path, &UNLOCK, agent.root_id(), route, TOKEN).await?;
-    let key = local.executor();
-    grant(agent, key, Some(PURPOSE), Permission::Read).await?;
-    grant(session, key, None, Permission::Write(10)).await?;
+    enroll_fixture(agent, session, &local).await?;
     Ok(local)
 }
 

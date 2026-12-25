@@ -121,6 +121,17 @@ fn preview(
     selection: &Selection<'_>,
     reviewed: Option<&Mapping>,
 ) -> Result<Preview, Refusal> {
+    preview_selected(config, agent, selection, reviewed).map(|(preview, _)| preview)
+}
+
+// The local confirmation boundary must use the same uniquely selected backend
+// as the portable preview, not resolve a second route by a provider label.
+fn preview_selected<'a>(
+    config: &'a Config,
+    agent: &AgentDbConfig,
+    selection: &Selection<'_>,
+    reviewed: Option<&Mapping>,
+) -> Result<(Preview, &'a Backend), Refusal> {
     selection.validate()?;
     // The legacy runner refuses this competing Agent config source at startup.
     if config
@@ -170,12 +181,13 @@ fn preview(
     };
     // Bind approval to the exact portable projection, not to a raw YAML digest.
     // Changed private connection details are explicitly outside this comparison.
-    match reviewed {
-        None => Ok(Preview::NeedsReview(mapping)),
-        Some(reviewed) if *reviewed != mapping => Err(Refusal::ReviewedMappingChanged),
-        Some(_) if agent.inference.is_some() => Ok(Preview::Unchanged(mapping)),
-        Some(_) => Ok(Preview::Proposed(mapping)),
-    }
+    let preview = match reviewed {
+        None => Preview::NeedsReview(mapping),
+        Some(reviewed) if *reviewed != mapping => return Err(Refusal::ReviewedMappingChanged),
+        Some(_) if agent.inference.is_some() => Preview::Unchanged(mapping),
+        Some(_) => Preview::Proposed(mapping),
+    };
+    Ok((preview, backend))
 }
 
 fn review_saved_route(
@@ -303,5 +315,6 @@ fn portable_profile(
     Ok((profile, review, unknown))
 }
 
+mod private_import;
 mod session;
 mod tests;
