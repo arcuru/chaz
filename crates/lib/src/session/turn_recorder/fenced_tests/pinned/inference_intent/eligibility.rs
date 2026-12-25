@@ -36,10 +36,36 @@ fn route(c: &crate::inference::Candidate) -> anyhow::Result<Request<'_>> {
     })
 }
 
+// Unlike legacy dispatch, converted sessions must positively identify one
+// home. The local Agent handle represents this peer, not the executor signer.
+async fn require_current_home(
+    db: &Database,
+    agent: &AgentDb,
+    local: &Installation,
+) -> anyhow::Result<()> {
+    let roster = crate::session::try_read_meta_from_db(db).await?.agents;
+    let root = agent.id().to_string();
+    let mut attached = roster.iter().filter(|entry| entry.db_id == root);
+    let home = attached
+        .next()
+        .and_then(|entry| entry.home_pubkey.as_deref())
+        .and_then(|key| eidetica::PublicKey::from_prefixed_string(key).ok());
+    anyhow::ensure!(
+        attached.next().is_none()
+            && home.is_some_and(|key| {
+                &key != local.executor()
+                    && agent.database().auth_identity()
+                        == Some(&eidetica::auth::SigKey::from_pubkey(&key))
+            }),
+        "cannot verify current session home"
+    );
+    Ok(())
+}
+
 async fn observe<'a>(
     shared: &Instance,
     db: &Database,
-    agent: &ID,
+    agent: &AgentDb,
     local: &Installation,
     pinned: &'a AgentDbConfig,
     selection: &Selection<'_>,
@@ -53,7 +79,7 @@ async fn observe<'a>(
 async fn observe_excluding<'a>(
     shared: &Instance,
     db: &Database,
-    agent: &ID,
+    agent: &AgentDb,
     local: &Installation,
     pinned: &'a AgentDbConfig,
     selection: &Selection<'_>,
@@ -74,7 +100,8 @@ async fn observe_excluding<'a>(
         })?;
         let c = proposed.candidate;
         let request = route(c)?;
-        if Box::pin(local.check(&UNLOCK, shared, agent, db.root_id(), &request))
+        Box::pin(require_current_home(db, agent, local)).await?;
+        if Box::pin(local.check(&UNLOCK, shared, &agent.id(), db.root_id(), &request))
             .await
             .is_ok()
         {
@@ -103,7 +130,7 @@ async fn attach(db: &Database, id: &ID, member: &eidetica::PublicKey) -> anyhow:
         meta.agents.push(AgentRef {
             db_id: id.to_string(),
             display_name: AGENT.into(),
-            home_pubkey: None,
+            home_pubkey: Some(member.to_string()),
         })
     })
     .await?;
@@ -191,7 +218,7 @@ async fn exercise(mode: Mode) -> anyhow::Result<()> {
         requested_output: 4000,
         fallback_context: 8192,
     };
-    let check = |local| Box::pin(observe(&shared, &db, &id, local, &pinned, &selection));
+    let check = |local| Box::pin(observe(&shared, &db, &agent, local, &pinned, &selection));
     let exact = check(&x).await?;
     assert_eq!(exact.alias.display_name, "Flash");
     assert_eq!(exact.candidate.id, "o");

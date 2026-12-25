@@ -34,6 +34,7 @@ enum Binding {
 
 enum InFlight<'a> {
     Cancel(&'a TurnCancel),
+    Rehost(&'a Database),
     Revoke(&'a AgentDb, &'a PublicKey),
 }
 
@@ -75,6 +76,7 @@ impl Stub<'_> {
         self.requests.push(wire);
         // Inject after delivery to the stub, before the caller receives the reply.
         match self.in_flight.take() {
+            Some(InFlight::Rehost(db)) => HomeFault::Wrong.apply(db).await?,
             Some(InFlight::Cancel(cancel)) => assert!(cancel.cancel()),
             Some(InFlight::Revoke(agent, executor)) => revoke(agent, executor).await?,
             None => {}
@@ -182,7 +184,7 @@ async fn execute(
         let resolved = Box::pin(observe_excluding(
             shared,
             &db,
-            &id,
+            agent,
             local,
             &accepted,
             &selection,
@@ -260,7 +262,11 @@ async fn execute(
             metadata: None,
             responded: false,
         };
-        let check = || local.check(&UNLOCK, shared, &id, db.root_id(), &route);
+        let check = || async {
+            Box::pin(require_current_home(&db, agent, local)).await?;
+            Box::pin(local.check(&UNLOCK, shared, &id, db.root_id(), &route)).await?;
+            anyhow::Ok(())
+        };
         Box::pin(check()).await?;
         recorder
             .bind_adapter_fixture(&resolved, &pack.cache, &wire, &pack.tools)
@@ -284,6 +290,7 @@ async fn execute(
             })
             .await
             .map_err(anyhow::Error::msg)?;
+        Box::pin(check()).await?;
         let reply = Box::pin(stub.send(api, wire)).await?;
         Box::pin(check())
             .await
@@ -341,6 +348,7 @@ async fn execute(
             }
         };
         let tool = tool_calls.first().cloned();
+        Box::pin(require_current_home(&db, agent, local)).await?;
         recorder
             .record(RuntimeRecord::ModelResponse {
                 model_sequence: sequence,
@@ -989,7 +997,32 @@ fn assert_sent_controls(binding: Binding, call: &CallInput, wire: &Value, switch
 }
 
 #[derive(Clone, Copy)]
+enum HomeFault {
+    Wrong,
+    Missing,
+    Malformed,
+    Duplicate,
+}
+
+impl HomeFault {
+    async fn apply(self, db: &Database) -> anyhow::Result<()> {
+        update_meta_on_db(db, |meta| match self {
+            Self::Wrong => {
+                let (_, other) = eidetica::auth::crypto::generate_keypair();
+                meta.agents[0].home_pubkey = Some(other.to_string());
+            }
+            Self::Missing => meta.agents[0].home_pubkey = None,
+            Self::Malformed => meta.agents[0].home_pubkey = Some("invalid".into()),
+            Self::Duplicate => meta.agents.push(meta.agents[0].clone()),
+        })
+        .await
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Fault {
+    HomeBeforeSend(HomeFault),
+    RehostInFlight,
     RefuseResult,
     CancelInFlight,
     RevokeBeforeSend,
@@ -1024,6 +1057,25 @@ async fn pinned_fixture_chat_lost_result_ack_reads_committed_call_without_dispat
     Box::pin(exercise_fault(Fault::LoseResultAck)).await
 }
 
+#[tokio::test]
+async fn pinned_fixture_chat_requires_unique_local_home_before_slot_lookup() -> anyhow::Result<()> {
+    for problem in [
+        HomeFault::Wrong,
+        HomeFault::Missing,
+        HomeFault::Malformed,
+        HomeFault::Duplicate,
+    ] {
+        Box::pin(exercise_fault(Fault::HomeBeforeSend(problem))).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_rehost_in_flight_refuses_result_with_grants_intact()
+-> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::RehostInFlight)).await
+}
+
 async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     const QUESTION: &str = "accepted once";
     let disk = tempfile::tempdir()?;
@@ -1050,7 +1102,13 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     let root = db.root_id().clone();
     let agent_id = agent.id();
     let requests = {
+        let lookups = x.lookups();
         let in_flight = match fault {
+            Fault::HomeBeforeSend(problem) => {
+                problem.apply(&db).await?;
+                None
+            }
+            Fault::RehostInFlight => Some(InFlight::Rehost(&db)),
             Fault::RefuseResult => {
                 recorder.refuse_fixture_response().await;
                 None
@@ -1085,6 +1143,13 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
         } else {
             let err = run.await.unwrap_err();
             let reason = match fault {
+                Fault::HomeBeforeSend(_) => {
+                    assert_eq!(x.lookups(), lookups);
+                    "cannot verify current session home"
+                }
+                Fault::RehostInFlight => {
+                    "fixture result authority: cannot verify current session home"
+                }
                 // Intentional refusal after staging, not a storage I/O fault.
                 Fault::RefuseResult => "injected refusal after staging response and accounting",
                 Fault::CancelInFlight => "fenced turn cancelled",
@@ -1097,7 +1162,10 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
         assert!(stub.in_flight.is_none());
         assert_eq!(
             stub.requests.len(),
-            usize::from(!matches!(fault, Fault::RevokeBeforeSend))
+            usize::from(!matches!(
+                fault,
+                Fault::RevokeBeforeSend | Fault::HomeBeforeSend(_)
+            ))
         );
         stub.requests
     };
@@ -1192,7 +1260,26 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
         );
     } else {
         // This is absence of durable evidence, not evidence of zero cost.
-        assert_eq!(history.snapshot(), &accepted);
+        if matches!(fault, Fault::HomeBeforeSend(_) | Fault::RehostInFlight) {
+            // Only the roster mutation followed acceptance. Enrollment and
+            // route custody still succeed independently of home ownership.
+            let [tip] = history.snapshot().tips() else {
+                anyhow::bail!("expected one roster update");
+            };
+            assert_eq!(
+                Snapshot::from(db.get_entry(tip).await?.parents()?),
+                accepted
+            );
+            let route = route(config.inference.as_ref().unwrap().candidate("o").unwrap())?;
+            Box::pin(x.check(&UNLOCK, &shared, &agent_id, &root, &route)).await?;
+            assert!(
+                Box::pin(require_current_home(&writer, &agent, &x))
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(history.snapshot(), &accepted);
+        }
         assert!(call.is_none());
         assert!(accounting.is_empty());
     }
