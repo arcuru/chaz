@@ -17,19 +17,20 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PinnedTargetKind {
     Direct,
+    Role,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DirectPin {
+pub(crate) struct JobPin {
     pub agent_id: String,
     #[serde(deserialize_with = "deserialize_object")]
     pub role: RolePin,
     pub target_kind: PinnedTargetKind,
 }
 
-impl DirectPin {
-    pub(crate) fn new(agent_id: String, role: RolePin) -> Self {
+impl JobPin {
+    pub(crate) fn direct(agent_id: String, role: RolePin) -> Self {
         Self {
             agent_id,
             role,
@@ -40,7 +41,7 @@ impl DirectPin {
     pub(super) fn validate_target(&self, target: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             !target.trim().is_empty() && ID::parse(target.trim()).is_err(),
-            "a direct pin requires a named Agent target"
+            "a pin requires a named Agent target"
         );
         anyhow::ensure!(
             ID::parse(&self.agent_id)
@@ -67,9 +68,7 @@ where
     decode_object(raw.get()).map_err(serde::de::Error::custom)
 }
 
-pub(super) fn deserialize_present_pin<'de, D>(
-    deserializer: D,
-) -> Result<Option<DirectPin>, D::Error>
+pub(super) fn deserialize_present_pin<'de, D>(deserializer: D) -> Result<Option<JobPin>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -105,7 +104,7 @@ pub(crate) struct AcceptedAgentJob {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present_pin"
     )]
-    pub pin: Option<DirectPin>,
+    pub pin: Option<JobPin>,
 }
 
 impl AcceptedAgentJob {
@@ -742,8 +741,8 @@ mod tests {
     use super::*;
     use eidetica::{Instance, NewAccount, backend::database::Sqlite};
 
-    fn direct_pin(db: &eidetica::Database, reader_key: String) -> DirectPin {
-        DirectPin::new(
+    fn direct_pin(db: &eidetica::Database, reader_key: String) -> JobPin {
+        JobPin::direct(
             db.root_id().to_string(),
             RolePin {
                 role_id: db.root_id().to_string(),

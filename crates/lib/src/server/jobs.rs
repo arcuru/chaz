@@ -4,7 +4,7 @@ use super::Server;
 use crate::grants::Grants;
 use crate::session::JobRequest;
 use crate::session::jobs::{
-    AcceptedAgentJob, DirectPin, JobState, StagedAgentDefinition, read_accepted_job,
+    AcceptedAgentJob, JobPin, JobState, PinnedTargetKind, StagedAgentDefinition, read_accepted_job,
 };
 use crate::session::{EntryType, Session, SessionCatalogEntry, SessionStatus};
 use crate::tool::ScopedTools;
@@ -20,6 +20,24 @@ pub(super) fn job_wait_ready(state: &JobState) -> bool {
             state,
             JobState::Interrupted { .. } | JobState::NeedsInput { .. }
         )
+}
+
+// Keep native error details out of tool replies without turning a denied
+// read into a negative membership check or a reason to try another Agent.
+fn route_read_error(error: anyhow::Error) -> anyhow::Error {
+    use crate::agent_db::BoundConfigError;
+    let denied = error
+        .downcast_ref::<eidetica::Error>()
+        .is_some_and(|e| e.is_authentication_error() || e.is_permission_denied())
+        || matches!(
+            error.downcast_ref::<BoundConfigError>(),
+            Some(BoundConfigError::Unauthorized(_))
+        );
+    error.context(if denied {
+        "Role route access denied"
+    } else {
+        "Role route data unavailable"
+    })
 }
 
 impl Server {
@@ -59,10 +77,112 @@ impl Server {
     fn current_pin(
         entry: &crate::hosted_index::DbEntry,
         cfg: &crate::agent_db::AgentDbConfig,
-    ) -> Option<DirectPin> {
+    ) -> Option<JobPin> {
         cfg.role_binding
             .as_ref()
-            .map(|binding| DirectPin::new(entry.db_id.to_string(), binding.pin().clone()))
+            .map(|binding| JobPin::direct(entry.db_id.to_string(), binding.pin().clone()))
+    }
+
+    /// Check the entire order before considering its first entry. It is not
+    /// evidence of membership, native access, or authority to run a job.
+    fn role_order(&self, role: &str) -> anyhow::Result<Vec<ID>> {
+        anyhow::ensure!(
+            ID::parse(role).is_ok_and(|id| !id.is_empty() && id.to_string() == role),
+            "role_ref must be a full Role DB ID"
+        );
+        let order = self
+            .role_routes
+            .get()
+            .and_then(|routes| routes.get(role))
+            .filter(|order| !order.is_empty())
+            .context("missing Role preference order")?;
+        let mut seen = std::collections::HashSet::new();
+        order
+            .iter()
+            .map(|root| {
+                let id = ID::parse(root)
+                    .ok()
+                    .filter(|id| !id.is_empty() && id.to_string() == *root)
+                    .context("invalid Agent DB ID in Role preference order")?;
+                anyhow::ensure!(
+                    seen.insert(root),
+                    "duplicate Agent in Role preference order"
+                );
+                Ok(id)
+            })
+            .collect()
+    }
+
+    /// On admission only verify the prefix through the selected Agent. Never
+    /// consult a later candidate if that Agent lost eligibility.
+    async fn role_target(
+        &self,
+        role: &str,
+        expected: Option<&JobPin>,
+    ) -> anyhow::Result<(String, JobPin)> {
+        let order = self.role_order(role).map_err(|error| match expected {
+            Some(_) => anyhow::anyhow!("invalid published job: {error}"),
+            None => error,
+        })?;
+        const DRIFT: &str = "invalid published job: Role route changed";
+        if let Some(pin) = expected {
+            anyhow::ensure!(order.iter().any(|id| id.to_string() == pin.agent_id), DRIFT);
+        }
+        self.load_hosted_indices()
+            .await
+            .context("Role candidate index unavailable")?;
+        for id in order {
+            let entry = self
+                .agent_index
+                .find_by_id(&id)
+                .context("Role candidate not hosted")?;
+            anyhow::ensure!(
+                self.agent_index
+                    .find_unique_by_name(&entry.display_name)
+                    .context("conflicting Role candidate identity")?
+                    .as_ref()
+                    == Some(&entry),
+                "Role candidate identity unavailable"
+            );
+            // Unlike legacy direct jobs, absence of a record cannot prove an
+            // opt-out. Require a readable accepted frontier even for skips.
+            let db = self
+                .registry
+                .open_agent_db(&id, Some(&entry.pubkey))
+                .await
+                .map_err(route_read_error)?
+                .context("Role candidate key unavailable")?;
+            let at = db
+                .database()
+                .snapshot()
+                .await
+                .map_err(|e| route_read_error(e.into()))?;
+            anyhow::ensure!(at.tips().len() == 1, "ambiguous Role candidate frontier");
+            let (cfg, _) = Box::pin(db.read_config_bound(&at))
+                .await
+                .map_err(|e| route_read_error(e.into()))?;
+            let Some(crate::role_db::RoleBinding::V1 { pin, routing: true }) =
+                cfg.role_binding.filter(|b| b.pin().role_id == role)
+            else {
+                anyhow::ensure!(expected.is_none_or(|p| p.agent_id != id.to_string()), DRIFT);
+                continue;
+            };
+            let selected = JobPin {
+                agent_id: id.to_string(),
+                role: pin,
+                target_kind: PinnedTargetKind::Role,
+            };
+            anyhow::ensure!(expected.is_none_or(|p| p == &selected), DRIFT);
+            let revision = Box::pin(self.read_role(&selected.role))
+                .await
+                .map_err(route_read_error)?;
+            if revision.retired {
+                anyhow::ensure!(expected.is_none(), DRIFT);
+                anyhow::bail!("Role retired");
+            }
+            return Ok((entry.display_name, selected));
+        }
+        anyhow::bail!("no eligible Role candidate")
     }
 
     /// The name-keyed runtime must still represent the exact pinned identity.
@@ -80,7 +200,7 @@ impl Server {
                         .agent_index
                         .find_by_name(&target.display_name)
                         .is_some_and(|e| e.db_id == target.db_id)),
-            "invalid published job: direct target differs"
+            "invalid published job: pinned target differs"
         );
         Ok(target)
     }
@@ -233,7 +353,10 @@ impl Server {
         db: &eidetica::Database,
     ) -> anyhow::Result<(JobRequest, String, Option<AcceptedAgentJob>)> {
         let id = db.root_id().to_string();
-        let label = format!("job-stage:submitter:{id}");
+        let snapshot = db.snapshot().await?;
+        let child_txn = db.new_transaction_at(&snapshot).await?;
+        let request = crate::session::SessionRegistry::read_job_request_in_txn(&child_txn).await?;
+        let label = JobRequest::source(&id, request.pin.as_ref())?;
         let txn = self.registry.chaz_group().new_transaction().await?;
         let routing = txn
             .get_store::<DocStore>("sessions")
@@ -254,8 +377,7 @@ impl Server {
                     && row.status == SessionStatus::Active),
             "invalid published job: catalog differs"
         );
-        let snapshot = db.snapshot().await?;
-        let txn = db.new_transaction_at(&snapshot).await?;
+        let txn = child_txn;
         let marker = txn.get_store::<DocStore>("meta").await?.get_all().await?;
         let kind: Option<String> = marker.get("kind").map(|v| v.try_into()).transpose()?;
         let name: Option<String> = marker
@@ -267,7 +389,6 @@ impl Server {
                 && name.as_deref() == Some(label.as_str()),
             "invalid published job: marker differs"
         );
-        let request = crate::session::SessionRegistry::read_job_request_in_txn(&txn).await?;
         anyhow::ensure!(
             !request.parent_id.is_empty()
                 && !request.target.is_empty()
@@ -421,6 +542,15 @@ impl Server {
                     || meta.capabilities == definition.capability_ceiling),
             "invalid published job: includes untrusted execution scope"
         );
+        // Attachment grants session membership. Check pending routes before
+        // that write as well as at the final acceptance boundary below.
+        let routed = request
+            .pin
+            .as_ref()
+            .filter(|p| p.target_kind == PinnedTargetKind::Role);
+        if let Some(pin) = routed {
+            Box::pin(self.role_target(&pin.role.role_id, Some(pin))).await?;
+        }
         if meta.agents.is_empty() {
             self.registry.attach_agent_to_session(&id, &target).await?;
         }
@@ -434,12 +564,20 @@ impl Server {
         );
         // Membership matters only at acceptance. Later checks still rederive
         // live scope and require current native access to the accepted pin.
-        anyhow::ensure!(
-            Self::current_pin(&target, &self.read_job_config(&target).await?) == request.pin,
-            "invalid published job: adopted Role differs from request"
-        );
-        if let Some(pin) = &request.pin {
-            self.read_role(&pin.role).await?;
+        if let Some(pin) = routed {
+            let (name, _) = Box::pin(self.role_target(&pin.role.role_id, Some(pin))).await?;
+            anyhow::ensure!(
+                name == request.target,
+                "invalid published job: Role target differs"
+            );
+        } else {
+            anyhow::ensure!(
+                Self::current_pin(&target, &self.read_job_config(&target).await?) == request.pin,
+                "invalid published job: adopted Role differs from request"
+            );
+            if let Some(pin) = &request.pin {
+                self.read_role(&pin.role).await?;
+            }
         }
         let accepted = AcceptedAgentJob {
             pin: request.pin,
@@ -877,6 +1015,40 @@ impl Server {
             .await
     }
 
+    /// Submit to one locally preferred, consenting Agent. Role IDs are never
+    /// inferred from names or accepted as an alternative on the direct path.
+    pub async fn submit_role_job(
+        &self,
+        parent_id: &str,
+        role_ref: &str,
+        task: &str,
+    ) -> anyhow::Result<String> {
+        self.submit_role_job_with_contract(parent_id, role_ref, task, None)
+            .await
+    }
+
+    pub(crate) async fn submit_role_job_with_contract(
+        &self,
+        parent_id: &str,
+        role_ref: &str,
+        task: &str,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<String> {
+        let (target, pin) = Box::pin(self.role_target(role_ref, None)).await?;
+        let request = JobRequest {
+            parent_id: parent_id.to_owned(),
+            target,
+            task: task.to_owned(),
+            pin: Some(pin),
+        };
+        // Admission is not a filter over the list. Fail here on the chosen
+        // Agent; the executor must still derive its own authority later.
+        Box::pin(self.validate_job_parent(parent_id)).await?;
+        Box::pin(self.derive_job_definition(&request)).await?;
+        self.publish_job(parent_id, &request.target, task, request.pin, contract)
+            .await
+    }
+
     pub(crate) async fn submit_agent_job_with_contract(
         &self,
         parent_id: &str,
@@ -897,20 +1069,37 @@ impl Server {
             (Some(entry), Some(_)) => entry.display_name.as_str(),
             _ => agent_ref,
         };
+        self.publish_job(parent_id, name, task, pin, contract).await
+    }
+
+    async fn publish_job(
+        &self,
+        parent_id: &str,
+        name: &str,
+        task: &str,
+        pin: Option<JobPin>,
+        contract: Option<&crate::output_contract::Contract>,
+    ) -> anyhow::Result<String> {
         let prepared = Box::pin(
             self.registry
                 .prepare_agent_job_with_options(parent_id, name, task, pin, contract),
         )
         .await?;
-        self.registry
-            .publish_agent_job(prepared)
-            .await
-            .map(|id| id.0)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "job publication outcome uncertain ({error}); inspect the existing session catalog before submitting again"
-                )
-            })
+        let handle = prepared.db.root_id().to_string();
+        let result = self.registry.publish_agent_job(prepared).await;
+        #[cfg(test)]
+        let result = result.and_then(|id| {
+            anyhow::ensure!(
+                !self
+                    .lose_publication_ack
+                    .swap(false, std::sync::atomic::Ordering::Relaxed),
+                "lost acknowledgement"
+            );
+            Ok(id)
+        });
+        result.map(|id| id.0).with_context(|| format!(
+            "job publication outcome uncertain for {handle}; inspect this session in the catalog, do not resubmit"
+        ))
     }
 }
 

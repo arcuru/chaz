@@ -685,11 +685,11 @@ change the effective fallback model and protocol even with pinned agents.
 
 There are three distinct locations, not three competing configurations:
 
-| Location                         | What belongs there                                          | How changes take effect                                                          |
-| -------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Global YAML passed to `--config` | Peer/provider/bridge setup; `default_agents`/`agent_groups` | Local runner settings only; defines no agents (a legacy `agents:` block refuses) |
-| Synchronized Agent DB            | Accepted per-agent settings and parent/worker source texts  | Trusted command/TUI edits or explicit folder reload; runtime reads this state    |
-| Peer-local managed agent folder  | Editable `agent.yaml` and individual prompt copies          | Files are drafts until `/agent reload`; DB changes project outward automatically |
+| Location                         | What belongs there                                                          | How changes take effect                                                          |
+| -------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Global YAML passed to `--config` | Peer/provider/bridge setup; `default_agents`, `agent_groups`, `role_routes` | Local runner settings only; defines no agents (a legacy `agents:` block refuses) |
+| Synchronized Agent DB            | Accepted per-agent settings and parent/worker source texts                  | Trusted command/TUI edits or explicit folder reload; runtime reads this state    |
+| Peer-local managed agent folder  | Editable `agent.yaml` and individual prompt copies                          | Files are drafts until `/agent reload`; DB changes project outward automatically |
 
 ### `agent_config_dir`
 
@@ -812,6 +812,21 @@ edits live under Settings → Peer → Defaults and persists to the peer DB
 override to shadow the yaml. Settings → Peer → About lists the
 configured group names read-only. Editing the yaml and restarting the
 peer is the whole update path.
+
+### `role_routes`
+
+Optional root YAML map from full Role DB IDs to ordered lists of unique full Agent DB IDs. Replace the placeholders with actual IDs, not display names or prefixes:
+
+```yaml
+role_routes:
+  "<full Reviewer Role DB ID>":
+    - "<full Alpha Agent DB ID>"
+    - "<full Beta Agent DB ID>"
+```
+
+Both submitter and executor read their local root config at startup. Configure the same order on both and restart them to apply changes. A missing or empty list does not fall back to another route. The list grants no access, does not bind any Agent to a Role, and does not opt anyone in. See [Sending a job to a Role](agents.md#sending-a-job-to-a-role) and the [walkthrough](tools.md#walkthrough-submit-a-job-by-role).
+
+Before enabling routes, upgrade all readers of the affected jobs, including submitters, executors, and observers. Readers that support only direct pins reject the new `role` target kind. Disabling routes does not make already submitted jobs readable by those versions.
 
 ## Security
 

@@ -840,6 +840,10 @@ pub async fn build(
         mcp_registry.clone(),
         executor,
     );
+    server
+        .role_routes
+        .set(config.role_routes.clone())
+        .expect("fresh server");
     if let Some(binding) = &config.matrix_history {
         anyhow::ensure!(
             opts.run_agent_loop
