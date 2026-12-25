@@ -144,6 +144,23 @@ pub async fn observe(
 ) -> Result<Mapping, Refusal> {
     selection.validate()?;
     require_target_root(target, selection)?;
+    let at = capture_agent_cut(target, actor).await?;
+    let record = target
+        .config_record_at(&at)
+        .await
+        .map_err(|_| Refusal::AgentConfigUnavailable)?;
+    let config =
+        AgentDb::decode_config_record(record).map_err(|_| Refusal::AgentConfigUnavailable)?;
+    if config.inference.is_none() {
+        target
+            .require_legacy_model_history(&at)
+            .await
+            .map_err(|_| Refusal::AgentNeedsReconciliation)?;
+    }
+    project(source, &config, selection).map(|(mapping, _)| mapping)
+}
+
+async fn capture_agent_cut(target: &AgentDb, actor: &DatabaseKey) -> Result<Snapshot, Refusal> {
     let db = target.database();
     let instance = db
         .instance()
@@ -154,21 +171,8 @@ pub async fn observe(
         .capture(db.root_id(), ReadScope::Verified)
         .await
         .map_err(|_| Refusal::AgentSnapshotUnavailable)?;
-    let at = cut.snapshot();
-    require_agent_cut(target, at).await?;
-    let record = target
-        .config_record_at(at)
-        .await
-        .map_err(|_| Refusal::AgentConfigUnavailable)?;
-    let config =
-        AgentDb::decode_config_record(record).map_err(|_| Refusal::AgentConfigUnavailable)?;
-    if config.inference.is_none() {
-        target
-            .require_legacy_model_history(at)
-            .await
-            .map_err(|_| Refusal::AgentNeedsReconciliation)?;
-    }
-    project(source, &config, selection).map(|(mapping, _)| mapping)
+    require_agent_cut(target, cut.snapshot()).await?;
+    Ok(cut.snapshot().clone())
 }
 
 fn require_target_root(target: &AgentDb, selection: &Selection<'_>) -> Result<(), Refusal> {

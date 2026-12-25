@@ -11,6 +11,39 @@ const RAW_REASONING: &str =
 
 mod sqlite;
 
+fn preview(
+    source: &Source<'_>,
+    profiles: &BTreeMap<ID, AgentInference>,
+    routes: &[Route],
+    existing: &BTreeMap<ID, Intent>,
+    reviewed: Option<&Review>,
+) -> Result<Preview, Refusal> {
+    let attached = attachments(source)?;
+    let profiles = profiles
+        .iter()
+        .map(|(id, inference)| {
+            // Pure mapping tests have no storage. SQLite tests assert the real refs.
+            let config = RecordRef {
+                database: id.to_string(),
+                frontier: Snapshot::from([ID::from_bytes(b"synthetic-config-cut")]),
+                store: crate::agent_db::CONFIG_STORE.into(),
+                record_digest: "0".repeat(64),
+                logical_id: crate::agent_record::KEY.into(),
+                member: None,
+                format: 1,
+            };
+            (
+                id.clone(),
+                ObservedProfile {
+                    inference: inference.clone(),
+                    config,
+                },
+            )
+        })
+        .collect();
+    map_review(source, &attached, &profiles, routes, existing, reviewed)
+}
+
 struct Fixture {
     root: ID,
     at: Snapshot,

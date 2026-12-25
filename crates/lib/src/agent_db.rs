@@ -755,6 +755,15 @@ impl AgentDb {
             self.database.current_permission().await?;
         }
         let record = self.config_record_at(at).await?;
+        self.bind_config_record(at, record)
+    }
+
+    // Bind the exact stored record returned by config_record_at before decoding it.
+    pub(crate) fn bind_config_record(
+        &self,
+        at: &Snapshot,
+        record: Stored,
+    ) -> Result<(AgentDbConfig, RecordRef), BoundConfigError> {
         let reference = RecordRef {
             database: self.id().to_string(),
             frontier: at.clone(),

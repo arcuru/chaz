@@ -1,5 +1,6 @@
 //! Read-only import preview at one actor-authorized legacy Session cut.
-//! Route and profile confirmations remain explicit; this fixture never imports.
+//! Agent cuts are read independently, not as an atomic cross-database snapshot.
+//! Route confirmations remain explicit; this fixture never imports.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,13 +11,17 @@ use eidetica::{
 };
 use serde::Serialize;
 
-use super::{AgentInference, ID, Mapping, Preview as AgentPreview, Reasoning, public_id};
+use super::{
+    AgentDb, AgentInference, ID, Mapping, Preview as AgentPreview, Reasoning, capture_agent_cut,
+    public_id,
+};
 use crate::{
     config::ReasoningEffort,
     db_kind::{KIND_SESSION, read_marker_at},
     inference::Candidate,
     session::{
-        InferenceIntentSettings as Settings, InferenceIntentValue as Intent, Session, SessionMeta,
+        InferenceIntentSettings as Settings, InferenceIntentValue as Intent, RecordRef, Session,
+        SessionMeta,
     },
 };
 
@@ -31,7 +36,7 @@ struct LegacySession<'a> {
 impl LegacySession<'_> {
     async fn preview(
         &self,
-        profiles: &BTreeMap<ID, AgentInference>,
+        agent_sources: &[AgentDb],
         routes: &[Route],
         existing: &BTreeMap<ID, Intent>,
         reviewed: Option<&Review>,
@@ -69,20 +74,64 @@ impl LegacySession<'_> {
             .legacy_import_metadata()
             .await
             .map_err(|_| Refusal::InvalidLegacyMetadata)?;
-        preview(
-            &Source {
-                peer: self.peer,
-                root: self.root,
-                at,
-                meta: &meta,
-                reasoning: &reasoning.into_iter().collect::<Vec<_>>(),
-            },
-            profiles,
-            routes,
-            existing,
-            reviewed,
-        )
+        let reasoning: Vec<_> = reasoning.into_iter().collect();
+        let source = Source {
+            peer: self.peer,
+            root: self.root,
+            at,
+            meta: &meta,
+            reasoning: &reasoning,
+        };
+        let attached = attachments(&source)?;
+        let profiles = observe_profiles(&attached, agent_sources, self.actor).await?;
+        map_review(&source, &attached, &profiles, routes, existing, reviewed)
     }
+}
+
+struct ObservedProfile {
+    inference: AgentInference,
+    config: RecordRef,
+}
+
+async fn observe_profiles(
+    attached: &BTreeMap<ID, &str>,
+    sources: &[AgentDb],
+    actor: &DatabaseKey,
+) -> Result<BTreeMap<ID, ObservedProfile>, Refusal> {
+    let mut by_root = BTreeMap::new();
+    for agent in sources {
+        let root = agent.database().root_id();
+        if !attached.contains_key(root) {
+            return Err(Refusal::OrphanIdentity);
+        }
+        if by_root.insert(root, agent).is_some() {
+            return Err(Refusal::DuplicateIdentity);
+        }
+    }
+    if by_root.len() != attached.len() {
+        return Err(Refusal::MissingAgentSource);
+    }
+
+    let mut profiles = BTreeMap::new();
+    for (root, agent) in by_root {
+        let at = capture_agent_cut(agent, actor)
+            .await
+            .map_err(Refusal::Agent)?;
+        let (config, reference) = agent
+            .config_record_at(&at)
+            .await
+            .and_then(|record| agent.bind_config_record(&at, record))
+            .map_err(|_| Refusal::Agent(super::Refusal::AgentConfigUnavailable))?;
+        let inference = config.inference.ok_or(Refusal::MissingAgentProfile)?;
+        profiles.insert(
+            root.clone(),
+            ObservedProfile {
+                inference,
+                config: reference,
+            },
+        );
+    }
+    Ok(profiles)
 }
 
 struct Source<'a> {
@@ -150,6 +199,9 @@ enum Refusal {
     InvalidLegacyMetadata,
     DuplicateIdentity,
     OrphanIdentity,
+    MissingAgentSource,
+    MissingAgentProfile,
+    Agent(super::Refusal),
     UnapprovedRoute,
     InvalidSelector,
     MissingMapping,
@@ -164,6 +216,7 @@ enum Refusal {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct AgentReview {
+    config: RecordRef,
     default_alias: String,
     routes: BTreeMap<String, Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,14 +241,14 @@ enum Preview {
     Unchanged(Review),
 }
 
-fn preview(
+fn map_review(
     source: &Source<'_>,
-    profiles: &BTreeMap<ID, AgentInference>,
+    attached: &BTreeMap<ID, &str>,
+    profiles: &BTreeMap<ID, ObservedProfile>,
     routes: &[Route],
     existing: &BTreeMap<ID, Intent>,
     reviewed: Option<&Review>,
 ) -> Result<Preview, Refusal> {
-    let attached = attachments(source)?;
     if profiles
         .keys()
         .chain(existing.keys())
@@ -209,7 +262,8 @@ fn preview(
         agents.insert(
             root.clone(),
             AgentReview {
-                default_alias: profile.default_alias().into(),
+                config: profile.config.clone(),
+                default_alias: profile.inference.default_alias().into(),
                 routes: BTreeMap::new(),
                 selected_model: None,
                 intent: Intent::default(),
@@ -223,7 +277,7 @@ fn preview(
         let agent = agents.get_mut(root).ok_or(Refusal::OrphanIdentity)?;
         let alias = &route.mapping.profile.0.aliases[0];
         let candidate = route.candidate();
-        let profile = &profiles[root];
+        let profile = &profiles[root].inference;
         if route.mapping.source_peer != source.peer
             || profile.alias(&alias.id) != Some(alias)
             || profile.candidate(&candidate.id) != Some(candidate)
@@ -254,7 +308,7 @@ fn preview(
     for (root, agent) in &mut agents {
         // Incomplete coverage could silently omit a shared legacy reasoning pin
         // from one recipient, or bind it to only one of several eligible aliases.
-        if agent.routes.len() != profiles[root].0.aliases.len() {
+        if agent.routes.len() != profiles[root].inference.0.aliases.len() {
             return Err(Refusal::MissingMapping);
         }
         if let Some(saved) = source.meta.resolve_model_for_agent(attached[root]) {
@@ -276,8 +330,8 @@ fn preview(
         at: source.at.clone(),
         agents,
     };
-    // Compare the whole portable preview, not just resulting values: the cut,
-    // route approvals and mapping can change without changing an alias ID.
+    // Agent revisions, the Session cut and route approvals can change without
+    // changing the resulting intent.
     if reviewed.is_some_and(|approved| *approved != review) {
         return Err(Refusal::ReviewedMappingChanged);
     }
