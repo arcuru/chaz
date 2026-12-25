@@ -137,7 +137,7 @@ async fn legacy_chat_request_bytes_are_unchanged() {
             tool_call_id: None,
             extra: Map::new(),
         }];
-        let request = client.chat_request("test-model", messages, None, control);
+        let request = OpenAI::chat_request("test-model", messages, None, control);
         assert_eq!(serde_json::to_string(&request).unwrap(), expected);
     }
 }

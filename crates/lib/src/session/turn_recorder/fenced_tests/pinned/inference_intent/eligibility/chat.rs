@@ -5,7 +5,7 @@ use crate::{
     extension::projection::ProjectedRequest,
     runtime::{LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
-        TurnAttemptStatus,
+        TURN_ATTEMPTS_STORE, TurnAttempt, TurnAttemptStatus,
         conversation::{pins, staging::stage_settings_descriptor},
         executor_enrollment::custody::tests::enrolled_models,
     },
@@ -47,12 +47,18 @@ enum First<'a> {
 }
 
 // A provider response is never itself authority to send again.
-enum Admission {
+enum Admission<'a> {
     Single,
+    BeforeSend(BeforeSend<'a>),
     AlterWire(fn(&mut Value)),
     WrongPreparationApi,
     AllowChatFallback,
     ToolExchange(tools::Case),
+}
+
+enum BeforeSend<'a> {
+    Cancel(&'a TurnCancel),
+    Supersede(&'a Database, &'a TurnAttempt),
 }
 
 #[derive(Default)]
@@ -114,7 +120,7 @@ async fn execute(
     input: &ID,
     recorder: &TurnRecorder,
     stub: &mut Stub<'_>,
-    admission: Admission,
+    admission: Admission<'_>,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
     let executor = Box::pin(recording::Executor::begin(
         shared, agent, local, input, recorder,
@@ -152,6 +158,23 @@ async fn execute(
                     && sequence == 1
                 {
                     case.alter_replay(pack)?;
+                }
+                Ok(())
+            },
+            async || {
+                match &admission {
+                    Admission::BeforeSend(BeforeSend::Cancel(cancel)) => assert!(cancel.cancel()),
+                    Admission::BeforeSend(BeforeSend::Supersede(db, competing)) => {
+                        // This fixture has no recovery writer. Replace only the
+                        // live Started row, leaving the signed input intact.
+                        let txn = db.new_transaction().await?;
+                        txn.get_store::<eidetica::store::Table<TurnAttempt>>(TURN_ATTEMPTS_STORE)
+                            .await?
+                            .set(&competing.attempt_id, (*competing).clone())
+                            .await?;
+                        txn.commit().await?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             },
@@ -852,6 +875,8 @@ enum Fault {
     HomeBeforeSend(HomeFault),
     RehostInFlight,
     RefuseResult,
+    CancelBeforeSend,
+    SupersedeBeforeSend,
     CancelInFlight,
     RevokeBeforeSend,
     RevokeInFlight,
@@ -861,6 +886,16 @@ enum Fault {
 #[tokio::test]
 async fn pinned_fixture_chat_refused_result_stays_unsettled_on_reopen() -> anyhow::Result<()> {
     Box::pin(exercise_fault(Fault::RefuseResult)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_cancelled_after_preparation_sends_nothing() -> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::CancelBeforeSend)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_superseded_after_preparation_sends_nothing() -> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::SupersedeBeforeSend)).await
 }
 
 #[tokio::test]
@@ -929,6 +964,10 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     let signer = SigKey::from_pubkey(x.executor());
     let root = db.root_id().clone();
     let agent_id = agent.id();
+    let competing = TurnAttempt {
+        generation: attempt.generation + 1,
+        ..attempt.clone()
+    };
     let requests = {
         let lookups = x.lookups();
         let in_flight = match fault {
@@ -947,29 +986,42 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
                 None
             }
             Fault::RevokeInFlight => Some(InFlight::Revoke(&agent, x.executor())),
-            Fault::LoseResultAck => None,
+            Fault::CancelBeforeSend | Fault::SupersedeBeforeSend | Fault::LoseResultAck => None,
+        };
+        let admission = match fault {
+            Fault::CancelBeforeSend => Admission::BeforeSend(BeforeSend::Cancel(&cancel)),
+            Fault::SupersedeBeforeSend => {
+                Admission::BeforeSend(BeforeSend::Supersede(&db, &competing))
+            }
+            _ => Admission::Single,
         };
         let mut stub = Stub {
             in_flight,
             ..Default::default()
         };
         let run = Box::pin(execute(
-            &shared,
-            &agent,
-            &x,
-            &input,
-            &recorder,
-            &mut stub,
-            Admission::Single,
+            &shared, &agent, &x, &input, &recorder, &mut stub, admission,
         ));
+        let outcome = run.await;
+        assert_eq!(
+            stub.requests.len(),
+            usize::from(!matches!(
+                fault,
+                Fault::RevokeBeforeSend
+                    | Fault::HomeBeforeSend(_)
+                    | Fault::CancelBeforeSend
+                    | Fault::SupersedeBeforeSend
+            )),
+            "wrong number of deliveries to the recording sink"
+        );
         if matches!(fault, Fault::LoseResultAck) {
             let (ack, caller) = tokio::sync::oneshot::channel();
             drop(caller);
             // The actual result commits; only its acknowledgement is lost.
             // No whole-turn completion or reply publication follows.
-            assert!(ack.send(run.await?).is_err());
+            assert!(ack.send(outcome?).is_err());
         } else {
-            let err = run.await.unwrap_err();
+            let err = outcome.unwrap_err();
             let reason = match fault {
                 Fault::HomeBeforeSend(_) => {
                     assert_eq!(x.lookups(), lookups);
@@ -980,7 +1032,8 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
                 }
                 // Intentional refusal after staging, not a storage I/O fault.
                 Fault::RefuseResult => "injected refusal after staging response and accounting",
-                Fault::CancelInFlight => "fenced turn cancelled",
+                Fault::CancelBeforeSend | Fault::CancelInFlight => "fenced turn cancelled",
+                Fault::SupersedeBeforeSend => "fenced turn no longer owns its attempt",
                 Fault::RevokeBeforeSend => "no permitted route",
                 Fault::RevokeInFlight => "fixture result authority: executor custody unavailable",
                 Fault::LoseResultAck => unreachable!(),
@@ -988,13 +1041,6 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
             assert!(format!("{err:#}").contains(reason), "{err:#}");
         }
         assert!(stub.in_flight.is_none());
-        assert_eq!(
-            stub.requests.len(),
-            usize::from(!matches!(
-                fault,
-                Fault::RevokeBeforeSend | Fault::HomeBeforeSend(_)
-            ))
-        );
         stub.requests
     };
     drop((recorder, live, writer, agent, db, shared));
@@ -1034,13 +1080,18 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
         );
     }
     assert_eq!(attempt.status, TurnAttemptStatus::Started);
+    let superseded = matches!(fault, Fault::SupersedeBeforeSend);
     assert_eq!(
         reopened
             .lock()
             .await
             .read_turn_attempt(&attempt.attempt_id)
             .await?,
-        Some(attempt.clone())
+        Some(if superseded {
+            competing
+        } else {
+            attempt.clone()
+        })
     );
     let rows = history.display_rows().await?;
     assert_eq!(rows.len(), 1, "no completed reply");
@@ -1105,6 +1156,13 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
                     .await
                     .is_err()
             );
+        } else if superseded {
+            let [tip] = history.snapshot().tips() else {
+                anyhow::bail!("expected one competing write");
+            };
+            let raw = db.get_entry(tip).await?;
+            assert_eq!(Snapshot::from(raw.parents()?), accepted);
+            assert_ne!(raw.auth().key, signer);
         } else {
             assert_eq!(history.snapshot(), &accepted);
         }

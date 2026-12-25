@@ -145,6 +145,8 @@ impl InferenceFixture {
         let recorded = Box::pin(executor.execute(
             Default::default(),
             |_| Ok(()),
+            #[cfg(test)]
+            async || Ok(()),
             async |api, wire| {
                 requests.push(wire);
                 recording::reply(api, requests, None)

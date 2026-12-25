@@ -463,13 +463,12 @@ impl OpenAI {
             .or_else(|| self.backend.api_key.clone())
     }
 
-    fn chat_request<'a>(
-        &'a self,
-        model: &'a str,
+    fn chat_request(
+        model: &str,
         messages: Vec<ChatMessage>,
         tools: Option<Vec<ChatTool>>,
         reasoning: Option<ReasoningControl>,
-    ) -> ChatRequest<'a> {
+    ) -> ChatRequest<'_> {
         let (reasoning, reasoning_effort) = match reasoning {
             Some(ReasoningControl::Object(effort)) => (Some(EffortObject { effort }), None),
             Some(ReasoningControl::TopLevel(effort)) => (None, Some(effort)),
@@ -487,9 +486,9 @@ impl OpenAI {
         }
     }
 
-    /// Pure construction shared with persisted-reload request parity tests.
+    /// Pure construction shared by the live adapter and recording fixture.
     fn build_chat_request<'a>(
-        &'a self,
+        backend: &Backend,
         messages: &[RuntimeMessage],
         tools: &[ToolDefinition],
         model: &'a str,
@@ -502,11 +501,11 @@ impl OpenAI {
             &mut openai_messages,
             &mut openai_tools,
             model,
-            &self.backend,
+            backend,
             cache,
         );
 
-        self.chat_request(
+        Self::chat_request(
             model,
             openai_messages,
             if openai_tools.is_empty() {
@@ -563,7 +562,8 @@ impl OpenAI {
             });
         }
 
-        let mut request = self.build_chat_request(messages, tools, model, cache, reasoning);
+        let mut request =
+            Self::build_chat_request(&self.backend, messages, tools, model, cache, reasoning);
         request.set_output_limit(self.backend.chat_token_limit, max_output_tokens);
         let timeout = self.backend.request_timeout();
         let response: Value = tokio::time::timeout(
@@ -897,7 +897,7 @@ impl LLMBackend for OpenAI {
         );
 
         let reasoning = self.reasoning_control(&model)?;
-        let request = self.chat_request(&model, messages, None, reasoning);
+        let request = Self::chat_request(&model, messages, None, reasoning);
 
         let timeout = self.backend.request_timeout();
         let response: Value = tokio::time::timeout(
@@ -1168,7 +1168,6 @@ pub(crate) fn serialize_pinned_chat_fixture(
     messages: &[RuntimeMessage],
     cache: &CacheOptions,
     tools: &[ToolDefinition],
-    secrets: &SecretStore,
 ) -> anyhow::Result<Value> {
     use crate::{
         config::{BackendType, ModelApi},
@@ -1262,10 +1261,9 @@ pub(crate) fn serialize_pinned_chat_fixture(
     let mut backend = Backend::new(BackendType::OpenAICompatible);
     backend.name = Some(candidate.backend_id.clone());
     backend.api_base = Some(base.into());
-    backend.chat_token_limit = token_limit;
-    let adapter = OpenAI::new(&backend, secrets);
-    let mut request = adapter.build_chat_request(messages, tools, model, cache, resolved.reasoning);
-    request.set_output_limit(backend.chat_token_limit, Some(max_tokens));
+    let mut request =
+        OpenAI::build_chat_request(&backend, messages, tools, model, cache, resolved.reasoning);
+    request.set_output_limit(token_limit, Some(max_tokens));
 
     let wire = serde_json::to_value(request)?;
     if let Some(tool) = tool {
@@ -1318,8 +1316,10 @@ pub(crate) async fn serialize_cache_fixture(
     let secrets = crate::test_support::empty_secrets().await;
     let adapter = OpenAI::new(&backend, &secrets);
     let reasoning = adapter.reasoning_control(model).unwrap();
-    serde_json::to_value(adapter.build_chat_request(messages, tools, model, options, reasoning))
-        .unwrap()
+    serde_json::to_value(OpenAI::build_chat_request(
+        &backend, messages, tools, model, options, reasoning,
+    ))
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -1488,7 +1488,7 @@ mod tests {
     #[tokio::test]
     async fn configured_reasoning_is_serialized_in_outbound_request() {
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1501,7 +1501,7 @@ mod tests {
     #[tokio::test]
     async fn nonzero_reasoning_effort_is_serialized_verbatim() {
         let backend = openai_for(Some(ReasoningEffort::High)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1536,7 +1536,7 @@ mod tests {
         // Absent config must omit the field rather than null it, so the
         // provider default applies.
         let backend = openai_for(None).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1553,7 +1553,7 @@ mod tests {
     async fn configured_reasoning_matches_backend_prefixed_model_id() {
         // Callers may pass `backend:model`; the configured default still applies.
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "proxy:test-model",
             vec![msg("user", "hi")],
             None,
@@ -1566,7 +1566,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_model_omits_reasoning_field() {
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "other-model",
             vec![msg("user", "hi")],
             None,

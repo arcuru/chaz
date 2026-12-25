@@ -407,7 +407,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
             if let Some(fenced) = &self.fenced {
                 if self.path.is_some() {
                     return self
-                        .begin_path_tool(fenced)
+                        .require_fenced_active(fenced)
                         .await
                         .map_err(|err| err.to_string());
                 }

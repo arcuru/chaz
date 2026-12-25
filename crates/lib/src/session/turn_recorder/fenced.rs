@@ -326,7 +326,10 @@ impl TurnRecorder {
         }
     }
 
-    pub(super) async fn begin_path_tool(&self, fenced: &Mutex<FencedTurn>) -> anyhow::Result<()> {
+    pub(super) async fn require_fenced_active(
+        &self,
+        fenced: &Mutex<FencedTurn>,
+    ) -> anyhow::Result<()> {
         let session = self.write_session().await.map_err(anyhow::Error::msg)?;
         fenced
             .lock()

@@ -251,6 +251,7 @@ impl<'a> Executor<'a> {
         &self,
         round: Round,
         alter_replay: impl FnOnce(&mut ProjectedRequest) -> anyhow::Result<()>,
+        #[cfg(test)] before_send: impl AsyncFnOnce() -> anyhow::Result<()>,
         send: impl AsyncFnOnce(ModelApi, Value) -> anyhow::Result<Return>,
     ) -> anyhow::Result<Option<Recorded>> {
         let Self {
@@ -338,7 +339,6 @@ impl<'a> Executor<'a> {
                 &pack.messages,
                 &pack.cache,
                 &pack.tools,
-                &crate::security::SecretStore::new(db.clone()).await,
             )?
         };
         #[cfg(test)]
@@ -392,6 +392,12 @@ impl<'a> Executor<'a> {
             .await
             .map_err(anyhow::Error::msg)?;
         Box::pin(check()).await?;
+        #[cfg(test)]
+        Box::pin(before_send()).await?;
+        // Custody may have suspended since preparation. Check the live attempt
+        // last; the guard does not lease authority across dispatch.
+        let fenced = recorder.fenced.as_ref().context("not fenced")?;
+        Box::pin(recorder.require_fenced_active(fenced)).await?;
         let reply = Box::pin(send(api, wire)).await?;
         Box::pin(check())
             .await
