@@ -218,6 +218,12 @@ pub trait ServiceGeneration: Sized {
     /// The connection this generation was built on; probed for liveness.
     fn instance(&self) -> Instance;
 
+    /// Executor daemons defer recovery reporting until initial adoption.
+    /// Other transports keep their existing rebuild-time notification.
+    fn daemon_recovery_ready(&self) -> Option<bool> {
+        None
+    }
+
     /// Resolves when transport work ends; request-only generations stay pending.
     async fn finished(&mut self) -> anyhow::Result<()>;
 
@@ -237,6 +243,11 @@ pub trait ServiceGeneration: Sized {
 impl ServiceGeneration for crate::server::BuiltServer {
     fn instance(&self) -> Instance {
         self.registry.instance().clone()
+    }
+    fn daemon_recovery_ready(&self) -> Option<bool> {
+        self.server
+            .is_executor_authorized()
+            .then(|| self.server.recovery_ready())
     }
     async fn finished(&mut self) -> anyhow::Result<()> {
         std::future::pending().await
@@ -269,10 +280,20 @@ where
     ShutdownFuture: std::future::Future<Output = Option<ShutdownSignal>>,
 {
     let mut reconnect_attempt = 0u32;
+    let mut recovery_pending = false;
     loop {
         let instance = generation.instance();
+        // Sample before issuing the read: an earlier reply can arrive after
+        // adoption, and the cooldown itself says nothing about the socket.
+        let confirm = recovery_pending && generation.daemon_recovery_ready() == Some(true);
         let probe = async {
             probe_service(&instance).await?;
+            if confirm {
+                tracing::info!("Eidetica service reconnected; runtime reopened and reconciled");
+                recovery_pending = false;
+            }
+            #[cfg(test)]
+            tests::observe_probe_cooldown().await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Ok::<(), ConnectError>(())
         };
@@ -309,10 +330,7 @@ where
                                 _ = tokio::time::sleep(delay) => {}
                             }
                             match rebuild().await {
-                                Ok(replacement) => {
-                                    tracing::info!("Eidetica service reconnected; runtime reopened and reconciled");
-                                    return Ok(replacement);
-                                }
+                                Ok(replacement) => return Ok(replacement),
                                 Err(next) if is_transient_rebuild_error(&next) => {
                                     tracing::warn!(error = %next, "Eidetica service reconnect failed");
                                 }
@@ -320,6 +338,12 @@ where
                             }
                         }
                     }).await?;
+                    recovery_pending = generation.daemon_recovery_ready().is_some();
+                    if recovery_pending {
+                        tracing::info!("Eidetica service reconnected; runtime reconciliation pending");
+                    } else {
+                        tracing::info!("Eidetica service reconnected; runtime reopened and reconciled");
+                    }
                 }
                 Err(error) => {
                     generation.shutdown_complete(CleanupCause::ServiceProbeFailed).await;
@@ -1639,6 +1663,173 @@ eidetica:
         assert_eq!(rebuilds.load(std::sync::atomic::Ordering::SeqCst), 0);
         drop(shutdown);
         task.await.unwrap().unwrap();
+    }
+
+    tokio::task_local! {
+        static PROBE_COOLDOWNS: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+    }
+
+    // A scoped observer can freeze supervision exactly at cooldown entry, so a
+    // report moved past the sleep cannot satisfy an eventual-log assertion.
+    pub(super) async fn observe_probe_cooldown() {
+        if let Ok(release) = PROBE_COOLDOWNS.try_with(|observer| {
+            let (resume, release) = tokio::sync::oneshot::channel();
+            observer.send(resume).unwrap();
+            release
+        }) {
+            let _ = release.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_recovery_requires_a_fresh_probe_after_adoption() {
+        use crate::server::{BuildOptions, LocalAdoptionEvent, McpReadiness, build};
+        use std::time::Duration;
+
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.reopen().unwrap())
+                .finish(),
+        );
+        let output = || std::fs::read_to_string(logs.path()).unwrap();
+        let reports = || output().matches("runtime reopened and reconciled").count();
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            Box::pin(async {
+                let (dir, shutdown, task, owner, url) = service_fixture("executor").await;
+                let daemon = || async {
+                    let mut config = Config {
+                        eidetica: Some(settings(url.clone(), "executor")),
+                        execution: Some(ExecutionRole::Executor),
+                        ..Config::default()
+                    };
+                    let connected = connect(&config).await?;
+                    build(
+                        &mut config,
+                        connected.instance,
+                        connected.user,
+                        BuildOptions::local(
+                            dir.path().join("config.yaml"),
+                            connected.capabilities,
+                            vec![],
+                            McpReadiness::Deferred,
+                        ),
+                    )
+                    .await
+                };
+                let mut initial = daemon().await.unwrap();
+                let (historical, _) = initial
+                    .registry
+                    .create_session(Some("historical"))
+                    .await
+                    .unwrap();
+                drop(shutdown);
+                task.await.unwrap().unwrap();
+                let service = ServiceServer::bind(owner.clone(), dir.path().join("service.sock"))
+                    .await
+                    .unwrap();
+                let (shutdown, receiver) = watch::channel(());
+                let task = tokio::spawn(service.run(receiver));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (stop, stopped) = watch::channel(());
+                let supervisor = supervise_service(
+                    &mut initial,
+                    || async {
+                        let replacement = daemon().await?;
+                        tx.send(replacement.server.clone()).unwrap();
+                        Ok(replacement)
+                    },
+                    || {
+                        let mut stopped = stopped.clone();
+                        async move {
+                            stopped.changed().await.ok()?;
+                            Some(ShutdownSignal::Term)
+                        }
+                    },
+                );
+                tokio::pin!(supervisor);
+                // On this current-thread runtime the rebuild starts its first read
+                // in the same poll, before deferred startup can run.
+                let server = tokio::select! {
+                    biased;
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    server = rx.recv() => server.unwrap(),
+                };
+                assert!(!server.is_startup_ready());
+                assert_eq!(
+                    reports(),
+                    0,
+                    "rebuild returned before adoption even started"
+                );
+                // Hold the sole historical attempt before it can open the session.
+                let mut adoption = server.observe_local_adoption();
+                let hold = server.registry().user_lock().await;
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::Started(historical.0.clone()))
+                );
+                assert!(server.is_startup_ready(), "processing gate should be open");
+                assert!(!server.recovery_ready(), "last attempt is still in flight");
+                assert!(output().contains("runtime reconciliation pending"));
+                drop(shutdown);
+                task.await.unwrap().unwrap();
+                assert!(!server.recovery_ready());
+                assert_eq!(
+                    reports(),
+                    0,
+                    "reported recovery while the last attempt was held"
+                );
+                drop(hold);
+                let service = ServiceServer::bind(owner, dir.path().join("service.sock"))
+                    .await
+                    .unwrap();
+                let (shutdown, receiver) = watch::channel(());
+                let task = tokio::spawn(service.run(receiver));
+                let replacement = tokio::select! {
+                    biased;
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    server = rx.recv() => server.unwrap(),
+                };
+                assert!(!replacement.is_startup_ready());
+                assert_eq!(reports(), 0);
+                // Leave supervision unpolled across adoption. The successful read
+                // already started on this socket must not confirm recovery.
+                let mut adoption = replacement.observe_local_adoption();
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::Started(historical.0.clone()))
+                );
+                assert_eq!(
+                    adoption.recv().await,
+                    Some(LocalAdoptionEvent::InitiallyProbed(historical.0))
+                );
+                assert!(replacement.recovery_ready());
+
+                let (cooldown_tx, mut cooldown_rx) = tokio::sync::mpsc::unbounded_channel();
+                let supervisor = PROBE_COOLDOWNS.scope(cooldown_tx, &mut supervisor);
+                tokio::pin!(supervisor);
+                let resume = tokio::select! {
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    resume = cooldown_rx.recv() => resume.unwrap(),
+                };
+                assert_eq!(reports(), 0, "credited a read begun before adoption");
+                resume.send(()).unwrap();
+                let _hold = tokio::select! {
+                    result = &mut supervisor => panic!("unexpected exit: {result:?}"),
+                    resume = cooldown_rx.recv() => resume.unwrap(),
+                };
+                assert_eq!(reports(), 1, "fresh reply must confirm before cooldown");
+                stop.send(()).unwrap();
+                supervisor.await.unwrap();
+                assert_eq!(reports(), 1);
+                drop(shutdown);
+                task.await.unwrap().unwrap();
+            }),
+        )
+        .await
+        .expect("daemon recovery stalled");
     }
 
     #[tokio::test]

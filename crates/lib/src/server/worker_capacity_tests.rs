@@ -1422,15 +1422,69 @@ async fn oversized_worker_join_fails_intact_and_smaller_batch_is_retryable() {
     slot.clear();
 }
 
+async fn entered(gate: &MockCallGate, phase: &str) {
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_started())
+        .await
+        .unwrap_or_else(|_| panic!("scripted phase did not start: {phase}"));
+}
+
+fn wait_args(call: &str, args: serde_json::Value) -> (String, String, String) {
+    (call.into(), "worker_wait".into(), args.to_string())
+}
+
+fn reply_with_calls(
+    gate: &MockCallGate,
+    calls: impl IntoIterator<Item = (String, String, String)>,
+) {
+    gate.release_with(runtime::LLMResponse::ToolCalls {
+        content: None,
+        tool_calls: calls
+            .into_iter()
+            .map(|(id, name, arguments)| runtime::ToolCallRequest {
+                id,
+                name,
+                arguments,
+            })
+            .collect(),
+        provider_extra: Default::default(),
+        metadata: None,
+    });
+}
+
+fn wait_payload(output: &str) -> serde_json::Value {
+    let payload = output
+        .strip_prefix("<tool_output tool=\"worker_wait\">\n")
+        .unwrap_or_else(|| panic!("expected a Worker wait result, got {output}"))
+        .strip_suffix("\n</tool_output>")
+        .unwrap();
+    assert!(
+        !payload.contains(['<', '>']),
+        "literal delimiters in {payload}"
+    );
+    serde_json::from_str(payload).unwrap()
+}
+
+fn tool_result(model: &MockBackend, id: &str) -> String {
+    model
+        .recorded_calls()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            runtime::RuntimeMessage::ToolResult { call_id, content } if call_id == id => {
+                Some(content.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing model-visible result for {id}"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers() {
     use crate::session::worker_links::{latest_worker_outcome, worker_spawns};
 
-    async fn entered(gate: &MockCallGate, phase: &str) {
-        tokio::time::timeout(Duration::from_secs(10), gate.wait_started())
-            .await
-            .unwrap_or_else(|_| panic!("scripted phase did not start: {phase}"));
-    }
     fn spawn(task: &str, structured: bool) -> (String, String, String) {
         let mut arguments = serde_json::json!({"name": "helper", "task": task, "async": true});
         if structured {
@@ -1453,39 +1507,8 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             serde_json::json!({"session_db_id": child, "timeout_seconds": seconds}),
         )
     }
-    fn wait_args(call: &str, args: serde_json::Value) -> (String, String, String) {
-        (call.into(), "worker_wait".into(), args.to_string())
-    }
     fn wrapped(outcome: serde_json::Value) -> String {
         runtime::wrap_tool_output("worker_wait", &outcome.to_string())
-    }
-    fn wait_payload(output: &str) -> serde_json::Value {
-        let payload = output
-            .strip_prefix("<tool_output tool=\"worker_wait\">\n")
-            .unwrap()
-            .strip_suffix("\n</tool_output>")
-            .unwrap();
-        assert!(
-            !payload.contains(['<', '>']),
-            "literal delimiters in {payload}"
-        );
-        serde_json::from_str(payload).unwrap()
-    }
-    fn tool_result(model: &MockBackend, id: &str) -> String {
-        model
-            .recorded_calls()
-            .last()
-            .unwrap()
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                runtime::RuntimeMessage::ToolResult { call_id, content } if call_id == id => {
-                    Some(content.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing model-visible result for {id}"))
     }
 
     let interactive = Arc::new(MockBackend::new());
@@ -1666,16 +1689,7 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
             model.push_tool_calls([wait("short", ids[0], 1)]);
             wait("second", ids[1], 30)
         };
-        after_two.release_with(runtime::LLMResponse::ToolCalls {
-            content: None,
-            tool_calls: vec![runtime::ToolCallRequest {
-                id,
-                name,
-                arguments,
-            }],
-            provider_extra: Default::default(),
-            metadata: None,
-        });
+        reply_with_calls(&after_two, [(id, name, arguments)]);
         // In the interactive case both slots were held by parent and first
         // Worker. The second cannot start without the native wait yielding.
         tokio::select! {
@@ -1863,4 +1877,318 @@ async fn recorded_and_scheduled_turns_join_only_their_exact_background_workers()
     );
     server.shutdown().await;
     slot.clear();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduled_worker_wait_refills_on_first_success_and_drains_once() {
+    use crate::session::worker_links::worker_spawns;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+
+    const READS: [(&str, &str, &str); 3] = [
+        (
+            "L",
+            "Compare the regression",
+            "both runs retained the reply",
+        ),
+        ("S", "Look up the descriptor", "any is a supported mode"),
+        ("R", "Trace the consumer", "the join returns rows by handle"),
+    ];
+
+    fn spawn(index: usize) -> (String, String, String) {
+        let (call, task, _) = READS[index];
+        (
+            call.into(),
+            "spawn_worker".into(),
+            json!({
+                "name": "helper", "task": task, "async": true,
+                "output_schema": {
+                    "type": "object", "properties": {"evidence": {"type": "string"}},
+                    "required": ["evidence"], "additionalProperties": false
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    fn completed(id: &str, read: usize) -> Value {
+        json!({"session_db_id": id, "state": "completed", "artifact": {"evidence": READS[read].2}})
+    }
+
+    // This is the caller's reducer, not a destructive read at the Worker API.
+    fn reduce<'a>(rows: &'a Value, seen: &mut HashSet<String>) -> Vec<&'a str> {
+        rows["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["state"] == "completed")
+            .filter(|row| seen.insert(row["session_db_id"].as_str().unwrap().to_owned()))
+            .map(|row| row["artifact"]["evidence"].as_str().unwrap())
+            .collect()
+    }
+
+    for (mode, winner) in [("any", 1), ("any", 0), ("all", 1)] {
+        let loser = 1 - winner;
+        let parent = Arc::new(MockBackend::new());
+        let (_owner, server, registry) = server_fixture_backend_with_approvals(
+            Arc::new(crate::tool_host::NativeToolHost::new()),
+            Arc::new(crate::test_support::context_hub().await),
+            Some(BackendManager::with_mock(
+                parent.clone(),
+                crate::test_support::empty_secrets().await,
+            )),
+            &["spawn_worker"],
+        )
+        .await;
+        let (slot, workers) = install_worker_fixture(&server, &registry).await;
+        let owner = server.agent_index.find_by_name("default").unwrap();
+        let adb = server.open_agent_db_by_name("default").await.unwrap();
+        let (sid, db) = registry.create_session(Some("tui")).await.unwrap();
+        registry
+            .attach_agent_to_session(&sid.0, &owner)
+            .await
+            .unwrap();
+        server
+            .register_session(
+                &db,
+                server.default_backend.clone(),
+                Some("default".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let wake = "Verify three independent reads";
+        let payload = pinned_schedule_payload(&owner.db_id.to_string(), "read", wake, &sid.0);
+        adb.upsert_schedule(Schedule::new(
+            "read",
+            Trigger::OneShot {
+                fire_at: Utc::now(),
+            },
+            wake,
+            crate::agent_db::ScheduleTarget::Pinned {
+                session_db_id: sid.0.clone(),
+            },
+        ))
+        .await
+        .unwrap();
+        // The schedule runs directly; the Worker reads share two executor permits.
+        let reserved = server
+            .semaphore
+            .clone()
+            .acquire_many_owned((MAX_CONCURRENT_LLM_CALLS - 2) as u32)
+            .await
+            .unwrap();
+        let gates: [_; 3] = std::array::from_fn(|_| workers.block_next_call());
+        for (_, _, evidence) in READS {
+            workers.push_tool_calls([(
+                "submit".into(),
+                "finish".into(),
+                json!({"evidence": evidence}).to_string(),
+            )]);
+        }
+
+        let start = parent.block_next_call();
+        let after_l = parent.block_next_call();
+        let after_s = parent.block_next_call();
+        let first_join = parent.block_next_call();
+        let fire = {
+            let server = server.clone();
+            tokio::spawn(async move { server.fire_agent_schedule(payload).await })
+        };
+        entered(&start, "schedule model started").await;
+        reply_with_calls(&start, [spawn(0)]);
+        // Start L before submitting S so mock gate order is also read identity.
+        entered(&after_l, "L submitted").await;
+        let spawn_l = tool_result(&parent, "L");
+        assert!(spawn_l.contains("spawned asynchronously"), "{spawn_l}");
+        entered(&gates[0], "L running").await;
+        reply_with_calls(&after_l, [spawn(1)]);
+        entered(&after_s, "S submitted").await;
+        entered(&gates[1], "S running").await;
+        assert_eq!(server.semaphore.available_permits(), 0);
+
+        let mut links = worker_spawns(&db).await.unwrap();
+        links.sort_by_key(|link| link.call.model_sequence);
+        let [l, s] = links.as_slice() else {
+            panic!("expected L and S only: {links:?}")
+        };
+        assert_eq!(l.call.request_id, s.call.request_id);
+        assert!(l.call.request_id.as_str().starts_with("schedule:"));
+        let ids = [l.child_session_id.as_str(), s.child_session_id.as_str()];
+        for (index, id) in ids.iter().enumerate() {
+            assert!(tool_result(&parent, READS[index].0).contains(id));
+        }
+
+        let mut waits = vec![wait_args(
+            "first",
+            json!({
+                "session_db_ids": ids, "mode": mode,
+                "timeout_seconds": if mode == "all" { 1 } else { 30 }
+            }),
+        )];
+        if mode == "any" {
+            waits.push(wait_args(
+                "repeat",
+                json!({"session_db_ids": ids, "mode": "any"}),
+            ));
+        } else {
+            // Start the barrier clock with a known ready result, not a timing race.
+            gates[winner].release();
+            await_no_processing(&server, ids[winner]).await;
+        }
+        let started = tokio::time::Instant::now();
+        reply_with_calls(&after_s, waits);
+        if mode == "any" {
+            gates[winner].release();
+        }
+        entered(&first_join, "first observation with the other read held").await;
+        let elapsed = started.elapsed();
+        let first = wait_payload(&tool_result(&parent, "first"));
+        let partial: Vec<_> = (0..2)
+            .map(|i| {
+                if i == winner {
+                    completed(ids[i], i)
+                } else {
+                    json!({"session_db_id": ids[i], "state": "pending"})
+                }
+            })
+            .collect();
+        assert_eq!(
+            first,
+            json!({"results": partial}),
+            "mode={mode}, winner={winner}"
+        );
+        assert!(server.processing.lock().await.contains(ids[loser]));
+        assert_eq!(worker_spawns(&db).await.unwrap().len(), 2);
+        assert_eq!(workers.recorded_calls().len(), 2);
+
+        let mut seen = HashSet::new();
+        let refill = if mode == "any" {
+            assert_eq!(reduce(&first, &mut seen), [READS[winner].2]);
+            let repeated = wait_payload(&tool_result(&parent, "repeat"));
+            assert_eq!(repeated, first);
+            assert!(reduce(&repeated, &mut seen).is_empty());
+            first_join
+        } else {
+            assert!(elapsed >= Duration::from_secs(1), "all returned early");
+            // Timeout is only a partial observation. Keep the outstanding handle;
+            // the barrier control cannot refill until both reads are terminal.
+            let after_barrier = parent.block_next_call();
+            reply_with_calls(
+                &first_join,
+                [wait_args("barrier", json!({"session_db_ids": ids}))],
+            );
+            gates[loser].release();
+            entered(&after_barrier, "all barrier completed").await;
+            let barrier = wait_payload(&tool_result(&parent, "barrier"));
+            assert_eq!(
+                barrier,
+                json!({"results": [completed(ids[0], 0), completed(ids[1], 1)]})
+            );
+            assert_eq!(reduce(&barrier, &mut seen), [READS[0].2, READS[1].2]);
+            await_no_processing(&server, ids[loser]).await;
+            assert_eq!(workers.recorded_calls().len(), 2);
+            after_barrier
+        };
+
+        let after_r = parent.block_next_call();
+        reply_with_calls(&refill, [spawn(2)]);
+        entered(&after_r, "R submitted").await;
+        entered(&gates[2], "R running").await;
+        let links = worker_spawns(&db).await.unwrap();
+        assert_eq!(links.len(), 3);
+        let r = links.iter().find(|link| link.call.call_id == "R").unwrap();
+        assert_eq!(r.call.request_id, l.call.request_id);
+        assert_eq!(r.call.attempt_id, l.call.attempt_id);
+        assert!(tool_result(&parent, "R").contains(&r.child_session_id));
+        assert_eq!(
+            server.processing.lock().await.contains(ids[loser]),
+            mode == "any"
+        );
+        assert_eq!(
+            server.semaphore.available_permits(),
+            usize::from(mode == "all")
+        );
+
+        // Drain the last reads together; then re-observe the ready batch with
+        // any in a different order from submission (identity, not position).
+        let batch = [r.child_session_id.as_str(), ids[1], ids[0]];
+        let drained = parent.block_next_call();
+        reply_with_calls(
+            &after_r,
+            [
+                wait_args("drain", json!({"session_db_ids": batch})),
+                wait_args("ready", json!({"session_db_ids": batch, "mode": "any"})),
+            ],
+        );
+        gates[2].release();
+        if mode == "any" {
+            gates[loser].release();
+        }
+        entered(&drained, "drained and ready batch observed").await;
+        let ready = wait_payload(&tool_result(&parent, "ready"));
+        assert_eq!(
+            ready,
+            json!({"results": [completed(batch[0], 2), completed(ids[1], 1), completed(ids[0], 0)]})
+        );
+        let new_evidence = reduce(&ready, &mut seen);
+        assert_eq!(
+            new_evidence,
+            if mode == "any" {
+                vec![READS[2].2, READS[loser].2]
+            } else {
+                vec![READS[2].2]
+            }
+        );
+        let drain = wait_payload(&tool_result(&parent, "drain"));
+        assert_eq!(drain, ready);
+        assert!(reduce(&drain, &mut seen).is_empty());
+        assert_eq!(seen, batch.map(str::to_owned).into_iter().collect());
+
+        for id in batch {
+            await_no_processing(&server, id).await;
+        }
+        let final_reply = format!("Verified {} independent reads", seen.len());
+        drained.release_with(runtime::LLMResponse::Text {
+            content: final_reply.clone(),
+            provider_extra: Default::default(),
+            metadata: None,
+        });
+        tokio::time::timeout(Duration::from_secs(10), fire)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
+            .await
+            .unwrap();
+        assert!(server.processing.lock().await.is_empty());
+        assert_eq!(
+            parent.recorded_calls().len(),
+            6 + usize::from(mode == "all")
+        );
+        assert_eq!(adb.list_schedule_fires().await.unwrap().len(), 1);
+        let session = Session::new(sid, db).await;
+        let replies: Vec<_> = session
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.entry_type, EntryType::Message | EntryType::Error))
+            .map(|entry| entry.content.as_str())
+            .collect();
+        assert_eq!(replies, [final_reply.as_str()]);
+        assert_eq!(workers.recorded_calls().len(), 3);
+        assert_eq!(
+            children(&server, 3)
+                .await
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            seen
+        );
+        drop(reserved);
+        assert_eq!(
+            server.semaphore.available_permits(),
+            MAX_CONCURRENT_LLM_CALLS
+        );
+        slot.clear();
+    }
 }

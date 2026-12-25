@@ -270,6 +270,7 @@ async fn build_generation(
     let server = generation.server();
     let secret_store = generation.secret_store();
     let shutdown = generation.shutdown_signal();
+    let outbound = generation.outbound_scope();
 
     if capabilities.ownership() == InstanceOwnership::Service {
         let identity = BridgeIdentity {
@@ -296,6 +297,7 @@ async fn build_generation(
             config.clone(),
             secret_store.clone(),
             shutdown.clone(),
+            outbound.clone(),
         );
         let server = server.clone();
         info!(login = %login.spec.login_id, agent = %login.spec.agent, "Discord login spawned");

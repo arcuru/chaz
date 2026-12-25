@@ -25,6 +25,7 @@ use chaz_core::bridge::delivery::{DeliveryBinding, DeliveryReconciler, DeliveryS
 use chaz_core::bridge::outbound::{
     chunk_message_chars, is_transient_outbound_status, retry_outbound_chunk,
 };
+use chaz_core::bridge::process::OutboundScope;
 use chaz_core::bridge::{ApprovalDecision, Bridge, inbound_user_entry};
 use chaz_core::commands::{self, CommandContext, CommandOutcome, Parsed};
 use chaz_core::config::Config;
@@ -59,6 +60,7 @@ pub struct DiscordBridge {
     /// Cooperative shutdown signal: when notified, the gateway connection is
     /// closed and `run` returns `Ok(())`.
     pub shutdown: Arc<Notify>,
+    outbound: OutboundScope,
 }
 
 impl DiscordBridge {
@@ -69,6 +71,7 @@ impl DiscordBridge {
         config: Config,
         secrets: SecretStore,
         shutdown: Arc<Notify>,
+        outbound: OutboundScope,
     ) -> Self {
         Self {
             login_id,
@@ -77,6 +80,7 @@ impl DiscordBridge {
             config,
             secrets,
             shutdown,
+            outbound,
         }
     }
 }
@@ -101,6 +105,7 @@ impl Bridge for DiscordBridge {
             config: self.config.clone(),
             allowed_users: self.creds.allowed_users.clone(),
             attached: Arc::new(Mutex::new(HashMap::new())),
+            outbound: self.outbound,
             seen_messages: Arc::new(Mutex::new(HashSet::new())),
             message_counts: Arc::new(Mutex::new(HashMap::new())),
             // No timeout here: the daemon owns the clock and stamps each
@@ -152,6 +157,7 @@ struct Handler {
     config: Config,
     allowed_users: HashSet<u64>,
     attached: AttachedChannels,
+    outbound: OutboundScope,
     /// Message ids already ingested this process. The gateway replays messages
     /// when the connection is resumed, and a replay must not write the inbound
     /// entry a second time or re-run a `!chaz approve` against a later prompt.
@@ -294,7 +300,7 @@ impl Handler {
         session_db_id: &str,
     ) -> anyhow::Result<()> {
         let key = (channel_id.get().to_string(), session_db_id.to_string());
-        let mut attached = self.attached.lock().await;
+        let mut attached = self.attached.clone().lock_owned().await;
         if attached.contains_key(&key) {
             return Ok(());
         }
@@ -302,7 +308,8 @@ impl Handler {
         // tool-approval prompts the daemon proxied here.
         attach_approval_watcher(session_db, http.clone(), channel_id, self.pending.clone()).await?;
         let binding = DeliveryBinding::new("discord", &self.login_id, &key.0, session_db_id);
-        let reconciler = DeliveryReconciler::attach(
+        let attach = DeliveryReconciler::attach_scoped(
+            self.outbound.clone(),
             session_db.clone(),
             DeliveryStore::new(self.server.registry().chaz_peer().clone()),
             binding,
@@ -328,11 +335,16 @@ impl Handler {
                     Ok(())
                 })
             },
-        )
-        .await?;
-        attached.insert(key, reconciler);
-        info!(session_db_id, "Discord outbound delivery installed");
-        Ok(())
+        );
+        // Keep the lock through delivery installation even if Serenity drops the handler.
+        self.outbound
+            .register(async move {
+                let reconciler = attach.await?;
+                info!(session_db_id = %key.1, "Discord outbound delivery installed");
+                attached.insert(key, reconciler);
+                Ok(())
+            })
+            .await
     }
 
     /// On connect, reattach every Discord channel already bound to this login

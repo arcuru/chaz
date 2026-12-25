@@ -180,9 +180,27 @@
 
         chaz-doc = craneLib.cargoDoc (debugBuildArgs // {doInstallCargoArtifacts = false;});
 
-        # Keep the release profile: unoptimized test runs hit stack overflows.
+        # Unoptimized tests overflow the stack. Use lighter optimization for
+        # workspace crates only: keep the cached release dependencies and leave
+        # shipped binaries alone. All three Cargo invocations must agree.
+        testBuildArgs =
+          releaseBuildArgs
+          // {
+            preConfigure = ''
+              mkdir -p .cargo
+              cat >> .cargo/config.toml <<'EOF'
+              [profile.release.package]
+              chaz = { opt-level = 1 }
+              chaz-core = { opt-level = 1 }
+              chaz-memory-store = { opt-level = 1 }
+              chaz-matrix-bridge = { opt-level = 1 }
+              chaz-discord-bridge = { opt-level = 1 }
+              EOF
+            '';
+          };
+
         # Share compilation with the optional portable nextest archive.
-        chaz-test-artifacts = craneLib.mkCargoDerivation (releaseBuildArgs
+        chaz-test-artifacts = craneLib.mkCargoDerivation (testBuildArgs
           // {
             pnameSuffix = "-test-artifacts";
             buildPhaseCargoCommand = "cargoWithProfile test --locked --workspace --no-run";
@@ -190,7 +208,7 @@
 
         # Only filtered local runs need the portable archive. Reuse the compiled
         # tests, and do not install another Cargo target cache alongside the bundle.
-        chaz-test-archive = craneLib.mkCargoDerivation (releaseBuildArgs
+        chaz-test-archive = craneLib.mkCargoDerivation (testBuildArgs
           // {
             pnameSuffix = "-test-archive";
             cargoArtifacts = chaz-test-artifacts;
@@ -208,7 +226,7 @@
           });
 
         # Keep Cargo's full-suite execution (including doctests).
-        chaz-test = craneLib.cargoTest (releaseBuildArgs
+        chaz-test = craneLib.cargoTest (testBuildArgs
           // testEnv
           // {
             cargoArtifacts = chaz-test-artifacts;

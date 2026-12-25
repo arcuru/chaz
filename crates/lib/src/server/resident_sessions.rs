@@ -9,6 +9,7 @@ use eidetica::{Database, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
@@ -110,6 +111,10 @@ impl Server {
                 let server = self.clone();
                 let lanes = lanes.clone();
                 let (scope, closed) = watch::channel(());
+                if initial {
+                    self.initial_resident_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 let task = watches.spawn(async move {
                     server
                         .watch_resident_session(row, &lanes, initial, closed)
@@ -120,7 +125,7 @@ impl Server {
             // Removing a row closes its scope. A probe already committing or
             // registering is allowed to finish; do not abort a lease acquisition.
             started.retain(|id, _| eligible.contains(id));
-            initial = false;
+            self.finish_initial_resident_attempt(&mut initial);
             loop {
                 tokio::select! {
                     changed = catalog.changed() => {
@@ -145,6 +150,15 @@ impl Server {
         }
     }
 
+    // Credit only explicit completions, not a panic or cancellation. A watch
+    // consumes its credit before retrying or entering its live loop.
+    fn finish_initial_resident_attempt(&self, pending: &mut bool) {
+        if std::mem::take(pending) {
+            self.initial_resident_attempts
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
+
     async fn watch_resident_session(
         self: Arc<Self>,
         row: SessionIndex,
@@ -153,15 +167,18 @@ impl Server {
         mut closed: watch::Receiver<()>,
     ) -> Option<String> {
         let id = &row.session_db_id;
+        let mut initial_attempt = historical;
         if is_job(&row) {
             loop {
                 let settled = {
                     let _permit = lanes.setup(historical).await;
                     if closed.has_changed().is_err() {
+                        self.finish_initial_resident_attempt(&mut initial_attempt);
                         return None;
                     }
                     self.adopt_indexed_job(id).await
                 };
+                self.finish_initial_resident_attempt(&mut initial_attempt);
                 match settled {
                     Ok(true) => return None,
                     Ok(false) => debug!(session_db_id = id, "Indexed job is not yet adoptable"),
@@ -180,6 +197,7 @@ impl Server {
         let (session, mut setup) = loop {
             let permit = lanes.setup(historical).await;
             if closed.has_changed().is_err() {
+                self.finish_initial_resident_attempt(&mut initial_attempt);
                 return None;
             }
             #[cfg(test)]
@@ -193,6 +211,9 @@ impl Server {
                 self.subscribe_resident_session(id).await
             }
             .await;
+            if !matches!(&result, Ok(Some(_))) {
+                self.finish_initial_resident_attempt(&mut initial_attempt);
+            }
             match result {
                 Ok(Some(watch)) => break (watch, Some(permit)),
                 Ok(None) if retried_unwritable => return Some(id.clone()),
@@ -244,11 +265,13 @@ impl Server {
                     None => lanes.setup(false).await,
                 };
                 if closed.has_changed().is_err() {
+                    self.finish_initial_resident_attempt(&mut initial_attempt);
                     break;
                 }
                 self.probe_resident_session(id, &db, &frontier, &mut observation, lanes)
                     .await
             };
+            self.finish_initial_resident_attempt(&mut initial_attempt);
             let delay = match result {
                 Ok(active) => {
                     observation.observed.clone_from(&frontier);
@@ -594,6 +617,10 @@ mod tests {
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         server.local_adoption_events.set(events).unwrap();
         let (scope, closed) = watch::channel(());
+        // This test spawns the initial watch directly, without catalog dispatch.
+        server
+            .initial_resident_attempts
+            .fetch_add(1, Ordering::Relaxed);
         let watch = tokio::spawn({
             let server = server.clone();
             let lanes = lanes.clone();
