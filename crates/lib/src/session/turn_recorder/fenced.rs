@@ -304,6 +304,11 @@ async fn stage_attempt(txn: &Transaction, attempt: &TurnAttempt) -> anyhow::Resu
 }
 
 impl TurnRecorder {
+    #[cfg(all(test, unix))]
+    pub(in crate::session::turn_recorder) async fn refuse_fixture_response(&self) {
+        self.fenced.as_ref().unwrap().lock().await.fail = Some(FailCommit::Response);
+    }
+
     async fn staging<'a>(
         &'a self,
         db: &Database,

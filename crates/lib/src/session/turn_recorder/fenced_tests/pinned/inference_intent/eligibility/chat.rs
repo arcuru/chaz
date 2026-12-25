@@ -6,6 +6,7 @@ use crate::{
     extension::projection::{self, ContextSource, ProjectedRequest},
     runtime::{CallPreparation, LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
+        TurnAttemptStatus,
         conversation::{
             pins,
             settings::{Output, Settings},
@@ -15,27 +16,47 @@ use crate::{
     },
 };
 use anyhow::{Context, ensure};
-use eidetica::auth::SigKey;
+use eidetica::{PublicKey, auth::SigKey};
 
 const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
 
-#[derive(Default)]
-struct Stub(Vec<Value>);
+enum InFlight<'a> {
+    Cancel(&'a TurnCancel),
+    Revoke(&'a AgentDb, &'a PublicKey),
+}
 
-impl Stub {
-    async fn send(&mut self, wire: Value) -> LLMResponse {
-        self.0.push(wire);
-        tokio::task::yield_now().await;
-        LLMResponse::Text {
-            content: format!("reply {}", self.0.len()),
+#[derive(Default)]
+struct Stub<'a> {
+    requests: Vec<Value>,
+    in_flight: Option<InFlight<'a>>,
+}
+
+impl Stub<'_> {
+    async fn send(&mut self, wire: Value) -> anyhow::Result<LLMResponse> {
+        self.requests.push(wire);
+        // Inject after delivery to the stub, before the caller receives the reply.
+        match self.in_flight.take() {
+            Some(InFlight::Cancel(cancel)) => assert!(cancel.cancel()),
+            Some(InFlight::Revoke(agent, executor)) => revoke(agent, executor).await?,
+            None => {}
+        }
+        Ok(LLMResponse::Text {
+            content: format!("reply {}", self.requests.len()),
             provider_extra: Default::default(),
             metadata: Some(ResponseMetadata {
                 model: "served-model".into(),
                 ..Default::default()
             }),
-        }
+        })
     }
+}
+
+async fn revoke(agent: &AgentDb, executor: &PublicKey) -> anyhow::Result<()> {
+    let txn = agent.database().new_transaction().await?;
+    txn.get_settings()?.revoke_auth_key(executor).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 // Fail closed on any difference between the serialized controls and the
@@ -82,7 +103,7 @@ async fn execute(
     local: &Installation,
     input: &ID,
     recorder: &TurnRecorder,
-    stub: &mut Stub,
+    stub: &mut Stub<'_>,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
     recorder.begin_turn(false).map_err(anyhow::Error::msg)?;
     let db = recorder.session.lock().await.database().clone();
@@ -163,8 +184,8 @@ async fn execute(
         })
         .await
         .map_err(anyhow::Error::msg)?;
-    let reply = stub.send(wire).await;
-    Box::pin(check()).await?;
+    let reply = Box::pin(stub.send(wire)).await?;
+    Box::pin(check()).await.context("Chat result authority")?;
     observation.response(&reply);
     recorder
         .observe_call(observation)
@@ -205,9 +226,20 @@ async fn pinned_fixture_chat_refuses_wrong_binding_controls_and_budget() -> anyh
     Ok(())
 }
 
-async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
-    let disk = tempfile::tempdir()?;
-    let (shared, db) = sqlite_fixture_db(&disk).await;
+fn require_o() -> intent::Request {
+    intent::Request {
+        mode: Mode::Require,
+        alias: None,
+        candidate: Some("o".into()),
+        reasoning: None,
+    }
+}
+
+async fn setup_chat(
+    disk: &tempfile::TempDir,
+    problem: Option<&str>,
+) -> anyhow::Result<(Instance, Database, AgentDb, Installation)> {
+    let (shared, db) = sqlite_fixture_db(disk).await;
     let mut user = shared.login_account("test", "test-password").await?;
     let mut profile = json!(profile(O));
     profile["aliases"][0]["default_reasoning"] = json!("provider_default");
@@ -257,6 +289,12 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
         models,
     ))
     .await?;
+    Ok((shared, db, agent, x))
+}
+
+async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
+    let disk = tempfile::tempdir()?;
+    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, problem)).await?;
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
     let mut stub = Stub::default();
     let mut results = Vec::new();
@@ -276,12 +314,7 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
                     ..Default::default()
                 }),
             )),
-            one_call: (i == 0).then_some(intent::Request {
-                mode: Mode::Require,
-                alias: None,
-                candidate: Some("o".into()),
-                reasoning: None,
-            }),
+            one_call: (i == 0).then(require_o),
         };
         let (input, attempt, recorder) = Box::pin(Session::submit_pinned_fixture(
             session.clone(),
@@ -307,7 +340,7 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
                 _ => "budget",
             };
             assert!(err.to_string().contains(reason), "{err:#}");
-            assert!(stub.0.is_empty());
+            assert!(stub.requests.is_empty());
             assert_eq!(db.snapshot().await?, before);
             return Ok(());
         }
@@ -337,8 +370,10 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
         .conversation_accounting()
         .await?;
     assert_eq!(accounting.len(), 3);
-    assert_eq!(stub.0.len(), 3);
-    for (i, ((entry, key, attempt, slots), wire)) in results.into_iter().zip(stub.0).enumerate() {
+    assert_eq!(stub.requests.len(), 3);
+    for (i, ((entry, key, attempt, slots), wire)) in
+        results.into_iter().zip(stub.requests).enumerate()
+    {
         let raw = db.get_entry(&entry).await?;
         assert_eq!(raw.auth().key, signer);
         result_settings::assert_delta(&raw, [8, 5, 0][i]);
@@ -362,25 +397,7 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
             }
         }
         assert_eq!(wire["messages"], json!(expected));
-        assert_eq!(wire["model"], [O, T, T][i]);
-        assert_eq!(wire["model"], call.requested_model);
-        assert_eq!(wire["max_tokens"], 4000);
-        assert!(
-            wire.get("max_completion_tokens").is_none() && wire.get("reasoning_effort").is_none()
-        );
-        assert_eq!(
-            wire.get("reasoning").cloned(),
-            (i != 0).then(|| json!({"effort":"none"}))
-        );
-        let ceiling = [200_000, 128_000, 128_000][i];
-        assert_eq!(
-            json!(call.effective_nonsecret_settings),
-            json!({
-                "candidate_id": (["o","t","t"][i]), "reasoning": (i != 0).then(|| json!({"object":"none"})),
-                "output": {"max_tokens":wire["max_tokens"]}, "window": ([1_000_000,128_000,128_000][i]),
-                "context_ceiling":ceiling, "output_reserve":4000, "cache":{"anchors":["latest_user"],"ttl":"five_minutes"}
-            })
-        );
+        let ceiling = assert_sent_controls(call, &wire, i != 0);
         let measured = &accounting
             .iter()
             .find(|e| e.invocation == attempt)
@@ -391,5 +408,257 @@ async fn exercise_chat(problem: Option<&str>) -> anyhow::Result<()> {
         assert_eq!(measured.metadata.as_ref().unwrap().model, "served-model");
         assert_eq!(history.recorded_call(&key, &attempt).await?, Some(call));
     }
+    Ok(())
+}
+
+fn assert_sent_controls(call: &CallInput, wire: &Value, switched: bool) -> usize {
+    let (model, candidate, window, ceiling) = if switched {
+        (T, "t", 128_000, 128_000)
+    } else {
+        (O, "o", 1_000_000, 200_000)
+    };
+    assert_eq!(wire["model"], model);
+    assert_eq!(wire["model"], call.requested_model);
+    assert_eq!(wire["max_tokens"], 4000);
+    assert!(wire.get("max_completion_tokens").is_none() && wire.get("reasoning_effort").is_none());
+    assert_eq!(
+        wire.get("reasoning").cloned(),
+        switched.then(|| json!({"effort":"none"}))
+    );
+    assert_eq!(
+        json!(call.effective_nonsecret_settings),
+        json!({
+            "candidate_id": candidate, "reasoning": switched.then(|| json!({"object":"none"})),
+            "output": {"max_tokens":wire["max_tokens"]}, "window":window,
+            "context_ceiling":ceiling, "output_reserve":4000, "cache":{"anchors":["latest_user"],"ttl":"five_minutes"}
+        })
+    );
+    ceiling
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    RefuseResult,
+    CancelInFlight,
+    RevokeBeforeSend,
+    RevokeInFlight,
+    LoseResultAck,
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refused_result_stays_unsettled_on_reopen() -> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::RefuseResult)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_cancelled_in_flight_stays_unsettled_on_reopen() -> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::CancelInFlight)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_revoked_before_send_records_no_request() -> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::RevokeBeforeSend)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_revoked_in_flight_refuses_result_despite_session_write()
+-> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::RevokeInFlight)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_lost_result_ack_reads_committed_call_without_dispatch()
+-> anyhow::Result<()> {
+    Box::pin(exercise_fault(Fault::LoseResultAck)).await
+}
+
+async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
+    const QUESTION: &str = "accepted once";
+    let disk = tempfile::tempdir()?;
+    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, None)).await?;
+    let writer = Box::pin(x.fixture_writer(&db)).await?;
+    let live = session(&writer).await;
+    let cancel = TurnCancel::new();
+    let (input, attempt, recorder) = Box::pin(Session::submit_pinned_fixture(
+        live.clone(),
+        agent.clone(),
+        message("user", QUESTION),
+        AGENT.into(),
+        cancel.clone(),
+        intent::Submission {
+            edit: None,
+            one_call: Some(require_o()),
+        },
+    ))
+    .await?;
+    let key = recorder.call_id(0);
+    let accepted = Snapshot::from([input.clone()]);
+    assert_eq!(db.snapshot().await?, accepted);
+    let signer = SigKey::from_pubkey(x.executor());
+    let root = db.root_id().clone();
+    let agent_id = agent.id();
+    let requests = {
+        let in_flight = match fault {
+            Fault::RefuseResult => {
+                recorder.refuse_fixture_response().await;
+                None
+            }
+            Fault::CancelInFlight => Some(InFlight::Cancel(&cancel)),
+            Fault::RevokeBeforeSend => {
+                revoke(&agent, x.executor()).await?;
+                None
+            }
+            Fault::RevokeInFlight => Some(InFlight::Revoke(&agent, x.executor())),
+            Fault::LoseResultAck => None,
+        };
+        let mut stub = Stub {
+            in_flight,
+            ..Default::default()
+        };
+        let run = Box::pin(execute(&shared, &agent, &x, &input, &recorder, &mut stub));
+        if matches!(fault, Fault::LoseResultAck) {
+            let (ack, caller) = tokio::sync::oneshot::channel();
+            drop(caller);
+            // The actual result commits; only its acknowledgement is lost.
+            // No whole-turn completion or reply publication follows.
+            assert!(ack.send(run.await?).is_err());
+        } else {
+            let err = run.await.unwrap_err();
+            let reason = match fault {
+                // Intentional refusal after staging, not a storage I/O fault.
+                Fault::RefuseResult => "injected refusal after staging response and accounting",
+                Fault::CancelInFlight => "fenced turn cancelled",
+                Fault::RevokeBeforeSend => "no permitted route",
+                Fault::RevokeInFlight => "Chat result authority: executor custody unavailable",
+                Fault::LoseResultAck => unreachable!(),
+            };
+            assert!(format!("{err:#}").contains(reason), "{err:#}");
+        }
+        assert!(stub.in_flight.is_none());
+        assert_eq!(
+            stub.requests.len(),
+            usize::from(!matches!(fault, Fault::RevokeBeforeSend))
+        );
+        stub.requests
+    };
+    drop((recorder, live, writer, agent, db, shared));
+
+    let shared = reopen(&disk).await;
+    let account = shared.login_account("test", "test-password").await?;
+    let db = account.open_database(&root).await?;
+    let agent = AgentDb::from_database(account.open_database(&agent_id).await?);
+    let writer = Box::pin(x.fixture_writer(&db)).await?;
+    assert_eq!(writer.current_permission().await?, Permission::Write(10));
+    let reopened = session(&writer).await;
+    let history = Session::history(&db).await?;
+    assert_eq!(db.get_entry(&input).await?.auth().key, signer);
+    assert_eq!(
+        history.accepted_agent_pin(&input).await?,
+        history.agent_pin(&agent_id).await?
+    );
+    let (config, defaults, request) =
+        Box::pin(history.accepted_selection(&input, &agent, &key)).await?;
+    assert_eq!(request, Some(require_o()));
+    assert_eq!(defaults, intent::Value::default());
+    if matches!(fault, Fault::RevokeBeforeSend | Fault::RevokeInFlight) {
+        assert!(
+            !agent
+                .database()
+                .get_settings()
+                .await?
+                .get_auth_key(x.executor())
+                .await?
+                .is_active()
+        );
+        let route = route(config.inference.as_ref().unwrap().candidate("o").unwrap())?;
+        assert!(
+            Box::pin(x.check(&UNLOCK, &shared, &agent_id, &root, &route))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(attempt.status, TurnAttemptStatus::Started);
+    assert_eq!(
+        reopened
+            .lock()
+            .await
+            .read_turn_attempt(&attempt.attempt_id)
+            .await?,
+        Some(attempt.clone())
+    );
+    let rows = history.display_rows().await?;
+    assert_eq!(rows.len(), 1, "no completed reply");
+    assert_eq!(
+        (rows[0].sender.as_str(), rows[0].content.as_str()),
+        ("user", QUESTION)
+    );
+    let accounting = history.conversation_accounting().await?;
+    let call = history.recorded_call(&key, &attempt.attempt_id).await?;
+    if matches!(fault, Fault::LoseResultAck) {
+        let [result] = history.snapshot().tips() else {
+            anyhow::bail!("expected one committed result tip");
+        };
+        let raw = db.get_entry(result).await?;
+        assert_eq!(Snapshot::from(raw.parents()?), accepted);
+        assert_eq!(raw.auth().key, signer);
+        result_settings::assert_delta(&raw, 8);
+        result_settings::assert_compact_provenance(&raw);
+        let call = call.context("no committed call for the original input")?;
+        assert_eq!(call.call, key);
+        assert_eq!(call.attempt, attempt.attempt_id);
+        assert_eq!(call.observed.frontier, accepted);
+        assert_eq!(history.recorded_call_entry(result).await?, Some(call));
+        assert_eq!(
+            call.messages,
+            [
+                CallMessageBinding::PinnedInstructions,
+                CallMessageBinding::Representation(rows[0].representation_id.clone().unwrap())
+            ]
+        );
+        let ceiling = assert_sent_controls(call, &requests[0], false);
+        assert_eq!(accounting.len(), 1);
+        let evidence = &accounting[0];
+        assert_eq!(evidence.invocation, attempt.attempt_id);
+        assert_eq!(evidence.branch.as_deref(), Some(key.branch.as_str()));
+        assert_eq!(evidence.call.requested_model, call.requested_model);
+        assert_eq!(evidence.call.request_budget_tokens, Some(ceiling - 4000));
+        assert_eq!(
+            evidence.call.output_tokens,
+            Some(crate::context::estimate_tokens("reply 1") as u64)
+        );
+        assert_eq!(
+            evidence.call.metadata.as_ref().unwrap().model,
+            "served-model"
+        );
+    } else {
+        // This is absence of durable evidence, not evidence of zero cost.
+        assert_eq!(history.snapshot(), &accepted);
+        assert!(call.is_none());
+        assert!(accounting.is_empty());
+    }
+
+    // Exercise the fixture admission guard with the same input on reopen.
+    // There is no v2 resident/recovery writer to adopt this Started row.
+    for _ in 0..2 {
+        let err = Box::pin(Session::start_pinned_fixture(
+            reopened.clone(),
+            agent.clone(),
+            message("user", QUESTION),
+            AGENT.into(),
+            TurnCancel::new(),
+        ))
+        .await
+        .err()
+        .context("repeated wake admitted another dispatch")?;
+        assert!(err.to_string().contains("unsettled attempt"), "{err:#}");
+        assert_eq!(&db.snapshot().await?, history.snapshot());
+    }
+    let err = Session::resident_work_at(&db, history.snapshot(), None, None, |name| name == AGENT)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("requires legacy session history"),
+        "{err:#}"
+    );
     Ok(())
 }
