@@ -10,6 +10,8 @@ mod resolve;
 pub use resolve::*;
 
 #[cfg(test)]
+mod import_preview;
+#[cfg(test)]
 pub(crate) mod selection_tests;
 
 pub(crate) fn present_profile<'de, D: serde::Deserializer<'de>>(
