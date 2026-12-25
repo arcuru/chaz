@@ -3,6 +3,7 @@
 
 #[path = "support/session_descriptor.rs"]
 mod wire;
+use wire::{atom, wire_store};
 
 use anyhow::Result;
 use chaz_core::{
@@ -18,7 +19,6 @@ use eidetica::{
     backend::database::{InMemory, Sqlite},
     crdt::Doc,
     entry::ID,
-    store::DocStore,
 };
 use serde_json::json;
 
@@ -27,35 +27,6 @@ const PASSWORD: &str = "test-password";
 
 // Register the real wire types so a Store type mismatch cannot stand in for
 // an unsupported capability or an invalid binding.
-macro_rules! wire_store {
-    ($name:ident, $type_id:literal) => {
-        struct $name(DocStore);
-
-        impl eidetica::Registered for $name {
-            fn type_id() -> &'static str {
-                $type_id
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl eidetica::Store for $name {
-            type Data = Doc;
-
-            async fn load(txn: &Transaction, name: String) -> eidetica::Result<Self> {
-                Ok(Self(DocStore::load(txn, name).await?))
-            }
-
-            fn name(&self) -> &str {
-                self.0.name()
-            }
-
-            fn transaction(&self) -> &Transaction {
-                self.0.transaction()
-            }
-        }
-    };
-}
-
 wire_store!(DescriptorStore, "chaz/conversation-contract:v1");
 wire_store!(ConversationStore, "chaz/conversation:v1");
 wire_store!(PinStore, "chaz/conversation-agent-pins:v1");
@@ -78,10 +49,6 @@ async fn stage_descriptor(txn: &Transaction, descriptor: &(String, String)) -> R
     let store = txn.get_store::<DescriptorStore>(STORE).await?;
     store.0.set(&descriptor.0, descriptor.1.as_str()).await?;
     Ok(())
-}
-
-fn atom(text: String) -> (String, String) {
-    (format!("h{}", blake3::hash(text.as_bytes()).to_hex()), text)
 }
 
 async fn author_pinned(
@@ -177,6 +144,7 @@ async fn ordinary_reader_accepts_pinned_v1_but_refuses_alias_settings() -> Resul
     let cut = author(&v1, &wire::pinned_descriptor(v1.root_id(), false)).await?;
     let history = Session::history(&v1).await?;
     assert_eq!(history.snapshot(), &cut);
+    assert!(!history.has_pinned_client_descriptor().await?);
     assert!(history.context().await?.groups.is_empty());
     assert!(history.agent_pin(v1.root_id()).await?.is_none());
     assert!(
@@ -193,6 +161,7 @@ async fn ordinary_reader_accepts_pinned_v1_but_refuses_alias_settings() -> Resul
     let cut = author(&v2, &descriptor).await?;
     let history = Session::history(&v2).await?;
     assert_eq!(history.snapshot(), &cut);
+    assert!(history.has_pinned_client_descriptor().await?);
     let inspection = history.inspect_conversation().await?.unwrap();
     assert_eq!(inspection.issues, [unsupported_capabilities()]);
     assert_eq!(inspection.descriptor.atoms, [descriptor].into());
@@ -336,10 +305,26 @@ async fn pinned_client_reads_v2_without_enabling_ordinary_readers_or_writers() -
     assert_eq!(db.snapshot().await?, cut);
     assert_eq!(agent.database().snapshot().await?, agent_tips);
 
-    // An open handle must not keep granting a now-unverified cut.
-    instance
-        .demote_to_unverified(db.root_id(), &cut.tips()[0])
-        .await?;
+    // An open handle and an already validated target must not keep granting
+    // a cut that lost verification while the separate Agent handle opened.
+    let error = Box::pin(history.pinned_client_snapshot_with(None, |target| {
+        let (instance, db, cut, agent) = (&instance, &db, &cut, &agent);
+        async move {
+            assert_eq!(target, agent.id());
+            instance
+                .demote_to_unverified(db.root_id(), &cut.tips()[0])
+                .await?;
+            Ok(agent.clone())
+        }
+    }))
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not in the accepted session history"),
+        "{error:#}"
+    );
     let error = history.pinned_client_snapshot(&agent).await.unwrap_err();
     assert!(
         error

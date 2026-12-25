@@ -1,4 +1,4 @@
-//! Dormant chat inference view. Only a scoped observation can enable it;
+//! Scoped chat inference view. Only a scoped observation can enable it;
 //! neither rendering nor input can discover routes, read history or send.
 
 use std::collections::HashMap;
@@ -12,8 +12,7 @@ use eidetica::{Snapshot, entry::ID};
 
 use super::{App, TuiMode};
 
-#[cfg(test)]
-mod client;
+pub(super) mod client;
 mod models;
 #[cfg(test)]
 mod tests;
@@ -188,6 +187,9 @@ fn reasoning(choice: Option<Reasoning>) -> &'static str {
 }
 
 pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
+    if let Some(tab) = app.current().filter(|tab| tab.live.pinned_observer) {
+        return Some(client::status(tab));
+    }
     reconcile(app);
     if app.overlay.is_some() || app.has_pending_approval() {
         return None;
@@ -215,22 +217,7 @@ pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
         }
     };
     let obs = app.inference.observation.as_ref()?;
-    let alias = obs.profile.alias(
-        obs.default_alias
-            .as_deref()
-            .unwrap_or(obs.profile.default_alias()),
-    )?;
-    let preference = obs.preference(&alias.id);
-    let mut default = format!(
-        "Next default: reasoning {} · alias {}",
-        reasoning(Some(
-            preference.reasoning.unwrap_or(alias.default_reasoning)
-        )),
-        alias.id,
-    );
-    if let Some(candidate) = preference.candidate {
-        default.push_str(&format!(" · prefer {candidate}"));
-    }
+    let (alias, default) = default_status(&obs.profile, obs.intent(None))?;
     let recorded = obs
         .recorded
         .as_ref()
@@ -267,11 +254,34 @@ pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
     let mut rows = vec![pending];
     if app.inference.pending.defaults.is_some() {
         let mut staged = "Session defaults staged locally · not applied".to_string();
-        if inherited_alias != alias.id {
+        if inherited_alias != alias {
             staged.push_str(&format!(" · alias {inherited_alias}"));
         }
         rows.push(staged);
     }
     rows.extend([default, sent, provider]);
     Some(rows)
+}
+
+fn default_status<'a>(
+    profile: &'a AgentInference,
+    intent: Intent<'_>,
+) -> Option<(&'a str, String)> {
+    let alias = profile.alias(intent.alias.unwrap_or(profile.default_alias()))?;
+    let preference = intent
+        .by_alias
+        .get(alias.id.as_str())
+        .copied()
+        .unwrap_or_default();
+    let mut label = format!(
+        "Next default: reasoning {} · alias {}",
+        reasoning(Some(
+            preference.reasoning.unwrap_or(alias.default_reasoning)
+        )),
+        alias.id,
+    );
+    if let Some(candidate) = preference.candidate {
+        label.push_str(&format!(" · prefer {candidate}"));
+    }
+    Some((&alias.id, label))
 }

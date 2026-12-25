@@ -1,9 +1,120 @@
-//! Exercise the read-only client mapping without a live hydration caller.
+//! Pinned observation has no composer or legacy-entry projection.
 
 use chaz_core::session::{DefaultIntent, DisplayRow, PinnedClientSnapshot};
 
 use super::{super::Tab, *};
 
+#[cfg(test)]
+mod live_tests;
+
+pub(in crate::bridge::tui) struct Projection {
+    snapshot: PinnedClientSnapshot,
+    session_name: Option<String>,
+    agent_name: String,
+}
+
+impl Projection {
+    pub(in crate::bridge::tui) fn rows(&self) -> &[DisplayRow] {
+        &self.snapshot.rows
+    }
+
+    #[cfg(test)]
+    pub(in crate::bridge::tui) fn frontier(&self) -> &Snapshot {
+        &self.snapshot.defaults.frontier
+    }
+}
+
+pub(in crate::bridge::tui) async fn read(
+    db: &eidetica::Database,
+    tips: Snapshot,
+    registry: &chaz_core::session::SessionRegistry,
+    index: &chaz_core::hosted_index::HostedIndex,
+) -> anyhow::Result<Projection> {
+    use anyhow::Context as _;
+    use chaz_core::session::{Session, try_read_meta_at};
+
+    let history = Session::history_at(db, &tips).await?;
+    let meta = try_read_meta_at(db, &tips).await?;
+    let snapshot = Box::pin(history.pinned_client_snapshot_with(
+        meta.host_agent_db_id.as_deref(),
+        |target| async move {
+            let key = index.find_by_id(&target).map(|entry| entry.pubkey);
+            registry
+                .open_agent_db(&target, key.as_ref())
+                .await?
+                .context("pinned Agent database is not available on this peer")
+        },
+    ))
+    .await?;
+    let target = &snapshot.defaults.binding.agent;
+    let agent_name = index
+        .find_by_id(target)
+        .map_or_else(|| target.to_string(), |entry| entry.display_name);
+    Ok(Projection {
+        snapshot,
+        session_name: meta.name,
+        agent_name,
+    })
+}
+
+pub(in crate::bridge::tui) fn apply(tab: &mut Tab, result: Result<Projection, String>) {
+    let result = result.and_then(|projection| {
+        if &projection.snapshot.defaults.binding.session != tab.session_db.root_id() {
+            return Err("pinned projection belongs to another Session".into());
+        }
+        tab.session_name.clone_from(&projection.session_name);
+        tab.current_agent.clone_from(&projection.agent_name);
+        tab.live.covered = Some(projection.snapshot.defaults.frontier.clone());
+        tab.live.pinned_view = Some(projection);
+        tab.touch_transcript();
+        Ok(())
+    });
+    if result.is_err() {
+        tab.live.covered = None;
+    }
+    super::super::refresh::record_error(
+        tab,
+        super::super::refresh::RefreshKind::Session,
+        result.err(),
+    );
+}
+
+pub(super) fn status(tab: &Tab) -> Vec<String> {
+    let mut label =
+        if tab.live.unbound || tab.live.observation.is_none() || tab.live.error.is_some() {
+            "Next default: unavailable · pinned observation blocked".into()
+        } else if tab.live.covered.is_none() || tab.live.snapshot_started().is_some() {
+            "Next default: waiting for pinned observation".into()
+        } else {
+            tab.live
+                .pinned_view
+                .as_ref()
+                .map(|view| {
+                    let defaults = &view.snapshot.defaults;
+                    match &defaults.intent {
+                        DefaultIntent::Agreed(value) => default_status(
+                            &defaults.profile,
+                            value.intent(),
+                        )
+                        .map_or_else(|| "Next default: unavailable".into(), |(_, label)| label),
+                        DefaultIntent::Divergent(_) => {
+                            "Next default: unavailable · divergent pinned choices".into()
+                        }
+                    }
+                })
+                .unwrap_or_else(|| "Next default: unavailable".into())
+        };
+    if !tab.current_agent.is_empty() {
+        label.push_str(&format!(" · agent {}", tab.current_agent));
+    }
+    vec![
+        label,
+        "Actually sent: unavailable".into(),
+        "Provider-reported model: unavailable".into(),
+    ]
+}
+
+#[cfg(test)]
 pub(super) struct ClientTarget {
     incarnation: u64,
     session: ID,
@@ -11,6 +122,7 @@ pub(super) struct ClientTarget {
     name: String,
 }
 
+#[cfg(test)]
 impl ClientTarget {
     pub(super) fn capture(tab: &Tab, agent: ID) -> Self {
         Self {
@@ -29,6 +141,7 @@ impl ClientTarget {
     }
 }
 
+#[cfg(test)]
 pub(super) enum Hydration {
     Ignored,
     Legacy,
@@ -40,6 +153,7 @@ pub(super) enum Hydration {
 /// Agent IDs come from the authoritative target selection, not the tab label.
 /// A blocked or divergent read is not permission to try legacy hydration.
 /// Native rows leave the adapter as display data, never as legacy entries.
+#[cfg(test)]
 pub(super) fn install(
     app: &mut App,
     requested: &ClientTarget,

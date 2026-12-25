@@ -517,10 +517,43 @@ pub(super) async fn open(
 }
 
 pub(super) struct PinnedRead {
-    pub pin: ID,
-    pub reference: RecordRef,
-    pub heads: intent::Heads,
-    pub rows: Vec<DisplayRow>,
+    read: ConversationRead,
+    ancestry: Ancestry,
+}
+
+impl PinnedRead {
+    pub(super) fn target(&self, host: Option<&str>) -> anyhow::Result<ID> {
+        use anyhow::Context;
+        let roots: BTreeSet<_> = self.read.pins.roots().collect();
+        let root = match host {
+            Some(root) if roots.contains(root) => root,
+            Some(_) => anyhow::bail!("Session host has no pinned Agent configuration"),
+            None if roots.len() == 1 => *roots.first().unwrap(),
+            None => anyhow::bail!("Session has no unambiguous pinned Agent target"),
+        };
+        self.read.agent_pin(root)?.context("missing Agent pin")?;
+        Ok(ID::parse(root)?)
+    }
+
+    pub(super) fn pin(&self, agent: &ID) -> anyhow::Result<(&ID, &RecordRef)> {
+        use anyhow::Context;
+        self.read
+            .agent_pin(&agent.to_string())?
+            .context("missing Agent pin at this Session frontier")
+    }
+
+    pub(super) async fn heads(
+        &self,
+        db: &Database,
+        frontier: &Snapshot,
+        agent: &ID,
+    ) -> Result<intent::Heads> {
+        intent::heads(db, frontier, agent, &self.ancestry).await
+    }
+
+    pub(super) fn display_rows(&self) -> Result<Vec<DisplayRow>> {
+        self.read.display_rows()
+    }
 }
 
 /// Never return a v2-capable ConversationRead to history caches or staging.
@@ -528,10 +561,7 @@ pub(super) async fn pinned_at(
     db: &Database,
     frontier: &Snapshot,
     txn: &Transaction,
-    agent: &ID,
-    include_display: bool,
 ) -> anyhow::Result<PinnedRead> {
-    use anyhow::Context;
     let ancestry = Ancestry::load(db, frontier).await?;
     let read = Box::pin(open_for(
         db,
@@ -542,21 +572,7 @@ pub(super) async fn pinned_at(
     ))
     .await?;
     read.settings_activation()?;
-    let (pin, reference) = read
-        .agent_pin(&agent.to_string())?
-        .context("missing Agent pin at this Session frontier")?;
-    let heads = intent::heads(db, frontier, agent, &ancestry).await?;
-    let rows = if include_display {
-        read.display_rows()?
-    } else {
-        Vec::new()
-    };
-    Ok(PinnedRead {
-        pin: pin.clone(),
-        reference: reference.clone(),
-        heads,
-        rows,
-    })
+    Ok(PinnedRead { read, ancestry })
 }
 
 async fn open_for(

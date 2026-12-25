@@ -285,6 +285,23 @@ mod tests {
 pub(super) struct ContractStore(pub(super) DocStore);
 super::doc_store!(ContractStore, "chaz/conversation-contract:v1");
 
+/// Route an observer by original atoms, not the mutable projection or a
+/// failed ordinary read. Admission still validates the whole contract.
+pub(in crate::session) async fn has_alias_descriptor(
+    db: &Database,
+    frontier: &Snapshot,
+) -> Result<bool> {
+    let mut originals = Originals::default();
+    for entry in super::entries(db, STORE, frontier).await? {
+        if originals.delta(&entry, STORE)?.values().any(|text| {
+            atom::decode_v1::<Descriptor>(text).is_ok_and(|desc| desc.alias_call_settings())
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A removal or overwrite cannot make an authored descriptor disappear.
 pub(super) async fn inspect_at(
     db: &Database,

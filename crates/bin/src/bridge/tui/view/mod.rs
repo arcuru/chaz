@@ -888,11 +888,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
             },
         ),
         Constraint::Length(backend_status_h),
-        Constraint::Length(if app.active().live.worker_observer {
-            1
-        } else {
-            composer_h
-        }),
+        Constraint::Length(
+            if app.active().live.worker_observer || app.active().live.pinned_observer {
+                1
+            } else {
+                composer_h
+            },
+        ),
     ])
     .split(f.area());
 
@@ -1262,7 +1264,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         theme::accent_bold(),
     ));
 
-    let observer = app.active().live.worker_observer || app.active().job.is_some();
+    let observer = app.active().live.worker_observer
+        || app.active().live.pinned_observer
+        || app.active().job.is_some();
     let feedback = if app.active().live.worker_observer && app.operations.notice.is_none() {
         &app.active().live.input_feedback[..]
     } else {
@@ -1344,6 +1348,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let status = Paragraph::new(status_lines).style(theme::text_on_bar());
     f.render_widget(status, chunks[3]);
 
+    if app.active().live.pinned_observer {
+        f.render_widget(
+            Paragraph::new("Pinned Session · read-only · Esc sessions").style(theme::dim()),
+            chunks[5],
+        );
+        return;
+    }
     if app.active().live.worker_observer {
         f.render_widget(
             Paragraph::new(if app.input.starts_with('/') {
@@ -1793,6 +1804,31 @@ fn build_transcript(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut sources = Vec::new();
     let mut pending_clicks: Vec<(usize, ClickTarget)> = Vec::new();
+
+    if tab.live.pinned_observer {
+        if let Some(view) = &tab.live.pinned_view {
+            for (i, row) in view.rows().iter().enumerate() {
+                // Pinned rows have representation identities, not entry
+                // IDs, and only the validated receipt supplies a reply cue.
+                if let Some(reply) = &row.reply_to {
+                    lines.push(Line::styled(
+                        format!("↳ Reply to: {}", content::safe_line(reply)),
+                        theme::dim(),
+                    ));
+                }
+                lines.push(Line::styled(
+                    format!("{}:", content::safe_line(&row.sender)),
+                    theme::accent_bold(),
+                ));
+                for (line, body) in markdown(i, &row.content) {
+                    sources.push((lines.len(), 2, body));
+                    lines.push(line);
+                }
+                lines.push(Line::default());
+            }
+        }
+        return (lines, pending_clicks, sources);
+    }
 
     for (entry_idx, entry) in tab.entries.iter().enumerate() {
         use super::tool_activity::ToolRow;

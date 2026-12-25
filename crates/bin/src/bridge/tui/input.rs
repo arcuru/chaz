@@ -312,9 +312,9 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
     let generation = app.navigation_generation;
     let chat_actions = app.mode == TuiMode::Chat
         && !app.has_pending_approval()
-        && app
-            .current()
-            .is_some_and(|tab| !tab.live.worker_observer && tab.job.is_none());
+        && app.current().is_some_and(|tab| {
+            !tab.live.worker_observer && !tab.live.pinned_observer && tab.job.is_none()
+        });
     let Some(overlay) = app.overlay.as_mut() else {
         return OverlayKey::NotConsumed;
     };
@@ -989,6 +989,19 @@ fn scroll_approval(app: &mut App, key: KeyEvent, composing: bool) -> bool {
 }
 
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
+    if app.active().live.pinned_observer {
+        let delta = match key.code {
+            KeyCode::Up => 3,
+            KeyCode::Down => -3,
+            KeyCode::PageUp => 20,
+            KeyCode::PageDown => -20,
+            KeyCode::Esc => return Some(ChatAction::OpenPicker),
+            _ => return None,
+        };
+        let tab = app.active_mut();
+        tab.scroll_offset = tab.scroll_offset.saturating_add_signed(delta);
+        return None;
+    }
     super::inference::reconcile(app);
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
@@ -1306,7 +1319,11 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
         return;
     }
     match app.mode {
-        TuiMode::Chat if app.current().is_some_and(|tab| !tab.live.worker_observer) => {
+        TuiMode::Chat
+            if app
+                .current()
+                .is_some_and(|tab| !tab.live.worker_observer && !tab.live.pinned_observer) =>
+        {
             paste_draft(app, text);
         }
         TuiMode::NewSession => {
@@ -1404,7 +1421,9 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
 
 pub(super) fn files_eligible(app: &App) -> bool {
     app.mode == TuiMode::Chat
-        && app.current().is_some_and(|tab| !tab.live.worker_observer)
+        && app
+            .current()
+            .is_some_and(|tab| !tab.live.worker_observer && !tab.live.pinned_observer)
         && app.overlay.is_none()
         && !app.has_pending_approval()
         && app.completion.is_none()

@@ -1016,7 +1016,10 @@ impl App {
     /// No-op when already in Settings (avoids clobbering the return-to mode
     /// if `Ctrl+S` is hit twice).
     pub(super) fn open_settings(&mut self, scope: SettingsScope, from: TuiMode) {
-        if matches!(self.mode, TuiMode::Settings(_)) {
+        if matches!(self.mode, TuiMode::Settings(_))
+            || (scope == SettingsScope::Session
+                && self.current().is_some_and(|tab| tab.live.pinned_observer))
+        {
             return;
         }
         self.settings_reader = SettingsReader::default();
@@ -1305,6 +1308,20 @@ impl App {
     /// Restore the view contract immediately after a mutation, before any
     /// next batched handler or pre-click draw can access a conversation.
     fn ensure_view(&mut self) -> bool {
+        let session_editor = self.mode == TuiMode::Settings(SettingsScope::Session)
+            || (self.mode == TuiMode::ModelPicker
+                && !matches!(self.model_picker_scope, ModelPickerScope::AgentGlobal(_)));
+        if session_editor && self.current().is_some_and(|tab| tab.live.pinned_observer) {
+            // Rebinding can discover v2 while an ordinary editor is open.
+            // Retire its UI state without touching the conversation draft.
+            self.close_settings();
+            self.mode = TuiMode::Chat;
+            self.session_settings_snapshot = None;
+            self.settings_prompt = None;
+            self.settings_picker = None;
+            self.overlay = None;
+            return true;
+        }
         let needs_conversation = match self.mode {
             TuiMode::Chat | TuiMode::Settings(SettingsScope::Session) => true,
             TuiMode::ModelPicker => {
@@ -1579,6 +1596,7 @@ impl Tab {
     fn active_tool(&self) -> Option<Arc<str>> {
         if self.job.is_some()
             || self.live.worker_observer
+            || self.live.pinned_observer
             || self.live.branch.is_some()
             || self.live.unbound
         {
@@ -1604,6 +1622,7 @@ async fn setup_session(
     mut backend: BackendManager,
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
+    pinned_only: bool,
 ) -> anyhow::Result<Observation> {
     let session_db_id = session_db.root_id().to_string();
 
@@ -1619,12 +1638,18 @@ async fn setup_session(
                 .await?,
         "Worker sessions must be opened as observers"
     );
+    let history = Session::history(session_db).await?;
+    if pinned_only || history.has_pinned_client_descriptor().await? {
+        let watch = presentation::SessionWatch::open_pinned(session_db, notify_tx, server).await?;
+        return Ok(Observation {
+            id: presentation::next_id(),
+            active_tool: None,
+            watch,
+            _forwarder: None,
+        });
+    }
     // Never register a path Session with the linear executor/catch-up route.
-    if Session::history(session_db)
-        .await?
-        .has_conversation_paths()
-        .await?
-    {
+    if history.has_conversation_paths().await? {
         let watch = presentation::SessionWatch::open(session_db, notify_tx, false).await?;
         return Ok(Observation {
             id: presentation::next_id(),
@@ -1633,6 +1658,7 @@ async fn setup_session(
             _forwarder: None,
         });
     }
+    drop(history);
     let executor = server.is_executor_authorized();
     if executor {
         server.load_session_entities(session_db).await?;
@@ -1895,6 +1921,10 @@ fn apply_session_catalog(app: &mut App, indices: Vec<SessionIndex>) {
 /// The watched tab owns session metadata; catalog fields remain index-owned.
 fn project_open_row(app: &mut App, idx: usize) {
     let tab = &app.tabs[idx];
+    if tab.live.pinned_observer {
+        // The pinned projection doesn't own the legacy catalog metadata.
+        return;
+    }
     let id = tab.session_db_id.clone();
     let fields = components::RowFields::from(&tab.live.meta);
     project_row(app, &id, fields);
@@ -1923,9 +1953,10 @@ async fn open_live_tab(
     notify_tx
         .clone()
         .prepare(Box::pin(async move {
-            let observation = setup_session(&server, &db, backend.clone(), approval_tx, notify_tx)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
+            let observation =
+                setup_session(&server, &db, backend.clone(), approval_tx, notify_tx, false)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
             build_observed_tab(&server, &backend, db, observation).await
         }))
         .await
@@ -1937,8 +1968,37 @@ async fn build_observed_tab(
     db: eidetica::Database,
     mut observation: Observation,
 ) -> Result<Tab, String> {
-    let (snapshot, state) = *observation.watch.initial().await?.result?;
     let id = db.root_id().to_string();
+    if observation.watch.pinned() {
+        // The installed watch delivers the same projection on open and on
+        // writes. Until that finishes the tab is already inspection-only.
+        let mut live = refresh::TabLive::default();
+        live.pinned_observer = true;
+        live.observation = Some(observation);
+        return Ok(Tab {
+            job: None,
+            session_db_id: id,
+            session_db: db,
+            entries: Vec::new(),
+            scroll_offset: 0,
+            pending_approval: None,
+            active_turns: 0,
+            current_agent: String::new(),
+            session_name: None,
+            effective_model: String::new(),
+            roster: Vec::new(),
+            context_budget: 0,
+            model_pin: None,
+            expanded_entries: HashSet::new(),
+            expand_all: false,
+            live,
+        });
+    }
+    let presentation::Projection::Ordinary(snapshot) = observation.watch.initial().await?.result?
+    else {
+        return Err("Unexpected pinned Session projection".into());
+    };
+    let (snapshot, state) = *snapshot;
     let mut tab = tab_from_snapshot(server, backend, db, id, snapshot)?;
     if let Some(state) = state {
         tab.job = Some(jobs::JobTab {
@@ -2067,6 +2127,17 @@ fn handle_chat_action(
     notify_tx: &presentation::Sender,
     models_tx: &mpsc::Sender<ModelCatalog>,
 ) {
+    if app.current().is_some_and(|tab| tab.live.pinned_observer)
+        && !matches!(
+            action,
+            ChatAction::OpenPicker
+                | ChatAction::OpenJobs
+                | ChatAction::Dispatch(Command::Quit | Command::SwitchSession(_))
+        )
+    {
+        app.operations.notice = Some("Pinned Session is read-only; action not submitted".into());
+        return;
+    }
     if app.current().is_some_and(|tab| tab.live.worker_observer)
         && !matches!(
             action,
@@ -2260,6 +2331,13 @@ fn handle_chat_action(
 }
 
 fn apply_picker_rename(app: &mut App, server: &Arc<Server>, id: String, name: Option<String>) {
+    if app
+        .tab_index_for(&id)
+        .is_some_and(|i| app.tabs[i].live.pinned_observer)
+    {
+        app.operations.notice = Some("Pinned Session is read-only; rename not submitted".into());
+        return;
+    }
     let server = server.clone();
     operations::submit(app, true, None, async move {
         match &name {

@@ -54,6 +54,7 @@ signal-hook = "0.3"
 [dev-dependencies]
 chaz-core = { path = "../lib", features = ["tui-path-fixture"] }
 async-trait.workspace = true
+blake3.workspace = true
 # Native Remote verification notifications in isolated TUI tests.
 eidetica = { workspace = true, features = ["testing"] }
 wiremock = "0.6"

@@ -26,6 +26,12 @@ pub(super) struct Pins {
 }
 
 impl Pins {
+    pub(super) fn roots(&self) -> impl Iterator<Item = &str> {
+        self.records
+            .values()
+            .map(|pin| pin.config.database.as_str())
+    }
+
     pub(super) fn config(&self, id: &ID) -> Option<&RecordRef> {
         self.records.get(id).map(|pin| &pin.config)
     }

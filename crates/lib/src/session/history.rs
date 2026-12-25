@@ -424,6 +424,28 @@ impl HistoryRead<'_> {
         Ok(self.paths().await?.is_some())
     }
 
+    /// Recognize a signed v2 descriptor for observation routing only. A
+    /// recognized but invalid v2 conversation must fail in the v2 reader.
+    pub async fn has_pinned_client_descriptor(&self) -> anyhow::Result<bool> {
+        if matches!(self.format, Format::Legacy)
+            || !conversation::contract::has_alias_descriptor(self.database, &self.snapshot).await?
+        {
+            return Ok(false);
+        }
+        self.require_verified_read().await?;
+        Ok(true)
+    }
+
+    async fn open_pinned_client(&self) -> anyhow::Result<conversation::PinnedRead> {
+        self.require_verified_read().await?;
+        Box::pin(conversation::pinned_at(
+            self.database,
+            &self.snapshot,
+            &self.txn,
+        ))
+        .await
+    }
+
     /// Enumerate the opt-in Stores and their latest successful replies. A
     /// linear Session has no path Stores; an invalid one cannot look empty.
     pub async fn conversation_paths(&self) -> anyhow::Result<Vec<ConversationPath>> {
@@ -524,34 +546,63 @@ impl HistoryRead<'_> {
         Box::pin(self.pinned_projection(agent, true)).await
     }
 
+    /// Like `pinned_client_snapshot`, resolving the observed Agent root before
+    /// opening its database. An explicit host must have a signed pin at this
+    /// cut; without one only a sole pinned root is unambiguous. The opener is
+    /// responsible for returning a handle with that root and its own read key.
+    pub async fn pinned_client_snapshot_with<F>(
+        &self,
+        host: Option<&str>,
+        open: impl FnOnce(ID) -> F,
+    ) -> anyhow::Result<PinnedClientSnapshot>
+    where
+        F: Future<Output = anyhow::Result<crate::agent_db::AgentDb>>,
+    {
+        let read = Box::pin(self.open_pinned_client()).await?;
+        let target = read.target(host)?;
+        let agent = open(target.clone()).await?;
+        anyhow::ensure!(agent.id() == target, "Agent opener returned the wrong root");
+        let snapshot = Box::pin(self.project_pinned(&read, &agent, true)).await?;
+        // Resolving a separate database can take time; don't publish a cut
+        // that lost its verified read scope across that read.
+        self.require_verified_read().await?;
+        Ok(snapshot)
+    }
+
     async fn pinned_projection(
         &self,
         agent: &crate::agent_db::AgentDb,
         include_display: bool,
     ) -> anyhow::Result<Option<PinnedClientSnapshot>> {
+        if matches!(self.format, Format::Legacy) {
+            self.require_verified_read().await?;
+            return Ok(None);
+        }
+        let read = Box::pin(self.open_pinned_client()).await?;
+        Ok(Some(
+            Box::pin(self.project_pinned(&read, agent, include_display)).await?,
+        ))
+    }
+
+    async fn project_pinned(
+        &self,
+        read: &conversation::PinnedRead,
+        agent: &crate::agent_db::AgentDb,
+        include_display: bool,
+    ) -> anyhow::Result<PinnedClientSnapshot> {
         use anyhow::Context;
         use conversation::ConversationError;
 
-        self.require_verified_read().await?;
-        if matches!(self.format, Format::Legacy) {
-            return Ok(None);
-        }
         let root = agent.id();
-        let conversation::PinnedRead {
-            pin,
-            reference,
-            heads,
-            rows,
-        } = Box::pin(conversation::pinned_at(
-            self.database,
-            &self.snapshot,
-            &self.txn,
-            &root,
-            include_display,
-        ))
-        .await?;
+        let (pin, reference) = read.pin(&root)?;
+        let heads = read.heads(self.database, &self.snapshot, &root).await?;
+        let rows = if include_display {
+            read.display_rows()?
+        } else {
+            Vec::new()
+        };
         let profile = agent
-            .read_config_ref(&reference)
+            .read_config_ref(reference)
             .await?
             .inference
             .context("missing pinned profile")?;
@@ -561,7 +612,7 @@ impl HistoryRead<'_> {
         let binding = crate::inference::ComposerBinding {
             session: self.database.root_id().clone(),
             agent: root,
-            pin,
+            pin: pin.clone(),
             intent_heads: heads.alternatives().keys().cloned().collect(),
         };
         let intent = match heads.agreed() {
@@ -571,7 +622,7 @@ impl HistoryRead<'_> {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(Some(PinnedClientSnapshot {
+        Ok(PinnedClientSnapshot {
             rows,
             defaults: PinnedDefaults {
                 binding,
@@ -579,7 +630,7 @@ impl HistoryRead<'_> {
                 profile,
                 intent,
             },
-        }))
+        })
     }
 
     /// Reconstruct only the choice, not permission to run or retry. The input
