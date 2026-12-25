@@ -37,6 +37,9 @@ mod context_compaction;
 mod conversation;
 pub mod execution;
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))] // Dormant until inference activation.
+pub(crate) mod executor_enrollment;
+#[cfg(unix)]
 pub mod fixed_call;
 pub mod forks;
 pub(crate) mod history;
