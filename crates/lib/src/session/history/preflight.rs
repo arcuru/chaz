@@ -1,30 +1,87 @@
-//! Admission for the fresh, offline paired fixture only. This is not an old
-//! writer barrier: it checks the accepted history the fixture can see.
+//! Read-only reconstruction for an accepted v2 input. This detects mixed
+//! writers in visible history; it cannot fence a writer on another peer.
 use super::{HistoryRead, accepted_frontier};
 use crate::{
-    agent_db::{AgentDb, CONFIG_STORE},
+    agent_db::{AgentDb, AgentDbConfig, CONFIG_STORE},
     agent_record::KEY,
-    session::{META_STORE, Session, conversation::atom, execution::store_entries_at},
+    session::{
+        META_STORE,
+        conversation::{CallId, PinnedRead, RecordRef, atom, intent},
+        execution::store_entries_at,
+    },
 };
 use anyhow::{Context, ensure};
-use eidetica::{Database, Snapshot, entry::Entry};
+use eidetica::{
+    Database, Snapshot,
+    entry::{Entry, ID},
+};
+
+type Selection = (AgentDbConfig, intent::Value, Option<intent::Request>);
+
+pub(super) async fn resolve(
+    agent: &AgentDb,
+    (reference, request): (&RecordRef, Option<&intent::Request>),
+    defaults: intent::Value,
+    call: &CallId,
+) -> anyhow::Result<Selection> {
+    let config = agent.read_config_ref(reference).await?;
+    defaults.validate_selection(
+        config
+            .inference
+            .as_ref()
+            .context("missing pinned profile")?,
+        request,
+    )?;
+    // Retries share a logical sequence; later tool-loop calls do not.
+    let request = if call.model_sequence == 0 {
+        request.cloned()
+    } else {
+        None
+    };
+    Ok((config, defaults, request))
+}
 
 impl HistoryRead<'_> {
-    pub(in crate::session) async fn require_fixture_compatible(
+    /// Check this Session cut and current Agent history, not permission to
+    /// run or retry. The caller must not reuse this as a future send permit.
+    #[cfg_attr(
+        not(any(test, all(feature = "tui-inference-fixture", unix))),
+        allow(dead_code)
+    )]
+    pub(in crate::session) async fn preflight_selection(
         &self,
+        input: &ID,
         agent: &AgentDb,
+        call: &CallId,
+    ) -> anyhow::Result<Selection> {
+        let read = Box::pin(self.open_pinned_client()).await?;
+        let choice = read.accepted_choice(input, call)?;
+        Box::pin(self.check_compatibility(&read, agent, choice.0)).await?;
+        // The input itself may have changed or resolved the defaults. Never
+        // substitute the defaults at its parents or at the current tips.
+        let at = Snapshot::from([input.clone()]);
+        let defaults = read
+            .heads(self.database, &at, &agent.id())
+            .await?
+            .agreed()?;
+        let selection = resolve(agent, choice, defaults, call).await?;
+        self.require_verified_read().await?;
+        Ok(selection)
+    }
+
+    async fn check_compatibility(
+        &self,
+        read: &PinnedRead,
+        agent: &AgentDb,
+        accepted: &RecordRef,
     ) -> anyhow::Result<()> {
-        let read = Box::pin(self.fixture_read()).await?;
-        let activation = read.settings_activation()?;
         let db = self.database;
-        let at = Snapshot::from([activation.clone()]);
-        let initial = Session::history_at(db, &at).await?;
-        let initial = Box::pin(initial.fixture_read()).await?;
-        // A pin and profile must already agree at activation. A later pin
-        // (even the input's pin) must not move the Agent boundary past bad writes.
-        let (_, reference) = initial
-            .agent_pin(&agent.id().to_string())?
-            .context("missing Agent pin at fixture activation")?;
+        // A later pin must not move the Agent boundary past bad writes.
+        let (activation, reference) = read.activation_pin(&agent.id())?;
+        ensure!(
+            accepted.database == reference.database,
+            "wrong addressed Agent"
+        );
         let baseline = agent.read_config_ref(reference).await?;
         ensure!(
             baseline.inference.is_some(),
@@ -47,7 +104,19 @@ impl HistoryRead<'_> {
             }
         }
 
-        let current = accepted_frontier(agent.database()).await?;
+        let current = if agent.database().backend()?.local_engine().is_some() {
+            // Local bound config reads already verify each referenced frontier.
+            accepted_frontier(agent.database()).await?
+        } else {
+            let current = super::verified_remote_frontier(agent.database()).await?;
+            for at in [&reference.frontier, &accepted.frontier] {
+                ensure!(
+                    at == &current || super::remote_reaches(agent.database(), &current, at).await?,
+                    "pin outside verified Agent history"
+                );
+            }
+            current
+        };
         for entry in changes(
             agent.database(),
             CONFIG_STORE,

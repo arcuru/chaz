@@ -23,8 +23,7 @@ use std::{
 use tokio::sync::OnceCell;
 use tracing::warn;
 
-#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
-mod fixture_compatibility;
+mod preflight;
 
 /// A Session history read using the caller's database handle (and therefore
 /// its native read scope). Never hands out a transaction or installs a writer.
@@ -341,6 +340,20 @@ pub(super) async fn accepted_frontier(database: &Database) -> anyhow::Result<Sna
     }
 }
 
+// A remote diagnostics handle may return unverified tips from snapshot().
+async fn verified_remote_frontier(database: &Database) -> anyhow::Result<Snapshot> {
+    let verified = database
+        .transaction_context(&[], eidetica::service::protocol::ReadScope::Verified)
+        .await?;
+    Ok(Snapshot::from(
+        verified
+            .main_parents
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+    ))
+}
+
 // The backend reachability primitive is local-only. Walk the accepted prefix
 // with the per-database client identity, not the connection's login identity.
 async fn remote_reaches(
@@ -432,17 +445,7 @@ impl HistoryRead<'_> {
         } else {
             // A diagnostics handle may have selected an unverified snapshot.
             // Check the verified frontier with this same per-DB identity.
-            let verified = self
-                .database
-                .transaction_context(&[], eidetica::service::protocol::ReadScope::Verified)
-                .await?;
-            let verified = Snapshot::from(
-                verified
-                    .main_parents
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect::<Vec<_>>(),
-            );
+            let verified = verified_remote_frontier(self.database).await?;
             anyhow::ensure!(
                 self.snapshot == verified
                     || remote_reaches(self.database, &verified, &self.snapshot).await?,
@@ -659,9 +662,8 @@ impl HistoryRead<'_> {
         })
     }
 
-    /// Reconstruct only the choice, not permission to run or retry. The input
-    /// itself may have changed (or resolved) the default at its parents.
-    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    /// Core fixtures also inspect v1 and deliberately incompatible histories.
+    #[cfg(test)]
     pub(super) async fn accepted_selection(
         &self,
         input: &ID,
@@ -672,13 +674,8 @@ impl HistoryRead<'_> {
         conversation::intent::Value,
         Option<conversation::intent::Request>,
     )> {
-        use anyhow::Context;
         let read = Box::pin(self.fixture_read()).await?;
-        let (pin, reference) = read
-            .accepted_agent_pin(input)?
-            .context("missing accepted pin")?;
-        let accepted = read.addressed_input(input, pin, call)?;
-        let config = agent.read_config_ref(reference).await?;
+        let choice = read.accepted_choice(input, call)?;
         let at = Snapshot::from([input.clone()]);
         let defaults = Box::pin(conversation::intent::read_at(
             self.database,
@@ -687,20 +684,7 @@ impl HistoryRead<'_> {
         ))
         .await?
         .agreed()?;
-        defaults.validate_selection(
-            config
-                .inference
-                .as_ref()
-                .context("missing pinned profile")?,
-            accepted.one_call.as_ref(),
-        )?;
-        // Attempt number is deliberately not part of the logical CallId.
-        let request = if call.model_sequence == 0 {
-            accepted.one_call.clone()
-        } else {
-            None
-        };
-        Ok((config, defaults, request))
+        preflight::resolve(agent, choice, defaults, call).await
     }
 
     /// Obtain an immutable preparation at this frontier. The Store validates

@@ -257,9 +257,9 @@ async fn execute(
             .map_err(anyhow::Error::msg)?
             .context("no pinned execution")?;
         let history = Session::history(&db).await?;
-        Box::pin(history.require_fixture_compatible(agent)).await?;
         let (accepted, defaults, request) =
-            Box::pin(history.accepted_selection(input, agent, &recorder.call_id(sequence))).await?;
+            Box::pin(history.preflight_selection(input, agent, &recorder.call_id(sequence)))
+                .await?;
         let selection = Selection {
             intent: &defaults.intent(),
             request: request.as_ref().map(intent::Request::borrowed),
@@ -714,7 +714,7 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             let reason = match problem {
                 "model" | "custody-api" | "max-effort" => "no permitted route",
                 "dialect" => "unsupported pinned Chat",
-                "descriptor" => "wrong fixture settings descriptor",
+                "descriptor" => "expected pinned alias-call-settings-v2 descriptor",
                 "prepare-api" => "fixture preparation differs from serialized request",
                 // Must fail at effort resolution, not at the fixture's
                 // separate native-transport gate after selection.

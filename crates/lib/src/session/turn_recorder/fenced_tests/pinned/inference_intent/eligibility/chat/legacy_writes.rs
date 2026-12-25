@@ -185,6 +185,153 @@ async fn submit_probe(
     Ok((input, recorder))
 }
 
+#[tokio::test]
+async fn preflight_selection_keeps_the_addressed_v2_input_after_repin() -> anyhow::Result<()> {
+    let disk = tempfile::tempdir()?;
+    let (_shared, db, agent, x) = Box::pin(setup_fixture(&disk, Binding::OpenRouter, None)).await?;
+    let original = agent.read_config().await?;
+    let before_input = db.snapshot().await?;
+    let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
+
+    let mut revised = original.clone();
+    revised.system_prompt = B.into();
+    agent.write_config(&revised).await?;
+    assert!(
+        Box::pin(Session::update_agent_pin(&db, &agent))
+            .await?
+            .is_some()
+    );
+    // Even the first intent Store registration can postdate this input.
+    let at = db.snapshot().await?;
+    let txn = db.new_transaction_at(&at).await?;
+    let heads = intent::read_at(&db, &at, &agent.id()).await?;
+    intent::stage(&db, &txn, &agent.id(), heads, select("small")).await?;
+    txn.commit().await?;
+    update_meta_on_db(&db, |meta| meta.description = Some("unrelated edit".into())).await?;
+
+    let session_tips = db.snapshot().await?;
+    let agent_tips = agent.database().snapshot().await?;
+    let history = Session::history_at(&db, &session_tips).await?;
+    for sequence in [0, 1] {
+        let (config, defaults, one_call) =
+            Box::pin(history.preflight_selection(&input, &agent, &recorder.call_id(sequence)))
+                .await?;
+        assert_eq!(config, original);
+        assert_eq!(defaults, intent::Value::default());
+        assert_eq!(one_call, (sequence == 0).then(|| require_o().into()));
+    }
+
+    let call = recorder.call_id(0);
+    let metadata_entry = &session_tips.tips()[0];
+    assert!(db.get_entry(metadata_entry).await?.in_subtree(META_STORE));
+    for (entry, key, mismatch) in [
+        (metadata_entry, call.clone(), "input"),
+        (
+            &input,
+            CallId {
+                request: "other request".into(),
+                ..call.clone()
+            },
+            "request",
+        ),
+        (
+            &input,
+            CallId {
+                branch: "other branch".into(),
+                ..call.clone()
+            },
+            "branch",
+        ),
+    ] {
+        assert!(
+            Box::pin(history.preflight_selection(entry, &agent, &key))
+                .await
+                .is_err(),
+            "preflight accepted the wrong {mismatch}"
+        );
+    }
+    let stale = Session::history_at(&db, &before_input).await?;
+    assert!(
+        Box::pin(stale.preflight_selection(&input, &agent, &call))
+            .await
+            .is_err(),
+        "preflight found the input outside the selected cut"
+    );
+    assert_eq!(db.snapshot().await?, session_tips);
+    assert_eq!(agent.database().snapshot().await?, agent_tips);
+
+    // Session selection is fixed, but this same handle must still see new
+    // Agent drift, even after the current config has been restored.
+    agent.write_config(&config(B)).await?;
+    agent.write_config(&revised).await?;
+    let restored = agent.database().snapshot().await?;
+    let error = Box::pin(history.preflight_selection(&input, &agent, &call))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("legacy Agent config replacement")
+    );
+    assert_eq!(db.snapshot().await?, session_tips);
+    assert_eq!(agent.database().snapshot().await?, restored);
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_selection_refuses_pinned_v1_even_with_a_valid_call() -> anyhow::Result<()> {
+    let disk = tempfile::tempdir()?;
+    let (_shared, db, agent, x) = Box::pin(setup_fixture(
+        &disk,
+        Binding::OpenRouter,
+        Some("descriptor"),
+    ))
+    .await?;
+    let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
+    let call = recorder.call_id(0);
+    let session_tips = db.snapshot().await?;
+    let agent_tips = agent.database().snapshot().await?;
+    let history = Session::history_at(&db, &session_tips).await?;
+    let (_, _, request) = Box::pin(history.accepted_selection(&input, &agent, &call)).await?;
+    assert_eq!(request, Some(require_o().into()));
+    assert!(
+        Box::pin(history.preflight_selection(&input, &agent, &call))
+            .await
+            .is_err()
+    );
+    assert_eq!(db.snapshot().await?, session_tips);
+    assert_eq!(agent.database().snapshot().await?, agent_tips);
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_selection_refuses_ordinary_session_history() -> anyhow::Result<()> {
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let agent = agent(&instance, AGENT, A).await;
+    let request = session(&db)
+        .await
+        .lock()
+        .await
+        .add_entry(message("user", "ordinary input"))
+        .await?;
+    let call = CallId {
+        request: request.as_str().into(),
+        branch: BRANCH.into(),
+        model_sequence: 0,
+    };
+    let session_tips = db.snapshot().await?;
+    let agent_tips = agent.database().snapshot().await?;
+    let history = Session::history_at(&db, &session_tips).await?;
+    assert!(
+        Box::pin(history.preflight_selection(&session_tips.tips()[0], &agent, &call))
+            .await
+            .is_err()
+    );
+    assert_eq!(db.snapshot().await?, session_tips);
+    assert_eq!(agent.database().snapshot().await?, agent_tips);
+    Ok(())
+}
+
 async fn assert_dispatch_refused(
     shared: &Instance,
     db: &Database,

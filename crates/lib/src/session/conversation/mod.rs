@@ -525,6 +525,28 @@ pub(super) struct PinnedRead {
 }
 
 impl PinnedRead {
+    pub(super) fn activation_pin(&self, agent: &ID) -> anyhow::Result<(&ID, &RecordRef)> {
+        use anyhow::Context;
+        let activation = self.read.settings_activation()?;
+        // Pins require the descriptor in their ancestry or in their own Entry.
+        // Only a pin in that same Entry can be present at activation.
+        let reference = self
+            .read
+            .pins
+            .config(activation)
+            .filter(|reference| reference.database == agent.to_string())
+            .context("missing Agent pin at fixture activation")?;
+        Ok((activation, reference))
+    }
+
+    pub(super) fn accepted_choice(
+        &self,
+        input: &ID,
+        call: &CallId,
+    ) -> Result<(&RecordRef, Option<&intent::Request>)> {
+        self.read.accepted_choice(input, call)
+    }
+
     pub(super) fn target(&self, host: Option<&str>) -> anyhow::Result<ID> {
         use anyhow::Context;
         let roots: BTreeSet<_> = self.read.pins.roots().collect();

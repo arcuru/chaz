@@ -101,7 +101,17 @@ pub(super) async fn heads(
     agent: &ID,
     ancestry: &Ancestry,
 ) -> Result<Heads> {
-    if !ancestry.intent_entries.is_empty() {
+    // The selected cut can be an accepted input within this verified read.
+    // Later edits (including the first use of the Store) are out of scope.
+    if ancestry.intent_entries.is_empty() {
+        return Ok(Heads::default());
+    }
+    let prefix = ancestry.prefix(at)?;
+    if ancestry
+        .intent_entries
+        .iter()
+        .any(|entry| prefix.contains(entry.id_ref()))
+    {
         // Check registration on a scratch transaction, not the input writer.
         let scratch = db.new_transaction_at(at).await?;
         scratch.get_index().await?.get_entry(STORE).await?;
@@ -110,6 +120,9 @@ pub(super) async fn heads(
     let mut heads = Heads::default();
     let mut parents = Vec::new();
     for entry in &ancestry.intent_entries {
+        if !prefix.contains(entry.id_ref()) {
+            continue;
+        }
         let (root, value) = decode(entry)?;
         if root == *agent {
             parents.extend(entry.parents()?);
@@ -172,20 +185,21 @@ impl ObservedChoice {
     }
 }
 
-#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl super::ConversationRead {
-    pub(in crate::session) fn addressed_input(
+    pub(in crate::session) fn accepted_choice(
         &self,
         entry: &ID,
-        pin: &ID,
         call: &super::CallId,
-    ) -> Result<&super::turn::AcceptedInput> {
+    ) -> Result<(&super::RecordRef, Option<&Request>)> {
+        let (pin, reference) = self
+            .accepted_agent_pin(entry)?
+            .ok_or_else(|| Error::Missing("accepted pin".into()))?;
         self.provenance
             .inputs
             .get(&call.request)
             .and_then(|(id, input)| {
                 (id == entry && input.pin.as_ref() == Some(pin) && input.branch == call.branch)
-                    .then_some(input)
+                    .then_some((reference, input.one_call.as_ref()))
             })
             .ok_or_else(|| Error::InvalidScope("call does not answer this input".into()))
     }
