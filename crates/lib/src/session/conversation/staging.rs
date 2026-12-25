@@ -317,6 +317,11 @@ impl<'a> Staging<'a> {
         Ok(&view::fact(id, &self.read.operations)?.payload)
     }
 
+    #[cfg(test)]
+    pub fn requires_call_settings(&self) -> bool {
+        self.read.alias_call_settings
+    }
+
     pub fn validate_preparation(&self, input: &super::CallInput) -> Result<()> {
         provenance::validate_selection(
             &self.read.effective()?,
@@ -354,7 +359,7 @@ impl Staging<'_> {
         messages: Vec<super::CallMessageBinding>,
         tools: Vec<FactId>,
         accounting: Accounting,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Operation> {
         anyhow::ensure!(
             self.branch == response.call.branch
                 && self.observed.database == db.root_id().to_string(),
@@ -368,7 +373,8 @@ impl Staging<'_> {
             )])
             .await?;
         super::settings::stage_result(self.txn, op.fact_id(0), messages, tools, accounting, used)
-            .await
+            .await?;
+        Ok(op)
     }
 
     #[cfg(test)]

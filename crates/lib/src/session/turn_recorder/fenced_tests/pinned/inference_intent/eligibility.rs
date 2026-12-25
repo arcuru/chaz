@@ -17,6 +17,25 @@ use crate::{
 };
 use eidetica::auth::{AuthKey, Permission};
 
+mod chat;
+
+fn route(c: &crate::inference::Candidate) -> Result<Request<'_>, Refusal> {
+    let api = match c.api {
+        ModelApi::ChatCompletions => Api::Chat,
+        ModelApi::Responses => Api::Responses,
+        ModelApi::AnthropicMessages => return Err(Refusal::NoEligibleRoute),
+    };
+    Ok(Request {
+        backend: &c.backend_id,
+        model: &c.wire_model,
+        api,
+        base: BASE,
+        egress: Some(Egress::Direct),
+        redirect: false,
+        overrides: false,
+    })
+}
+
 async fn observe<'a>(
     shared: &Instance,
     db: &Database,
@@ -37,20 +56,7 @@ async fn observe<'a>(
             })
         })?;
         let c = proposed.candidate;
-        let api = match c.api {
-            ModelApi::ChatCompletions => Api::Chat,
-            ModelApi::Responses => Api::Responses,
-            ModelApi::AnthropicMessages => return Err(Refusal::NoEligibleRoute),
-        };
-        let request = Request {
-            backend: &c.backend_id,
-            model: &c.wire_model,
-            api,
-            base: BASE,
-            egress: Some(Egress::Direct),
-            redirect: false,
-            overrides: false,
-        };
+        let request = route(c)?;
         if Box::pin(local.check(&UNLOCK, shared, agent, db.root_id(), &request))
             .await
             .is_ok()
@@ -69,6 +75,24 @@ async fn pinned_fixture_checks_current_executor_for_each_candidate() -> anyhow::
     Ok(())
 }
 
+async fn attach(db: &Database, id: &ID, member: &eidetica::PublicKey) -> anyhow::Result<()> {
+    write_marker(db, KIND_SESSION, "fixture").await?;
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(member, AuthKey::active(None, Permission::Write(10)))
+        .await?;
+    tx.commit().await?;
+    update_meta_on_db(db, |meta| {
+        meta.agents.push(AgentRef {
+            db_id: id.to_string(),
+            display_name: AGENT.into(),
+            home_pubkey: None,
+        })
+    })
+    .await?;
+    Ok(())
+}
+
 async fn exercise(mode: Mode) -> anyhow::Result<()> {
     let (shared, mut user, db) = crate::session::test_helpers::test_session_db().await;
     let mut cfg = config(A);
@@ -77,20 +101,7 @@ async fn exercise(mode: Mode) -> anyhow::Result<()> {
     let id = agent.id();
     let session = session(&db).await;
     Session::fixture_join_agent(&session, &agent).await?;
-    write_marker(&db, KIND_SESSION, "fixture").await?;
-    let tx = db.new_transaction().await?;
-    tx.get_settings()?
-        .set_auth_key(&member, AuthKey::active(None, Permission::Write(10)))
-        .await?;
-    tx.commit().await?;
-    update_meta_on_db(&db, |meta| {
-        meta.agents.push(AgentRef {
-            db_id: id.to_string(),
-            display_name: AGENT.into(),
-            home_pubkey: None,
-        })
-    })
-    .await?;
+    attach(&db, &id, &member).await?;
     let dir = tempfile::tempdir()?;
     let x = Box::pin(enrolled(
         &dir.path().join("x"),

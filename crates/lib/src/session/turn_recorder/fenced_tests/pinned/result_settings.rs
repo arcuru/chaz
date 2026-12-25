@@ -110,7 +110,7 @@ async fn stage_result(
     txn
 }
 
-fn assert_compact_provenance(entry: &Entry) {
+pub(super) fn assert_compact_provenance(entry: &Entry) {
     let delta = atom::decode_doc(entry.data(PROVENANCE).unwrap()).unwrap();
     assert_eq!(delta.len(), 1);
     let (_, record) = delta.iter().next().unwrap();
@@ -126,7 +126,7 @@ fn assert_compact_provenance(entry: &Entry) {
     }
 }
 
-fn assert_delta(entry: &Entry, fields: usize) {
+pub(super) fn assert_delta(entry: &Entry, fields: usize) {
     assert_eq!(entry.in_subtree(STORE), fields != 0, "{}", entry.id());
     if fields != 0 {
         let delta = atom::decode_doc(entry.data(STORE).unwrap()).unwrap();

@@ -61,6 +61,17 @@ struct ChatRequest<'a> {
     max_tokens: Option<u32>,
 }
 
+impl ChatRequest<'_> {
+    fn set_output_limit(&mut self, dialect: ChatTokenLimit, max_output_tokens: Option<u32>) {
+        // Send only the configured dialect: some compatible servers ignore the
+        // modern field, while OpenAI reasoning models reject the legacy one.
+        match dialect {
+            ChatTokenLimit::MaxCompletionTokens => self.max_completion_tokens = max_output_tokens,
+            ChatTokenLimit::MaxTokens => self.max_tokens = max_output_tokens,
+        }
+    }
+}
+
 /// `reasoning: {"effort": …}` (OpenRouter's Chat object).
 #[derive(Debug, Clone, Copy, Serialize)]
 struct EffortObject {
@@ -553,14 +564,7 @@ impl OpenAI {
         }
 
         let mut request = self.build_chat_request(messages, tools, model, cache, reasoning);
-        // Send only the configured dialect: some compatible servers ignore the
-        // modern field, while OpenAI reasoning models reject the legacy one.
-        match self.backend.chat_token_limit {
-            ChatTokenLimit::MaxCompletionTokens => {
-                request.max_completion_tokens = max_output_tokens
-            }
-            ChatTokenLimit::MaxTokens => request.max_tokens = max_output_tokens,
-        }
+        request.set_output_limit(self.backend.chat_token_limit, max_output_tokens);
         let timeout = self.backend.request_timeout();
         let response: Value = tokio::time::timeout(
             timeout,
@@ -1154,6 +1158,81 @@ fn convert_chat_context(
         model = default_model.clone().unwrap_or_default();
     }
     (model, messages)
+}
+
+/// Serialize the supported pinned test binding without constructing an HTTP client.
+#[cfg(all(test, unix))]
+pub(crate) async fn pinned_chat_fixture(
+    resolved: &crate::inference::Resolved<'_>,
+    base: &str,
+    messages: &[RuntimeMessage],
+    cache: &CacheOptions,
+) -> anyhow::Result<Value> {
+    use crate::{
+        config::{BackendType, ModelApi},
+        inference::Dialect,
+    };
+
+    let candidate = resolved.candidate;
+    let model = candidate.wire_model.as_str();
+    anyhow::ensure!(
+        resolved.fallback.is_none(),
+        "pinned fixture rejects fallback"
+    );
+    anyhow::ensure!(
+        candidate.backend_id == "openrouter"
+            && candidate.api == ModelApi::ChatCompletions
+            && model
+                .strip_prefix("anthropic/")
+                .is_some_and(|id| !id.is_empty())
+            && candidate.reasoning_dialect == Dialect::Object,
+        "unsupported pinned Chat fixture binding"
+    );
+    match resolved.reasoning {
+        None => {}
+        Some(ReasoningControl::Object(effort)) if candidate.supported_efforts.contains(&effort) => {
+        }
+        Some(_) => anyhow::bail!("unsupported pinned Chat fixture reasoning control"),
+    }
+    let max_tokens = u32::try_from(resolved.output_reserve)?;
+    anyhow::ensure!(
+        max_tokens > 0,
+        "pinned fixture requires a nonzero output limit"
+    );
+
+    cache.validate(messages)?;
+    anyhow::ensure!(
+        cache.anchors.as_slice() == [CacheAnchor::LatestUser],
+        "pinned fixture requires only the LatestUser cache anchor"
+    );
+    anyhow::ensure!(
+        !messages.iter().any(|message| matches!(
+            message,
+            RuntimeMessage::AssistantToolCalls { .. } | RuntimeMessage::ToolResult { .. }
+        )),
+        "pinned fixture does not support tool messages"
+    );
+    let latest_user = messages
+        .iter()
+        .rposition(|message| matches!(message, RuntimeMessage::User(_)))
+        .ok_or_else(|| anyhow::anyhow!("LatestUser cache anchor has no user message"))?;
+
+    let mut backend = Backend::new(BackendType::OpenAICompatible);
+    backend.name = Some(candidate.backend_id.clone());
+    backend.api_base = Some(base.into());
+    backend.chat_token_limit = ChatTokenLimit::MaxTokens;
+    let secrets = crate::test_support::empty_secrets().await;
+    let adapter = OpenAI::new(&backend, &secrets);
+    let mut request = adapter.build_chat_request(messages, &[], model, cache, resolved.reasoning);
+    request.set_output_limit(backend.chat_token_limit, Some(max_tokens));
+
+    let wire = serde_json::to_value(request)?;
+    anyhow::ensure!(
+        wire["messages"][latest_user]["content"][0]["cache_control"]
+            == serde_json::to_value(cache.control())?,
+        "pinned fixture did not apply the LatestUser cache control"
+    );
+    Ok(wire)
 }
 
 #[cfg(test)]

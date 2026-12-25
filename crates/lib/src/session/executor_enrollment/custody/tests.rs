@@ -49,9 +49,19 @@ pub(in crate::session) async fn enrolled(
     backend: &str,
     model: &str,
 ) -> anyhow::Result<Installation> {
+    enrolled_models(path, agent, session, backend, &[model]).await
+}
+
+pub(in crate::session) async fn enrolled_models(
+    path: &std::path::Path,
+    agent: &Database,
+    session: &Database,
+    backend: &str,
+    models: &[&str],
+) -> anyhow::Result<Installation> {
     let route = Route {
         backend: backend.into(),
-        models: vec![model.into()],
+        models: models.iter().map(|s| s.to_string()).collect(),
         ..route()
     };
     let local = Installation::provision(path, &UNLOCK, agent.root_id(), route, TOKEN).await?;
@@ -59,6 +69,13 @@ pub(in crate::session) async fn enrolled(
     grant(agent, key, Some(PURPOSE), Permission::Read).await?;
     grant(session, key, None, Permission::Write(10)).await?;
     Ok(local)
+}
+
+impl Installation {
+    pub(in crate::session) async fn fixture_writer(&self, session: &Database) -> Result<Database> {
+        let (signer, _, _) = self.location.reopen(&UNLOCK).await?;
+        Ok(session.clone().with_key(DatabaseKey::new(signer)))
+    }
 }
 
 fn request() -> Request<'static> {

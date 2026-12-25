@@ -326,7 +326,7 @@ impl TurnRecorder {
             .await
     }
 
-    fn call_id(&self, model_sequence: u64) -> CallId {
+    pub(super) fn call_id(&self, model_sequence: u64) -> CallId {
         CallId {
             request: self.attempt.request_id.as_str().into(),
             branch: self
@@ -379,6 +379,24 @@ impl TurnRecorder {
         };
         let txn = &exec.txn;
         let staged = self.staging(db, &exec.at, txn, &id.branch).await?;
+        #[cfg(test)]
+        {
+            let applied = state.pinned.as_ref().and_then(|p| p.applied.as_ref());
+            ensure!(
+                staged.requires_call_settings() == applied.is_some(),
+                "wrong Chat settings descriptor"
+            );
+            if let Some(used) = applied {
+                ensure!(
+                    call.tools.is_empty()
+                        && call.cache == &used.cache
+                        && call.observation.requested_model == used.requested_model
+                        && call.observation.request_budget_tokens
+                            == Some(used.context_ceiling - used.output_reserve),
+                    "Chat preparation differs from serialized request"
+                );
+            }
+        }
         // Check each slot against the rendering this Agent actually received.
         let groups = match &state.pinned {
             Some(pin) => staged.context_for(&pin.agent.id().to_string())?,
@@ -663,13 +681,6 @@ impl TurnRecorder {
                     provider_extra: provider_extra.into_iter().collect(),
                     metadata,
                 };
-                let op = staged
-                    .append(vec![(
-                        Payload::NativeModelResponse { response: native },
-                        View::NativeExchange,
-                    )])
-                    .await?;
-                let response = op.fact_id(0);
                 let accounting = Box::new(Accounting {
                     agent: self.identity.agent.clone(),
                     timestamp: observed.timestamp,
@@ -680,34 +691,65 @@ impl TurnRecorder {
                         .context("missing output accounting")?,
                     prices: observed.prices,
                 });
-                let observation = if let Some(pinned) = &mut state.pinned {
-                    let mut input = pinned
-                        .selection
-                        .take()
-                        .context("missing model input selection")?;
-                    Observation::ModelExecuted {
-                        result: Box::new(ModelExecution {
-                            response: response.clone(),
-                            requested_model: input.requested_model,
-                            cache: input
-                                .effective_nonsecret_settings
-                                .remove("cache")
-                                .context("missing model cache options")?,
-                            messages: input.messages,
-                            tools: input.tools,
-                            accounting,
-                        }),
+                let op = match &mut state.pinned {
+                    #[cfg(test)]
+                    Some(pin) if pin.applied.is_some() => {
+                        let used = pin.applied.take().unwrap();
+                        let input = pin.selection.take().context("missing prepared input")?;
+                        ensure!(
+                            input.call == call && observed.requested_model == used.requested_model,
+                            "returned call differs from prepared request"
+                        );
+                        Box::pin(staged.stage_model_v2(
+                            db,
+                            &used,
+                            native,
+                            input.messages,
+                            input.tools,
+                            *accounting,
+                        ))
+                        .await?
                     }
-                } else {
-                    Observation::Outcome {
-                        call,
-                        attempt: self.attempt.attempt_id.clone(),
-                        status: CallStatus::Responded,
-                        response: Some(response.clone()),
-                        accounting: Some(accounting),
+                    pinned => {
+                        let op = staged
+                            .append(vec![(
+                                Payload::NativeModelResponse { response: native },
+                                View::NativeExchange,
+                            )])
+                            .await?;
+                        let response = op.fact_id(0);
+                        let observation = if let Some(pinned) = pinned {
+                            let mut input = pinned
+                                .selection
+                                .take()
+                                .context("missing model input selection")?;
+                            Observation::ModelExecuted {
+                                result: Box::new(ModelExecution {
+                                    response: response.clone(),
+                                    requested_model: input.requested_model,
+                                    cache: input
+                                        .effective_nonsecret_settings
+                                        .remove("cache")
+                                        .context("missing model cache options")?,
+                                    messages: input.messages,
+                                    tools: input.tools,
+                                    accounting,
+                                }),
+                            }
+                        } else {
+                            Observation::Outcome {
+                                call,
+                                attempt: self.attempt.attempt_id.clone(),
+                                status: CallStatus::Responded,
+                                response: Some(response.clone()),
+                                accounting: Some(accounting),
+                            }
+                        };
+                        staged.observe(observation).await?;
+                        op
                     }
                 };
-                staged.observe(observation).await?;
+                let response = op.fact_id(0);
                 #[cfg(test)]
                 ensure!(
                     state.fail != Some(FailCommit::Response),

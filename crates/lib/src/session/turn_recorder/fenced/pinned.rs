@@ -10,6 +10,8 @@ pub(super) struct PinnedTurn {
     instructions: String,
     pub(super) model: Option<Execution>,
     pub(super) selection: Option<crate::session::CallInput>,
+    #[cfg(test)]
+    pub(super) applied: Option<crate::session::conversation::settings::Settings>,
     pub(super) tool: Option<(u64, usize, Execution)>,
     pub(super) terminal: Option<ID>,
 }
@@ -124,6 +126,25 @@ impl TurnRecorder {
             "fixture cannot execute altered tool arguments"
         );
         state.pinned.as_mut().unwrap().tool = Some((sequence, index, exec));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+impl TurnRecorder {
+    /// Bind the adapter's actual controls to the retained execution before
+    /// releasing the serialized request to the in-memory recorder.
+    pub(in crate::session::turn_recorder) async fn bind_chat_fixture(
+        &self,
+        used: crate::session::conversation::settings::Settings,
+    ) -> anyhow::Result<()> {
+        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        let pin = state.pinned.as_mut().context("missing pin")?;
+        ensure!(
+            pin.model.is_some() && pin.applied.is_none() && pin.selection.is_none(),
+            "wrong or repeated Chat preparation"
+        );
+        pin.applied = Some(used);
         Ok(())
     }
 }
@@ -266,6 +287,7 @@ impl Session {
                 instructions: config.system_prompt,
                 model: None,
                 selection: None,
+                applied: None,
                 tool: None,
                 terminal: None,
             }),
