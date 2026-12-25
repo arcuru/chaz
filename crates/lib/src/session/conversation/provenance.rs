@@ -229,9 +229,9 @@ pub(in crate::session) struct Accounting {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Record {
+pub(super) struct Record<O = Observation> {
     pub version: u32,
-    pub observation: Observation,
+    pub observation: O,
 }
 
 impl Observation {
@@ -251,6 +251,8 @@ impl Observation {
 
 #[derive(Default)]
 pub(super) struct Evidence {
+    #[cfg(test)]
+    pub settings: super::settings::Rows,
     pub inputs: BTreeMap<String, (eidetica::entry::ID, turn::AcceptedInput)>,
     pub calls: BTreeMap<(CallId, String), CallInput>,
     pub model_entries: BTreeMap<eidetica::entry::ID, (CallId, String)>,
@@ -274,6 +276,27 @@ pub(super) async fn read(
 ) -> Result<(super::Originals, Evidence)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = super::Originals::default();
+    #[cfg(test)]
+    if conversation.alias_call_settings {
+        let evidence = Box::pin(super::settings::read(
+            db,
+            txn,
+            conversation,
+            ancestry,
+            &entries,
+            &mut originals,
+        ))
+        .await
+        .unwrap_or_else(|error| {
+            originals.issues.push(error.into());
+            Evidence::default()
+        });
+        return Ok((originals, evidence));
+    } else if !ancestry.settings_entries.is_empty() {
+        originals
+            .issues
+            .push(Error::Unsupported("settings without v2 descriptor".into()));
+    }
     let mut authored = Vec::new();
     for entry in &entries {
         for (hash, text) in originals.delta(entry, STORE)? {

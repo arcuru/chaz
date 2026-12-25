@@ -185,6 +185,8 @@ pub(super) struct ConversationRead {
     fenced_compaction: bool,
     fenced_input_appends: bool,
     pinned_executions: bool,
+    #[cfg(test)]
+    alias_call_settings: bool,
     frozen_paths: bool,
     pins: pins::Pins,
     legacy_frontier: Option<Snapshot>,
@@ -420,7 +422,7 @@ struct Ancestry {
     #[cfg(test)]
     intent_entries: Vec<Entry>,
     #[cfg(test)]
-    result_entries: Vec<Entry>,
+    settings_entries: BTreeSet<ID>,
 }
 
 impl Ancestry {
@@ -437,8 +439,9 @@ impl Ancestry {
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
                 #[cfg(test)]
-                if entry.in_subtree(settings::STORE) || entry.in_subtree(settings::RESULTS) {
-                    ancestry.result_entries.push(entry.clone());
+                if entry.in_subtree(settings::STORE) {
+                    ancestry.settings_entries.insert(entry.id());
+                    ancestry.has_flat_stores = true;
                 }
                 for name in entry.subtrees() {
                     #[cfg(test)]
@@ -505,6 +508,11 @@ pub(super) async fn open(
     let pinned_executions = descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::pinned_executions);
+    #[cfg(test)]
+    let alias_call_settings = contract.issues.is_empty()
+        && descriptor
+            .as_ref()
+            .is_some_and(contract::Descriptor::alias_call_settings);
     let legacy_frontier = descriptor.as_ref().map(|d| d.legacy.frontier.clone());
     let mut legacy = if let Some(descriptor) = descriptor.filter(|_| contract.issues.is_empty()) {
         match contract::require_unchanged_legacy(db, frontier, &descriptor.legacy, &ancestry).await
@@ -541,6 +549,8 @@ pub(super) async fn open(
         fenced_compaction,
         fenced_input_appends,
         pinned_executions,
+        #[cfg(test)]
+        alias_call_settings,
         pins: Default::default(),
         legacy_frontier,
         descriptor_entries,

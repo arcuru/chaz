@@ -12,6 +12,8 @@ pub(super) const FENCED_COMPACTION: &str = "fenced-compaction-v1";
 pub(super) const FENCED_INPUT_APPENDS: &str = "fenced-input-appends-v1";
 pub(super) const PINNED_EXECUTIONS: &str = "pinned-executions-v1";
 pub(super) const FROZEN_PATHS: &str = "frozen-paths-v1";
+#[cfg(test)]
+pub(super) const ALIAS_CALL_SETTINGS: &str = "alias-call-settings-v2";
 
 /// Context-owned legacy semantic stores covered by this reader increment.
 /// Job/input/auxiliary conversion and full write-door integration remain pending;
@@ -73,6 +75,10 @@ impl Descriptor {
                 supported.insert(FENCED_COMPACTION.into());
             } else if self.pinned_executions() {
                 supported.insert(PINNED_EXECUTIONS.into());
+                #[cfg(test)]
+                if self.alias_call_settings() {
+                    supported.insert(ALIAS_CALL_SETTINGS.into());
+                }
             } else if self.fenced_input_appends() {
                 supported.insert(FENCED_INPUT_APPENDS.into());
             }
@@ -104,8 +110,69 @@ impl Descriptor {
         self.required_operations.contains(PINNED_EXECUTIONS)
     }
 
+    #[cfg(test)]
+    pub(super) fn alias_call_settings(&self) -> bool {
+        self.required_operations.contains(ALIAS_CALL_SETTINGS)
+    }
+
     pub(super) fn frozen_paths(&self) -> bool {
         self.required_operations.contains(FROZEN_PATHS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_call_settings_requires_exact_pinned_capabilities() {
+        let root = ID::from_bytes("session");
+        let descriptor = Descriptor {
+            version: 1,
+            encoding: 1,
+            required_operations: [
+                "append-v1",
+                "replace-v1",
+                FENCED_TURN,
+                PINNED_EXECUTIONS,
+                "alias-call-settings-v2",
+            ]
+            .map(str::to_owned)
+            .into(),
+            context_semantics: 1,
+            renderer: 1,
+            legacy: LegacyBoundary {
+                database: root.to_string(),
+                frontier: Snapshot::from([root]),
+                adapter_version: 1,
+            },
+        };
+        descriptor.require_supported().unwrap();
+        assert!(descriptor.alias_call_settings());
+
+        for extra in [
+            "unknown-v1",
+            FENCED_COMPACTION,
+            FENCED_INPUT_APPENDS,
+            FROZEN_PATHS,
+        ] {
+            let mut mixed = descriptor.clone();
+            mixed.required_operations.insert(extra.into());
+            assert!(
+                matches!(
+                    mixed.require_supported(),
+                    Err(ConversationError::Unsupported(_))
+                ),
+                "accepted extra capability {extra}"
+            );
+        }
+
+        let mut unpinned = descriptor;
+        unpinned.required_operations.remove(PINNED_EXECUTIONS);
+        assert!(matches!(
+            unpinned.require_supported(),
+            Err(ConversationError::Unsupported(_))
+        ));
     }
 }
 
@@ -178,6 +245,8 @@ const FORMAT_STORES: &[&str] = &[
     super::STORE,
     super::provenance::STORE,
     super::pins::STORE,
+    #[cfg(test)]
+    super::settings::STORE,
     "conversation_call_telemetry_v1",
 ];
 

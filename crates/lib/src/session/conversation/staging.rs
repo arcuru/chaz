@@ -62,6 +62,15 @@ pub(in crate::session) async fn stage_pinned_descriptor(
     stage_contract(txn, db, at, contract::PINNED_EXECUTIONS).await
 }
 
+#[cfg(test)]
+pub(in crate::session) async fn stage_settings_descriptor(
+    txn: &Transaction,
+    db: &Database,
+    at: &Snapshot,
+) -> Result<()> {
+    stage_contract(txn, db, at, contract::ALIAS_CALL_SETTINGS).await
+}
+
 #[cfg(any(test, feature = "tui-path-fixture"))]
 pub(super) async fn stage_contract(
     txn: &Transaction,
@@ -75,6 +84,10 @@ pub(super) async fn stage_contract(
         contract::FENCED_TURN.into(),
     ]);
     required_operations.insert(capability.into());
+    #[cfg(test)]
+    if capability == contract::ALIAS_CALL_SETTINGS {
+        required_operations.insert(contract::PINNED_EXECUTIONS.into());
+    }
     atom_in(
         &txn.get_store::<contract::ContractStore>(contract::STORE)
             .await?,
@@ -165,6 +178,15 @@ impl<'a> Staging<'a> {
     }
 
     pub async fn observe(&self, observation: Observation) -> Result<()> {
+        #[cfg(test)]
+        if self.read.alias_call_settings
+            && (matches!(observation, Observation::ModelExecuted { .. })
+                || observation.call_key().is_some())
+        {
+            return Err(ConversationError::Unsupported(
+                "v1 model observation under v2 descriptor".into(),
+            ));
+        }
         Self::observe_in(self.txn, self.path, observation).await
     }
 
@@ -321,6 +343,34 @@ impl<'a> Staging<'a> {
 }
 
 impl Staging<'_> {
+    /// Only the host commits the retained transaction, after all three
+    /// pieces (sparse settings, native fact and receipt) stage successfully.
+    #[cfg(test)]
+    pub async fn stage_model_v2(
+        &self,
+        db: &Database,
+        used: &super::settings::Settings,
+        response: NativeResponse,
+        messages: Vec<super::CallMessageBinding>,
+        tools: Vec<FactId>,
+        accounting: Accounting,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.branch == response.call.branch
+                && self.observed.database == db.root_id().to_string(),
+            "wrong result scope"
+        );
+        super::settings::stage(self.txn, &self.read, db, used, &response).await?;
+        let op = self
+            .append(vec![(
+                Payload::NativeModelResponse { response },
+                View::NativeExchange,
+            )])
+            .await?;
+        super::settings::stage_result(self.txn, op.fact_id(0), messages, tools, accounting, used)
+            .await
+    }
+
     #[cfg(test)]
     pub async fn stage_fixture_op(&self, op: &Operation) -> Result<()> {
         self.stage(op).await
