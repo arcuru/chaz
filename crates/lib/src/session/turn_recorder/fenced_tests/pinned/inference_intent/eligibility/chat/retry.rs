@@ -65,7 +65,7 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
         TurnCancel::new(),
         intent::Submission::OneCall {
             observed: Box::pin(observe_choice(&db, &agent)).await?,
-            request,
+            request: request.clone(),
         },
     ))
     .await?;
@@ -306,6 +306,7 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
     );
     assert_eq!(profile.candidate("t").unwrap().wire_model, "revised-t");
     assert_eq!(sent.call, key);
+    assert_eq!(sent.one_call, Some(request));
     assert_eq!(sent.attempt, attempt);
     assert_eq!(sent.ordinal, 1);
     assert_eq!(sent.candidate, "t");

@@ -102,6 +102,7 @@ pub(super) fn recorded(binding: &ComposerBinding) -> RecordedSend {
             branch: "main".into(),
             model_sequence: 2,
         },
+        one_call: None,
         attempt: "try-1".into(),
         ordinal: 1,
         candidate: "old-candidate".into(),

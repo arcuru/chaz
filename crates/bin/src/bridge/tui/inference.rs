@@ -252,6 +252,28 @@ fn reasoning(choice: Option<Reasoning>) -> &'static str {
     }
 }
 
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Prefer => "prefer",
+        Mode::Require => "require",
+    }
+}
+
+fn request_details(
+    alias: Option<&str>,
+    candidate: Option<&str>,
+    effort: Option<Reasoning>,
+) -> String {
+    let mut label = format!("reasoning {}", reasoning(effort));
+    if let Some(alias) = alias {
+        label.push_str(&format!(" · alias {alias}"));
+    }
+    if let Some(candidate) = candidate {
+        label.push_str(&format!(" · candidate {candidate}"));
+    }
+    label
+}
+
 pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
     if let Some(tab) = app.current().filter(|tab| tab.live.pinned_observer) {
         return Some(client::status(tab));
@@ -264,23 +286,15 @@ pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
     let inherited_alias = draft.next_default().alias.id.clone();
     let pending = match draft.pending() {
         None => "Pending: inherit".into(),
-        Some(request) => {
-            let mode = match request.mode {
-                Mode::Prefer => "prefer",
-                Mode::Require => "require",
-            };
-            let mut label = format!(
-                "Pending ({mode}): reasoning {}",
-                reasoning(request.settings.reasoning)
-            );
-            if let Some(alias) = request.alias {
-                label.push_str(&format!(" · alias {alias}"));
-            }
-            if let Some(candidate) = request.settings.candidate {
-                label.push_str(&format!(" · candidate {candidate}"));
-            }
-            label
-        }
+        Some(request) => format!(
+            "Pending ({}): {}",
+            mode_label(request.mode),
+            request_details(
+                request.alias,
+                request.settings.candidate,
+                request.settings.reasoning
+            )
+        ),
     };
     let obs = app.inference.observation.as_ref()?;
     let (alias, default) = default_status(&obs.profile, obs.intent(None))?;

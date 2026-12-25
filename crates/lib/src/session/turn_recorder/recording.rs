@@ -204,6 +204,38 @@ pub struct FixtureSelection {
     pub candidate: Candidate,
     pub reasoning: Option<ReasoningControl>,
     pub fallback: Option<Refusal>,
+    #[cfg(feature = "tui-inference-fixture")]
+    scope: FixtureSendScope,
+}
+
+#[cfg(feature = "tui-inference-fixture")]
+#[derive(Debug)]
+struct FixtureSendScope {
+    session: ID,
+    agent: ID,
+    call: crate::session::CallId,
+    attempt: String,
+    ordinal: u8,
+}
+
+#[cfg(feature = "tui-inference-fixture")]
+impl FixtureSelection {
+    /// Live reason for this verified publication, never a claim derived from
+    /// a difference between the accepted request and the responding wire.
+    pub fn fallback_for(&self, sent: &crate::session::PublishedSend) -> Option<Refusal> {
+        let scope = &self.scope;
+        self.fallback.filter(|_| {
+            sent.answer.database == scope.session.to_string()
+                && sent.agent == scope.agent
+                && sent.call == scope.call
+                && sent.attempt == scope.attempt
+                && sent.ordinal == scope.ordinal
+                && sent
+                    .one_call
+                    .as_ref()
+                    .is_some_and(|request| request.mode == Mode::Prefer)
+        })
+    }
 }
 
 pub(super) struct Recorded {
@@ -481,6 +513,14 @@ impl<'a> Executor<'a> {
                 candidate: resolved.candidate.clone(),
                 reasoning: resolved.reasoning,
                 fallback: resolved.fallback,
+                #[cfg(feature = "tui-inference-fixture")]
+                scope: FixtureSendScope {
+                    session: db.root_id().clone(),
+                    agent: agent.id(),
+                    call: recorder.call_id(sequence),
+                    attempt: recorder.attempt.attempt_id.clone(),
+                    ordinal: u8::from(retry),
+                },
             },
         }))
     }

@@ -75,6 +75,8 @@ pub struct PublishedSend {
     pub agent: ID,
     pub accepted_pin: ID,
     pub call: CallId,
+    /// Sparse request from the signed input, only for its addressed call.
+    pub one_call: Option<crate::inference::AnswerRequest>,
     pub attempt: String,
     pub ordinal: u8,
     pub candidate: String,

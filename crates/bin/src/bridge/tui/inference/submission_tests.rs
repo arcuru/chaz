@@ -284,8 +284,8 @@ async fn combined(rehost: bool) -> Result<()> {
 
 #[tokio::test]
 async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<()> {
-    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
     for cancel in [false, true] {
+        let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
         let mut target = Box::pin(fixture(&mut app)).await?;
         let original = Box::pin(install(&mut app, &target)).await?;
         app.input = "one answer draft".into();
@@ -341,6 +341,19 @@ async fn keys_submit_provider_default_once_or_ordinary_after_cancel() -> Result<
             assert_eq!(wire["reasoning_effort"], "low");
         } else {
             assert!(wire.get("reasoning_effort").is_none(), "{wire}");
+        }
+        let snapshot = Box::pin(target.observe()).await?;
+        let drawn = Box::pin(render_fixture(target.database(), snapshot, None)).await?;
+        assert!(
+            drawn.contains(if cancel {
+                "Accepted request: answer #2 · no one-call request"
+            } else {
+                "Accepted request (prefer): answer #2 · reasoning provider default"
+            }),
+            "{drawn}"
+        );
+        if cancel {
+            assert!(!drawn.contains("Fallback reason:"), "{drawn}");
         }
     }
     Ok(())
@@ -442,16 +455,77 @@ async fn keys_prefer_unavailable_alias_and_receive_actual_fixture_selection() ->
     assert_eq!(wire["model"], selection.candidate.wire_model);
     assert_eq!(wire["reasoning"]["effort"], "low");
 
+    let snapshot = Box::pin(target.observe()).await?;
+    let mut wrong_attempt = snapshot.published_send.as_ref().unwrap().clone();
+    wrong_attempt.attempt = "stale attempt".into();
+    assert_eq!(selection.fallback_for(&wrong_attempt), None);
+    let drawn = Box::pin(render_fixture(
+        target.database(),
+        snapshot,
+        Some(&selection),
+    ))
+    .await?;
+    assert_prefer_answer(&drawn, "no permitted route can honor the selection");
+
     drop(app); // release the tab's DB handle before reopening SQLite
-    let (snapshot, accounting) = Box::pin(target.reopen()).await?;
-    assert_eq!(snapshot.defaults.binding, original.binding);
-    let sent = snapshot.published_send.expect("missing actual send");
-    assert_eq!(sent.candidate, selection.candidate.id);
-    assert_eq!(sent.requested_model, selection.candidate.wire_model);
-    assert_eq!(sent.reasoning, selection.reasoning);
-    assert_eq!(sent.ordinal, 0);
-    assert_eq!(accounting.len(), 1);
+    Box::pin(target.reopen_with(async |db, snapshot, accounting| {
+        assert_eq!(snapshot.defaults.binding, original.binding);
+        let sent = snapshot
+            .published_send
+            .as_ref()
+            .expect("missing actual send");
+        assert_eq!(sent.candidate, selection.candidate.id);
+        assert_eq!(sent.requested_model, selection.candidate.wire_model);
+        assert_eq!(sent.reasoning, selection.reasoning);
+        assert_eq!(sent.ordinal, 0);
+        assert_eq!(accounting.len(), 1);
+
+        let drawn = Box::pin(render_fixture(&db, snapshot, None)).await?;
+        assert_prefer_answer(&drawn, "unavailable");
+        Ok(())
+    }))
+    .await?;
     Ok(())
+}
+
+async fn render_fixture(
+    db: &eidetica::Database,
+    snapshot: chaz_core::session::PinnedClientSnapshot,
+    selection: Option<&chaz_core::session::FixtureSelection>,
+) -> Result<String> {
+    let (_instance, tab) = session_picker_tests::test_tab_with_instance().await;
+    let mut app = App::new(Default::default(), tab);
+    let (notify, _) = presentation::channel();
+    // This test injects verified cuts; the live watcher is tested separately.
+    // Don't register on SQLite: the initial callback can outlive the render
+    // and hold the exclusive database owner across the immediate reopen.
+    Box::pin(client::live_tests::watch_pinned(&mut app, notify)).await?;
+    let tab = app.active_mut();
+    tab.session_db_id = db.root_id().to_string();
+    tab.session_db = db.clone();
+    let view = client::Projection::new(snapshot, None, InferenceFixture::AGENT.into());
+    let view = match selection {
+        Some(selection) => view.with_fixture_selection(selection),
+        None => view,
+    };
+    client::apply(tab, Ok(view));
+    Ok(tests::screen(&mut app))
+}
+
+fn assert_prefer_answer(drawn: &str, reason: &str) {
+    for expected in [
+        "inference-fixture (answer #2):",
+        "Accepted request (prefer): answer #2 · reasoning inherit · alias second",
+        "Actually sent: answer #2 · reasoning.effort=low · synthetic-responses-o (o) · transport 0",
+        "Provider-reported model: served-model",
+        "Next default: reasoning low · alias quick",
+        &format!("Fallback reason: answer #2 · {reason}"),
+    ] {
+        assert!(
+            drawn.contains(expected),
+            "missing {expected:?} in:\n{drawn}"
+        );
+    }
 }
 
 #[tokio::test]

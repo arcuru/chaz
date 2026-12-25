@@ -234,6 +234,15 @@ async fn exercise(case: Case) -> anyhow::Result<()> {
         (rows[1].sender.as_str(), rows[1].content.as_str()),
         (AGENT, "reply 2")
     );
+    let snapshot = Box::pin(history.pinned_client_snapshot(&agent))
+        .await?
+        .context("missing pinned snapshot")?;
+    let sent = snapshot.published_send.context("missing final send")?;
+    assert_eq!(sent.call, keys[1]);
+    assert_eq!(
+        sent.one_call, None,
+        "tool follow-up must not inherit the request"
+    );
     let publication = db.get_entry(&history.snapshot().tips()[0]).await?;
     assert_eq!(Snapshot::from(publication.parents()?), settled);
     let final_entry = db.get_entry(&settled.tips()[0]).await?;

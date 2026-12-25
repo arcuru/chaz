@@ -162,6 +162,19 @@ impl InferenceFixture {
 
     /// Drop the writer and installation before opening a read-only projection.
     pub async fn reopen(self) -> anyhow::Result<(PinnedClientSnapshot, Vec<CallObservation>)> {
+        Box::pin(self.reopen_with(async |_, snapshot, accounting| Ok((snapshot, accounting)))).await
+    }
+
+    /// Let the test attach its view to the reopened database while the
+    /// disposable SQLite directory still exists.
+    pub async fn reopen_with<T>(
+        self,
+        inspect: impl AsyncFnOnce(
+            Database,
+            PinnedClientSnapshot,
+            Vec<CallObservation>,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let (input, recorder) = self.accepted.context("no accepted input")?;
         let call = recorder.call_id(0);
         let attempt = recorder.attempt.attempt_id.clone();
@@ -241,6 +254,12 @@ impl InferenceFixture {
                 "wrong call accounting"
             );
         }
-        Ok((snapshot, accounting.into_iter().map(|e| e.call).collect()))
+        drop((read, history));
+        inspect(
+            db,
+            snapshot,
+            accounting.into_iter().map(|e| e.call).collect(),
+        )
+        .await
     }
 }

@@ -5,17 +5,19 @@ use chaz_core::session::{DefaultIntent, DisplayRow, PinnedClientSnapshot};
 use super::{super::Tab, *};
 
 #[cfg(test)]
-mod live_tests;
+pub(super) mod live_tests;
 
 pub(in crate::bridge::tui) struct Projection {
     snapshot: PinnedClientSnapshot,
     session_name: Option<String>,
     agent_name: String,
     answer_number: Option<usize>,
+    #[cfg(all(test, unix))]
+    fallback: Option<chaz_core::inference::Refusal>,
 }
 
 impl Projection {
-    fn new(
+    pub(super) fn new(
         snapshot: PinnedClientSnapshot,
         session_name: Option<String>,
         agent_name: String,
@@ -38,7 +40,20 @@ impl Projection {
             session_name,
             agent_name,
             answer_number,
+            #[cfg(all(test, unix))]
+            fallback: None,
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn with_fixture_selection(
+        mut self,
+        selection: &chaz_core::session::FixtureSelection,
+    ) -> Self {
+        self.fallback = self
+            .recorded_answer()
+            .and_then(|(_, sent)| selection.fallback_for(sent));
+        self
     }
 
     pub(in crate::bridge::tui) fn rows(&self) -> &[DisplayRow] {
@@ -142,11 +157,40 @@ pub(super) fn status(tab: &Tab) -> Vec<String> {
     if !tab.current_agent.is_empty() {
         label.push_str(&format!(" · agent {}", tab.current_agent));
     }
-    let (number, sent) = view
-        .and_then(Projection::recorded_answer)
-        .map_or((None, None), |(number, sent)| (Some(number), Some(sent)));
-    let [sent, provider] = recorded_status(sent, number);
-    vec![label, sent, provider]
+    let recorded = view.and_then(Projection::recorded_answer);
+    let request = match recorded {
+        None => "Accepted request: unavailable".into(),
+        Some((number, sent)) => match &sent.one_call {
+            None => format!("Accepted request: answer #{number} · no one-call request"),
+            Some(request) => {
+                let mode = mode_label(request.mode);
+                let details = request_details(
+                    request.alias.as_deref(),
+                    request.candidate.as_deref(),
+                    request.reasoning,
+                );
+                format!("Accepted request ({mode}): answer #{number} · {details}")
+            }
+        },
+    };
+    let (number, sent) = recorded.map_or((None, None), |(number, sent)| (Some(number), Some(sent)));
+    let [actual, provider] = recorded_status(sent, number);
+    let mut rows = vec![label, actual, provider, request];
+    if let Some((number, _)) = recorded.filter(|(_, sent)| {
+        sent.one_call
+            .as_ref()
+            .is_some_and(|request| request.mode == Mode::Prefer)
+    }) {
+        // The stored input and actual send are not evidence of why a route
+        // was selected. The disposable live recorder can supply this fact.
+        let reason = "unavailable".to_string();
+        #[cfg(all(test, unix))]
+        let reason = view
+            .and_then(|view| view.fallback)
+            .map_or(reason, |reason| reason.to_string());
+        rows.push(format!("Fallback reason: answer #{number} · {reason}"));
+    }
+    rows
 }
 
 #[cfg(test)]

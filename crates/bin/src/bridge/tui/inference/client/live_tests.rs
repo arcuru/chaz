@@ -99,16 +99,14 @@ async fn make_session(registry: &chaz_core::session::SessionRegistry) -> Result<
     Ok(account.create_database(Doc::new(), &key).await?)
 }
 
-#[tokio::test]
-async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<()> {
-    use super::super::tests::{fixture_snapshot, recorded, screen};
-    use crate::bridge::tui::{Observation, session_picker_tests::test_tab_with_instance};
+pub(in crate::bridge::tui::inference) async fn watch_pinned(
+    app: &mut App,
+    notify: presentation::Sender,
+) -> Result<()> {
+    use crate::bridge::tui::Observation;
 
-    let (_instance, tab) = test_tab_with_instance().await;
-    let mut app = App::new(HashSet::new(), tab);
-    let (notify, wake) = presentation::channel();
     let mut watch =
-        presentation::SessionWatch::open(&app.active().session_db, notify.clone(), false).await?;
+        presentation::SessionWatch::open(&app.active().session_db, notify, false).await?;
     watch.initial().await.map_err(anyhow::Error::msg)?;
     let tab = app.active_mut();
     tab.live.pinned_observer = true;
@@ -118,10 +116,29 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
         watch,
         _forwarder: None,
     });
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<()> {
+    use super::super::tests::{fixture_snapshot, recorded, screen};
+    use crate::bridge::tui::session_picker_tests::test_tab_with_instance;
+
+    let (_instance, tab) = test_tab_with_instance().await;
+    let mut app = App::new(HashSet::new(), tab);
+    let (notify, wake) = presentation::channel();
+    watch_pinned(&mut app, notify.clone()).await?;
 
     let agent = ID::from_bytes("addressed-agent");
     let mut snapshot = fixture_snapshot(&app, agent.clone());
-    let sent = recorded(&snapshot.defaults.binding);
+    let mut sent = recorded(&snapshot.defaults.binding);
+    sent.call.model_sequence = 0;
+    sent.one_call = Some(chaz_core::inference::AnswerRequest {
+        mode: Mode::Prefer,
+        alias: Some("second".into()),
+        candidate: None,
+        reasoning: Some(Reasoning::Effort(chaz_core::config::ReasoningEffort::None)),
+    });
     // Equal display sender and body cannot identify the answered row.
     let mut earlier = fixture_snapshot(&app, agent).rows.remove(0);
     earlier.representation_id.as_mut().unwrap().operation = "earlier".into();
@@ -142,6 +159,10 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
         "{drawn}"
     );
     assert!(drawn.contains("Next default: reasoning high"), "{drawn}");
+    assert!(
+        drawn.contains("Accepted request (prefer): answer #2 · reasoning none · alias second"),
+        "{drawn}"
+    );
 
     let held = notify.hold_reads().await;
     let db = &app.active().session_db;
@@ -160,6 +181,11 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
         "{waiting}"
     );
     assert!(waiting.contains("Actually sent: unavailable"), "{waiting}");
+    assert!(
+        waiting.contains("Accepted request: unavailable"),
+        "{waiting}"
+    );
+    assert!(!waiting.contains("alias second") && !waiting.contains("Fallback reason:"));
     assert!(!waiting.contains("requested-old") && !waiting.contains("reported-other"));
     drop(held);
     let watch = &app.active().live.observation.as_ref().unwrap().watch;
@@ -173,6 +199,10 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
     let unapplied = screen(&mut app);
     assert!(
         unapplied.contains("Actually sent: unavailable"),
+        "{unapplied}"
+    );
+    assert!(
+        unapplied.contains("Accepted request: unavailable"),
         "{unapplied}"
     );
     // The test injects the next typed projection in place of this watch result.
@@ -210,6 +240,10 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
     apply_projection(&mut app, snapshot);
     let foreign = screen(&mut app);
     assert!(foreign.contains("Actually sent: unavailable"), "{foreign}");
+    assert!(
+        foreign.contains("Accepted request: unavailable"),
+        "{foreign}"
+    );
     assert!(!foreign.contains("(answer #1)") && !foreign.contains("requested-old"));
 
     // Restore a real projection shape before injecting a blocked refresh.
@@ -220,6 +254,10 @@ async fn pinned_status_labels_one_answer_and_hides_stale_transport() -> Result<(
     let blocked = screen(&mut app);
     assert!(blocked.contains("pinned observation blocked"), "{blocked}");
     assert!(blocked.contains("Actually sent: unavailable"), "{blocked}");
+    assert!(
+        blocked.contains("Accepted request: unavailable"),
+        "{blocked}"
+    );
     assert!(!blocked.contains("requested-old") && !blocked.contains("reported-other"));
     Ok(())
 }

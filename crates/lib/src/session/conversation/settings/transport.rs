@@ -421,6 +421,13 @@ impl ConversationRead {
                 agent: agent.clone(),
                 accepted_pin: pin.clone(),
                 call: response.call.clone(),
+                // The verified response binds this request and branch.
+                // Retries share the first logical call; tool follow-ups don't.
+                one_call: input
+                    .one_call
+                    .as_ref()
+                    .filter(|_| response.call.model_sequence == 0)
+                    .map(|request| request.borrowed().into()),
                 attempt: response.attempt.clone(),
                 ordinal,
                 candidate: sent.candidate.clone(),
