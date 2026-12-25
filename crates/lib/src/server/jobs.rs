@@ -155,11 +155,12 @@ impl Server {
                 .get(&name)
                 .ok_or_else(|| anyhow::anyhow!("parent tool disappeared during admission"))?;
             let policy = self.policies.resolve(tool.as_ref());
+            let per_tool = crate::tool::agent_tool_grant(&parent_agent.grants, &name);
             let grants = policy
                 .grants
                 .attenuate(Some(&strict_capabilities))
                 .attenuate(Some(&parent_agent.capabilities))
-                .attenuate(parent_agent.grants.get(&name))
+                .attenuate(per_tool.as_deref())
                 .attenuate(
                     inherited
                         .as_ref()
@@ -575,11 +576,14 @@ impl Server {
             let (mut expected, _, target) = self
                 .derive_job_definition(&request.parent_id, &request.target, &request.task)
                 .await?;
-            // Upgrading the core registry must neither strand older jobs nor
-            // add job_reply to their pinned tool scope.
-            if !accepted.definition.tool_ceilings.contains_key("job_reply") {
-                expected.tool_ceilings.remove("job_reply");
-                expected.allowed_tools.retain(|name| name != "job_reply");
+            // These registry additions must neither strand older jobs nor add
+            // tools to their pinned scope. Everything already pinned still
+            // has to match today's derived authority exactly.
+            for added_tool in ["job_reply", "glob", "grep"] {
+                if !accepted.definition.tool_ceilings.contains_key(added_tool) {
+                    expected.tool_ceilings.remove(added_tool);
+                    expected.allowed_tools.retain(|name| name != added_tool);
+                }
             }
             anyhow::ensure!(
                 accepted.definition == expected,

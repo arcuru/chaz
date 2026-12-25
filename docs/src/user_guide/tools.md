@@ -21,6 +21,8 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `worker_wait`             | `core`     | Low    | Never              | Observes one or more Workers spawned by the current invocation         |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
 | `read_file`               | `fs`       | Low    | Never              | Reads a text file from disk, one bounded page of lines at a time       |
+| `glob`                    | `fs`       | Low    | Never              | Lists matching regular files in deterministic path order               |
+| `grep`                    | `fs`       | Low    | Never              | Searches text files without shell; returns numbered matches            |
 | `write_file`              | `fs`       | Medium | UnlessAutoApproved | Writes content to a file                                               |
 | `edit_file`               | `fs`       | Medium | UnlessAutoApproved | Replace exact text in a file (single or atomic-multi-edit)             |
 | `web_fetch`               | `web`      | Medium | UnlessAutoApproved | HTTP GET or POST requests                                              |
@@ -512,6 +514,57 @@ Schedule a one-shot wakeup for the calling Agent in this session after a delay. 
 - The wakeup time has up to 30 s of jitter past the requested delay (poll interval).
 - Generated rule id has the form `wakeup-<epoch_ms>`; it surfaces in `/schedule list` and `schedule_list` with an `@YYYY-MM-DD HH:MM:SSZ` marker in place of a cron expression.
 - If the session is busy when the wakeup is due, chaz can skip it before starting a turn. A skip or interruption can leave the schedule row behind without an automatic retry. Chaz does not replay a wakeup loaded after its deadline. Check the session for any work the wakeup already did before creating a new wakeup with a future deadline.
+
+## Find files and matching lines without shell
+
+`glob` discovers files by name; `grep` searches text one line at a time. Both are read-only tools in the `fs` extension on native Linux and macOS. Neither needs shell or write access. The host opens paths without following symlinks, including symlinks used as a starting path. Use the actual directory path instead of an alias. The host needs read and search permission on ancestor directories even if opening a known file there with `read_file` only needs search permission on those ancestors.
+
+**Upgrading:** An Agent that enables `fs` without a tool allowlist can pick up both new tool names. At each tier independently (`security.tool_policies.<tool>.grants` and the Agent’s `grants.<tool>`), an omitted or `null` `fs.allow_read` for `glob` or `grep` falls back to that tier’s `read_file` read restriction, if configured. An explicit list takes precedence over that fallback at the same tier; `[]` denies all reads. Approval requirements and rate limits on `read_file` do not carry over: if you rely on them, configure `approval` and `rate_limit` separately for `glob` and `grep` before enabling them. No other `read_file` settings carry over. Agent and session capability ceilings still narrow every call. To keep the tools unavailable, exclude them from the tool allowlist. Previously accepted local Agent jobs keep their pinned tool lists and do not gain the new tools on restart.
+
+Search resolves relative paths against the Chaz process working directory. When composing read limits, ambiguous pairs of roots (for example, one relative and one absolute) do not overlap. Use absolute roots in each tier to avoid this ambiguity.
+
+For a read-only Worker, include `glob` and/or `grep` in the Worker's tool allowlist, and restrict reads in the named tool policies or the owning Agent's capability ceiling. A Worker template doesn't have a separate grants field. A restricted Worker must choose a base inside its read grant: searching a parent does not list granted subtrees.
+
+| Arguments                                   | What they do                                                                                                                              |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Both: `path`, `offset`                      | Base directory (default: Chaz process working directory) or a single file; 1-based result offset (default: `1`).                          |
+| `glob`: `pattern`, `max_results`            | Required base-relative glob; page size in paths (default: `100`, max: `1000`).                                                            |
+| `grep`: `pattern`, `glob`, `max_matches`    | Required line regex; optional base-relative file glob; page size in matching lines (default: `100`, max: `1000`).                         |
+| `grep`: `literal`, `ignore_case`, `context` | Literal instead of regex and case-insensitive matching (both default `false`); lines on either side of each match (`0`–`5`, default `0`). |
+
+Use `*.rs` for files at the base or `**/*.rs` to also search subdirectories. Results use JSON-quoted paths relative to the base (just the basename for a single file), in sorted directory-entry order, depth first. For an explicit directory or file, `.gitignore` rules start at the nearest repository root within the read grant, or at the grant root if there is no repository. This lets you target a checkout directly even beneath a directory ignored by a broader search. An explicitly ignored start returns `[search path is excluded by .gitignore]`, not `[no results]`. Recursive scans still prune ignored children; when a scan enters a nested repository, it starts fresh with that repository's rules and uses the outer rules again for siblings. A `.git` directory or regular worktree marker identifies a repository without opening the marker or following its target. `.git` and its ASCII case variants, symlinks, and special files are skipped; explicitly starting inside `.git` metadata returns an error. Ignore rules match case-sensitively even on case-insensitive volumes. User-global Git ignore settings and `.git/info/exclude` are not read. `grep` skips non-UTF-8 files and files containing a NUL byte; files over 2 MiB are reported as skipped. Context is per match and can overlap.
+
+Pages stop at the requested result count or at 2,000 lines / 51,200 bytes, notices included. Use the reported `offset` with the same arguments to continue. A full page does not check for another match, so the next page can be empty. Each page scans from the beginning; edits between calls can shift the results.
+
+Search counts directory entries before filtering. A more selective `grep` glob can reduce file reads, but it does not prune traversal. Directories are collected before sorting, so a directory that exceeds the remaining entry budget contributes no entries. The starting path may have at most 64 components after lexical normalization, not counting the filesystem root. When you see a partial search notice, check its reason: for the 50,000-entry limit or 64-level traversal limit, choose a smaller directory or a single file instead of paging. Each call also has a 128 MiB read budget shared by `.gitignore` reads and `grep` file reads, including files without matches. The search reserves room for the next file's maximum read (plus one byte to detect overflow), so it can stop before reading the full 128 MiB. If you see `[partial search: stopped at file read budget]`, use a smaller base, or a tighter file glob for `grep`. Increasing the offset just rescans the same prefix; a tighter glob does not reduce `.gitignore` reads. An unreadable, invalid, or oversized `.gitignore` (over 64 KiB) omits the affected subtree rather than searching it without the rules.
+
+Long grep lines show only their first 1,024 bytes (rounded down to a UTF-8 character boundary). To try `read_file`, join the reported path to the search directory (or reuse the original path for a single-file search) and pass the reported line number as the offset. This requires its own read permission and only works if the line fits in a `read_file` page.
+
+Each process admits at most four concurrent searches. If all slots are occupied, new calls report that search is busy. Cancellation and deadlines stop traversal at checkpoints; they cannot interrupt an in-progress filesystem call. The tool runner can time out before a partial page is returned. A blocked search keeps its slot until its work exits.
+
+### Walkthrough: search a read-only checkout
+
+1. With `a.rs`, `b.rs`, and a `.gitignore` that excludes `generated/`, call `glob` with `{"path":"/work/project","pattern":"**/*.rs","max_results":1}`:
+
+   ```text
+   "a.rs"
+   [page limit reached; continue with offset=2]
+   ```
+
+   Repeat with `offset: 2` to get `"b.rs"`.
+
+2. If the Worker is only granted `/work/project`, using `"path":"/work"` returns:
+
+   ```text
+   Tool error: Filesystem search is outside the allowed read paths
+   ```
+
+   Recover by using the granted base. If `b.rs` has `fn parse() {}` on line 7, `grep` with `{"path":"/work/project","glob":"**/*.rs","pattern":"fn parse(","literal":true}` returns:
+
+   ```text
+   "b.rs":7
+   7:fn parse() {}
+   ```
 
 ## Paged file reads
 
