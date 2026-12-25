@@ -30,6 +30,7 @@ pub struct AgentConfigOutcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectionMode {
     Changed,
+    LegacyPromptEdit,
     Force,
     Import,
 }
@@ -299,14 +300,27 @@ impl Server {
         entry: &DbEntry,
         db: &AgentDb,
         old: &AgentDbConfig,
-        cfg: &AgentDbConfig,
+        cfg: &mut AgentDbConfig,
         folders: Option<&AgentFolders>,
         flattened: bool,
         mode: ProjectionMode,
     ) -> anyhow::Result<AgentConfigOutcome> {
         let name = &entry.display_name;
         let id = entry.db_id.to_string();
+        // Legacy edit/reload can preserve a profile, but cannot install or
+        // change one or change the retained legacy model alongside it.
+        ensure!(
+            cfg.inference == old.inference,
+            "legacy Agent configuration edits cannot install, change, or remove an inference profile"
+        );
+        ensure!(
+            old.inference.is_none() || cfg.model == old.model,
+            "Agent has an inference profile; leave the legacy model unchanged"
+        );
         crate::agent_bundle::validate(cfg)?;
+        if mode == ProjectionMode::LegacyPromptEdit {
+            self.refresh_prompt_ref(cfg).await?;
+        }
         if mode == ProjectionMode::Import
             && let Some(folders) = folders
         {
@@ -377,27 +391,28 @@ impl Server {
             (old.clone(), false)
         };
         edit(&mut cfg)?;
-        if cfg.prompt_sources.is_some() {
-            if import_parent_files {
-                crate::agent_bundle::import_parent_sources(
-                    &mut cfg,
-                    folders
-                        .as_ref()
-                        .map(|f| f.folder(&entry.display_name, &id))
-                        .as_deref(),
-                )?;
-            }
-        } else if prompt_edit {
-            self.refresh_prompt_ref(&mut cfg).await?;
+        if cfg.prompt_sources.is_some() && import_parent_files {
+            crate::agent_bundle::import_parent_sources(
+                &mut cfg,
+                folders
+                    .as_ref()
+                    .map(|f| f.folder(&entry.display_name, &id))
+                    .as_deref(),
+            )?;
         }
+        let mode = if prompt_edit && cfg.prompt_sources.is_none() {
+            ProjectionMode::LegacyPromptEdit
+        } else {
+            ProjectionMode::Changed
+        };
         self.commit_and_project(
             &entry,
             &db,
             &old,
-            &cfg,
+            &mut cfg,
             folders.as_deref(),
             flattened,
-            ProjectionMode::Changed,
+            mode,
         )
         .await
     }
@@ -417,12 +432,12 @@ impl Server {
             old.prompt_sources.is_some(),
             "agent has not migrated; use /agent project {id} first"
         );
-        let cfg = folders.read_locked(&entry.display_name, &id, &old)?;
+        let mut cfg = folders.read_locked(&entry.display_name, &id, &old)?;
         self.commit_and_project(
             &entry,
             &db,
             &old,
-            &cfg,
+            &mut cfg,
             Some(&folders),
             false,
             ProjectionMode::Import,
@@ -447,12 +462,12 @@ impl Server {
         let _guard = lock.lock().await;
         let _file_lock = folders.lock_wait(&id).await?;
         let old = db.read_config().await?;
-        let (cfg, flattened) = self.portable_config(&old).await?;
+        let (mut cfg, flattened) = self.portable_config(&old).await?;
         self.commit_and_project(
             &entry,
             &db,
             &old,
-            &cfg,
+            &mut cfg,
             Some(&folders),
             flattened,
             if force {
