@@ -1999,6 +1999,17 @@ async fn crash_job_parent_while_waiting_with_contract(
     contract: Option<&crate::output_contract::Contract>,
     superseded: Vec<runtime::LLMResponse>,
 ) -> JobParentCrash {
+    Box::pin(crash_job_parent(fx, false, contract, superseded)).await
+}
+
+const PINNED_COMMON: &str = "pre-restart common instructions";
+
+async fn crash_job_parent(
+    fx: &Fixture,
+    bound: bool,
+    contract: Option<&crate::output_contract::Contract>,
+    superseded: Vec<runtime::LLMResponse>,
+) -> JobParentCrash {
     let a_mock = Arc::new(MockBackend::new());
     let a = fx.start_with(a_mock.clone()).await;
     let registry = a.server.registry.clone();
@@ -2011,8 +2022,29 @@ async fn crash_job_parent_while_waiting_with_contract(
     if let Some(contract) = contract {
         contract.instruct(&mut task);
     }
+    let pin = if bound {
+        let (role, key) =
+            crate::role_db::RoleDb::create(&mut *registry.user_lock().await, "test", PINNED_COMMON)
+                .await
+                .unwrap();
+        let revision = role.read(None).await.unwrap().revision;
+        a.server
+            .bind_role(&fx.agent.db_id, role.id(), &revision, &key)
+            .await
+            .unwrap();
+        Some(crate::session::jobs::DirectPin::new(
+            fx.agent.db_id.to_string(),
+            crate::role_db::RolePin {
+                role_id: role.id().to_string(),
+                revision,
+                reader_key: key.to_string(),
+            },
+        ))
+    } else {
+        None
+    };
     let parent = registry
-        .prepare_agent_job_with_contract(&root.0, "default", &task, contract)
+        .prepare_agent_job_with_options(&root.0, "default", &task, pin, contract)
         .await
         .unwrap();
     let parent_job = parent.db.root_id().to_string();
@@ -2064,6 +2096,12 @@ async fn crash_job_parent_while_waiting_with_contract(
     let mut calls = a_mock.recorded_calls();
     assert_eq!(calls.len(), gates.len() + 1);
     let first_tools = tool_names(&calls[0]);
+    if bound {
+        assert!(calls[0].messages.iter().any(
+            |m| matches!(m, runtime::RuntimeMessage::System(text) if text.contains(PINNED_COMMON))
+        ));
+        a.server.unbind_role(&fx.agent.db_id).await.unwrap();
+    }
     assert!(first_tools.contains(&"job_wait".to_string()));
     assert!(
         !first_tools.contains(&"spawn_worker".to_string()),
@@ -2328,7 +2366,7 @@ async fn unreadable_spawn_contract_holds_resumed_job_until_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn job_parent_resumes_as_exact_continuation_and_keeps_its_scope() {
     let fx = Fixture::new("wait-job-parent").await;
-    let crashed = crash_job_parent_while_waiting(&fx).await;
+    let crashed = Box::pin(crash_job_parent(&fx, true, None, vec![])).await;
 
     let b_mock = Arc::new(MockBackend::new());
     b_mock.push_text("grandchild finished");
@@ -2397,6 +2435,12 @@ async fn job_parent_resumes_as_exact_continuation_and_keeps_its_scope() {
     );
     let calls = b_mock.recorded_calls();
     let continuation = &calls[1];
+    assert!(continuation.messages.iter().any(
+        |m| matches!(m, runtime::RuntimeMessage::System(text) if text.contains(PINNED_COMMON))
+    ));
+    assert!(!calls[0].messages.iter().any(
+        |m| matches!(m, runtime::RuntimeMessage::System(text) if text.contains(PINNED_COMMON))
+    ));
     assert!(wait_result(continuation).contains("grandchild finished"));
     assert_eq!(
         tool_names(continuation),
@@ -3395,6 +3439,15 @@ async fn job_clarification_preserves_direct_target_on_reopen() {
                 .unwrap()
                 .is_some()
         );
+        // Durable acceptance is readable before the resident watcher has
+        // installed the runtime required for an execution wake.
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+            while !restarted.server.is_watching_session(child).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restarted executor did not adopt the paused job");
         assert_eq!(restarted.server.process_session(child).await.unwrap(), None);
         assert_eq!(
             restarted.server.job_status(child).await.unwrap().state,

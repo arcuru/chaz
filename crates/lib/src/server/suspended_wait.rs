@@ -207,15 +207,7 @@ impl Server {
             self.settle_suspended_stop(sid, session, plan).await?;
             return Ok(false);
         }
-        let job = if crate::session::jobs::is_job_session(&db).await {
-            Some(
-                self.validate_accepted_job(&db)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("suspended job no longer accepted"))?,
-            )
-        } else {
-            None
-        };
+        let job = Box::pin(self.execution_job(&db)).await?;
         // The reservation is still ours. Reuse the restart loader and all
         // current attachment/home/scope/participation checks after admission.
         // Remove only our descriptor before spawning: the new segment may
@@ -248,11 +240,7 @@ impl Server {
         let branch =
             crate::session::execution::latest_branch(session.database(), &attempt.attempt_id)
                 .await?;
-        let job = if crate::session::jobs::is_job_session(session.database()).await {
-            self.validate_accepted_job(session.database()).await?
-        } else {
-            None
-        };
+        let job = Box::pin(self.execution_job(session.database())).await?;
         let requested_model = session
             .turn_transcript(&attempt.attempt_id)
             .await?

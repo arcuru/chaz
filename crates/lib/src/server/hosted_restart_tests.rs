@@ -863,7 +863,11 @@ async fn unreadable_config_refuses_reload_and_set_without_writes() {
             runtime_model
         );
     }
-    db.write_config(&healthy).await.unwrap();
+    // Generic writes cannot prove binding continuity through a corrupt record.
+    assert!(db.write_config(&healthy).await.is_err());
+    crate::agent_record::write(db.database(), crate::agent_db::CONFIG_STORE, &healthy)
+        .await
+        .unwrap();
     // Selecting a non-writable signer must not grant config-write authority.
     // The service may refuse at open or commit; neither may change the agent.
     let reader = built

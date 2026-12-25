@@ -823,8 +823,10 @@ impl Server {
         }
         let agent_name = agent_entry.display_name.as_str();
         let agent = if job_scope.is_some() {
-            // A failed read must not fall back to a broader authority.
-            self.read_job_authority(agent_entry).await?
+            // Prompt-only wakes need current Agent authority, not the Agent's
+            // execution prompt or its adopted Role. Never fall back on read failure.
+            let cfg = self.read_job_config(agent_entry).await?;
+            self.agents.build_from_db_config(agent_name, &cfg)
         } else {
             let agent = self.agents.get(agent_name).unwrap_or_else(|| {
                 self.agents

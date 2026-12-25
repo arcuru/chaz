@@ -424,10 +424,7 @@ impl Server {
                 let Some(writer) = self.registry.bind_local_client_session(id).await? else {
                     return Ok(false);
                 };
-                anyhow::ensure!(
-                    !crate::session::jobs::is_job_session(&writer).await,
-                    "job session requires executor admission"
-                );
+                self.registry.require_non_job(&writer).await?;
                 Session::ensure_turn_schema_baseline_from(&writer, legacy.as_ref()).await?;
                 self.registry.retain_local_client_session(id, &writer).await;
                 self.claim_and_watch_session(&writer, self.default_backend.clone(), None, None)

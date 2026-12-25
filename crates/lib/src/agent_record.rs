@@ -10,6 +10,17 @@ use serde_json::{Map, Value as Json};
 
 pub(crate) const KEY: &str = "value";
 const VERSION: i64 = 1;
+// Old typed config readers ignore unknown fields. Make them reject a bound
+// config instead of executing without its common instructions.
+const BOUND_VERSION: i64 = 2;
+
+fn record_version(fields: &Map<String, Json>) -> i64 {
+    if fields.contains_key("role_binding") {
+        BOUND_VERSION
+    } else {
+        VERSION
+    }
+}
 
 /// A native record whose envelope this reader does not understand.
 #[derive(Debug, thiserror::Error)]
@@ -102,8 +113,11 @@ impl Stored {
             Ok(Value::Doc(record)) => {
                 let decode_record = || -> anyhow::Result<Self> {
                     ensure!(record.is_atomic(), "record is not atomic");
+                    let version = record.get("version").and_then(Value::as_int);
                     ensure!(
-                        record.get("version") == Some(&Value::Int(VERSION)),
+                        version == Some(VERSION)
+                            || (store_name == crate::agent_db::CONFIG_STORE
+                                && version == Some(BOUND_VERSION)),
                         UnsupportedVersion
                     );
                     ensure!(record.len() == 2, "invalid record envelope");
@@ -111,7 +125,9 @@ impl Stored {
                         .get("fields")
                         .and_then(Value::as_doc)
                         .context("expected a document of record fields")?;
-                    Ok(Self::Native(decode_fields(fields)?))
+                    let fields = decode_fields(fields)?;
+                    ensure!(version == Some(record_version(&fields)), UnsupportedVersion);
+                    Ok(Self::Native(fields))
                 };
                 decode_record()
                     .map(Some)
@@ -136,7 +152,17 @@ impl Stored {
 
     pub(crate) fn decode<T: DeserializeOwned>(self, store_name: &str) -> anyhow::Result<T> {
         match self {
-            Self::Text(json) => Ok(serde_json::from_str(&json)?),
+            Self::Text(json) => {
+                if store_name == crate::agent_db::CONFIG_STORE {
+                    let raw: Json = serde_json::from_str(&json)?;
+                    ensure!(
+                        raw.is_object() && raw.get("role_binding").is_none(),
+                        "Role binding requires a native version 2 config record"
+                    );
+                }
+                // Deserialize the original text so duplicate fields still fail.
+                Ok(serde_json::from_str(&json)?)
+            }
             Self::Native(fields) => serde_json::from_value(Json::Object(fields))
                 .with_context(|| invalid_native(store_name)),
         }
@@ -151,7 +177,7 @@ impl Stored {
             Self::Text(json) => ("text", json.as_str().into()),
             Self::Native(fields) => (
                 "native",
-                serde_json::json!({"version": VERSION, "fields": fields}),
+                serde_json::json!({"version": record_version(fields), "fields": fields}),
             ),
         };
         let envelope = crate::session::canonical_json(serde_json::json!({
@@ -195,11 +221,11 @@ pub(crate) async fn stage<T: Serialize>(
     value: &T,
 ) -> anyhow::Result<()> {
     let fields = serde_json::to_value(value)?;
-    ensure!(fields.is_object(), "expected record fields");
+    let version = record_version(fields.as_object().context("expected record fields")?);
     // Nothing inside this boundary is merged independently: no stale grant,
     // prompt source, or list member can survive a whole-record replacement.
     let mut record = Doc::atomic();
-    record.set("version", VERSION);
+    record.set("version", version);
     record.set("fields", encode(fields)?);
     txn.get_store::<DocStore>(store_name)
         .await?
@@ -280,6 +306,66 @@ mod tests {
             };
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn role_binding_requires_native_config_even_when_legacy_field_is_null() {
+        use crate::role_db::{RoleBinding, RolePin};
+
+        let (_instance, user, db) = crate::session::test_helpers::test_session_db().await;
+        let agent = AgentDb::from_database(db.clone());
+        let binding = RoleBinding::V1 {
+            pin: RolePin {
+                role_id: db.root_id().to_string(),
+                revision: "a".repeat(64),
+                reader_key: user.get_default_key().unwrap().to_string(),
+            },
+            routing: false,
+        };
+        for (fields, accepted) in [
+            (serde_json::json!({"system_prompt": "legacy"}), true),
+            (serde_json::json!({"role_binding": &binding}), false),
+            (serde_json::json!({"role_binding": null}), false),
+        ] {
+            let txn = db.new_transaction().await.unwrap();
+            txn.get_store::<DocStore>(CONFIG_STORE)
+                .await
+                .unwrap()
+                .set_string(KEY, fields.to_string())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            let result = agent.read_config().await;
+            if accepted {
+                let cfg = result.unwrap();
+                assert_eq!(cfg.system_prompt, "legacy");
+                assert!(cfg.role_binding.is_none());
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires a native version 2 config record")
+                );
+                let at = db.snapshot().await.unwrap();
+                assert!(matches!(
+                    agent.read_config_bound(&at).await,
+                    Err(crate::agent_db::BoundConfigError::Integrity(_))
+                ));
+            }
+        }
+        let cfg = AgentDbConfig {
+            role_binding: Some(binding),
+            ..Default::default()
+        };
+        write(&db, CONFIG_STORE, &cfg).await.unwrap();
+        let txn = db.new_transaction().await.unwrap();
+        let store = txn.get_store::<DocStore>(CONFIG_STORE).await.unwrap();
+        assert_eq!(
+            store.get_node(KEY).await.unwrap().get_as::<i64>("version"),
+            Some(2)
+        );
+        assert_eq!(agent.read_config().await.unwrap(), cfg);
     }
 
     async fn stored(db: &Database) -> Stored {

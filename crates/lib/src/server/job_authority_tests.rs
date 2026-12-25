@@ -97,10 +97,14 @@ impl AuthorityFixture {
     async fn payload(&self, index: usize, mode: ConfigPayload) {
         use ConfigPayload::*;
         if matches!(mode, Healthy) {
-            self.dbs[index]
-                .write_config(&self.healthy[index])
-                .await
-                .unwrap();
+            // Restore the injected storage fault below the guarded config API.
+            crate::agent_record::write(
+                self.dbs[index].database(),
+                crate::agent_db::CONFIG_STORE,
+                &self.healthy[index],
+            )
+            .await
+            .unwrap();
         } else {
             let txn = self.dbs[index].database().new_transaction().await.unwrap();
             let store = txn.get_store::<DocStore>("config").await.unwrap();
@@ -236,6 +240,43 @@ impl AuthorityFixture {
     }
 }
 
+#[tokio::test]
+async fn registered_job_never_dispatches_as_ordinary_on_bad_marker() {
+    tokio::time::timeout(
+        ASYNC_TEST_TIMEOUT,
+        Box::pin(async {
+            let fixture = AuthorityFixture::new().await;
+            let (server, mock, permits) = fixture.executor().await;
+            let (id, child) = fixture.publish(&server).await;
+            assert!(server.register_accepted_job(&child).await.unwrap());
+            let accepted = read_accepted_job(&child).await.unwrap().unwrap();
+            for fault in ["missing", "malformed", "conflicting"] {
+                let txn = child.new_transaction().await.unwrap();
+                let meta = txn.get_store::<DocStore>("meta").await.unwrap();
+                match fault {
+                    "missing" => assert!(meta.delete("display_name").await.unwrap()),
+                    "malformed" => meta.set("display_name", 42i64).await.unwrap(),
+                    _ => meta.set_string("display_name", "cli").await.unwrap(),
+                }
+                txn.commit().await.unwrap();
+                assert!(server.process_session(&id).await.is_err(), "{fault}");
+                assert!(
+                    server.prepare_session_registration(&child).await.is_err(),
+                    "{fault}"
+                );
+            }
+            drop(permits);
+            server.shutdown().await;
+            fixture
+                .assert_inert(&server, &mock, &child, Some(&accepted))
+                .await;
+            fixture.finish().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
 fn assert_retryable_authority_error(error: anyhow::Error, agent: &str) {
     let message = error.to_string();
     assert!(
@@ -261,8 +302,10 @@ async fn job_authority_admission_holds_on_unreadable_parent_and_target() {
                     if warm {
                         fixture.warm(&server).await;
                     }
-                    fixture.payload(index, fault).await;
+                    // Stage while readable: submission must now capture the
+                    // exact binding before the executor independently checks it.
                     let (id, child) = fixture.publish(&server).await;
+                    fixture.payload(index, fault).await;
                     assert_retryable_authority_error(
                         server
                             .register_accepted_job(&child)
@@ -361,6 +404,18 @@ async fn job_authority_healthy_and_absent_payload_defaults() {
 #[tokio::test]
 async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
     use ConfigPayload::*;
+    async fn assert_held(server: &Arc<Server>, child: &eidetica::Database, name: &str) {
+        for result in [
+            server.validate_accepted_job(child).await.map(|_| ()),
+            server.register_accepted_job(child).await.map(|_| ()),
+            server
+                .process_session(&child.root_id().to_string())
+                .await
+                .map(|_| ()),
+        ] {
+            assert_retryable_authority_error(result.unwrap_err(), name);
+        }
+    }
     tokio::time::timeout(
         ASYNC_TEST_TIMEOUT,
         Box::pin(async {
@@ -372,16 +427,12 @@ async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
                 let accepted = read_accepted_job(&child).await.unwrap().unwrap();
                 fixture.warm(&server).await;
                 fixture.payload(index, fault).await;
-                for result in [
-                    server.validate_accepted_job(&child).await.map(|_| ()),
-                    server.register_accepted_job(&child).await.map(|_| ()),
-                    server.process_session(&id).await.map(|_| ()),
-                ] {
-                    assert_retryable_authority_error(
-                        result.unwrap_err(),
-                        &fixture.entries[index].display_name,
-                    );
-                }
+                Box::pin(assert_held(
+                    &server,
+                    &child,
+                    &fixture.entries[index].display_name,
+                ))
+                .await;
                 fixture
                     .assert_inert(&server, &mock, &child, Some(&accepted))
                     .await;
@@ -389,16 +440,12 @@ async fn job_authority_holds_cached_and_restart_acceptance_until_readable() {
                 drop(permits);
                 // The service retains storage, but this executor starts from YAML.
                 let (fresh, next_mock, _permits) = fixture.executor().await;
-                for result in [
-                    fresh.validate_accepted_job(&child).await.map(|_| ()),
-                    fresh.register_accepted_job(&child).await.map(|_| ()),
-                    fresh.process_session(&id).await.map(|_| ()),
-                ] {
-                    assert_retryable_authority_error(
-                        result.unwrap_err(),
-                        &fixture.entries[index].display_name,
-                    );
-                }
+                Box::pin(assert_held(
+                    &fresh,
+                    &child,
+                    &fixture.entries[index].display_name,
+                ))
+                .await;
                 let row = fresh
                     .registry()
                     .list_sessions()
@@ -488,8 +535,19 @@ async fn job_authority_open_failure_holds_instead_of_defaulting() {
                     .await
                     .is_err()
             );
-            server.agent_index().register(broken);
             let (_, child) = fixture.publish(&server).await;
+            server.agent_index().register(broken);
+            let parent = crate::session::SessionRegistry::read_job_request(&child)
+                .await
+                .unwrap()
+                .parent_id;
+            assert_retryable_authority_error(
+                server
+                    .submit_agent_job(&parent, "target", "unreadable binding")
+                    .await
+                    .unwrap_err(),
+                "target",
+            );
             assert_retryable_authority_error(
                 server.register_accepted_job(&child).await.unwrap_err(),
                 "target",
