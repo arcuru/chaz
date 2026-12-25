@@ -3907,6 +3907,19 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     );
     assert_eq!(server.job_status(&child).await.unwrap(), status);
 
+    let activity = || async {
+        child_db
+            .new_transaction()
+            .await
+            .unwrap()
+            .get_store::<eidetica::store::DocStore>(crate::session::CONTENT_RECENCY_STORE)
+            .await
+            .unwrap()
+            .get_string("marker")
+            .await
+            .unwrap()
+    };
+    let before_reply = activity().await;
     let reply = "Use the blue folder.";
     let gate = restarted.child_mock.block_next_call();
     let session = Session::new(parent_id, parent_db.clone()).await;
@@ -3932,6 +3945,8 @@ async fn assert_pause_resume_after_restart(use_finish: Option<bool>) {
     tokio::time::timeout(ASYNC_TEST_TIMEOUT, gate.wait_started())
         .await
         .expect("the reply must start the next child turn");
+    // The model is still blocked, so only the reply can have advanced activity.
+    assert_ne!(activity().await, before_reply);
     assert!(
         server
             .reply_agent_job(&parent.sid, &child, question_id, "duplicate answer")

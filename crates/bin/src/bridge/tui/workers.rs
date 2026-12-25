@@ -359,10 +359,10 @@ pub(super) fn mark_pending(groups: &mut Groups, workers: &[String]) {
     }
 }
 
-/// Order once when a catalog arrives and once when its ancestry settles; lazy
-/// row metadata cannot reshuffle the forest. Invalid cycles/missing parents
-/// remain ordinary navigable roots.
-pub(super) fn group(app: &mut App, mut groups: Groups) {
+/// Rebuild the forest for a catalog, ancestry result or complete activity batch.
+/// Lazy row metadata cannot reshuffle it. Invalid cycles and missing parents
+/// remain navigable roots.
+pub(super) fn group(app: &mut App, mut groups: Groups, stamps: &HashMap<String, u64>) {
     let selected = app.picker_selection();
     let ids: HashSet<_> = app
         .session_list
@@ -396,7 +396,17 @@ pub(super) fn group(app: &mut App, mut groups: Groups) {
     }
     let mut rows = std::mem::take(&mut app.session_list);
     // The rows may be in an earlier forest order, not root order.
-    commands::sort_session_infos(&mut rows);
+    if app.workers_filter.is_some() {
+        commands::sort_session_infos(&mut rows);
+    } else {
+        rows.sort_by(|a, b| {
+            stamps
+                .get(&b.session_db_id)
+                .cmp(&stamps.get(&a.session_db_id))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.session_db_id.cmp(&b.session_db_id))
+        });
+    }
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     let mut roots = Vec::new();
     for row in &rows {
@@ -614,6 +624,7 @@ mod tests {
                 .collect(),
                 ..Default::default()
             },
+            &HashMap::new(),
         );
         assert_eq!(app.picker_selection(), "child-b");
         let ids: Vec<_> = app
@@ -630,5 +641,69 @@ mod tests {
             assert_eq!(app.worker_groups.depths[id], 0);
         }
         assert_eq!(app.worker_groups.depths["legacy"], 0);
+    }
+
+    #[test]
+    fn picker_recency_sorts_roots_without_changing_worker_sibling_order() {
+        use chaz_core::session::{BridgeKind, SessionStatus};
+        let mut app = App::hub(HashSet::new());
+        let rows = [
+            ("newer", Some(9)),
+            ("older", Some(2)),
+            ("tie-b", Some(2)),
+            ("tie-a", Some(2)),
+            ("legacy", None),
+            ("stamped-legacy", None),
+            ("child-b", Some(3)),
+            ("child-a", Some(1)),
+        ]
+        .into_iter()
+        .map(|(id, created)| SessionIndex {
+            session_db_id: id.into(),
+            source: None,
+            bridge: BridgeKind::Tui,
+            created_at: created
+                .map(|seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap()),
+            status: SessionStatus::Active,
+            name: None,
+        })
+        .collect();
+        apply_session_catalog(&mut app, rows);
+        group(
+            &mut app,
+            Groups {
+                parents: [
+                    ("child-b".into(), "older".into()),
+                    ("child-a".into(), "older".into()),
+                ]
+                .into(),
+                ..Groups::default()
+            },
+            &[
+                ("older".into(), 20),
+                ("stamped-legacy".into(), 10),
+                ("tie-b".into(), 20),
+                ("tie-a".into(), 20),
+            ]
+            .into(),
+        );
+        let ids: Vec<_> = app
+            .session_list
+            .iter()
+            .map(|r| r.session_db_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "older",
+                "child-a",
+                "child-b",
+                "tie-a",
+                "tie-b",
+                "stamped-legacy",
+                "newer",
+                "legacy"
+            ]
+        );
     }
 }

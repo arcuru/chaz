@@ -305,6 +305,7 @@ pub(crate) async fn reply(
             },
         )
         .await?;
+    crate::session::mark_content_in_txn(&txn).await?;
     txn.commit().await.map_err(|e| {
         anyhow::anyhow!("job reply outcome uncertain ({e}); inspect job_status before continuing")
     })?;
