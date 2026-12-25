@@ -91,6 +91,10 @@ pub use context_compaction::{
     CompactToolScope, CompletedTurnActivity, ContextCompaction, ContextReplacement,
 };
 pub(crate) use conversation::canonical_json;
+#[cfg(test)]
+pub(crate) use conversation::intent::{
+    Settings as InferenceIntentSettings, Value as InferenceIntentValue,
+};
 pub use conversation::paths::{
     ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint,
 };

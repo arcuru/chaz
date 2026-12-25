@@ -40,7 +40,7 @@ enum Refusal {
     ReviewedMappingChanged,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ReviewRequirement {
     ChooseUnspecifiedAgentModel,
@@ -49,7 +49,7 @@ enum ReviewRequirement {
     ConfirmConfiguredEffortSupport,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Unknown {
     OtherSupportedEfforts,
@@ -61,7 +61,7 @@ enum Unknown {
 
 /// A review artifact, not a persisted config or evidence of source identity or binding.
 /// Only the existing validated `AgentInference` type represents the candidate profile.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Mapping {
     version: u32,
     source_peer: String,
@@ -303,4 +303,5 @@ fn portable_profile(
     Ok((profile, review, unknown))
 }
 
+mod session;
 mod tests;

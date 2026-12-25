@@ -15,7 +15,8 @@ use eidetica::{
     store::DocStore,
 };
 use std::collections::BTreeMap;
-pub(in crate::session) use value::*;
+pub(in crate::session) use value::{Change, Patch, Request, SettingsPatch};
+pub(crate) use value::{Settings, Value};
 
 pub(in crate::session) const STORE: &str = "conversation_inference_intent_v1";
 pub(in crate::session) struct IntentStore(pub(in crate::session) DocStore);

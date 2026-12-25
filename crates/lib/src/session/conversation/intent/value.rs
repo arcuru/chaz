@@ -7,20 +7,20 @@ use crate::inference::{AgentInference, CallRequest, Intent, Mode, Preference, Re
 
 #[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::session) struct Value {
+pub(crate) struct Value {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::session) alias: Option<String>,
+    pub(crate) alias: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(in crate::session) by_alias: BTreeMap<String, Settings>,
+    pub(crate) by_alias: BTreeMap<String, Settings>,
 }
 
 #[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::session) struct Settings {
+pub(crate) struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::session) candidate: Option<String>,
+    pub(crate) candidate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::session) reasoning: Option<Reasoning>,
+    pub(crate) reasoning: Option<Reasoning>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
