@@ -2,7 +2,10 @@
 use super::{
     Ancestry, ConversationError as Error, Result, atom, compaction, record::*, turn, view,
 };
-use crate::session::usage::{CallEvidence, CallObservation};
+use crate::{
+    config::ModelApi,
+    session::usage::{CallEvidence, CallObservation},
+};
 use eidetica::{Database, Snapshot, Transaction, entry::Entry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -154,6 +157,7 @@ impl ModelExecution {
         self,
         entry: &eidetica::entry::Entry,
         read: &super::ConversationRead,
+        api: ModelApi,
     ) -> Result<[Observation; 2]> {
         let op = turn::operation_in(read, entry, &self.response.operation)?;
         let Some(Fact {
@@ -190,7 +194,7 @@ impl ModelExecution {
             renderer_version: 1,
             context_version: 1,
             requested_model: self.requested_model,
-            api: "chat-completions".into(),
+            api: api.as_str().into(),
             effective_nonsecret_settings: BTreeMap::from([("cache".into(), self.cache)]),
             sources: Vec::new(),
             accepted_additions,
@@ -312,7 +316,16 @@ pub(super) async fn read(
     {
         originals.issues.push(error);
     }
-    let evidence = validate(db, conversation, ancestry, authored, &mut originals.issues).await?;
+    let evidence = validate(
+        db,
+        conversation,
+        ancestry,
+        authored,
+        #[cfg(test)]
+        None,
+        &mut originals.issues,
+    )
+    .await?;
     Ok((originals, evidence))
 }
 
@@ -321,6 +334,7 @@ pub(super) async fn validate(
     conversation: &super::ConversationRead,
     ancestry: &Ancestry,
     authored: Vec<LocatedRecord<'_>>,
+    #[cfg(test)] settings: Option<&BTreeMap<eidetica::entry::ID, super::settings::Settings>>,
     issues: &mut Vec<Error>,
 ) -> Result<Evidence> {
     let mut records = BTreeMap::new();
@@ -331,7 +345,19 @@ pub(super) async fn validate(
     for (entry, hash, record) in authored {
         let observations = match record.observation {
             Observation::ModelExecuted { result } if conversation.pinned_executions => {
-                match result.read(entry, conversation) {
+                let api = ModelApi::ChatCompletions;
+                #[cfg(test)]
+                let api = if conversation.alias_call_settings && record.version == 2 {
+                    settings
+                        .and_then(|rows| rows.get(entry.id_ref()))
+                        .ok_or_else(|| {
+                            Error::Integrity("missing validated result settings".into())
+                        })?
+                        .api()?
+                } else {
+                    api
+                };
+                match result.read(entry, conversation, api) {
                     Ok(pair) => pair.into_iter().collect(),
                     Err(error) => {
                         issues.push(error);
@@ -756,7 +782,14 @@ fn validate_input(
         ));
     }
     if fenced {
-        if input.api != "chat-completions" || !input.sources.is_empty() {
+        let supported_api = input.api == ModelApi::ChatCompletions.as_str();
+        #[cfg(test)]
+        let supported_api = supported_api
+            || (conversation.alias_call_settings
+                && conversation.pinned_executions
+                && input.api == ModelApi::Responses.as_str()
+                && input.tools.is_empty());
+        if !supported_api || !input.sources.is_empty() {
             return Err(Error::Unsupported("fenced call input source or API".into()));
         }
         let slots = input

@@ -134,7 +134,7 @@ impl TurnRecorder {
 impl TurnRecorder {
     /// Bind the adapter's actual controls to the retained execution before
     /// releasing the serialized request to the in-memory recorder.
-    pub(in crate::session::turn_recorder) async fn bind_chat_fixture(
+    pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
         &self,
         used: crate::session::conversation::settings::Settings,
     ) -> anyhow::Result<()> {
@@ -142,7 +142,7 @@ impl TurnRecorder {
         let pin = state.pinned.as_mut().context("missing pin")?;
         ensure!(
             pin.model.is_some() && pin.applied.is_none() && pin.selection.is_none(),
-            "wrong or repeated Chat preparation"
+            "wrong or repeated fixture preparation"
         );
         pin.applied = Some(used);
         Ok(())

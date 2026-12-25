@@ -1,5 +1,5 @@
 //! One text-only, all-or-refuse pack per accepted input. The only transport
-//! consumes the real Chat serializer's JSON in memory; no HTTP client exists.
+//! consumes the real adapter's JSON in memory; no HTTP client exists.
 use super::*;
 use crate::{
     cache::{CacheAnchor, CacheOptions},
@@ -21,11 +21,15 @@ use eidetica::{PublicKey, auth::SigKey};
 
 const O: &str = "anthropic/o";
 const T: &str = "anthropic/t";
+const RESPONSES_O: &str = "synthetic-responses-o";
+const RESPONSES_T: &str = "synthetic-responses-t";
+const OPAQUE: &str = "stub-opaque-reasoning";
 
 #[derive(Clone, Copy)]
 enum Binding {
     OpenRouter,
     TopLevel,
+    Responses,
 }
 
 enum InFlight<'a> {
@@ -40,7 +44,7 @@ struct Stub<'a> {
 }
 
 impl Stub<'_> {
-    async fn send(&mut self, wire: Value) -> anyhow::Result<LLMResponse> {
+    async fn send(&mut self, api: ModelApi, wire: Value) -> anyhow::Result<LLMResponse> {
         self.requests.push(wire);
         // Inject after delivery to the stub, before the caller receives the reply.
         match self.in_flight.take() {
@@ -48,8 +52,25 @@ impl Stub<'_> {
             Some(InFlight::Revoke(agent, executor)) => revoke(agent, executor).await?,
             None => {}
         }
+        let content = format!("reply {}", self.requests.len());
+        if api == ModelApi::Responses {
+            return crate::responses::parse_fixture_response(
+                json!({
+                    "status":"completed", "id":format!("resp_{}", self.requests.len()),
+                    "model":"served-model", "usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18},
+                    "output":[
+                        {"type":"reasoning", "encrypted_content":OPAQUE},
+                        {"type":"message", "status":"completed", "role":"assistant",
+                         "content":[{"type":"output_text", "text":content}]}
+                    ]
+                }),
+                self.requests.last().unwrap()["model"]
+                    .as_str()
+                    .context("missing stub model")?,
+            );
+        }
         Ok(LLMResponse::Text {
-            content: format!("reply {}", self.requests.len()),
+            content,
             provider_extra: Default::default(),
             metadata: Some(ResponseMetadata {
                 model: "served-model".into(),
@@ -71,8 +92,41 @@ async fn revoke(agent: &AgentDb, executor: &PublicKey) -> anyhow::Result<()> {
 fn applied(resolved: &Resolved<'_>, cache: CacheOptions, wire: &Value) -> anyhow::Result<Settings> {
     let candidate = resolved.candidate;
     let model = wire["model"].as_str().context("missing model")?;
-    let (limit, output, reasoning) = match candidate.reasoning_dialect {
-        Dialect::Object => {
+    let (limit, output, reasoning) = match (candidate.api, candidate.reasoning_dialect) {
+        (ModelApi::Responses, Dialect::Object) => {
+            for forbidden in [
+                "messages",
+                "max_tokens",
+                "max_completion_tokens",
+                "reasoning_effort",
+                "prompt_cache_key",
+            ] {
+                ensure!(
+                    wire.get(forbidden).is_none(),
+                    "unexpected Responses field {forbidden}"
+                );
+            }
+            let limit = serde_json::from_value(wire["max_output_tokens"].clone())?;
+            if let Some(reasoning) = wire.get("reasoning") {
+                let object = reasoning
+                    .as_object()
+                    .context("invalid Responses reasoning object")?;
+                ensure!(
+                    object
+                        .iter()
+                        .all(|(k, v)| k == "effort" || (k == "summary" && v == "auto")),
+                    "invalid Responses reasoning fields"
+                );
+            }
+            let reasoning = wire["reasoning"]
+                .get("effort")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .map(ReasoningControl::Object);
+            (limit, Output::MaxOutputTokens(limit), reasoning)
+        }
+        (ModelApi::ChatCompletions, Dialect::Object) => {
             ensure!(wire.get("reasoning_effort").is_none());
             ensure!(wire.get("max_completion_tokens").is_none());
             let limit = serde_json::from_value(wire["max_tokens"].clone())?;
@@ -90,7 +144,7 @@ fn applied(resolved: &Resolved<'_>, cache: CacheOptions, wire: &Value) -> anyhow
                 .transpose()?;
             (limit, Output::MaxTokens(limit), reasoning)
         }
-        Dialect::TopLevel => {
+        (ModelApi::ChatCompletions, Dialect::TopLevel) => {
             ensure!(wire.get("reasoning").is_none());
             ensure!(wire.get("max_tokens").is_none());
             let limit = serde_json::from_value(wire["max_completion_tokens"].clone())?;
@@ -102,13 +156,13 @@ fn applied(resolved: &Resolved<'_>, cache: CacheOptions, wire: &Value) -> anyhow
                 .map(ReasoningControl::TopLevel);
             (limit, Output::MaxCompletionTokens(limit), reasoning)
         }
-        Dialect::Unsupported => anyhow::bail!("unsupported Chat reasoning dialect"),
+        _ => anyhow::bail!("unsupported fixture API or reasoning dialect"),
     };
     ensure!(
         model == candidate.wire_model
             && limit as usize == resolved.output_reserve
             && reasoning == resolved.reasoning,
-        "Chat request differs from resolution"
+        "serialized request differs from resolution"
     );
     Ok(Settings {
         candidate_id: candidate.id.clone(),
@@ -129,6 +183,7 @@ async fn execute(
     input: &ID,
     recorder: &TurnRecorder,
     stub: &mut Stub<'_>,
+    prepare_api_override: Option<ModelApi>,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
     recorder.begin_turn(false).map_err(anyhow::Error::msg)?;
     let db = recorder.session.lock().await.database().clone();
@@ -178,13 +233,17 @@ async fn execute(
             ContextSource::ConversationRepresentation { id } => {
                 Ok(CallMessageBinding::Representation(id.clone()))
             }
-            _ => anyhow::bail!("not a signed Chat slot"),
+            _ => anyhow::bail!("not a signed input slot"),
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let route = route(resolved.candidate)?;
-    let wire =
+    let api = resolved.candidate.api;
+    let wire = if api == ModelApi::Responses {
+        crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
+    } else {
         crate::openai::pinned_chat_fixture(&resolved, route.base, &pack.messages, &pack.cache)
-            .await?;
+            .await?
+    };
     let used = applied(&resolved, pack.cache.clone(), &wire)?;
     let mut observation = usage::CallObservation {
         model_sequence: 0,
@@ -199,7 +258,7 @@ async fn execute(
     };
     let check = || local.check(&UNLOCK, shared, &id, db.root_id(), &route);
     Box::pin(check()).await?;
-    recorder.bind_chat_fixture(used).await?;
+    recorder.bind_adapter_fixture(used).await?;
     recorder
         .prepare_call(CallPreparation {
             observation: observation.clone(),
@@ -209,12 +268,14 @@ async fn execute(
             tools: &[],
             cache: &pack.cache,
             max_retries: 0,
-            api: Some(resolved.candidate.api),
+            api: Some(prepare_api_override.unwrap_or(api)),
         })
         .await
         .map_err(anyhow::Error::msg)?;
-    let reply = Box::pin(stub.send(wire)).await?;
-    Box::pin(check()).await.context("Chat result authority")?;
+    let reply = Box::pin(stub.send(api, wire)).await?;
+    Box::pin(check())
+        .await
+        .context("fixture result authority")?;
     observation.response(&reply);
     recorder
         .observe_call(observation)
@@ -244,24 +305,43 @@ async fn execute(
 
 #[tokio::test]
 async fn pinned_fixture_chat_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
-    Box::pin(exercise_chat(Binding::OpenRouter, None)).await
+    Box::pin(exercise_adapter(Binding::OpenRouter, None)).await
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_top_level_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
-    Box::pin(exercise_chat(Binding::TopLevel, None)).await
+    Box::pin(exercise_adapter(Binding::TopLevel, None)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_responses_reopens_sent_controls_and_accounting() -> anyhow::Result<()> {
+    Box::pin(exercise_adapter(Binding::Responses, None)).await
+}
+
+#[tokio::test]
+async fn pinned_fixture_responses_refuses_before_dispatch() -> anyhow::Result<()> {
+    for problem in [
+        "custody-api",
+        "prepare-api",
+        "descriptor",
+        "max-effort",
+        "budget",
+    ] {
+        Box::pin(exercise_adapter(Binding::Responses, Some(problem))).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_explicit_native_effort_before_dispatch() -> anyhow::Result<()>
 {
-    Box::pin(exercise_chat(Binding::OpenRouter, Some("native-effort"))).await
+    Box::pin(exercise_adapter(Binding::OpenRouter, Some("native-effort"))).await
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_wrong_binding_controls_and_budget() -> anyhow::Result<()> {
     for problem in ["model", "dialect", "descriptor", "budget"] {
-        Box::pin(exercise_chat(Binding::OpenRouter, Some(problem))).await?;
+        Box::pin(exercise_adapter(Binding::OpenRouter, Some(problem))).await?;
     }
     Ok(())
 }
@@ -275,32 +355,46 @@ fn require_o() -> intent::Request {
     }
 }
 
-async fn setup_chat(
+async fn setup_fixture(
     disk: &tempfile::TempDir,
     binding: Binding,
     problem: Option<&str>,
 ) -> anyhow::Result<(Instance, Database, AgentDb, Installation)> {
     let (shared, db) = sqlite_fixture_db(disk).await;
     let mut user = shared.login_account("test", "test-password").await?;
-    let (backend, dialect, o, t) = match binding {
-        Binding::OpenRouter => ("openrouter", "object", O, T),
+    let (backend, dialect, api, o, t) = match binding {
+        Binding::OpenRouter => ("openrouter", "object", ModelApi::ChatCompletions, O, T),
         Binding::TopLevel => (
             "openai-chat-fixture",
             "top_level",
+            ModelApi::ChatCompletions,
             "synthetic-chat-o",
             "synthetic-chat-t",
         ),
+        Binding::Responses => (
+            "openai-responses-fixture",
+            "object",
+            ModelApi::Responses,
+            RESPONSES_O,
+            RESPONSES_T,
+        ),
     };
     let mut profile = json!(profile(o));
-    profile["aliases"][0]["default_reasoning"] = json!("provider_default");
+    if !matches!(binding, Binding::Responses) {
+        profile["aliases"][0]["default_reasoning"] = json!("provider_default");
+    }
     for candidate in profile["candidates"].as_array_mut().unwrap() {
         candidate["backend_id"] = json!(backend);
         candidate["reasoning_dialect"] = json!(dialect);
-        if matches!(binding, Binding::TopLevel) {
+        candidate["api"] = json!(api);
+        if !matches!(binding, Binding::OpenRouter) {
             candidate["max_output"] = json!(2048);
         }
     }
     profile["candidates"][1]["wire_model"] = json!(t);
+    if matches!(binding, Binding::Responses) {
+        profile["candidates"][1]["max_output"] = json!(1024);
+    }
     if problem == Some("dialect") {
         profile["candidates"][0]["reasoning_dialect"] = json!("top_level");
         profile["aliases"][0]["default_reasoning"] = json!({"effort":"high"});
@@ -313,10 +407,10 @@ async fn setup_chat(
     }
     let cfg = AgentDbConfig {
         inference: Some(serde_json::from_value(profile)?),
-        max_context_tokens: Some(if problem == Some("budget") {
-            4001
-        } else {
-            200_000
+        max_context_tokens: Some(match (problem, binding) {
+            (Some("budget"), Binding::Responses) => 2049,
+            (Some("budget"), _) => 4001,
+            _ => 200_000,
         }),
         ..config(A)
     };
@@ -345,15 +439,20 @@ async fn setup_chat(
         agent.database(),
         &db,
         backend,
+        if api == ModelApi::Responses && problem != Some("custody-api") {
+            Api::Responses
+        } else {
+            Api::Chat
+        },
         models,
     ))
     .await?;
     Ok((shared, db, agent, x))
 }
 
-async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Result<()> {
+async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
-    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, binding, problem)).await?;
+    let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, binding, problem)).await?;
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
     let mut stub = Stub::default();
     let mut results = Vec::new();
@@ -368,7 +467,7 @@ async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Resul
                             candidate: Some(Set("t".into())),
                             reasoning: Some(Set(Effort(match binding {
                                 Binding::OpenRouter => ReasoningEffort::None,
-                                Binding::TopLevel => ReasoningEffort::High,
+                                Binding::TopLevel | Binding::Responses => ReasoningEffort::High,
                             }))),
                         },
                     )]
@@ -380,6 +479,12 @@ async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Resul
                 let mut request = require_o();
                 if problem == Some("native-effort") {
                     request.reasoning = Some(Effort(ReasoningEffort::High));
+                } else if matches!(binding, Binding::Responses) {
+                    request.reasoning = Some(if problem == Some("max-effort") {
+                        Effort(ReasoningEffort::Max)
+                    } else {
+                        ProviderDefault
+                    });
                 }
                 request
             }),
@@ -398,17 +503,29 @@ async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Resul
             i == 1
         );
         let before = db.snapshot().await?;
-        let run = Box::pin(execute(&shared, &agent, &x, &input, &recorder, &mut stub)).await;
+        let prepare_api = (problem == Some("prepare-api")).then_some(ModelApi::ChatCompletions);
+        let run = Box::pin(execute(
+            &shared,
+            &agent,
+            &x,
+            &input,
+            &recorder,
+            &mut stub,
+            prepare_api,
+        ))
+        .await;
         if let Some(problem) = problem {
             let err = run.unwrap_err();
             let reason = match problem {
-                "model" => "no permitted route",
+                "model" | "custody-api" | "max-effort" => "no permitted route",
                 "dialect" => "unsupported pinned Chat",
-                "descriptor" => "wrong Chat settings descriptor",
+                "descriptor" => "wrong fixture settings descriptor",
+                "prepare-api" => "fixture preparation differs from serialized request",
                 // Must fail at effort resolution, not at the fixture's
                 // separate native-transport gate after selection.
                 "native-effort" => "no permitted route",
-                _ => "budget",
+                "budget" => "budget",
+                _ => unreachable!("unknown fixture problem"),
             };
             assert!(err.to_string().contains(reason), "{err:#}");
             assert!(stub.requests.is_empty());
@@ -447,45 +564,104 @@ async fn exercise_chat(binding: Binding, problem: Option<&str>) -> anyhow::Resul
     {
         let raw = db.get_entry(&entry).await?;
         assert_eq!(raw.auth().key, signer);
-        result_settings::assert_delta(&raw, [8, 5, 0][i]);
+        let switched_fields = if matches!(binding, Binding::Responses) {
+            7
+        } else {
+            5
+        };
+        result_settings::assert_delta(&raw, [8, switched_fields, 0][i]);
         result_settings::assert_compact_provenance(&raw);
         let history = Session::history_at(&db, &Snapshot::from([entry.clone()])).await?;
         let call = history.recorded_call_entry(&entry).await?.unwrap();
         assert_eq!(call.messages, slots);
         assert_eq!(slots.len(), 2 + 2 * i);
-        assert_eq!(wire["messages"].as_array().unwrap().len(), slots.len());
-        let mut expected = vec![json!({"role":"system","content":A})];
-        for (j, text) in ["first", "second", "third"]
-            .into_iter()
-            .enumerate()
-            .take(i + 1)
-        {
-            if j == i && matches!(binding, Binding::OpenRouter) {
-                expected.push(json!({"role":"user","content":[{"type":"text", "text":text, "cache_control":{"type":"ephemeral"}}]}));
-            } else {
-                expected.push(json!({"role":"user", "content":text}));
-            }
-            if j < i {
-                expected.push(json!({"role":"assistant", "content":format!("reply {}", j+1)}));
-            }
-        }
-        assert_eq!(wire["messages"], json!(expected));
+        assert_sent_input(binding, &wire, i);
         let budget = assert_sent_controls(binding, call, &wire, i != 0);
-        let measured = &accounting
-            .iter()
-            .find(|e| e.invocation == attempt)
-            .unwrap()
-            .call;
+        let mut matching = accounting.iter().filter(|e| e.invocation == attempt);
+        let evidence = matching.next().context("missing result accounting")?;
+        assert!(matching.next().is_none(), "duplicate result accounting");
+        assert_eq!(evidence.branch.as_deref(), Some(key.branch.as_str()));
+        assert!(evidence.local_estimate);
+        let measured = &evidence.call;
         assert_eq!(measured.request_budget_tokens, Some(budget));
-        assert!(measured.input_tokens <= budget as u64);
+        assert!((1..=budget as u64).contains(&measured.input_tokens));
         assert_eq!(measured.requested_model, call.requested_model);
-        assert_eq!(measured.metadata.as_ref().unwrap().model, "served-model");
+        assert!(measured.responded);
+        let metadata = measured.metadata.as_ref().unwrap();
+        assert_eq!(metadata.model, "served-model");
+        if matches!(binding, Binding::Responses) {
+            assert_eq!(metadata.response_id, Some(format!("resp_{}", i + 1)));
+            assert_eq!(
+                metadata.extra[crate::responses::OUTPUT_ITEMS][0]["encrypted_content"],
+                OPAQUE
+            );
+            assert_eq!(
+                (
+                    metadata.usage.prompt_tokens,
+                    metadata.usage.completion_tokens
+                ),
+                (11, 7)
+            );
+            assert_eq!(
+                measured.output_tokens,
+                Some(crate::context::estimate_tokens(&format!("reply {}", i + 1)) as u64)
+            );
+        }
         assert_eq!(history.recorded_call(&key, &attempt).await?, Some(call));
     }
     Ok(())
 }
 
+fn assert_sent_input(binding: Binding, wire: &Value, index: usize) {
+    let responses = matches!(binding, Binding::Responses);
+    let mut expected = if responses {
+        assert_eq!(wire["instructions"], A);
+        vec![]
+    } else {
+        vec![json!({"role":"system","content":A})]
+    };
+    for (i, text) in ["first", "second", "third"]
+        .into_iter()
+        .enumerate()
+        .take(index + 1)
+    {
+        expected.push(if responses {
+            json!({"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]})
+        } else if i == index && matches!(binding, Binding::OpenRouter) {
+            json!({"role":"user","content":[{"type":"text", "text":text, "cache_control":{"type":"ephemeral"}}]})
+        } else {
+            json!({"role":"user", "content":text})
+        });
+        if i < index {
+            let reply = format!("reply {}", i + 1);
+            expected.push(if responses {
+                json!({"type":"message", "role":"assistant", "content":reply})
+            } else {
+                json!({"role":"assistant", "content":reply})
+            });
+        }
+    }
+    // The exact Responses input contains only the visible prior replies,
+    // never an opaque output item from the stub's unavailable origin.
+    assert_eq!(
+        wire[if responses { "input" } else { "messages" }],
+        json!(expected)
+    );
+}
+
 fn assert_sent_controls(binding: Binding, call: &CallInput, wire: &Value, switched: bool) -> usize {
+    assert_eq!(
+        call.fidelity,
+        crate::session::conversation::Fidelity::Approximate
+    );
+    assert_eq!(
+        call.api,
+        if matches!(binding, Binding::Responses) {
+            "responses"
+        } else {
+            "chat-completions"
+        }
+    );
     let (candidate, window, ceiling) = if switched {
         ("t", 128_000, 128_000)
     } else {
@@ -525,6 +701,32 @@ fn assert_sent_controls(binding: Binding, call: &CallInput, wire: &Value, switch
                 2048,
                 json!({"max_completion_tokens":wire["max_completion_tokens"]}),
                 switched.then(|| json!({"top_level":"high"})),
+                json!([]),
+            )
+        }
+        Binding::Responses => {
+            let reserve = if switched { 1024 } else { 2048 };
+            assert_eq!(wire["max_output_tokens"], reserve);
+            assert!(wire.get("messages").is_none());
+            assert!(wire.get("max_tokens").is_none());
+            assert!(wire.get("max_completion_tokens").is_none());
+            assert!(wire.get("reasoning_effort").is_none());
+            assert!(wire.get("tools").is_none());
+            assert_eq!(wire["store"], false);
+            assert_eq!(wire["stream"], false);
+            assert_eq!(
+                wire["reasoning"],
+                if switched {
+                    json!({"effort":"high", "summary":"auto"})
+                } else {
+                    json!({"summary":"auto"})
+                }
+            );
+            (
+                if switched { RESPONSES_T } else { RESPONSES_O },
+                reserve,
+                json!({"max_output_tokens":wire["max_output_tokens"]}),
+                switched.then(|| json!({"object":"high"})),
                 json!([]),
             )
         }
@@ -581,7 +783,7 @@ async fn pinned_fixture_chat_lost_result_ack_reads_committed_call_without_dispat
 async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
     const QUESTION: &str = "accepted once";
     let disk = tempfile::tempdir()?;
-    let (shared, db, agent, x) = Box::pin(setup_chat(&disk, Binding::OpenRouter, None)).await?;
+    let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, Binding::OpenRouter, None)).await?;
     let writer = Box::pin(x.fixture_writer(&db)).await?;
     let live = session(&writer).await;
     let cancel = TurnCancel::new();
@@ -621,7 +823,9 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
             in_flight,
             ..Default::default()
         };
-        let run = Box::pin(execute(&shared, &agent, &x, &input, &recorder, &mut stub));
+        let run = Box::pin(execute(
+            &shared, &agent, &x, &input, &recorder, &mut stub, None,
+        ));
         if matches!(fault, Fault::LoseResultAck) {
             let (ack, caller) = tokio::sync::oneshot::channel();
             drop(caller);
@@ -635,7 +839,7 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
                 Fault::RefuseResult => "injected refusal after staging response and accounting",
                 Fault::CancelInFlight => "fenced turn cancelled",
                 Fault::RevokeBeforeSend => "no permitted route",
-                Fault::RevokeInFlight => "Chat result authority: executor custody unavailable",
+                Fault::RevokeInFlight => "fixture result authority: executor custody unavailable",
                 Fault::LoseResultAck => unreachable!(),
             };
             assert!(format!("{err:#}").contains(reason), "{err:#}");

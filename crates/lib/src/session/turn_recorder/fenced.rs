@@ -352,9 +352,24 @@ impl TurnRecorder {
         let db = session.database();
         let mut state = fenced.lock().await;
         let sequence = call.observation.model_sequence;
+        use crate::config::ModelApi;
+
+        #[cfg(test)]
+        let fixture_api = state
+            .pinned
+            .as_ref()
+            .and_then(|pin| pin.applied.as_ref())
+            .map(|used| used.api())
+            .transpose()?;
         let api = call
             .api
-            .filter(|api| *api == crate::config::ModelApi::ChatCompletions)
+            .filter(|api| {
+                #[cfg(test)]
+                if *api == ModelApi::Responses && fixture_api == Some(*api) {
+                    return true;
+                }
+                *api == ModelApi::ChatCompletions
+            })
             .context("fenced turn only accepts the Chat Completions serializer")?;
         ensure!(
             call.max_retries == 0
@@ -389,16 +404,17 @@ impl TurnRecorder {
             let applied = state.pinned.as_ref().and_then(|p| p.applied.as_ref());
             ensure!(
                 staged.requires_call_settings() == applied.is_some(),
-                "wrong Chat settings descriptor"
+                "wrong fixture settings descriptor"
             );
             if let Some(used) = applied {
                 ensure!(
-                    call.tools.is_empty()
+                    fixture_api == Some(api)
+                        && call.tools.is_empty()
                         && call.cache == &used.cache
                         && call.observation.requested_model == used.requested_model
                         && call.observation.request_budget_tokens
                             == Some(used.context_ceiling - used.output_reserve),
-                    "Chat preparation differs from serialized request"
+                    "fixture preparation differs from serialized request"
                 );
             }
         }

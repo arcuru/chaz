@@ -49,7 +49,7 @@ pub(in crate::session) async fn enrolled(
     backend: &str,
     model: &str,
 ) -> anyhow::Result<Installation> {
-    enrolled_models(path, agent, session, backend, &[model]).await
+    enrolled_models(path, agent, session, backend, Api::Chat, &[model]).await
 }
 
 pub(in crate::session) async fn enrolled_models(
@@ -57,10 +57,12 @@ pub(in crate::session) async fn enrolled_models(
     agent: &Database,
     session: &Database,
     backend: &str,
+    api: Api,
     models: &[&str],
 ) -> anyhow::Result<Installation> {
     let route = Route {
         backend: backend.into(),
+        api,
         models: models.iter().map(|s| s.to_string()).collect(),
         ..route()
     };

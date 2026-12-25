@@ -313,6 +313,8 @@ impl Paths {
             &selected.read,
             &self.ancestry,
             selected.evidence,
+            #[cfg(test)]
+            None,
             &mut issues,
         ))
         .await?;

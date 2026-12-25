@@ -10,7 +10,11 @@ use super::{
     record::{Fact, NativeResponse, Payload},
     staging, turn,
 };
-use crate::{cache::CacheOptions, config::ReasoningControl, native_doc::field_key};
+use crate::{
+    cache::CacheOptions,
+    config::{ModelApi, ReasoningControl, ReasoningEffort},
+    native_doc::field_key,
+};
 use anyhow::{Context, Result, ensure};
 use eidetica::{
     Database, Entry, PublicKey, Snapshot, Transaction,
@@ -28,9 +32,14 @@ super::doc_store!(SettingsStore, "chaz/fixture-call-settings:v1");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "Variants name the exact wire fields"
+)]
 pub(in crate::session) enum Output {
     MaxTokens(u32),
     MaxCompletionTokens(u32),
+    MaxOutputTokens(u32),
 }
 
 // No skip_serializing_if: null is a recorded omission, not inheritance.
@@ -51,6 +60,26 @@ type Fields = BTreeMap<String, String>;
 pub(super) type Rows = BTreeMap<String, Fields>;
 
 impl Settings {
+    pub(in crate::session) fn api(&self) -> Result<ModelApi> {
+        // This fixture always applies an explicit Responses cap, so the wire
+        // field disambiguates the API without another persisted setting.
+        if let Some(Output::MaxOutputTokens(limit)) = self.output {
+            ensure!(
+                limit != 0
+                    && limit as usize == self.output_reserve
+                    && match self.reasoning {
+                        None => true,
+                        Some(ReasoningControl::Object(effort)) => effort != ReasoningEffort::Max,
+                        Some(ReasoningControl::TopLevel(_)) => false,
+                    }
+                    && self.cache == CacheOptions::default(),
+                "invalid recorded Responses controls"
+            );
+            return Ok(ModelApi::Responses);
+        }
+        Ok(ModelApi::ChatCompletions)
+    }
+
     fn fields(&self) -> Result<Fields> {
         ensure!(
             !self.candidate_id.trim().is_empty()
@@ -63,6 +92,7 @@ impl Settings {
                 ),
             "invalid recorded settings"
         );
+        self.api()?;
         // No indexed message anchors until the adapter validates those slots.
         self.cache.validate(&[])?;
         let serde_json::Value::Object(fields) = serde_json::to_value(self)? else {
@@ -365,6 +395,7 @@ pub(super) async fn read(
         conversation,
         ancestry,
         authored,
+        Some(&projections),
         &mut originals.issues,
     ))
     .await?;
