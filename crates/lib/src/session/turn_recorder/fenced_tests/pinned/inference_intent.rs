@@ -7,7 +7,7 @@ use crate::{
         intent::{
             self,
             Change::{Reset, Set},
-            Edit, Patch, SettingsPatch,
+            Edit, ObservedChoice, Patch, SettingsPatch,
         },
         staging::MessageRole,
     },
@@ -33,11 +33,18 @@ fn select(alias: &str) -> Edit {
     })
 }
 
+#[cfg(unix)]
+async fn observe_choice(db: &Database, agent: &AgentDb) -> anyhow::Result<ObservedChoice> {
+    let history = Box::pin(Session::history(db)).await?;
+    Ok(Box::pin(ObservedChoice::read_at(db, history.snapshot(), &agent.id())).await?)
+}
+
 // A synthetic user append gives even a no-op a real Entry to inspect. This
 // exercises staging, not host acceptance or dispatch.
 async fn submit(db: &Database, at: &Snapshot, agent: &ID, edit: Edit, changed: bool) -> ID {
     let txn = db.new_transaction_at(at).await.unwrap();
-    let value = intent::stage(db, at, &txn, agent, at, edit).await.unwrap();
+    let heads = intent::read_at(db, at, agent).await.unwrap();
+    let value = intent::stage(db, &txn, agent, heads, edit).await.unwrap();
     Staging::at(db, at, &txn, "fixture")
         .await
         .unwrap()
@@ -202,8 +209,9 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
             message("user", "answer"),
             AGENT.into(),
             TurnCancel::new(),
-            intent::Submission {
-                edit: Some((observed, select(alias))),
+            intent::Submission::Edit {
+                observed,
+                edit: select(alias),
                 one_call: Some(request),
             },
         ))
@@ -215,7 +223,10 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         reasoning: Some(Effort(ReasoningEffort::None)),
     };
     // o belongs to the old default flash but not the newly staged small.
-    let failure = send(base.clone(), "small", request.clone())
+    let observed = ObservedChoice::read_at(&db, &base, &first.id())
+        .await
+        .unwrap();
+    let failure = send(observed.clone(), "small", request.clone())
         .await
         .err()
         .unwrap();
@@ -226,7 +237,7 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
     assert_eq!(db.snapshot().await.unwrap(), base);
     // o cannot honor this effort. That is a route refusal, not malformed input.
     request.alias = Some("flash".into());
-    let (input, attempt, recorder) = send(base.clone(), "small", request.clone()).await.unwrap();
+    let (input, attempt, recorder) = send(observed, "small", request.clone()).await.unwrap();
     let accepted = db.snapshot().await.unwrap();
     assert_eq!(accepted, Snapshot::from([input.clone()]));
     let entry = db.get_entry(&input).await.unwrap();
@@ -245,7 +256,10 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         model_sequence: 0,
     };
     // An unsettled attempt blocks even after successfully staging a new edit.
-    let duplicate = send(accepted.clone(), "flash", request.clone())
+    let observed = ObservedChoice::read_at(&db, &accepted, &first.id())
+        .await
+        .unwrap();
+    let duplicate = send(observed, "flash", request.clone())
         .await
         .err()
         .unwrap();
@@ -302,7 +316,7 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         );
     }
     let at = db.snapshot().await.unwrap();
-    let prior = submit(&db, &at, &other.id(), select("small"), true).await;
+    let prior = Snapshot::from([submit(&db, &at, &other.id(), select("small"), true).await]);
     // With no edit the request inherits small, not the profile default flash.
     request.mode = Mode::Prefer;
     request.alias = None;
@@ -312,9 +326,11 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         message("user", "prefer o"),
         AGENT.into(),
         TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(request),
+        intent::Submission::OneCall {
+            observed: ObservedChoice::read_at(&db, &prior, &other.id())
+                .await
+                .unwrap(),
+            request,
         },
     ))
     .await
@@ -324,7 +340,7 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         invalid.downcast_ref::<ConversationError>(),
         Some(ConversationError::Malformed(_))
     ));
-    assert_eq!(db.snapshot().await.unwrap(), Snapshot::from([prior]));
+    assert_eq!(db.snapshot().await.unwrap(), prior);
     let (ordinary, attempt, recorder) = Box::pin(Session::start_pinned_fixture(
         session,
         other.clone(),
@@ -351,6 +367,91 @@ async fn pinned_fixture_binds_edit_and_request_only_to_the_addressed_call() {
         .unwrap();
     assert_eq!(defaults.alias.as_deref(), Some("small"));
     assert_eq!(one_call, None);
+}
+
+#[tokio::test]
+async fn pinned_fixture_rejects_stale_edit_even_after_compatible_repin() -> anyhow::Result<()> {
+    use crate::inference::Mode;
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let first = agent(&instance, "first", A).await;
+    let other = agent(&instance, "other", OTHER).await;
+    let mut config = AgentDbConfig {
+        inference: Some(profile("same")),
+        ..config(A)
+    };
+    first.write_config(&config).await?;
+    let live = session(&db).await;
+    Session::fixture_join_agent(&live, &first).await?;
+    Session::fixture_join_agent(&live, &other).await?;
+    let old = db.snapshot().await?;
+    let observed = ObservedChoice::read_at(&db, &old, &first.id()).await?;
+    let wrong_agent = ObservedChoice::read_at(&db, &old, &other.id()).await?;
+    config.system_prompt = B.into();
+    first.write_config(&config).await?;
+    assert!(Session::update_agent_pin(&db, &first).await?.is_some());
+    let current = db.snapshot().await?;
+    let fresh = ObservedChoice::read_at(&db, &current, &first.id()).await?;
+    assert_ne!(observed.binding.pin, fresh.binding.pin);
+    assert_eq!(observed.binding.intent_heads, fresh.binding.intent_heads);
+
+    // Even a currently correct binding must describe what was at the claimed cut.
+    let mismatched_cut = ObservedChoice {
+        binding: fresh.binding.clone(),
+        frontier: old,
+    };
+    let mut wrong_session = fresh.clone();
+    wrong_session.binding.session = first.id();
+    let mut foreign_cut = fresh.clone();
+    foreign_cut.frontier = first.database().snapshot().await?;
+    let request = intent::Request {
+        mode: Mode::Require,
+        alias: Some("flash".into()),
+        candidate: Some("o".into()),
+        reasoning: None,
+    };
+    for (observed, one_call) in [
+        (observed.clone(), None),
+        (observed, Some(request)),
+        (mismatched_cut, None),
+        (wrong_agent, None),
+        (wrong_session, None),
+        (foreign_cut, None),
+    ] {
+        let failure = Box::pin(Session::submit_pinned_fixture(
+            live.clone(),
+            first.clone(),
+            message("user", "do not accept"),
+            AGENT.into(),
+            TurnCancel::new(),
+            intent::Submission::Edit {
+                observed,
+                edit: select("small"),
+                one_call,
+            },
+        ))
+        .await
+        .err()
+        .expect("invalid observed choice was accepted");
+        assert!(matches!(
+            failure.downcast_ref::<ConversationError>(),
+            Some(ConversationError::InvalidScope(_))
+        ));
+        // No input, intent mutation, or Started row was committed.
+        assert_eq!(db.snapshot().await?, current);
+    }
+
+    // A valid and reachable observation is still not valid for an earlier
+    // transaction if its frontier is outside those actual input parents.
+    let later = submit(&db, &current, &other.id(), select("small"), true).await;
+    let later = ObservedChoice::read_at(&db, &Snapshot::from([later]), &first.id()).await?;
+    assert_eq!(later.binding, fresh.binding);
+    assert!(matches!(
+        later
+            .validate(&db, &current, &first.id(), &fresh.binding.pin)
+            .await,
+        Err(ConversationError::InvalidScope(_))
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -385,20 +486,27 @@ async fn malformed_signed_value_is_not_an_inherited_default() {
 async fn equal_siblings_agree_but_divergence_requires_an_observed_whole_value() {
     let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
     let first = agent(&instance, "first", A).await;
+    first
+        .write_config(&AgentDbConfig {
+            inference: Some(profile("first")),
+            ..config(A)
+        })
+        .await
+        .unwrap();
     let other = agent(&instance, "other", OTHER).await;
     let session = session(&db).await;
     Session::fixture_join_agent(&session, &first).await.unwrap();
     Session::fixture_join_agent(&session, &other).await.unwrap();
     let base = db.snapshot().await.unwrap();
     let id = first.id();
-    let left = submit(&db, &base, &id, select(ALIAS), true).await;
-    let right = submit(&db, &base, &id, select(ALIAS), true).await;
+    let left = submit(&db, &base, &id, select("flash"), true).await;
+    let right = submit(&db, &base, &id, select("flash"), true).await;
     let both = db.snapshot().await.unwrap();
     let equal = intent::read_at(&db, &both, &id).await.unwrap();
     assert_eq!(equal.alternatives().len(), 2);
     let chosen = equal.agreed().unwrap();
-    assert_eq!(chosen.alias.as_deref(), Some(ALIAS));
-    submit(&db, &both, &id, select(ALIAS), false).await;
+    assert_eq!(chosen.alias.as_deref(), Some("flash"));
+    submit(&db, &both, &id, select("flash"), false).await;
     // A reset descending from only one of the equal heads is a real write.
     let reset = Edit::Patch(Patch {
         alias: Some(Reset),
@@ -419,21 +527,29 @@ async fn equal_siblings_agree_but_divergence_requires_an_observed_whole_value() 
     assert_eq!(conflict.alternatives().len(), 2);
     assert_eq!(conflict.alternatives()[&right], chosen);
     assert_eq!(conflict.alternatives()[&cleared], intent::Value::default());
+    assert!(matches!(
+        Box::pin(Session::submit_pinned_fixture(
+            session.clone(),
+            first.clone(),
+            message("user", "stale resolution"),
+            AGENT.into(),
+            TurnCancel::new(),
+            intent::Submission::Edit {
+                observed: ObservedChoice::read_at(&db, &both, &id).await.unwrap(),
+                edit: Edit::Resolve(chosen.clone()),
+                one_call: None,
+            },
+        ))
+        .await
+        .err()
+        .unwrap()
+        .downcast_ref::<ConversationError>(),
+        Some(ConversationError::InvalidScope(_))
+    ));
+    assert_eq!(db.snapshot().await.unwrap(), joined);
     let txn = db.new_transaction_at(&joined).await.unwrap();
     assert!(matches!(
-        intent::stage(
-            &db,
-            &joined,
-            &txn,
-            &id,
-            &both,
-            Edit::Resolve(chosen.clone())
-        )
-        .await,
-        Err(ConversationError::InvalidScope(_))
-    ));
-    assert!(matches!(
-        intent::stage(&db, &joined, &txn, &id, &joined, select(ALIAS)).await,
+        intent::stage(&db, &txn, &id, conflict, select("flash")).await,
         Err(ConversationError::IdentityConflict(_))
     ));
     assert!(
@@ -453,8 +569,28 @@ async fn equal_siblings_agree_but_divergence_requires_an_observed_whole_value() 
         .unwrap();
     let projection: intent::Value = serde_json::from_str(&raw).unwrap();
     drop((store, txn));
-    assert!(conflict.alternatives().values().any(|v| v == &projection));
-    let resolved = submit(&db, &joined, &id, Edit::Resolve(projection.clone()), true).await;
+    assert!(
+        intent::read_at(&db, &joined, &id)
+            .await
+            .unwrap()
+            .alternatives()
+            .values()
+            .any(|v| v == &projection)
+    );
+    let (resolved, _, _) = Box::pin(Session::submit_pinned_fixture(
+        session,
+        first,
+        message("user", "joined resolution"),
+        AGENT.into(),
+        TurnCancel::new(),
+        intent::Submission::Edit {
+            observed: ObservedChoice::read_at(&db, &joined, &id).await.unwrap(),
+            edit: Edit::Resolve(projection.clone()),
+            one_call: None,
+        },
+    ))
+    .await
+    .unwrap();
     let current = db.snapshot().await.unwrap();
     let heads = intent::read_at(&db, &current, &id).await.unwrap();
     assert_eq!(heads.alternatives(), &[(resolved, projection)].into());

@@ -63,9 +63,9 @@ async fn exercise_retry(case: Case) -> anyhow::Result<()> {
         message("user", question),
         AGENT.into(),
         TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(request),
+        intent::Submission::OneCall {
+            observed: Box::pin(observe_choice(&db, &agent)).await?,
+            request,
         },
     ))
     .await?;

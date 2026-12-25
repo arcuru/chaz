@@ -288,32 +288,40 @@ impl Session {
         );
         // All reads and the optional edit share the input's parents. Never
         // re-read the merged projection to obtain a just-staged default.
-        let defaults = match submission.edit {
-            Some((observed, edit)) => {
+        let (defaults, one_call) = match submission {
+            intent::Submission::Edit {
+                observed,
+                edit,
+                one_call,
+            } => {
                 ensure!(config.inference.is_some(), "missing pinned profile");
-                Box::pin(intent::stage(
-                    db,
-                    &exec.at,
-                    &exec.txn,
-                    &agent.id(),
-                    &observed,
-                    edit,
-                ))
-                .await?
+                let heads = Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin)).await?;
+                let defaults =
+                    Box::pin(intent::stage(db, &exec.txn, &agent.id(), heads, edit)).await?;
+                (defaults, one_call)
             }
-            None => Box::pin(intent::read_at(db, &exec.at, &agent.id()))
-                .await?
-                .agreed()?,
+            intent::Submission::OneCall { observed, request } => (
+                Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin))
+                    .await?
+                    .agreed()?,
+                Some(request),
+            ),
+            intent::Submission::Ordinary => (
+                Box::pin(intent::read_at(db, &exec.at, &agent.id()))
+                    .await?
+                    .agreed()?,
+                None,
+            ),
         };
         match &config.inference {
-            Some(profile) => defaults.validate_selection(profile, submission.one_call.as_ref())?,
+            Some(profile) => defaults.validate_selection(profile, one_call.as_ref())?,
             None => ensure!(
-                defaults == intent::Value::default() && submission.one_call.is_none(),
+                defaults == intent::Value::default() && one_call.is_none(),
                 "missing pinned profile"
             ),
         }
         let (_, accepted, attempt) = staged
-            .accept_pinned_input(entry, &agent.id(), pin, submission.one_call)
+            .accept_pinned_input(entry, &agent.id(), pin, one_call)
             .await?;
         drop(staged);
         let entry = exec.txn.commit().await?;

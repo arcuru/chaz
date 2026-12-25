@@ -285,9 +285,9 @@ async fn submit_probe(
         message("user", "probe admission"),
         AGENT.into(),
         TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(require_o()),
+        intent::Submission::OneCall {
+            observed: Box::pin(observe_choice(db, agent)).await?,
+            request: require_o(),
         },
     ))
     .await?;

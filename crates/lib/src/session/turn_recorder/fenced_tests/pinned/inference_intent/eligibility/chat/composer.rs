@@ -1,11 +1,29 @@
 use super::*;
-use crate::{inference::Composer, session::history::DefaultIntent};
+use crate::{
+    inference::{Composer, Draft},
+    session::history::DefaultIntent,
+};
+
+fn one_answer(draft: &mut Draft<'_>) -> anyhow::Result<intent::Request> {
+    draft.select_candidate(Some("t"))?;
+    draft.cycle_reasoning();
+    draft.cycle_reasoning();
+    let request = draft.pending().context("missing composed request")?;
+    Ok(intent::Request {
+        mode: request.mode,
+        alias: request.alias.map(str::to_owned),
+        candidate: request.settings.candidate.map(str::to_owned),
+        reasoning: request.settings.reasoning,
+    })
+}
 
 #[tokio::test]
 async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -> anyhow::Result<()>
 {
     let disk = tempfile::tempdir()?;
     let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, Binding::OpenRouter, None)).await?;
+    let other = super::agent(&shared, "other", OTHER).await;
+    Session::fixture_join_agent(&session(&db).await, &other).await?;
     let id = agent.id();
     let initial = db.snapshot().await?;
     let default_edit = Box::pin(submit(
@@ -37,7 +55,7 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
     let DefaultIntent::Agreed(defaults) = observed.intent else {
         anyhow::bail!("expected agreed defaults");
     };
-    assert_eq!(binding.intent_heads, [default_edit].into());
+    assert_eq!(binding.intent_heads, [default_edit.clone()].into());
     assert_eq!(observed.frontier, before);
     let view = defaults.intent();
     let mut composer = Composer::new(binding.clone(), Mode::Require);
@@ -61,16 +79,7 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
     let expected = {
         let mut draft = composer.observe(binding, profile, &view)?;
         assert!(draft.pending().is_none());
-        draft.select_candidate(Some("t"))?;
-        draft.cycle_reasoning();
-        draft.cycle_reasoning();
-        let request = draft.pending().context("missing composed request")?;
-        intent::Request {
-            mode: request.mode,
-            alias: request.alias.map(str::to_owned),
-            candidate: request.settings.candidate.map(str::to_owned),
-            reasoning: request.settings.reasoning,
-        }
+        one_answer(&mut draft)?
     };
     assert_eq!(
         serde_json::to_value(&expected)?,
@@ -82,8 +91,65 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
     assert_eq!(agent.database().snapshot().await?, agent_before);
 
     let session = session(&Box::pin(x.fixture_writer(&db)).await?).await;
+    let stale = ObservedChoice {
+        binding: observed.binding,
+        frontier: observed.frontier,
+    };
+    // An intervening change and restoration produces the same value but a
+    // different signed head. The draft must not be applied to the replacement.
+    let changed = Box::pin(submit(&db, &before, &id, select("small"), true)).await;
+    let replaced = Box::pin(submit(
+        &db,
+        &Snapshot::from([changed]),
+        &id,
+        Edit::Patch(Patch {
+            alias: Some(Reset),
+            ..Default::default()
+        }),
+        true,
+    ))
+    .await;
+    let at = Snapshot::from([replaced.clone()]);
+    assert_eq!(Box::pin(agreed(&db, &at, &id)).await, defaults);
+    let error = Box::pin(Session::submit_pinned_fixture(
+        session.clone(),
+        agent.clone(),
+        message("user", "stale answer"),
+        AGENT.into(),
+        TurnCancel::new(),
+        intent::Submission::OneCall {
+            observed: stale,
+            request: expected.clone(),
+        },
+    ))
+    .await
+    .err()
+    .context("stale one-call submission was accepted")?;
+    assert!(matches!(
+        error.downcast_ref::<ConversationError>(),
+        Some(ConversationError::InvalidScope(_))
+    ));
+    // An accepted input or Started row would advance these native tips.
+    assert_eq!(db.snapshot().await?, at);
+
+    let history = Box::pin(Session::history_at(&db, &at)).await?;
+    let fresh = Box::pin(history.pinned_defaults(&agent))
+        .await?
+        .context("missing replacement defaults")?;
+    assert_eq!(fresh.binding.intent_heads, [replaced].into());
+    let mut composer = Composer::new(fresh.binding.clone(), Mode::Require);
+    let request = one_answer(&mut composer.observe(&fresh.binding, &fresh.profile, &view)?)?;
+    assert_eq!(request, expected);
+    let fresh = ObservedChoice {
+        binding: fresh.binding,
+        frontier: fresh.frontier,
+    };
+    // Another Agent's intent and a new message extend the frontier but do
+    // not invalidate the re-composed draft for this Agent.
+    let intervening = Box::pin(submit(&db, &at, &other.id(), select("small"), true)).await;
+    assert_eq!(db.snapshot().await?, Snapshot::from([intervening]));
     let mut stub = Stub::default();
-    for (i, (text, request)) in [("one answer", Some(expected)), ("ordinary", None)]
+    for (i, (text, request)) in [("one answer", Some(request)), ("ordinary", None)]
         .into_iter()
         .enumerate()
     {
@@ -94,9 +160,12 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
             message("user", text),
             AGENT.into(),
             TurnCancel::new(),
-            intent::Submission {
-                edit: None,
-                one_call: request.clone(),
+            match request.clone() {
+                Some(request) => intent::Submission::OneCall {
+                    observed: fresh.clone(),
+                    request,
+                },
+                None => intent::Submission::Ordinary,
             },
         ))
         .await?;
@@ -149,7 +218,6 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
             None,
         ))
         .await?;
-        composer.clear();
     }
     assert_eq!(agent.database().snapshot().await?, agent_before);
     assert_eq!(

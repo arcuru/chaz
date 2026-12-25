@@ -146,14 +146,14 @@ async fn exercise(mode: Mode) -> anyhow::Result<()> {
         message("user", "answer"),
         AGENT.into(),
         TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(intent::Request {
+        intent::Submission::OneCall {
+            observed: Box::pin(ObservedChoice::read_at(&db, &before, &id)).await?,
+            request: intent::Request {
                 mode,
                 alias: Some("flash".into()),
                 candidate: Some("o".into()),
                 reasoning: Some(Effort(ReasoningEffort::High)),
-            }),
+            },
         },
     ))
     .await?;

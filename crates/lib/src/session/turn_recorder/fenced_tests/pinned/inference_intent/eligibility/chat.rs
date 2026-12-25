@@ -651,10 +651,10 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
     };
     let mut results = Vec::new();
     for (i, question) in ["first", "second", "third"].into_iter().enumerate() {
-        let submission = intent::Submission {
-            edit: (i == 1).then_some((
-                db.snapshot().await?,
-                Edit::Patch(Patch {
+        let submission = match i {
+            1 => intent::Submission::Edit {
+                observed: Box::pin(observe_choice(&db, &agent)).await?,
+                edit: Edit::Patch(Patch {
                     by_alias: [(
                         "flash".into(),
                         SettingsPatch {
@@ -668,8 +668,10 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
                     .into(),
                     ..Default::default()
                 }),
-            )),
-            one_call: (i == 0).then(|| {
+                one_call: None,
+            },
+            0 => {
+                let observed = Box::pin(observe_choice(&db, &agent)).await?;
                 let mut request = require_o();
                 if problem == Some("native-effort") {
                     request.reasoning = Some(Effort(ReasoningEffort::High));
@@ -680,8 +682,9 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
                         ProviderDefault
                     });
                 }
-                request
-            }),
+                intent::Submission::OneCall { observed, request }
+            }
+            _ => intent::Submission::Ordinary,
         };
         let (input, attempt, recorder) = Box::pin(Session::submit_pinned_fixture(
             session.clone(),
@@ -1036,9 +1039,9 @@ async fn exercise_fault(fault: Fault) -> anyhow::Result<()> {
         message("user", QUESTION),
         AGENT.into(),
         cancel.clone(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(require_o()),
+        intent::Submission::OneCall {
+            observed: Box::pin(observe_choice(&db, &agent)).await?,
+            request: require_o(),
         },
     ))
     .await?;

@@ -6,7 +6,7 @@ mod value;
 use super::{Ancestry, ConversationError as Error, Result, atom};
 use crate::native_doc::{decode_field_key, field_key};
 #[cfg(test)]
-use crate::session::Session;
+use crate::{inference::ComposerBinding, session::Session};
 use eidetica::{
     Database, Snapshot, Transaction,
     crdt::Doc,
@@ -65,33 +65,29 @@ impl Heads {
         }
         Ok(value)
     }
+
+    #[cfg(test)]
+    fn matches(&self, binding: &ComposerBinding, db: &Database, agent: &ID, pin: &ID) -> bool {
+        &binding.session == db.root_id()
+            && &binding.agent == agent
+            && &binding.pin == pin
+            && self.0.keys().eq(binding.intent_heads.iter())
+    }
 }
 
 #[cfg(test)]
 pub(in crate::session) async fn read_at(db: &Database, at: &Snapshot, agent: &ID) -> Result<Heads> {
-    read_observed(db, at, agent, at).await
+    Ok(read_choice_at(db, at, agent).await?.1)
 }
 
 #[cfg(test)]
-async fn read_observed(
-    db: &Database,
-    at: &Snapshot,
-    agent: &ID,
-    observed: &Snapshot,
-) -> Result<Heads> {
+async fn read_choice_at(db: &Database, at: &Snapshot, agent: &ID) -> Result<(ID, Heads)> {
     let history = Box::pin(Session::history_at(db, at)).await?;
-    if Box::pin(history.agent_pin(agent)).await?.is_none() {
-        return Err(Error::Missing("Agent is not pinned in this Session".into()));
-    }
+    let (pin, _) = Box::pin(history.agent_pin(agent))
+        .await?
+        .ok_or_else(|| Error::Missing("Agent is not pinned in this Session".into()))?;
     let ancestry = Ancestry::load(db, at).await?;
-    let heads = heads(db, at, agent, &ancestry).await?;
-    if observed != at {
-        let seen = ancestry.prefix(observed)?;
-        if heads.alternatives().keys().any(|id| !seen.contains(id)) {
-            return Err(Error::InvalidScope("stale Agent intent edit".into()));
-        }
-    }
-    Ok(heads)
+    Ok((pin.clone(), heads(db, at, agent, &ancestry).await?))
 }
 
 pub(super) async fn heads(
@@ -124,9 +120,72 @@ pub(super) async fn heads(
 
 #[cfg(test)]
 #[derive(Default)]
-pub(in crate::session) struct Submission {
-    pub(in crate::session) edit: Option<(Snapshot, Edit)>,
-    pub(in crate::session) one_call: Option<Request>,
+pub(in crate::session) enum Submission {
+    #[default]
+    Ordinary,
+    Edit {
+        observed: ObservedChoice,
+        edit: Edit,
+        one_call: Option<Request>,
+    },
+    OneCall {
+        observed: ObservedChoice,
+        request: Request,
+    },
+}
+
+/// The client's choice and the verified history cut it came from. Neither
+/// one alone authorizes substituting the client's pin for the host's pin.
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::session) struct ObservedChoice {
+    pub(in crate::session) binding: ComposerBinding,
+    pub(in crate::session) frontier: Snapshot,
+}
+
+#[cfg(test)]
+impl ObservedChoice {
+    pub(in crate::session) async fn read_at(
+        db: &Database,
+        at: &Snapshot,
+        agent: &ID,
+    ) -> Result<Self> {
+        let (pin, heads) = read_choice_at(db, at, agent).await?;
+        Ok(Self {
+            binding: ComposerBinding {
+                session: db.root_id().clone(),
+                agent: agent.clone(),
+                pin,
+                intent_heads: heads.0.into_keys().collect(),
+            },
+            frontier: at.clone(),
+        })
+    }
+
+    pub(in crate::session) async fn validate(
+        &self,
+        db: &Database,
+        at: &Snapshot,
+        agent: &ID,
+        pin: &ID,
+    ) -> Result<Heads> {
+        let stale = || Error::InvalidScope("stale composer binding".into());
+        let ancestry = Ancestry::load(db, at).await?;
+        // A cut can become reachable from current tips without being an
+        // ancestor of the actual parents of this transaction.
+        ancestry.prefix(&self.frontier)?;
+        let current = heads(db, at, agent, &ancestry).await?;
+        if !current.matches(&self.binding, db, agent, pin) {
+            return Err(stale());
+        }
+        if &self.frontier != at {
+            let (observed_pin, observed) = read_choice_at(db, &self.frontier, agent).await?;
+            if !observed.matches(&self.binding, db, agent, &observed_pin) {
+                return Err(stale());
+            }
+        }
+        Ok(current)
+    }
 }
 
 #[cfg(test)]
@@ -156,15 +215,14 @@ pub(in crate::session) enum Edit {
 }
 
 /// Stage once in the host's input transaction at `at`, returning the default
-/// for that input. The caller owns the commit. Compare only the addressed
-/// Agent's writes: unrelated intervening messages need not stale the edit.
+/// for that input. The caller owns the commit and supplies the addressed
+/// Agent's heads validated at the input's parents.
 #[cfg(test)]
 pub(in crate::session) async fn stage(
     db: &Database,
-    at: &Snapshot,
     txn: &Transaction,
     agent: &ID,
-    observed: &Snapshot,
+    heads: Heads,
     edit: Edit,
 ) -> Result<Value> {
     if txn.get_local_data::<Doc>(STORE)?.is_some() || !db.current_permission().await?.can_write() {
@@ -172,7 +230,6 @@ pub(in crate::session) async fn stage(
             "expected one authorized intent edit".into(),
         ));
     }
-    let heads = read_observed(db, at, agent, observed).await?;
     let value = match edit {
         Edit::Patch(patch) => {
             let prior = heads.agreed()?;

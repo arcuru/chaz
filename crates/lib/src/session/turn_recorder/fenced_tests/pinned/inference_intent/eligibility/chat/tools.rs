@@ -136,9 +136,9 @@ async fn exercise(case: Case) -> anyhow::Result<()> {
         message("user", "first"),
         AGENT.into(),
         TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(request.clone()),
+        intent::Submission::OneCall {
+            observed: Box::pin(observe_choice(&db, &agent)).await?,
+            request: request.clone(),
         },
     ))
     .await?;

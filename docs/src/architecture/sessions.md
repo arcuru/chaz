@@ -168,6 +168,16 @@ A repeated wake or a resubmission after a lost acknowledgement finds that
 Started attempt and accepts nothing. The turn reuses the config it read; each model request
 reads only the latest accepted Session context.
 
+An explicit fixture submission (a default edit, a one-call request, or both)
+also carries the Session frontier and composer binding the client observed.
+The host checks the observation is in the input parents' ancestry and that the
+Session root, addressed Agent root, unique pin Entry and exact maximal intent
+Entry IDs match at both cuts. An intervening repin or equal-looking intent
+replacement rejects the entire submission without an input or Started row.
+Unrelated messages and other Agents' edits do not invalidate the choice.
+An ordinary send carries no composer binding. This does not enable a production
+writer or remote submission.
+
 The recorder refreshes accepted history for every logical model request. The
 response and accounting commit together at the tips used by that request;
 each tool result commits at the cut taken before invoking that tool. Neither
