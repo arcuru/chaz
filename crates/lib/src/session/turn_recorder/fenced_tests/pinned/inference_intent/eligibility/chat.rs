@@ -15,6 +15,7 @@ use eidetica::{PublicKey, auth::SigKey};
 mod composer;
 mod legacy_writes;
 mod pairing;
+mod prefer;
 mod retry;
 mod tools;
 
@@ -211,7 +212,7 @@ async fn execute(
             stub.observations.push(recorded.observation);
         }
         if let Some(tool) = recorded.tool {
-            let check = || executor.check(&recorded.candidate);
+            let check = || executor.check(&recorded.selection.candidate);
             let case = exchange.context("unexpected tool")?;
             let args = tools::arguments(&tool)?;
             recorder
@@ -376,6 +377,9 @@ async fn setup_fixture(
     if !matches!(binding, Binding::Responses) {
         profile["aliases"][0]["default_reasoning"] = json!("provider_default");
     }
+    if matches!(problem, Some("prefer-t-only" | "prefer-neither")) {
+        profile["default_alias"] = json!("small");
+    }
     for candidate in profile["candidates"].as_array_mut().unwrap() {
         candidate["backend_id"] = json!(backend);
         candidate["reasoning_dialect"] = json!(dialect);
@@ -462,10 +466,10 @@ async fn setup_fixture(
         Box::pin(Session::initialize_fixture_pair(&db, &agent)).await?;
     }
     attach(&db, &agent.id(), &member).await?;
-    let models: &[&str] = if problem == Some("model") {
-        &[t]
-    } else {
-        &[o, t]
+    let models: &[&str] = match problem {
+        Some("model" | "prefer-t-only") => &[t],
+        Some("prefer-neither") => &["unrelated-model"],
+        _ => &[o, t],
     };
     let x = Box::pin(enrolled_models(
         &disk.path().join("x"),

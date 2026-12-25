@@ -472,8 +472,7 @@ pub(crate) fn pinned_responses_fixture(
     let candidate = resolved.candidate;
     let model = candidate.wire_model.as_str();
     ensure!(
-        resolved.fallback.is_none()
-            && candidate.api == ModelApi::Responses
+        candidate.api == ModelApi::Responses
             && candidate.backend_id == "openai-responses-fixture"
             && matches!(model, "synthetic-responses-o" | "synthetic-responses-t")
             && candidate.reasoning_dialect == Dialect::Object,

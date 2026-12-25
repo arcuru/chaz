@@ -131,7 +131,7 @@ impl InferenceFixture {
         Ok(input)
     }
 
-    pub async fn dispatch(&mut self) -> anyhow::Result<()> {
+    pub async fn dispatch(&mut self) -> anyhow::Result<recording::FixtureSelection> {
         let (input, recorder) = self.accepted.as_ref().context("no accepted input")?;
         let executor = Box::pin(recording::Executor::begin(
             &self.instance,
@@ -157,7 +157,7 @@ impl InferenceFixture {
         let answer = message(Self::AGENT, recorded.content.context("missing text reply")?);
         let mut writer = self.writer.lock().await;
         Box::pin(recorder.complete(&mut writer, Some(answer), None)).await?;
-        Ok(())
+        Ok(recorded.selection)
     }
 
     /// Drop the writer and installation before opening a read-only projection.

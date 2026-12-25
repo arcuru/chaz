@@ -1176,10 +1176,6 @@ pub(crate) fn serialize_pinned_chat_fixture(
 
     let candidate = resolved.candidate;
     let model = candidate.wire_model.as_str();
-    anyhow::ensure!(
-        resolved.fallback.is_none(),
-        "pinned fixture rejects fallback"
-    );
     let first_tool_message = messages.iter().position(|message| {
         matches!(
             message,

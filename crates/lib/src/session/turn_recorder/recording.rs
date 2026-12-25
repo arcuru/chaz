@@ -4,10 +4,10 @@ use super::*;
 use crate::{
     agent_db::{AgentDb, AgentDbConfig},
     cache::{CacheAnchor, CacheOptions},
-    config::ModelApi,
+    config::{ModelApi, ReasoningControl},
     db_kind::{KIND_SESSION, write_marker},
     extension::projection::{self, ContextSource, ProjectedRequest},
-    inference::{Candidate, Resolved, RouteLimits, Selection},
+    inference::{Candidate, Mode, Refusal, Resolved, RouteLimits, Selection},
     runtime::{CallPreparation, LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
         AgentRef, CallMessageBinding,
@@ -196,6 +196,16 @@ pub(super) struct Round {
     pub wrong_api: bool,
 }
 
+/// Actual controls returned to the recording fixture caller, not a provider
+/// field or a durable settings record.
+#[derive(Debug)]
+pub struct FixtureSelection {
+    pub alias: String,
+    pub candidate: Candidate,
+    pub reasoning: Option<ReasoningControl>,
+    pub fallback: Option<Refusal>,
+}
+
 pub(super) struct Recorded {
     #[cfg(feature = "tui-inference-fixture")]
     pub content: Option<String>,
@@ -205,8 +215,7 @@ pub(super) struct Recorded {
     pub tool: Option<crate::runtime::ToolCallRequest>,
     #[cfg(test)]
     pub observation: usage::CallObservation,
-    #[cfg(test)]
-    pub candidate: Candidate,
+    pub selection: FixtureSelection,
 }
 
 impl<'a> Executor<'a> {
@@ -294,6 +303,19 @@ impl<'a> Executor<'a> {
             retry.then_some("o"),
         ))
         .await?;
+        if let Some(reason) = resolved.fallback {
+            // Selection before a text send is not authority to retry or replay tools.
+            ensure!(
+                reason == Refusal::NoEligibleRoute
+                    && selection
+                        .request
+                        .is_some_and(|request| request.mode == Mode::Prefer)
+                    && sequence == 0
+                    && !retry
+                    && !with_tools,
+                "unsupported pinned fixture fallback"
+            );
+        }
         #[cfg(test)]
         if round.expect_chat {
             ensure!(
@@ -454,8 +476,12 @@ impl<'a> Executor<'a> {
             tool,
             #[cfg(test)]
             observation,
-            #[cfg(test)]
-            candidate: resolved.candidate.clone(),
+            selection: FixtureSelection {
+                alias: resolved.alias.id.clone(),
+                candidate: resolved.candidate.clone(),
+                reasoning: resolved.reasoning,
+                fallback: resolved.fallback,
+            },
         }))
     }
 }

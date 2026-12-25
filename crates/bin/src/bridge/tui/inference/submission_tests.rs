@@ -2,7 +2,7 @@ use super::{super::*, *};
 use anyhow::Result;
 use chaz_core::{
     config::{ModelApi, ReasoningControl, ReasoningEffort},
-    inference::{AnswerRequest, SettingsPatch, Submission},
+    inference::{AnswerRequest, Refusal, SettingsPatch, Submission},
     session::{DefaultIntent, InferenceFixture, Session, try_read_meta_from_db, update_meta_on_db},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -390,6 +390,67 @@ async fn keys_record_pinned_responses_with_omitted_or_explicit_none_effort() -> 
             }
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_prefer_unavailable_alias_and_receive_actual_fixture_selection() -> Result<()> {
+    let (_instance, _server, _backend, mut app) = view::list_tests::fixture().await;
+    let mut target = Box::pin(fixture_with_route(&mut app, ModelApi::Responses, 8192)).await?;
+    let original = Box::pin(install(&mut app, &target)).await?;
+    app.input = "prefer a different model".into();
+    app.open_settings(SettingsScope::Session, TuiMode::Chat);
+    settings(&mut app, KeyCode::Char('3'));
+    assert!(models_rows(&mut app).is_some());
+    settings(&mut app, KeyCode::Enter); // list
+    for _ in 0..5 {
+        settings(&mut app, KeyCode::Down);
+    }
+    settings(&mut app, KeyCode::Enter); // answer alias: inherit -> quick
+    settings(&mut app, KeyCode::Enter); // quick -> second (no local binding)
+    for _ in 0..3 {
+        settings(&mut app, KeyCode::Down);
+    }
+    settings(&mut app, KeyCode::Enter); // keep
+    let choice = fixture_submission(&app)?;
+    assert_eq!(
+        choice,
+        Submission::OneCall {
+            observed: original.clone(),
+            request: AnswerRequest {
+                mode: Mode::Prefer,
+                alias: Some("second".into()),
+                candidate: None,
+                reasoning: None,
+            },
+        }
+    );
+    assert_eq!(target.database().snapshot().await?, original.frontier);
+    Box::pin(target.accept(app.input.clone(), choice)).await?;
+    let selection = Box::pin(target.dispatch()).await?;
+    assert_eq!(selection.fallback, Some(Refusal::NoEligibleRoute));
+    assert_eq!(selection.alias, "quick");
+    assert_eq!(selection.candidate.id, "o");
+    assert_eq!(selection.candidate.api, ModelApi::Responses);
+    assert_eq!(
+        selection.reasoning,
+        Some(ReasoningControl::Object(ReasoningEffort::Low))
+    );
+    let [wire] = target.requests() else {
+        panic!("expected one authorized send")
+    };
+    assert_eq!(wire["model"], selection.candidate.wire_model);
+    assert_eq!(wire["reasoning"]["effort"], "low");
+
+    drop(app); // release the tab's DB handle before reopening SQLite
+    let (snapshot, accounting) = Box::pin(target.reopen()).await?;
+    assert_eq!(snapshot.defaults.binding, original.binding);
+    let sent = snapshot.published_send.expect("missing actual send");
+    assert_eq!(sent.candidate, selection.candidate.id);
+    assert_eq!(sent.requested_model, selection.candidate.wire_model);
+    assert_eq!(sent.reasoning, selection.reasoning);
+    assert_eq!(sent.ordinal, 0);
+    assert_eq!(accounting.len(), 1);
     Ok(())
 }
 

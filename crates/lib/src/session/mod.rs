@@ -59,12 +59,12 @@ pub(crate) use registry::JobRequest;
 pub(crate) use registry::PreparedAgentJob;
 mod transport;
 pub(crate) mod turn_recorder;
-#[cfg(all(feature = "tui-inference-fixture", unix))]
-#[doc(hidden)]
-pub use turn_recorder::InferenceFixture;
 #[cfg(feature = "tui-path-fixture")]
 #[doc(hidden)]
 pub use turn_recorder::PathFixture;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+#[doc(hidden)]
+pub use turn_recorder::{FixtureSelection, InferenceFixture};
 pub mod usage;
 pub(crate) mod wait_resume;
 pub(crate) mod wire;
