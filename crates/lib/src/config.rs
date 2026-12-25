@@ -964,6 +964,8 @@ impl ReasoningFormat {
 
 /// The reasoning control Chaz puts on the wire for one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize, Deserialize))]
+#[cfg_attr(test, serde(rename_all = "snake_case"))]
 pub enum ReasoningControl {
     /// `reasoning: {"effort": …}` — Chat (OpenRouter format) and Responses.
     Object(ReasoningEffort),

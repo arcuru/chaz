@@ -10,6 +10,8 @@ pub(super) mod paths;
 pub(super) mod pins;
 mod provenance;
 mod record;
+#[cfg(test)]
+pub(super) mod settings;
 mod turn;
 mod view;
 
@@ -417,6 +419,8 @@ struct Ancestry {
     has_flat_stores: bool,
     #[cfg(test)]
     intent_entries: Vec<Entry>,
+    #[cfg(test)]
+    result_entries: Vec<Entry>,
 }
 
 impl Ancestry {
@@ -432,6 +436,10 @@ impl Ancestry {
                 let parents = entry.parents()?;
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
+                #[cfg(test)]
+                if entry.in_subtree(settings::STORE) || entry.in_subtree(settings::RESULTS) {
+                    ancestry.result_entries.push(entry.clone());
+                }
                 for name in entry.subtrees() {
                     #[cfg(test)]
                     if name == intent::STORE {
