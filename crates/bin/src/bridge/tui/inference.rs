@@ -12,6 +12,8 @@ use eidetica::{Snapshot, entry::ID};
 
 use super::{App, TuiMode};
 
+#[cfg(test)]
+mod client;
 mod models;
 #[cfg(test)]
 mod tests;

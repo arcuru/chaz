@@ -203,7 +203,7 @@ impl ConversationRead {
         if let Some(error) = self.inspection.issues.first() {
             return Err(error.clone().into());
         }
-        // The defaults reader already requires v2 at descriptor inspection.
+        // The isolated client reader already requires v2 at descriptor inspection.
         // Fixture execution can also arrive here through an ordinary v1 read.
         anyhow::ensure!(
             self.alias_call_settings,
@@ -516,13 +516,21 @@ pub(super) async fn open(
     open_for(db, frontier, txn, &ancestry, contract::Reader::Ordinary).await
 }
 
+pub(super) struct PinnedRead {
+    pub pin: ID,
+    pub reference: RecordRef,
+    pub heads: intent::Heads,
+    pub rows: Vec<DisplayRow>,
+}
+
 /// Never return a v2-capable ConversationRead to history caches or staging.
-pub(super) async fn defaults_at(
+pub(super) async fn pinned_at(
     db: &Database,
     frontier: &Snapshot,
     txn: &Transaction,
     agent: &ID,
-) -> anyhow::Result<(ID, RecordRef, intent::Heads)> {
+    include_display: bool,
+) -> anyhow::Result<PinnedRead> {
     use anyhow::Context;
     let ancestry = Ancestry::load(db, frontier).await?;
     let read = Box::pin(open_for(
@@ -530,7 +538,7 @@ pub(super) async fn defaults_at(
         frontier,
         txn,
         &ancestry,
-        contract::Reader::PinnedDefaults,
+        contract::Reader::PinnedClient,
     ))
     .await?;
     read.settings_activation()?;
@@ -538,7 +546,17 @@ pub(super) async fn defaults_at(
         .agent_pin(&agent.to_string())?
         .context("missing Agent pin at this Session frontier")?;
     let heads = intent::heads(db, frontier, agent, &ancestry).await?;
-    Ok((pin.clone(), reference.clone(), heads))
+    let rows = if include_display {
+        read.display_rows()?
+    } else {
+        Vec::new()
+    };
+    Ok(PinnedRead {
+        pin: pin.clone(),
+        reference: reference.clone(),
+        heads,
+        rows,
+    })
 }
 
 async fn open_for(

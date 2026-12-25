@@ -103,7 +103,7 @@ pub use conversation::{
 };
 pub use history::{
     ContextGroup, DefaultIntent, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead,
-    PinnedDefaults, SessionContextView, TranscriptRow,
+    PinnedClientSnapshot, PinnedDefaults, SessionContextView, TranscriptRow,
 };
 
 /// Type of session entry. Participants (users and agents alike) write entries

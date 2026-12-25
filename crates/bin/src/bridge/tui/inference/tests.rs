@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use chaz_core::bridge::ApprovalExchange;
 use chaz_core::config::ReasoningEffort;
-use chaz_core::session::{EntryType, SessionEntry};
+use chaz_core::session::{
+    DefaultIntent, DisplayRow, EntryType, PinnedClientSnapshot, PinnedDefaults, RepresentationId,
+    SessionEntry,
+};
 use chaz_core::tool::{RiskLevel, ToolApprovalInfo};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -14,15 +17,20 @@ use super::super::{
     view,
 };
 use super::*;
+use client::{ClientTarget, Hydration};
 
 pub(super) fn observe(app: &mut App, mode: Mode) {
-    let tab = app.active();
-    app.inference.install(Observation {
-        incarnation: tab.live.incarnation,
-        target_name: tab.current_agent.clone(),
+    let agent = ID::from_bytes("agent-root");
+    let target = ClientTarget::capture(app.active(), agent.clone());
+    let snapshot = fixture_snapshot(app, agent.clone());
+    client::install(app, &target, Some(&agent), Ok(Some(snapshot)), mode).unwrap();
+}
+
+fn fixture_snapshot(app: &App, agent: ID) -> PinnedClientSnapshot {
+    let defaults = PinnedDefaults {
         binding: ComposerBinding {
-            session: tab.session_db.root_id().clone(),
-            agent: ID::from_bytes("agent-root"),
+            session: app.active().session_db.root_id().clone(),
+            agent,
             pin: ID::from_bytes("agent-pin"),
             intent_heads: [ID::from_bytes("intent-1")].into(),
         },
@@ -47,21 +55,30 @@ pub(super) fn observe(app: &mut App, mode: Mode) {
             }]
         }))
         .unwrap(),
-        default_alias: None,
-        by_alias: [
-            (
-                "quick".into(),
-                (
-                    Some("b".into()),
-                    Some(Reasoning::Effort(ReasoningEffort::High)),
-                ),
-            ),
-            ("second".into(), (Some("a".into()), None)),
-        ]
-        .into(),
-        mode,
-        recorded: None,
-    });
+        intent: DefaultIntent::Agreed(
+            serde_json::from_value(json!({
+                "by_alias": {
+                    "quick": { "candidate": "b", "reasoning": { "effort": "high" } },
+                    "second": { "candidate": "a" }
+                }
+            }))
+            .unwrap(),
+        ),
+    };
+    PinnedClientSnapshot {
+        rows: vec![DisplayRow {
+            sender: "chaz".into(),
+            content: "reply body".into(),
+            kind: EntryType::Message,
+            representation_id: Some(RepresentationId {
+                database: defaults.binding.session.to_string(),
+                operation: "publication".into(),
+                index: 0,
+            }),
+            reply_to: Some("prior question".into()),
+        }],
+        defaults,
+    }
 }
 
 pub(super) fn refresh(app: &mut App, change: impl FnOnce(&mut Observation)) {
@@ -129,6 +146,171 @@ fn has(app: &mut App, expected: &str) -> String {
         "missing {expected:?} in:\n{drawn}"
     );
     drawn
+}
+
+#[tokio::test]
+async fn pinned_snapshot_maps_rows_and_scoped_defaults_without_claiming_a_send() {
+    let (_instance, tab) = test_tab_with_instance().await;
+    let mut app = App::new(Default::default(), tab);
+    input::paste_draft(&mut app, "keep my text".into());
+    let agent = ID::from_bytes("authoritative-agent");
+    let target = ClientTarget::capture(app.active(), agent.clone());
+    let mut snapshot = fixture_snapshot(&app, agent.clone());
+    snapshot.defaults.intent = DefaultIntent::Agreed(
+        serde_json::from_value(json!({
+            "alias": "second",
+            "by_alias": {
+                "quick": { "reasoning": "provider_default" },
+                "second": { "candidate": "a", "reasoning": { "effort": "none" } }
+            }
+        }))
+        .unwrap(),
+    );
+    let expected_id = snapshot.rows[0].representation_id.clone();
+    let frontier = snapshot.defaults.frontier.clone();
+    let binding = snapshot.defaults.binding.clone();
+    let db = app.active().session_db.clone();
+    let before = db.snapshot().await.unwrap();
+    let Hydration::Observed(rows) = client::install(
+        &mut app,
+        &target,
+        Some(&agent),
+        Ok(Some(snapshot)),
+        Mode::Require,
+    )
+    .unwrap() else {
+        panic!("expected pinned observation");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, "reply body");
+    assert_eq!(rows[0].representation_id, expected_id);
+    assert_eq!(rows[0].reply_to.as_deref(), Some("prior question"));
+    assert!(app.active().entries.is_empty());
+    let obs = app.inference.observation.as_ref().unwrap();
+    assert_eq!(obs.incarnation, app.active().live.incarnation);
+    assert_eq!(obs.binding, binding);
+    assert_eq!(obs.frontier, frontier);
+    assert_eq!(obs.preference("quick").candidate, None);
+    assert_eq!(
+        obs.preference("quick").reasoning,
+        Some(Reasoning::ProviderDefault)
+    );
+    let unaddressed = obs.preference("unaddressed");
+    assert_eq!((unaddressed.candidate, unaddressed.reasoning), (None, None));
+    chat(&mut app, KeyCode::BackTab);
+    let drawn = has(
+        &mut app,
+        "Next default: reasoning none · alias second · prefer a",
+    );
+    assert!(drawn.contains("Pending (require): reasoning provider default"));
+    assert!(drawn.contains("Actually sent: unavailable"));
+    assert!(drawn.contains("Provider-reported model: unavailable"));
+    assert_eq!(app.input, "keep my text");
+    assert_eq!(db.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn pinned_refresh_rejects_blocked_or_stale_scopes_without_resurrecting_drafts() {
+    let mut app = App::new(Default::default(), test_tab().await);
+    input::paste_draft(&mut app, "keep my text".into());
+    let agent = ID::from_bytes("agent-root");
+    let target = ClientTarget::capture(app.active(), agent.clone());
+    let fixture = |app: &App| fixture_snapshot(app, agent.clone());
+    let refresh =
+        |app: &mut App, result| client::install(app, &target, Some(&agent), result, Mode::Require);
+
+    observe(&mut app, Mode::Require);
+    chat(&mut app, KeyCode::BackTab);
+    let mut moved = fixture(&app);
+    moved.defaults.frontier = Snapshot::from([ID::from_bytes("session-tip-2")]);
+    refresh(&mut app, Ok(Some(moved))).unwrap();
+    has(&mut app, "Pending (require): reasoning provider default");
+    let mut edited = fixture(&app);
+    edited.defaults.binding.intent_heads = [ID::from_bytes("intent-2")].into();
+    edited.defaults.frontier = Snapshot::from([ID::from_bytes("session-tip-3")]);
+    refresh(&mut app, Ok(Some(edited))).unwrap();
+    has(&mut app, "Pending: inherit");
+    chat(&mut app, KeyCode::BackTab);
+
+    let mut divergent = fixture(&app);
+    let DefaultIntent::Agreed(previous) = divergent.defaults.intent else {
+        unreachable!()
+    };
+    divergent.defaults.intent = DefaultIntent::Divergent(
+        [
+            (ID::from_bytes("left"), previous),
+            (ID::from_bytes("right"), Default::default()),
+        ]
+        .into(),
+    );
+    let DefaultIntent::Divergent(heads) = &divergent.defaults.intent else {
+        unreachable!()
+    };
+    divergent.defaults.binding.intent_heads = heads.keys().cloned().collect();
+    let Hydration::Divergent(blocked) = refresh(&mut app, Ok(Some(divergent))).unwrap() else {
+        panic!("divergence must not fall back to legacy or enable the composer");
+    };
+    assert_eq!(blocked.rows.len(), 1);
+    assert_eq!(blocked.defaults.binding.intent_heads.len(), 2);
+    assert!(!app.inference.has_observation());
+
+    observe(&mut app, Mode::Require);
+    has(&mut app, "Pending: inherit");
+    chat(&mut app, KeyCode::BackTab);
+    let error = refresh(&mut app, Err(anyhow::anyhow!("blocked cut")))
+        .err()
+        .expect("blocked read must be an error, not legacy");
+    assert_eq!(error.to_string(), "blocked cut");
+    assert!(!app.inference.has_observation());
+
+    let mut foreign = fixture(&app);
+    foreign.defaults.binding.session = ID::from_bytes("foreign-session");
+    assert!(refresh(&mut app, Ok(Some(foreign))).is_err());
+    assert!(matches!(
+        refresh(&mut app, Ok(None)).unwrap(),
+        Hydration::Legacy
+    ));
+
+    let other_agent = ID::from_bytes("same-name-replacement");
+    let stale = fixture(&app);
+    let replacement = ClientTarget::capture(app.active(), other_agent.clone());
+    let fresh = fixture_snapshot(&app, other_agent.clone());
+    client::install(
+        &mut app,
+        &replacement,
+        Some(&other_agent),
+        Ok(Some(fresh)),
+        Mode::Require,
+    )
+    .unwrap();
+    chat(&mut app, KeyCode::BackTab);
+    assert!(matches!(
+        client::install(
+            &mut app,
+            &target,
+            Some(&other_agent),
+            Ok(Some(stale)),
+            Mode::Require
+        )
+        .unwrap(),
+        Hydration::Ignored
+    ));
+    has(&mut app, "Pending (require): reasoning provider default");
+
+    // Even reopening the same database and target cannot reuse an old result.
+    let mut reopened = test_tab().await;
+    reopened.session_db = app.active().session_db.clone();
+    reopened.session_db_id = app.active().session_db_id.clone();
+    app.push_tab(reopened);
+    observe(&mut app, Mode::Require);
+    chat(&mut app, KeyCode::BackTab);
+    assert!(matches!(
+        refresh(&mut app, Err(anyhow::anyhow!("old tab error"))).unwrap(),
+        Hydration::Ignored
+    ));
+    has(&mut app, "Pending (require): reasoning provider default");
+    app.set_active_tab(0);
+    assert_eq!(app.input, "keep my text");
 }
 
 #[tokio::test]

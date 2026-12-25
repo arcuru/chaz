@@ -9,8 +9,8 @@ use chaz_core::{
     agent_db::{AgentDb, AgentDbConfig, AgentMeta, BoundConfigError, create_agent_db},
     inference::{AgentInference, ComposerBinding, Reasoning},
     session::{
-        ConversationError, DefaultIntent, HistoryRead, RecordRef, Session, try_read_meta_from_db,
-        update_meta_on_db,
+        ConversationError, DefaultIntent, EntryType, HistoryRead, RecordRef, RepresentationId,
+        Session, try_read_meta_from_db, update_meta_on_db,
     },
 };
 use eidetica::{
@@ -57,6 +57,7 @@ macro_rules! wire_store {
 }
 
 wire_store!(DescriptorStore, "chaz/conversation-contract:v1");
+wire_store!(ConversationStore, "chaz/conversation:v1");
 wire_store!(PinStore, "chaz/conversation-agent-pins:v1");
 wire_store!(IntentStore, "chaz/conversation-inference-intent:v1");
 wire_store!(SettingsStore, "chaz/fixture-call-settings:v1");
@@ -127,6 +128,15 @@ fn unsupported_capabilities() -> ConversationError {
 
 async fn assert_refuses(history: &HistoryRead<'_>, agent: &ID) {
     let error = history.context().await.expect_err("accepted v2 context");
+    assert_eq!(
+        error.downcast_ref::<ConversationError>(),
+        Some(&unsupported_capabilities()),
+        "{error:#}"
+    );
+    let error = history
+        .has_conversation_paths()
+        .await
+        .expect_err("accepted v2 through ordinary path inspection");
     assert_eq!(
         error.downcast_ref::<ConversationError>(),
         Some(&unsupported_capabilities()),
@@ -212,7 +222,7 @@ async fn assert_refuses_legacy_model_edit(db: &Database, cut: &Snapshot) -> Resu
 }
 
 #[tokio::test]
-async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers() -> Result<()> {
+async fn pinned_client_reads_v2_without_enabling_ordinary_readers_or_writers() -> Result<()> {
     let (instance, mut account) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::with_password("test", PASSWORD),
@@ -225,6 +235,11 @@ async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers()
 
     let legacy = Session::history(&db).await?;
     assert!(Box::pin(legacy.pinned_defaults(&agent)).await?.is_none());
+    assert!(
+        Box::pin(legacy.pinned_client_snapshot(&agent))
+            .await?
+            .is_none()
+    );
     assert_eq!(&db.snapshot().await?, legacy.snapshot());
     assert_eq!(agent.database().snapshot().await?, agent_at_pin);
 
@@ -234,9 +249,23 @@ async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers()
         &reference,
     )
     .await?;
+    let operation = "c52f9d5a-b2be-42e1-8123-16c927f621a6";
     let head = {
-        let txn = db
-            .new_transaction_at(&Snapshot::from([pin.clone()]))
+        let parents = Snapshot::from([pin.clone()]);
+        let txn = db.new_transaction_at(&parents).await?;
+        let (key, body) = atom(json!({
+            "version": 1, "op_id": operation, "branch_id": "fixture", "causal_seq": 1,
+            "observed": { "database": db.root_id(), "frontier": parents },
+            "kind": "Append", "targets": [],
+            "facts": [{ "payload_version": 1,
+                "payload": { "kind": "Input", "sender": "user", "text": "signed question" } }],
+            "outputs": [{ "fact": {"database": db.root_id(), "operation": operation, "index": 0},
+                "view": {"Message": "User"}, "decoder_version": 1 }]
+        }).to_string());
+        txn.get_store::<ConversationStore>("conversation_v1")
+            .await?
+            .0
+            .set(&key, body)
             .await?;
         txn.get_store::<IntentStore>("conversation_inference_intent_v1")
             .await?
@@ -258,6 +287,27 @@ async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers()
     let defaults = Box::pin(history.pinned_defaults(&agent))
         .await?
         .expect("expected pinned defaults");
+    let client = Box::pin(history.pinned_client_snapshot(&agent))
+        .await?
+        .unwrap();
+    assert_eq!(client.defaults, defaults);
+    let [row] = client.rows.as_slice() else {
+        panic!("expected one native display row: {:?}", client.rows);
+    };
+    assert_eq!(
+        (row.sender.as_str(), row.content.as_str()),
+        ("user", "signed question")
+    );
+    assert_eq!(row.kind, EntryType::Message);
+    assert_eq!(
+        row.representation_id,
+        Some(RepresentationId {
+            database: db.root_id().to_string(),
+            operation: operation.into(),
+            index: 0,
+        })
+    );
+    assert_eq!(row.reply_to, None);
     assert_eq!(defaults.frontier, cut);
     assert_eq!(defaults.profile, profile);
     assert_eq!(
@@ -290,7 +340,7 @@ async fn pinned_defaults_reads_v2_without_enabling_ordinary_readers_or_writers()
     instance
         .demote_to_unverified(db.root_id(), &cut.tips()[0])
         .await?;
-    let error = history.pinned_defaults(&agent).await.unwrap_err();
+    let error = history.pinned_client_snapshot(&agent).await.unwrap_err();
     assert!(
         error
             .to_string()
@@ -329,9 +379,9 @@ async fn pinned_defaults_rejects_unsupported_descriptors_and_invalid_bindings() 
                 Some((&pin, &reference))
             );
         }
-        let error = Box::pin(history.pinned_defaults(&agent))
+        let error = Box::pin(history.pinned_client_snapshot(&agent))
             .await
-            .expect_err("unsupported descriptor must not project defaults");
+            .expect_err("unsupported descriptor must not project a client snapshot");
         assert!(
             matches!(
                 error.downcast_ref(),
@@ -374,7 +424,7 @@ async fn pinned_defaults_rejects_unsupported_descriptors_and_invalid_bindings() 
     let orphan = txn.commit().await?;
     let error = Session::history(&db)
         .await?
-        .pinned_defaults(&agent)
+        .pinned_client_snapshot(&agent)
         .await
         .unwrap_err();
     assert!(

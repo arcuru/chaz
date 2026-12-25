@@ -6,7 +6,7 @@ use crate::{
             pins,
             staging::{stage_pinned_descriptor, stage_settings_descriptor},
         },
-        history::{DefaultIntent, PinnedDefaults},
+        history::{DefaultIntent, PinnedClientSnapshot, PinnedDefaults},
         update_meta_on_db,
     },
 };
@@ -17,6 +17,17 @@ async fn read(db: &Database, at: &Snapshot, agent: &AgentDb) -> anyhow::Result<P
     Box::pin(history.pinned_defaults(agent))
         .await?
         .context("expected pinned defaults")
+}
+
+async fn client(
+    db: &Database,
+    at: &Snapshot,
+    agent: &AgentDb,
+) -> anyhow::Result<PinnedClientSnapshot> {
+    let history = Box::pin(Session::history_at(db, at)).await?;
+    Box::pin(history.pinned_client_snapshot(agent))
+        .await?
+        .context("expected pinned client snapshot")
 }
 
 async fn profiled(instance: &Instance, name: &str, model: &str) -> anyhow::Result<AgentDb> {
@@ -81,6 +92,18 @@ async fn pinned_defaults_keep_old_cut_and_ignore_unrelated_writes() -> anyhow::R
     .await;
     let old = Snapshot::from([edit.clone()]);
     let original = Box::pin(read(&db, &old, &first)).await?;
+    let early_client = Box::pin(client(&db, &old, &first)).await?;
+    assert_eq!(early_client.defaults, original);
+    let [row] = early_client.rows.as_slice() else {
+        anyhow::bail!("expected one display row at the old cut");
+    };
+    assert_eq!(
+        (row.sender.as_str(), row.content.as_str()),
+        ("user", "hello")
+    );
+    assert_eq!(row.kind, EntryType::Message);
+    assert!(row.representation_id.is_some());
+    assert_eq!(row.reply_to, None);
     assert_eq!(original.frontier, old);
     assert_eq!(original.binding.session, *db.root_id());
     assert_eq!(original.binding.agent, first.id());
@@ -128,7 +151,21 @@ async fn pinned_defaults_keep_old_cut_and_ignore_unrelated_writes() -> anyhow::R
     let after = db.snapshot().await?;
     let agent_after = first.database().snapshot().await?;
     let other_after = other.database().snapshot().await?;
-    let current = Box::pin(read(&db, &after, &first)).await?;
+    let PinnedClientSnapshot {
+        defaults: current,
+        rows: later_rows,
+    } = Box::pin(client(&db, &after, &first)).await?;
+    assert_eq!(current.frontier, after);
+    assert_eq!(later_rows.len(), 3);
+    assert_eq!(&later_rows[..1], &early_client.rows);
+    assert_eq!(
+        later_rows
+            .iter()
+            .map(|row| row.representation_id.as_ref().expect("native row"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
     assert_eq!(current.binding.pin, new_pin);
     assert_eq!(current.binding.intent_heads, [later_edit].into());
     assert_eq!(current.profile, cfg.inference.unwrap());
@@ -139,7 +176,11 @@ async fn pinned_defaults_keep_old_cut_and_ignore_unrelated_writes() -> anyhow::R
         value.by_alias["flash"].reasoning,
         Some(Effort(ReasoningEffort::None))
     );
-    let reopened = Box::pin(read(&db, &old, &first)).await?;
+    let PinnedClientSnapshot {
+        defaults: reopened,
+        rows: reopened_rows,
+    } = Box::pin(client(&db, &old, &first)).await?;
+    assert_eq!(reopened_rows, early_client.rows);
     assert_eq!(reopened, original);
     assert_eq!(
         reopened.profile.candidate("o").unwrap().wire_model,
@@ -195,7 +236,11 @@ async fn pinned_defaults_preserve_equal_heads_and_show_divergent_alternatives() 
     .await;
     let joined = db.snapshot().await?;
     let agent_before = agent.database().snapshot().await?;
-    let projected = Box::pin(read(&db, &joined, &agent)).await?;
+    let PinnedClientSnapshot {
+        defaults: projected,
+        rows,
+    } = Box::pin(client(&db, &joined, &agent)).await?;
+    assert_eq!(rows.len(), 3, "a conflict still has a validated display");
     assert_eq!(
         projected.binding.intent_heads,
         [right.clone(), changed.clone()].into()

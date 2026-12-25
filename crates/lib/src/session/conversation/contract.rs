@@ -53,12 +53,12 @@ pub struct Descriptor {
     pub legacy: LegacyBoundary,
 }
 
-/// Only the uncached defaults projection admits v2 in production. Ordinary
+/// Only the uncached client projection admits v2 in production. Ordinary
 /// inspection is also used to authorize staging at the writer's parents.
 #[derive(Clone, Copy)]
 pub(super) enum Reader {
     Ordinary,
-    PinnedDefaults,
+    PinnedClient,
 }
 
 impl Descriptor {
@@ -67,7 +67,7 @@ impl Descriptor {
     }
 
     fn check(&self, reader: Reader) -> Result<()> {
-        if matches!(reader, Reader::PinnedDefaults) && !self.alias_call_settings() {
+        if matches!(reader, Reader::PinnedClient) && !self.alias_call_settings() {
             return Err(ConversationError::Unsupported(
                 "expected pinned alias-call-settings-v2 descriptor".into(),
             ));
@@ -91,7 +91,7 @@ impl Descriptor {
                 supported.insert(FENCED_COMPACTION.into());
             } else if self.pinned_executions() {
                 supported.insert(PINNED_EXECUTIONS.into());
-                if (matches!(reader, Reader::PinnedDefaults) || cfg!(test))
+                if (matches!(reader, Reader::PinnedClient) || cfg!(test))
                     && self.alias_call_settings()
                 {
                     supported.insert(ALIAS_CALL_SETTINGS.into());
@@ -312,7 +312,7 @@ pub(super) async fn inspect_for(
                 let desc: Descriptor = atom::decode_v1(&text)?;
                 match reader {
                     Reader::Ordinary => desc.require_supported()?,
-                    Reader::PinnedDefaults => desc.check(reader)?,
+                    Reader::PinnedClient => desc.check(reader)?,
                 }
                 let parents = ancestry.prefix(&Snapshot::from(entry.parents()?))?;
                 if desc.legacy.database != db.root_id().to_string()

@@ -52,6 +52,14 @@ pub struct PinnedDefaults {
     pub intent: DefaultIntent,
 }
 
+/// Display and next-answer defaults at the same verified Session cut. Rows
+/// retain ConversationStore identity and reply cues; they are not raw entries.
+#[derive(Debug)]
+pub struct PinnedClientSnapshot {
+    pub rows: Vec<DisplayRow>,
+    pub defaults: PinnedDefaults,
+}
+
 /// Divergent signed heads have no implicit winner.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DefaultIntent {
@@ -196,6 +204,7 @@ impl SessionContextView {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub struct DisplayRow {
     pub sender: String,
     pub content: String,
@@ -500,6 +509,26 @@ impl HistoryRead<'_> {
         &self,
         agent: &crate::agent_db::AgentDb,
     ) -> anyhow::Result<Option<PinnedDefaults>> {
+        Ok(Box::pin(self.pinned_projection(agent, false))
+            .await?
+            .map(|snapshot| snapshot.defaults))
+    }
+
+    /// Read validated display rows and defaults for the addressed Agent. Only
+    /// legacy history returns `None`; an unsupported or invalid cut fails.
+    /// No ordinary history or execution path is enabled by this read.
+    pub async fn pinned_client_snapshot(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+    ) -> anyhow::Result<Option<PinnedClientSnapshot>> {
+        Box::pin(self.pinned_projection(agent, true)).await
+    }
+
+    async fn pinned_projection(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+        include_display: bool,
+    ) -> anyhow::Result<Option<PinnedClientSnapshot>> {
         use anyhow::Context;
         use conversation::ConversationError;
 
@@ -508,11 +537,17 @@ impl HistoryRead<'_> {
             return Ok(None);
         }
         let root = agent.id();
-        let (pin, reference, heads) = Box::pin(conversation::defaults_at(
+        let conversation::PinnedRead {
+            pin,
+            reference,
+            heads,
+            rows,
+        } = Box::pin(conversation::pinned_at(
             self.database,
             &self.snapshot,
             &self.txn,
             &root,
+            include_display,
         ))
         .await?;
         let profile = agent
@@ -536,11 +571,14 @@ impl HistoryRead<'_> {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(Some(PinnedDefaults {
-            binding,
-            frontier: self.snapshot.clone(),
-            profile,
-            intent,
+        Ok(Some(PinnedClientSnapshot {
+            rows,
+            defaults: PinnedDefaults {
+                binding,
+                frontier: self.snapshot.clone(),
+                profile,
+                intent,
+            },
         }))
     }
 
