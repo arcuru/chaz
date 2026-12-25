@@ -42,6 +42,24 @@ enum Format {
     ConversationV1(Box<OnceCell<conversation::ConversationRead>>),
 }
 
+/// Defaults for the next ordinary answer, not an accepted input or a claim
+/// about executor availability. Kept behind the alias-settings fixture gate.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PinnedDefaults {
+    pub(super) binding: crate::inference::ComposerBinding,
+    pub(super) frontier: Snapshot,
+    pub(super) profile: crate::inference::AgentInference,
+    pub(super) intent: DefaultIntent,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DefaultIntent {
+    Agreed(conversation::intent::Value),
+    Divergent(std::collections::BTreeMap<ID, conversation::intent::Value>),
+}
+
 /// Origin of a context row. A virtual summary refers to the compact command
 /// result, not an invented entry row or an equal-looking historical message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,6 +484,58 @@ impl HistoryRead<'_> {
             .await?
             .context("missing fixture conversation")?
             .fixture_settings_activation()
+    }
+
+    /// Project settings at this verified Session cut using the addressed
+    /// Agent handle. Only a legacy cut has no projection; a blocked pinned
+    /// read must not start a draft using legacy model fields.
+    #[cfg(test)]
+    pub(super) async fn pinned_defaults(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+    ) -> anyhow::Result<Option<PinnedDefaults>> {
+        use anyhow::Context;
+        use conversation::{ConversationError, intent};
+
+        if matches!(self.format, Format::Legacy) {
+            return Ok(None);
+        }
+        if self.database.backend()?.local_engine().is_some() {
+            self.database.current_permission().await?;
+        }
+        Box::pin(self.fixture_settings_activation()).await?;
+        let root = agent.id();
+        let (pin, reference) = Box::pin(self.agent_pin(&root))
+            .await?
+            .context("missing Agent pin at this Session frontier")?;
+        let profile = agent
+            .read_config_ref(reference)
+            .await?
+            .inference
+            .context("missing pinned profile")?;
+        let heads = Box::pin(intent::read_at(self.database, &self.snapshot, &root)).await?;
+        for value in heads.alternatives().values() {
+            value.validate_selection(&profile, None)?;
+        }
+        let binding = crate::inference::ComposerBinding {
+            session: self.database.root_id().clone(),
+            agent: root,
+            pin: pin.clone(),
+            intent_heads: heads.alternatives().keys().cloned().collect(),
+        };
+        let intent = match heads.agreed() {
+            Ok(value) => DefaultIntent::Agreed(value),
+            Err(ConversationError::IdentityConflict(_)) => {
+                DefaultIntent::Divergent(heads.into_alternatives())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(PinnedDefaults {
+            binding,
+            frontier: self.snapshot.clone(),
+            profile,
+            intent,
+        }))
     }
 
     /// Reconstruct only the choice, not permission to run or retry. The input

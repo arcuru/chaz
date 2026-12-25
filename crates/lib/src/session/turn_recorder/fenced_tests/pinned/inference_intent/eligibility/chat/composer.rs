@@ -1,5 +1,5 @@
 use super::*;
-use crate::inference::{Composer, ComposerBinding};
+use crate::{inference::Composer, session::history::DefaultIntent};
 
 #[tokio::test]
 async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -> anyhow::Result<()>
@@ -29,24 +29,20 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
     let before = db.snapshot().await?;
     let agent_before = agent.database().snapshot().await?;
     let history = Box::pin(Session::history_at(&db, &before)).await?;
-    let (pin, reference) = Box::pin(history.agent_pin(&id))
+    let observed = Box::pin(history.pinned_defaults(&agent))
         .await?
-        .context("missing fixture pin")?;
-    let cfg = agent.read_config_ref(reference).await?;
-    let profile = cfg.inference.as_ref().context("missing fixture profile")?;
-    let heads = Box::pin(intent::read_at(&db, &before, &id)).await?;
-    let binding = ComposerBinding {
-        session: db.root_id().clone(),
-        agent: id.clone(),
-        pin: pin.clone(),
-        intent_heads: heads.alternatives().keys().cloned().collect(),
+        .context("missing pinned defaults")?;
+    let binding = &observed.binding;
+    let profile = &observed.profile;
+    let DefaultIntent::Agreed(defaults) = observed.intent else {
+        anyhow::bail!("expected agreed defaults");
     };
     assert_eq!(binding.intent_heads, [default_edit].into());
-    let defaults = heads.agreed()?;
+    assert_eq!(observed.frontier, before);
     let view = defaults.intent();
     let mut composer = Composer::new(binding.clone(), Mode::Require);
     {
-        let mut draft = composer.observe(&binding, profile, &view)?;
+        let mut draft = composer.observe(binding, profile, &view)?;
         assert!(draft.pending().is_none());
         assert_eq!(draft.next_default().alias.id, "flash");
         assert_eq!(draft.next_default().candidate_preference, Some("o"));
@@ -63,7 +59,7 @@ async fn pinned_fixture_composer_writes_only_the_submitted_one_answer_choice() -
     }
     composer.clear();
     let expected = {
-        let mut draft = composer.observe(&binding, profile, &view)?;
+        let mut draft = composer.observe(binding, profile, &view)?;
         assert!(draft.pending().is_none());
         draft.select_candidate(Some("t"))?;
         draft.cycle_reasoning();

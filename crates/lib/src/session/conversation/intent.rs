@@ -50,6 +50,10 @@ impl Heads {
         &self.0
     }
 
+    pub(in crate::session) fn into_alternatives(self) -> BTreeMap<ID, Value> {
+        self.0
+    }
+
     pub(in crate::session) fn agreed(&self) -> Result<Value> {
         let mut values = self.0.values();
         let value = values.next().cloned().unwrap_or_default();

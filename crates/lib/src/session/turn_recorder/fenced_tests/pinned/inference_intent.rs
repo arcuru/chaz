@@ -13,6 +13,7 @@ use crate::{
     },
 };
 
+mod defaults_read;
 #[cfg(unix)]
 mod eligibility;
 
