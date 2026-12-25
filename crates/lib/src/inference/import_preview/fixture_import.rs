@@ -4,9 +4,12 @@
 use anyhow::{Context, ensure};
 use eidetica::{Database, Snapshot};
 
-use super::{AgentDbConfig, Config, Mapping, Preview, Selection, preview};
+use super::{
+    AgentDb, AgentDbConfig, Config, Mapping, Preview, Selection, preview, project,
+    require_agent_cut, require_target_root,
+};
 use crate::{
-    agent_db::{AgentDb, CONFIG_STORE},
+    agent_db::CONFIG_STORE,
     agent_record::{self, Stored},
     session::RecordRef,
 };
@@ -32,11 +35,8 @@ impl Review {
         selection: &Selection<'_>,
     ) -> anyhow::Result<Self> {
         let (config, observed) = observe_target(agent, selection).await?;
-        let Preview::NeedsReview(mapping) = preview(source, &config, selection, None)
-            .map_err(|why| anyhow::anyhow!("portable Agent preview refused: {why:?}"))?
-        else {
-            anyhow::bail!("expected an unconfirmed portable Agent preview");
-        };
+        let (mapping, _) = project(source, &config, selection)
+            .map_err(|why| anyhow::anyhow!("portable Agent preview refused: {why:?}"))?;
         Ok(Self { observed, mapping })
     }
 
@@ -59,12 +59,14 @@ async fn observe_target(
     agent: &AgentDb,
     selection: &Selection<'_>,
 ) -> anyhow::Result<(AgentDbConfig, RecordRef)> {
-    ensure!(
-        agent.id() == *selection.agent_root,
-        "wrong target Agent root"
-    );
+    require_target_root(agent, selection)
+        .map_err(|_| anyhow::anyhow!("wrong target Agent root"))?;
     let at = local_cut(agent.database()).await?;
-    Ok(agent.read_config_bound(&at).await?)
+    let observed = agent.read_config_bound(&at).await?;
+    require_agent_cut(agent, &at)
+        .await
+        .map_err(|why| anyhow::anyhow!("portable Agent preview refused: {why:?}"))?;
+    Ok(observed)
 }
 
 async fn apply(

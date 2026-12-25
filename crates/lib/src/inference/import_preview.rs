@@ -1,32 +1,44 @@
 //! Offline preview of a single, operator-selected legacy route. No activation or write path.
 
-use eidetica::entry::ID;
+use eidetica::{
+    Snapshot,
+    database::DatabaseKey,
+    entry::ID,
+    state::{ReadScope, StateReader},
+};
 use serde::Serialize;
 
 use super::{AgentInference, Alias, Candidate, Dialect, InferenceConfig, Reasoning};
 use crate::{
-    agent_db::AgentDbConfig,
+    agent_db::{AgentDb, AgentDbConfig},
     backends::BackendManager,
     config::{Backend, Config, Model, ModelApi, ReasoningFormat, ReasoningSummary},
+    db_kind::{KIND_AGENT, read_marker_at},
 };
 
 /// All labels in the preview are supplied explicitly as public identifiers. No labels
 /// are harvested from unrelated config, and this API does not take raw YAML or paths.
-struct Selection<'a> {
-    source_peer: &'a str,
-    agent_root: &'a ID,
-    legacy_backend: &'a str,
-    wire_model: &'a str,
-    backend_id: &'a str,
-    alias_id: &'a str,
-    alias_label: &'a str,
-    candidate_id: &'a str,
+pub struct Selection<'a> {
+    pub source_peer: &'a str,
+    pub agent_root: &'a ID,
+    pub legacy_backend: &'a str,
+    pub wire_model: &'a str,
+    pub backend_id: &'a str,
+    pub alias_id: &'a str,
+    pub alias_label: &'a str,
+    pub candidate_id: &'a str,
 }
 
+/// A refusal code with no underlying storage or configuration diagnostics.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Refusal {
+pub enum Refusal {
     InvalidPublicIdentity,
+    WrongAgentRoot,
+    AgentSnapshotUnavailable,
+    AgentNeedsSingleTip,
+    NotAgentDatabase,
+    AgentConfigUnavailable,
     RootAgentDefinitions,
     MissingBackend,
     AmbiguousBackend,
@@ -37,12 +49,13 @@ enum Refusal {
     UnsupportedSummaryOmission,
     InvalidProfile,
     ExistingProfileConflict,
+    #[cfg(test)]
     ReviewedMappingChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ReviewRequirement {
+pub enum ReviewRequirement {
     ChooseUnspecifiedAgentModel,
     ConfirmImplicitBackend,
     ConfirmProviderDefault,
@@ -51,7 +64,7 @@ enum ReviewRequirement {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Unknown {
+pub enum Unknown {
     OtherSupportedEfforts,
     ContextWindow,
     MaxOutput,
@@ -62,17 +75,18 @@ enum Unknown {
 /// A review artifact, not a persisted config or evidence of source identity or binding.
 /// Only the existing validated `AgentInference` type represents the candidate profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Mapping {
-    version: u32,
-    source_peer: String,
-    agent_root: ID,
-    legacy_backend: String,
-    profile: AgentInference,
-    review: Vec<ReviewRequirement>,
-    unknown: Vec<Unknown>,
-    requires_local_endpoint_and_secret_confirmation: bool,
+pub struct Mapping {
+    pub version: u32,
+    pub source_peer: String,
+    pub agent_root: ID,
+    pub legacy_backend: String,
+    pub profile: AgentInference,
+    pub review: Vec<ReviewRequirement>,
+    pub unknown: Vec<Unknown>,
+    pub requires_local_endpoint_and_secret_confirmation: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Preview {
@@ -115,6 +129,61 @@ impl Selection<'_> {
     }
 }
 
+/// Observe the explicitly selected legacy route on a local Agent database.
+/// `actor` must have Eidetica Read access at the current verified cut. The
+/// database handle selects the target; the supplied key selects the reader.
+/// This neither runs verification nor opens a provider, changes an Agent, or
+/// confirms an import. The source label is supplied by the caller, not attested.
+pub async fn observe(
+    source: &Config,
+    target: &AgentDb,
+    actor: &DatabaseKey,
+    selection: &Selection<'_>,
+) -> Result<Mapping, Refusal> {
+    selection.validate()?;
+    require_target_root(target, selection)?;
+    let db = target.database();
+    let instance = db
+        .instance()
+        .map_err(|_| Refusal::AgentSnapshotUnavailable)?;
+    // Unlike Database::snapshot/current_permission, capture neither promotes
+    // pending entries nor honors a diagnostic unverified view of the handle.
+    let cut = StateReader::new(&instance, actor)
+        .capture(db.root_id(), ReadScope::Verified)
+        .await
+        .map_err(|_| Refusal::AgentSnapshotUnavailable)?;
+    let at = cut.snapshot();
+    require_agent_cut(target, at).await?;
+    let record = target
+        .config_record_at(at)
+        .await
+        .map_err(|_| Refusal::AgentConfigUnavailable)?;
+    let config =
+        AgentDb::decode_config_record(record).map_err(|_| Refusal::AgentConfigUnavailable)?;
+    project(source, &config, selection).map(|(mapping, _)| mapping)
+}
+
+fn require_target_root(target: &AgentDb, selection: &Selection<'_>) -> Result<(), Refusal> {
+    if target.database().root_id() != selection.agent_root {
+        return Err(Refusal::WrongAgentRoot);
+    }
+    Ok(())
+}
+
+async fn require_agent_cut(target: &AgentDb, at: &Snapshot) -> Result<(), Refusal> {
+    if at.tips().len() != 1 {
+        return Err(Refusal::AgentNeedsSingleTip);
+    }
+    if !read_marker_at(target.database(), at)
+        .await
+        .is_ok_and(|(kind, _)| kind == KIND_AGENT)
+    {
+        return Err(Refusal::NotAgentDatabase);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn preview(
     config: &Config,
     agent: &AgentDbConfig,
@@ -126,12 +195,30 @@ fn preview(
 
 // The local confirmation boundary must use the same uniquely selected backend
 // as the portable preview, not resolve a second route by a provider label.
+#[cfg(test)]
 fn preview_selected<'a>(
     config: &'a Config,
     agent: &AgentDbConfig,
     selection: &Selection<'_>,
     reviewed: Option<&Mapping>,
 ) -> Result<(Preview, &'a Backend), Refusal> {
+    let (mapping, backend) = project(config, agent, selection)?;
+    // Bind approval to the exact portable projection, not to a raw YAML digest.
+    // Changed private connection details are explicitly outside this comparison.
+    let preview = match reviewed {
+        None => Preview::NeedsReview(mapping),
+        Some(reviewed) if *reviewed != mapping => return Err(Refusal::ReviewedMappingChanged),
+        Some(_) if agent.inference.is_some() => Preview::Unchanged(mapping),
+        Some(_) => Preview::Proposed(mapping),
+    };
+    Ok((preview, backend))
+}
+
+fn project<'a>(
+    config: &'a Config,
+    agent: &AgentDbConfig,
+    selection: &Selection<'_>,
+) -> Result<(Mapping, &'a Backend), Refusal> {
     selection.validate()?;
     // The legacy runner refuses this competing Agent config source at startup.
     if config
@@ -179,15 +266,7 @@ fn preview_selected<'a>(
         unknown,
         requires_local_endpoint_and_secret_confirmation: true,
     };
-    // Bind approval to the exact portable projection, not to a raw YAML digest.
-    // Changed private connection details are explicitly outside this comparison.
-    let preview = match reviewed {
-        None => Preview::NeedsReview(mapping),
-        Some(reviewed) if *reviewed != mapping => return Err(Refusal::ReviewedMappingChanged),
-        Some(_) if agent.inference.is_some() => Preview::Unchanged(mapping),
-        Some(_) => Preview::Proposed(mapping),
-    };
-    Ok((preview, backend))
+    Ok((mapping, backend))
 }
 
 fn review_saved_route(
@@ -315,7 +394,11 @@ fn portable_profile(
     Ok((profile, review, unknown))
 }
 
+#[cfg(test)]
 mod fixture_import;
+#[cfg(test)]
 mod private_import;
+#[cfg(test)]
 mod session;
+#[cfg(test)]
 mod tests;

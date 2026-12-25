@@ -754,11 +754,7 @@ impl AgentDb {
         if self.database.backend()?.local_engine().is_some() {
             self.database.current_permission().await?;
         }
-        let txn = self.database.new_transaction_at(at).await?;
-        let record = Stored::read_in(&txn, CONFIG_STORE)
-            .await
-            .map_err(BoundConfigError::record)?
-            .ok_or(BoundConfigError::Missing)?;
+        let record = self.config_record_at(at).await?;
         let reference = RecordRef {
             database: self.id().to_string(),
             frontier: at.clone(),
@@ -768,11 +764,25 @@ impl AgentDb {
             member: None,
             format: 1,
         };
+        Ok((Self::decode_config_record(record)?, reference))
+    }
+
+    // Only for callers that have already authorized the exact accepted cut.
+    // Unlike config_in, this must not turn a missing record into defaults.
+    pub(crate) async fn config_record_at(&self, at: &Snapshot) -> Result<Stored, BoundConfigError> {
+        let txn = self.database.new_transaction_at(at).await?;
+        Stored::read_in(&txn, CONFIG_STORE)
+            .await
+            .map_err(BoundConfigError::record)?
+            .ok_or(BoundConfigError::Missing)
+    }
+
+    pub(crate) fn decode_config_record(record: Stored) -> Result<AgentDbConfig, BoundConfigError> {
         let cfg = record
             .decode(CONFIG_STORE)
             .map_err(BoundConfigError::record)?;
         crate::agent_bundle::validate(&cfg).map_err(BoundConfigError::record)?;
-        Ok((cfg, reference))
+        Ok(cfg)
     }
 
     /// Read exactly the referenced config revision, or fail.

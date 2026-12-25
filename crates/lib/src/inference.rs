@@ -13,8 +13,7 @@ pub use compose::*;
 pub use resolve::*;
 pub use submission::*;
 
-#[cfg(test)]
-mod import_preview;
+pub mod import_preview;
 #[cfg(test)]
 pub(crate) mod selection_tests;
 
