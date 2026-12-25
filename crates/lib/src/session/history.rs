@@ -522,7 +522,9 @@ impl HistoryRead<'_> {
             .await?)
     }
 
-    pub(super) fn require_legacy(&self) -> anyhow::Result<()> {
+    /// Refuse nonlegacy format traces at this read's selected frontier,
+    /// even if the conversation descriptor is missing or unsupported.
+    pub fn require_legacy(&self) -> anyhow::Result<()> {
         require_legacy_format(matches!(self.format, Format::ConversationV1(_)))
     }
 
