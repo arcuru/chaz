@@ -8,18 +8,21 @@ use chaz_core::inference::{
     AgentInference, Composer, ComposerBinding, Draft, Intent, Mode, Preference, Reasoning,
 };
 use chaz_core::session::{CallId, parse_mentions};
-use eidetica::entry::ID;
+use eidetica::{Snapshot, entry::ID};
 
 use super::{App, TuiMode};
 
+mod models;
 #[cfg(test)]
 mod tests;
+pub(super) use models::{model_row_count, models_key, models_rows, scoped_models};
 
 #[cfg_attr(test, derive(Clone))]
 struct Observation {
     incarnation: u64,
     target_name: String,
     binding: ComposerBinding,
+    frontier: Snapshot,
     profile: AgentInference,
     default_alias: Option<String>,
     by_alias: HashMap<String, (Option<String>, Option<Reasoning>)>,
@@ -45,10 +48,21 @@ struct RecordedSend {
 #[derive(Default)]
 pub(super) struct State {
     observation: Option<Observation>,
+    pending: Pending,
+    models: Option<models::Editor>,
+}
+
+#[derive(Clone, Default)]
+struct Pending {
     composer: Option<Composer>,
+    defaults: Option<models::DefaultEdit>,
 }
 
 impl State {
+    pub(super) fn has_observation(&self) -> bool {
+        self.observation.is_some()
+    }
+
     // There is intentionally no production observation feed yet. Invalidate
     // at installation, even when multiple updates arrive before the next draw.
     #[cfg(test)]
@@ -65,7 +79,12 @@ impl State {
     }
 
     pub(super) fn clear_pending(&mut self) {
-        self.composer = None;
+        self.pending = Pending::default();
+        self.close_models();
+    }
+
+    pub(super) fn close_models(&mut self) {
+        self.models = None;
     }
 
     pub(super) fn retain_target(&mut self, incarnation: u64, agent: Option<&ID>) {
@@ -79,26 +98,16 @@ impl State {
     }
 
     fn draft(&mut self) -> Option<Draft<'_>> {
-        let obs = self.observation.as_ref()?;
+        self.pending.draft(self.observation.as_ref()?)
+    }
+}
+
+impl Pending {
+    fn draft<'a>(&'a mut self, obs: &'a Observation) -> Option<Draft<'a>> {
+        let intent = obs.intent(self.defaults.as_ref());
         let composer = self
             .composer
             .get_or_insert_with(|| Composer::new(obs.binding.clone(), obs.mode));
-        let intent = Intent {
-            alias: obs.default_alias.as_deref(),
-            by_alias: obs
-                .by_alias
-                .iter()
-                .map(|(alias, (candidate, reasoning))| {
-                    (
-                        alias.as_str(),
-                        Preference {
-                            candidate: candidate.as_deref(),
-                            reasoning: *reasoning,
-                        },
-                    )
-                })
-                .collect(),
-        };
         composer.observe(&obs.binding, &obs.profile, &intent).ok()
     }
 }
@@ -119,6 +128,14 @@ fn editable(app: &App) -> bool {
 }
 
 pub(super) fn reconcile(app: &mut App) {
+    if app.mode == TuiMode::Settings(super::SettingsScope::Session)
+        && !app.scoped_models_seen
+        && app.inference.has_observation()
+    {
+        app.scoped_models_seen = true;
+        app.session_models_cursor = 0;
+        app.scroll.session_models = 0;
+    }
     let Some(obs) = &app.inference.observation else {
         app.inference.clear_pending();
         return;
@@ -149,7 +166,10 @@ pub(super) fn cycle(app: &mut App) {
 }
 
 pub(super) fn cancel(app: &mut App) -> bool {
-    if editable(app) && app.inference.draft().is_some_and(|d| d.pending().is_some()) {
+    if editable(app)
+        && (app.inference.pending.defaults.is_some()
+            || app.inference.draft().is_some_and(|d| d.pending().is_some()))
+    {
         app.inference.clear_pending();
         true
     } else {
@@ -165,21 +185,13 @@ fn reasoning(choice: Option<Reasoning>) -> &'static str {
     }
 }
 
-pub(super) fn status(app: &mut App) -> Option<[String; 4]> {
+pub(super) fn status(app: &mut App) -> Option<Vec<String>> {
     reconcile(app);
     if app.overlay.is_some() || app.has_pending_approval() {
         return None;
     }
     let draft = app.inference.draft()?;
-    let next = draft.next_default();
-    let mut default = format!(
-        "Next default: reasoning {} · alias {}",
-        reasoning(Some(next.reasoning)),
-        next.alias.id
-    );
-    if let Some(candidate) = next.candidate_preference {
-        default.push_str(&format!(" · prefer {candidate}"));
-    }
+    let inherited_alias = draft.next_default().alias.id.clone();
     let pending = match draft.pending() {
         None => "Pending: inherit".into(),
         Some(request) => {
@@ -201,6 +213,22 @@ pub(super) fn status(app: &mut App) -> Option<[String; 4]> {
         }
     };
     let obs = app.inference.observation.as_ref()?;
+    let alias = obs.profile.alias(
+        obs.default_alias
+            .as_deref()
+            .unwrap_or(obs.profile.default_alias()),
+    )?;
+    let preference = obs.preference(&alias.id);
+    let mut default = format!(
+        "Next default: reasoning {} · alias {}",
+        reasoning(Some(
+            preference.reasoning.unwrap_or(alias.default_reasoning)
+        )),
+        alias.id,
+    );
+    if let Some(candidate) = preference.candidate {
+        default.push_str(&format!(" · prefer {candidate}"));
+    }
     let recorded = obs
         .recorded
         .as_ref()
@@ -234,5 +262,14 @@ pub(super) fn status(app: &mut App) -> Option<[String; 4]> {
             )
         },
     );
-    Some([pending, default, sent, provider])
+    let mut rows = vec![pending];
+    if app.inference.pending.defaults.is_some() {
+        let mut staged = "Session defaults staged locally · not applied".to_string();
+        if inherited_alias != alias.id {
+            staged.push_str(&format!(" · alias {inherited_alias}"));
+        }
+        rows.push(staged);
+    }
+    rows.extend([default, sent, provider]);
+    Some(rows)
 }

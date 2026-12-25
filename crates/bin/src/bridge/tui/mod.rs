@@ -847,6 +847,9 @@ pub(super) struct App {
     /// scope `Enter` opens the picker for. Clamped to live length
     /// each render.
     pub(super) session_models_cursor: usize,
+    // Once this Settings visit has seen a scoped observation, losing it must
+    // not reinterpret the same button or cursor as a legacy write target.
+    scoped_models_seen: bool,
     /// Sub-cursor inside the Peer → MCP list. Clamped to live length
     /// each render; persists across category switches.
     pub(super) peer_mcp_cursor: usize,
@@ -987,6 +990,7 @@ impl App {
             branch_fixture: None,
             peer_mcp_cursor: 0,
             session_models_cursor: 0,
+            scoped_models_seen: false,
             session_agents_cursor: 0,
             settings_prompt: None,
             settings_picker: None,
@@ -1018,6 +1022,8 @@ impl App {
         self.settings_reader = SettingsReader::default();
         self.settings_list_area = None;
         self.field_sheet = None;
+        self.scoped_models_seen = false;
+        self.inference.close_models();
         self.settings_return = Some(from);
         self.settings_focus = SettingsFocus::Category;
         self.mode = TuiMode::Settings(scope);
@@ -1031,6 +1037,8 @@ impl App {
         // Drop any transient Settings sub-state so re-entry starts clean.
         self.agent_diff = None;
         self.field_sheet = None;
+        self.scoped_models_seen = false;
+        self.inference.close_models();
         self.settings_reader = SettingsReader::default();
         self.settings_list_area = None;
         self.click_regions.clear();
@@ -2106,6 +2114,22 @@ fn handle_chat_action(
         app.operations.notice = Some("This action is unavailable in a path Session".into());
         return;
     }
+    // The palette can request the legacy picker directly. For a scoped
+    // Session redirect it to the local editor, never to catalog discovery.
+    let action = match action {
+        ChatAction::OpenModelPicker { ref scope }
+            if !matches!(scope, ModelPickerScope::AgentGlobal(_))
+                && (app.inference.has_observation()
+                    || (app.mode == TuiMode::Settings(SettingsScope::Session)
+                        && app.scoped_models_seen)) =>
+        {
+            if app.mode != TuiMode::Chat {
+                return;
+            }
+            ChatAction::OpenModelsSettings
+        }
+        action => action,
+    };
     match action {
         ChatAction::CopyCommandResult => {
             if let Some(text) = app.current().and_then(Tab::last_command_result) {

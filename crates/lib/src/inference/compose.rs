@@ -37,6 +37,7 @@ pub enum ComposerError {
     UnknownSelection,
 }
 
+#[derive(Clone)]
 pub struct Composer {
     binding: ComposerBinding,
     mode: Mode,
@@ -105,6 +106,14 @@ impl Draft<'_> {
         &self.next_default
     }
 
+    pub fn mode(&self) -> Mode {
+        self.composer.mode
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.composer.mode = mode;
+    }
+
     pub fn pending(&self) -> Option<CallRequest<'_>> {
         let alias = self.composer.alias.as_deref();
         let candidate = self.composer.candidate.as_deref();
@@ -127,13 +136,13 @@ impl Draft<'_> {
                 .ok_or(ComposerError::UnknownSelection)?,
             None => self.next_default.alias,
         };
-        self.composer.alias = id.map(str::to_owned);
-        if let Some(candidate) = &self.composer.candidate
-            && check_candidate(alias, candidate).is_err()
-        {
+        // Even shared candidates and supported efforts were chosen for the
+        // old alias. Don't silently transfer explicit fields to a new model.
+        if alias.id != self.selected_alias().id {
             self.composer.candidate = None;
+            self.composer.reasoning = None;
         }
-        self.clear_unsupported_reasoning();
+        self.composer.alias = id.map(str::to_owned);
         Ok(())
     }
 
@@ -149,6 +158,50 @@ impl Draft<'_> {
     /// Capability choices only. A session candidate preference is not exact;
     /// a staged candidate is. Neither mode derives support from its fallback.
     pub fn reasoning_choices(&self) -> impl Iterator<Item = Option<Reasoning>> + '_ {
+        self.profile
+            .reasoning_choices(self.selected_alias(), self.composer.candidate.as_deref())
+    }
+
+    pub fn cycle_reasoning(&mut self) {
+        let next = self
+            .reasoning_choices()
+            .skip_while(|choice| *choice != self.composer.reasoning)
+            .nth(1)
+            .flatten();
+        self.composer.reasoning = next;
+    }
+
+    pub fn reset_reasoning(&mut self) {
+        self.composer.reasoning = None;
+    }
+
+    pub fn selected_alias(&self) -> &Alias {
+        self.composer
+            .alias
+            .as_deref()
+            .and_then(|id| self.profile.alias(id))
+            .unwrap_or(self.next_default.alias)
+    }
+
+    fn clear_unsupported_reasoning(&mut self) {
+        if self.composer.reasoning.is_some_and(|reasoning| {
+            !self
+                .reasoning_choices()
+                .any(|choice| choice == Some(reasoning))
+        }) {
+            self.composer.reasoning = None;
+        }
+    }
+}
+
+impl AgentInference {
+    /// Authoring choices for this alias, not a promise of executor eligibility.
+    /// A preference is not exact; only a one-answer exact candidate narrows this list.
+    pub fn reasoning_choices<'a>(
+        &'a self,
+        alias: &'a Alias,
+        exact: Option<&'a str>,
+    ) -> impl Iterator<Item = Option<Reasoning>> + 'a {
         [None, Some(Reasoning::ProviderDefault)].into_iter().chain(
             [
                 Effort::None,
@@ -161,49 +214,16 @@ impl Draft<'_> {
             ]
             .into_iter()
             .map(Reasoning::Effort)
-            .filter(|&choice| self.supports(choice))
+            .filter(move |&choice| {
+                alias.candidates.iter().any(|id| {
+                    exact.is_none_or(|exact| id == exact)
+                        && self
+                            .candidate(id)
+                            .is_some_and(|c| c.control(choice).is_some())
+                })
+            })
             .map(Some),
         )
-    }
-
-    pub fn cycle_reasoning(&mut self) {
-        let next = self
-            .reasoning_choices()
-            .skip_while(|choice| *choice != self.composer.reasoning)
-            .nth(1)
-            .flatten();
-        self.composer.reasoning = next;
-    }
-
-    fn selected_alias(&self) -> &Alias {
-        self.composer
-            .alias
-            .as_deref()
-            .and_then(|id| self.profile.alias(id))
-            .unwrap_or(self.next_default.alias)
-    }
-
-    fn supports(&self, reasoning: Reasoning) -> bool {
-        self.selected_alias().candidates.iter().any(|id| {
-            self.composer
-                .candidate
-                .as_ref()
-                .is_none_or(|exact| id == exact)
-                && self
-                    .profile
-                    .candidate(id)
-                    .is_some_and(|candidate| candidate.control(reasoning).is_some())
-        })
-    }
-
-    fn clear_unsupported_reasoning(&mut self) {
-        if self
-            .composer
-            .reasoning
-            .is_some_and(|reasoning| !self.supports(reasoning))
-        {
-            self.composer.reasoning = None;
-        }
     }
 }
 

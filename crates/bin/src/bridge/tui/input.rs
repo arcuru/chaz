@@ -1705,6 +1705,7 @@ pub(super) fn handle_settings_key(
     key: KeyEvent,
     scope: SettingsScope,
 ) -> SettingsKey {
+    super::inference::reconcile(app);
     if app.settings_too_small() {
         if key.code != KeyCode::Esc {
             return SettingsKey::None;
@@ -1754,6 +1755,7 @@ pub(super) fn handle_settings_key(
         return SettingsKey::None;
     }
     let cur = app.settings_index(scope);
+    let scoped_models = super::inference::scoped_models(app, scope, cur);
     let inner_list_len = settings_inner_list_len(app, scope, cur);
 
     // Per-category direct-action keys ([a]/[d] on the Session Agents
@@ -1938,6 +1940,9 @@ pub(super) fn handle_settings_key(
     }
 
     let focus = app.settings_focus;
+    if scoped_models && super::inference::models_key(app, key) {
+        return SettingsKey::None;
+    }
 
     match key.code {
         KeyCode::Esc => {
@@ -2029,7 +2034,8 @@ pub(super) fn handle_settings_key(
         KeyCode::Enter => {
             // Session→Models: Enter opens the picker regardless of focus —
             // it's the page's primary action.
-            if matches!(scope, SettingsScope::Session)
+            if !scoped_models
+                && matches!(scope, SettingsScope::Session)
                 && matches!(
                     super::SessionSettingsCategory::ALL.get(cur),
                     Some(super::SessionSettingsCategory::Models)
@@ -2308,6 +2314,11 @@ fn settings_inner_list_len(app: &App, scope: SettingsScope, category_idx: usize)
                 .session_settings_snapshot
                 .as_ref()
                 .map(|s| s.agents.len()),
+            SessionSettingsCategory::Models
+                if super::inference::scoped_models(app, scope, category_idx) =>
+            {
+                Some(super::inference::model_row_count(app))
+            }
             SessionSettingsCategory::Models => app
                 .session_settings_snapshot
                 .as_ref()

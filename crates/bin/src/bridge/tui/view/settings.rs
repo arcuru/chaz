@@ -5,6 +5,7 @@
 //! so it can use the parent's render helpers via `use super::*`.
 
 use super::super::SettingsLayout;
+use super::super::inference;
 use super::*;
 
 /// No hidden page or modal publishes actions below the supported floor.
@@ -162,6 +163,7 @@ pub(super) fn ui_settings(
     backend: &BackendManager,
     config: &Config,
 ) {
+    inference::reconcile(app);
     app.sync_settings_reader(scope);
     if app.field_sheet.is_some() {
         app.click_regions.clear();
@@ -345,6 +347,13 @@ pub(super) fn ui_settings(
 /// by focus so the user sees which keys are live right now.
 fn settings_status_hint(app: &App, scope: SettingsScope) -> &'static str {
     let cur = app.settings_index(scope);
+    if inference::scoped_models(app, scope, cur) {
+        return match app.settings_focus {
+            SettingsFocus::Category => " Enter open · Tab category · Esc back ",
+            SettingsFocus::List => " ↑↓ move · Enter · r reset · Esc cancel ",
+            SettingsFocus::Content => " ← back · Esc cancel ",
+        };
+    }
     match scope {
         SettingsScope::Session
             if SessionSettingsCategory::ALL.get(cur)
@@ -1731,6 +1740,10 @@ pub(super) fn render_session_models(
     app: &mut App,
     backend: &BackendManager,
 ) {
+    if inference::scoped_models(app, SettingsScope::Session, app.session_settings_index) {
+        render_scoped_models(f, area, app);
+        return;
+    }
     let snapshot = match app.session_settings_snapshot.as_ref() {
         Some(s) => s,
         None => {
@@ -1863,6 +1876,48 @@ pub(super) fn render_session_models(
             });
         }
     }
+}
+
+fn render_scoped_models(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let Some((target, rows)) = inference::models_rows(app) else {
+        f.render_widget(Paragraph::new("Scoped models unavailable · Esc back"), area);
+        return;
+    };
+    let mut lines = vec![
+        Line::styled(
+            format!("Models (local only) · {target}"),
+            theme::accent_bold(),
+        ),
+        Line::from("Defaults: this Agent in this session"),
+        Line::from("Answer: one answer only · * staged"),
+    ];
+    let header = lines.len() as u16;
+    let cursor = app.session_models_cursor.min(rows.len() - 1);
+    let budget = area.height.saturating_sub(header);
+    let window = ListWindow::uniform(
+        rows.len(),
+        1,
+        Some(cursor),
+        budget as usize,
+        app.scroll.session_models,
+    );
+    app.scroll.session_models = window.offset;
+    app.settings_list_area = list_viewport(area, header, window.rows().len());
+    for (offset, i) in window.rows().enumerate().take(budget as usize) {
+        let focused = i == cursor && app.settings_focus == SettingsFocus::List;
+        lines.push(Line::from(vec![
+            Span::styled(if focused { "› " } else { "  " }, theme::accent()),
+            Span::raw(&rows[i]),
+        ]));
+        app.click_regions.push(ClickRegion {
+            x: area.x,
+            y: area.y + header + offset as u16,
+            w: area.width,
+            h: 1,
+            target: ClickTarget::SettingsDetailRow(i),
+        });
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// Placeholder right-pane: shows the active category's name and a

@@ -15,7 +15,7 @@ use eidetica::{Instance, NewAccount, backend::database::InMemory};
 use ratatui::{Terminal, backend::TestBackend};
 use std::collections::{HashMap, HashSet};
 
-pub(super) async fn fixture() -> (Instance, Arc<Server>, BackendManager, App) {
+pub(in crate::bridge::tui) async fn fixture() -> (Instance, Arc<Server>, BackendManager, App) {
     fixture_with_backends(None).await
 }
 
@@ -141,7 +141,7 @@ pub(super) async fn fixture_with_extensions(
     (instance, server, backend, app)
 }
 
-pub(super) fn draw(
+pub(in crate::bridge::tui) fn draw(
     terminal: &mut Terminal<TestBackend>,
     app: &mut App,
     server: &Arc<Server>,
@@ -176,7 +176,7 @@ pub(super) fn settings_key(app: &mut App, code: KeyCode) -> input::SettingsKey {
     input::handle_settings_key(app, KeyEvent::new(code, KeyModifiers::NONE), scope)
 }
 
-pub(super) fn send_mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+pub(in crate::bridge::tui) fn send_mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     input::handle_mouse(app, mouse(kind, x, y));
 }
 

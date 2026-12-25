@@ -15,7 +15,7 @@ use super::super::{
 };
 use super::*;
 
-fn observe(app: &mut App, mode: Mode) {
+pub(super) fn observe(app: &mut App, mode: Mode) {
     let tab = app.active();
     app.inference.install(Observation {
         incarnation: tab.live.incarnation,
@@ -26,12 +26,16 @@ fn observe(app: &mut App, mode: Mode) {
             pin: ID::from_bytes("agent-pin"),
             intent_heads: [ID::from_bytes("intent-1")].into(),
         },
+        frontier: Snapshot::from([ID::from_bytes("session-tip")]),
         profile: serde_json::from_value(json!({
             "version": 2,
             "default_alias": "quick",
             "aliases": [{
                 "id": "quick", "display_name": "Quick",
                 "default_reasoning": "provider_default", "candidates": ["a", "b"]
+            }, {
+                "id": "second", "display_name": "Second",
+                "default_reasoning": "provider_default", "candidates": ["a"]
             }],
             "candidates": [{
                 "id": "a", "backend_id": "local", "wire_model": "prospective-a",
@@ -44,20 +48,23 @@ fn observe(app: &mut App, mode: Mode) {
         }))
         .unwrap(),
         default_alias: None,
-        by_alias: [(
-            "quick".into(),
+        by_alias: [
             (
-                Some("b".into()),
-                Some(Reasoning::Effort(ReasoningEffort::High)),
+                "quick".into(),
+                (
+                    Some("b".into()),
+                    Some(Reasoning::Effort(ReasoningEffort::High)),
+                ),
             ),
-        )]
+            ("second".into(), (Some("a".into()), None)),
+        ]
         .into(),
         mode,
         recorded: None,
     });
 }
 
-fn refresh(app: &mut App, change: impl FnOnce(&mut Observation)) {
+pub(super) fn refresh(app: &mut App, change: impl FnOnce(&mut Observation)) {
     let mut next = app.inference.observation.as_ref().unwrap().clone();
     change(&mut next);
     app.inference.install(next);
@@ -111,7 +118,7 @@ fn screen_at(app: &mut App, width: u16, height: u16) -> String {
         .join("\n")
 }
 
-fn screen(app: &mut App) -> String {
+pub(super) fn screen(app: &mut App) -> String {
     screen_at(app, 120, 24)
 }
 

@@ -45,7 +45,7 @@ mod file_diff;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
-mod list_tests;
+pub(super) mod list_tests;
 mod settings;
 #[cfg(test)]
 mod settings_tests;

@@ -79,8 +79,12 @@ impl AgentInference {
         &self.0.default_alias
     }
 
+    pub fn aliases(&self) -> impl Iterator<Item = &Alias> {
+        self.0.aliases.iter()
+    }
+
     pub fn alias(&self, id: &str) -> Option<&Alias> {
-        self.0.aliases.iter().find(|alias| alias.id == id)
+        self.aliases().find(|alias| alias.id == id)
     }
 
     pub fn candidate(&self, id: &str) -> Option<&Candidate> {

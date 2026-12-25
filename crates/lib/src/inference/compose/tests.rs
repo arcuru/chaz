@@ -70,7 +70,7 @@ fn cycles_capabilities_without_treating_inherited_preference_as_exact() {
 }
 
 #[test]
-fn alias_switch_drops_incompatible_fields_and_never_offers_fallback_effort() {
+fn alias_switch_drops_even_shared_fields_and_never_offers_fallback_effort() {
     let mut raw = json!(profile("release"));
     raw["aliases"].as_array_mut().unwrap().push(json!({
         "id": "no-control", "display_name": "Native",
@@ -90,11 +90,10 @@ fn alias_switch_drops_incompatible_fields_and_never_offers_fallback_effort() {
     draft.cycle_reasoning();
     draft.cycle_reasoning();
     draft.select_alias(Some("small")).unwrap();
-    assert_eq!(draft.pending().unwrap().settings.candidate, Some("t"));
-    assert_eq!(
-        draft.pending().unwrap().settings.reasoning,
-        Some(Reasoning::Effort(Effort::None))
-    );
+    assert_eq!(draft.pending().unwrap().settings.candidate, None);
+    assert_eq!(draft.pending().unwrap().settings.reasoning, None);
+    draft.select_candidate(Some("t")).unwrap();
+    draft.cycle_reasoning();
     draft.select_alias(Some("no-control")).unwrap();
     assert_eq!(draft.next_default().alias.id, "flash");
     let request = draft.pending().unwrap();
