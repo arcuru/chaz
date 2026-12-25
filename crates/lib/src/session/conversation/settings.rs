@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 mod transport;
+mod wire;
 use super::{CallId, CallInput};
 #[cfg(test)]
 use super::{record::NativeResponse, staging};

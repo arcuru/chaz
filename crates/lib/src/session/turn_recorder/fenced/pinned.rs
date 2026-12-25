@@ -180,9 +180,15 @@ impl TurnRecorder {
     /// releasing the serialized request to the in-memory recorder.
     pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
         &self,
-        used: crate::session::conversation::settings::Settings,
+        resolved: &crate::inference::Resolved<'_>,
+        cache: &crate::cache::CacheOptions,
+        wire: &serde_json::Value,
         tools: &[crate::tool::ToolDefinition],
     ) -> anyhow::Result<()> {
+        let used = crate::session::conversation::settings::Settings::from_serialized(
+            resolved, cache, wire,
+        )
+        .context("serialized request controls")?;
         let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
         let pin = state.pinned.as_mut().context("missing pin")?;
         ensure!(

@@ -4,15 +4,10 @@ use super::*;
 use crate::{
     cache::{CacheAnchor, CacheOptions},
     extension::projection::{self, ContextSource, ProjectedRequest},
-    inference::Dialect,
     runtime::{CallPreparation, LLMResponse, ResponseMetadata, RuntimeRecord, RuntimeRecorder},
     session::{
         TurnAttemptStatus,
-        conversation::{
-            pins,
-            settings::{Output, Settings},
-            staging::stage_settings_descriptor,
-        },
+        conversation::{pins, staging::stage_settings_descriptor},
         executor_enrollment::custody::tests::enrolled_models,
     },
 };
@@ -59,6 +54,7 @@ enum Return {
 // A provider response is never itself authority to send again.
 enum Admission {
     Single,
+    AlterWire(fn(&mut Value)),
     WrongPreparationApi,
     AllowChatFallback,
     ToolExchange(tools::Case),
@@ -139,95 +135,6 @@ async fn revoke(agent: &AgentDb, executor: &PublicKey) -> anyhow::Result<()> {
     txn.get_settings()?.revoke_auth_key(executor).await?;
     txn.commit().await?;
     Ok(())
-}
-
-// Fail closed on any difference between the serialized controls and the
-// accepted resolution. In particular a missing field is not a JSON null.
-fn applied(resolved: &Resolved<'_>, cache: CacheOptions, wire: &Value) -> anyhow::Result<Settings> {
-    let candidate = resolved.candidate;
-    let model = wire["model"].as_str().context("missing model")?;
-    let (limit, output, reasoning) = match (candidate.api, candidate.reasoning_dialect) {
-        (ModelApi::Responses, Dialect::Object) => {
-            for forbidden in [
-                "messages",
-                "max_tokens",
-                "max_completion_tokens",
-                "reasoning_effort",
-                "prompt_cache_key",
-            ] {
-                ensure!(
-                    wire.get(forbidden).is_none(),
-                    "unexpected Responses field {forbidden}"
-                );
-            }
-            let limit = serde_json::from_value(wire["max_output_tokens"].clone())?;
-            if let Some(reasoning) = wire.get("reasoning") {
-                let object = reasoning
-                    .as_object()
-                    .context("invalid Responses reasoning object")?;
-                ensure!(
-                    object
-                        .iter()
-                        .all(|(k, v)| k == "effort" || (k == "summary" && v == "auto")),
-                    "invalid Responses reasoning fields"
-                );
-            }
-            let reasoning = wire["reasoning"]
-                .get("effort")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .map(ReasoningControl::Object);
-            (limit, Output::MaxOutputTokens(limit), reasoning)
-        }
-        (ModelApi::ChatCompletions, Dialect::Object) => {
-            ensure!(wire.get("reasoning_effort").is_none());
-            ensure!(wire.get("max_completion_tokens").is_none());
-            let limit = serde_json::from_value(wire["max_tokens"].clone())?;
-            let reasoning = wire
-                .get("reasoning")
-                .map(|r| -> anyhow::Result<_> {
-                    ensure!(
-                        r.as_object().is_some_and(|o| o.len() == 1),
-                        "wrong reasoning object"
-                    );
-                    Ok(ReasoningControl::Object(serde_json::from_value(
-                        r["effort"].clone(),
-                    )?))
-                })
-                .transpose()?;
-            (limit, Output::MaxTokens(limit), reasoning)
-        }
-        (ModelApi::ChatCompletions, Dialect::TopLevel) => {
-            ensure!(wire.get("reasoning").is_none());
-            ensure!(wire.get("max_tokens").is_none());
-            let limit = serde_json::from_value(wire["max_completion_tokens"].clone())?;
-            let reasoning = wire
-                .get("reasoning_effort")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?
-                .map(ReasoningControl::TopLevel);
-            (limit, Output::MaxCompletionTokens(limit), reasoning)
-        }
-        _ => anyhow::bail!("unsupported fixture API or reasoning dialect"),
-    };
-    ensure!(
-        model == candidate.wire_model
-            && limit as usize == resolved.output_reserve
-            && reasoning == resolved.reasoning,
-        "serialized request differs from resolution"
-    );
-    Ok(Settings {
-        candidate_id: candidate.id.clone(),
-        requested_model: model.into(),
-        reasoning,
-        output: Some(output),
-        window: candidate.context_window,
-        context_ceiling: resolved.context_ceiling,
-        output_reserve: resolved.output_reserve,
-        cache,
-    })
 }
 
 async fn execute(
@@ -326,7 +233,7 @@ async fn execute(
             .collect::<anyhow::Result<Vec<_>>>()?;
         let route = route(resolved.candidate)?;
         let api = resolved.candidate.api;
-        let wire = if api == ModelApi::Responses {
+        let mut wire = if api == ModelApi::Responses {
             crate::responses::pinned_responses_fixture(&resolved, &pack.messages, &pack.cache)?
         } else {
             crate::openai::pinned_chat_fixture(
@@ -338,11 +245,13 @@ async fn execute(
             )
             .await?
         };
-        let used = applied(&resolved, pack.cache.clone(), &wire)?;
+        if let Admission::AlterWire(alter) = admission {
+            alter(&mut wire);
+        }
         let mut observation = usage::CallObservation {
             model_sequence: sequence,
             timestamp: Utc::now(),
-            requested_model: used.requested_model.clone(),
+            requested_model: resolved.candidate.wire_model.clone(),
             request_budget_tokens: budget,
             input_tokens: crate::context::estimate_request_tokens(&pack.messages, &pack.tools)
                 as u64,
@@ -353,7 +262,9 @@ async fn execute(
         };
         let check = || local.check(&UNLOCK, shared, &id, db.root_id(), &route);
         Box::pin(check()).await?;
-        recorder.bind_adapter_fixture(used, &pack.tools).await?;
+        recorder
+            .bind_adapter_fixture(&resolved, &pack.cache, &wire, &pack.tools)
+            .await?;
         if matches!(exchange, Some(tools::Case::WrongPreparation)) {
             pack.tools.clear();
         }
@@ -468,17 +379,17 @@ async fn execute(
 
 #[tokio::test]
 async fn pinned_fixture_chat_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
-    Box::pin(exercise_adapter(Binding::OpenRouter, None)).await
+    Box::pin(exercise_adapter(Binding::OpenRouter, None, None)).await
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_top_level_reopens_sent_controls_and_slots() -> anyhow::Result<()> {
-    Box::pin(exercise_adapter(Binding::TopLevel, None)).await
+    Box::pin(exercise_adapter(Binding::TopLevel, None, None)).await
 }
 
 #[tokio::test]
 async fn pinned_fixture_responses_reopens_sent_controls_and_accounting() -> anyhow::Result<()> {
-    Box::pin(exercise_adapter(Binding::Responses, None)).await
+    Box::pin(exercise_adapter(Binding::Responses, None, None)).await
 }
 
 #[tokio::test]
@@ -490,7 +401,7 @@ async fn pinned_fixture_responses_refuses_before_dispatch() -> anyhow::Result<()
         "max-effort",
         "budget",
     ] {
-        Box::pin(exercise_adapter(Binding::Responses, Some(problem))).await?;
+        Box::pin(exercise_adapter(Binding::Responses, Some(problem), None)).await?;
     }
     Ok(())
 }
@@ -498,13 +409,73 @@ async fn pinned_fixture_responses_refuses_before_dispatch() -> anyhow::Result<()
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_explicit_native_effort_before_dispatch() -> anyhow::Result<()>
 {
-    Box::pin(exercise_adapter(Binding::OpenRouter, Some("native-effort"))).await
+    Box::pin(exercise_adapter(
+        Binding::OpenRouter,
+        Some("native-effort"),
+        None,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn pinned_fixture_chat_refuses_wrong_binding_controls_and_budget() -> anyhow::Result<()> {
     for problem in ["model", "dialect", "descriptor", "budget"] {
-        Box::pin(exercise_adapter(Binding::OpenRouter, Some(problem))).await?;
+        Box::pin(exercise_adapter(Binding::OpenRouter, Some(problem), None)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_fixture_refuses_altered_serialized_controls() -> anyhow::Result<()> {
+    type Mutation = (Binding, &'static str, fn(&mut Value));
+    let cases: &[Mutation] = &[
+        (
+            Binding::OpenRouter,
+            "serialized request differs from resolution",
+            |wire| {
+                wire["model"] = json!(T);
+            },
+        ),
+        (
+            Binding::Responses,
+            "serialized request differs from resolution",
+            |wire| {
+                wire["reasoning"]["effort"] = json!("none");
+            },
+        ),
+        (Binding::OpenRouter, "mixed reasoning dialects", |wire| {
+            wire["reasoning_effort"] = json!("high");
+        }),
+        (Binding::TopLevel, "invalid reasoning effort", |wire| {
+            wire["reasoning_effort"] = Value::Null;
+        }),
+        (Binding::Responses, "invalid reasoning fields", |wire| {
+            wire["reasoning"]["summary"] = json!("detailed");
+        }),
+        (
+            Binding::Responses,
+            "serialized request differs from resolution",
+            |wire| {
+                wire["max_output_tokens"] = json!(1024);
+            },
+        ),
+        (
+            Binding::OpenRouter,
+            "unexpected output limit max_output_tokens",
+            |wire| {
+                wire["max_output_tokens"] = wire["max_tokens"].clone();
+            },
+        ),
+        (
+            Binding::TopLevel,
+            "unexpected output limit max_output_tokens",
+            |wire| {
+                wire["max_output_tokens"] = wire["max_completion_tokens"].clone();
+            },
+        ),
+    ];
+    for &(binding, reason, alter) in cases {
+        Box::pin(exercise_adapter(binding, Some(reason), Some(alter))).await?;
     }
     Ok(())
 }
@@ -653,7 +624,11 @@ async fn setup_fixture(
     Ok((shared, db, agent, x))
 }
 
-async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Result<()> {
+async fn exercise_adapter(
+    binding: Binding,
+    problem: Option<&str>,
+    alter_wire: Option<fn(&mut Value)>,
+) -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
     let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, binding, problem)).await?;
     let description = "post-activation description";
@@ -716,7 +691,9 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
             i == 1
         );
         let before = db.snapshot().await?;
-        let admission = if problem == Some("prepare-api") {
+        let admission = if let Some(alter) = alter_wire {
+            Admission::AlterWire(alter)
+        } else if problem == Some("prepare-api") {
             Admission::WrongPreparationApi
         } else {
             Admission::Single
@@ -727,18 +704,23 @@ async fn exercise_adapter(binding: Binding, problem: Option<&str>) -> anyhow::Re
         .await;
         if let Some(problem) = problem {
             let err = run.unwrap_err();
-            let reason = match problem {
-                "model" | "custody-api" | "max-effort" => "no permitted route",
-                "dialect" => "unsupported pinned Chat",
-                "descriptor" => "expected pinned alias-call-settings-v2 descriptor",
-                "prepare-api" => "fixture preparation differs from serialized request",
-                // Must fail at effort resolution, not at the fixture's
-                // separate native-transport gate after selection.
-                "native-effort" => "no permitted route",
-                "budget" => "budget",
-                _ => unreachable!("unknown fixture problem"),
-            };
-            assert!(err.to_string().contains(reason), "{err:#}");
+            if alter_wire.is_some() {
+                assert_eq!(err.to_string(), "serialized request controls");
+                assert!(format!("{err:#}").contains(problem), "{err:#}");
+            } else {
+                let reason = match problem {
+                    "model" | "custody-api" | "max-effort" => "no permitted route",
+                    "dialect" => "unsupported pinned Chat",
+                    "descriptor" => "expected pinned alias-call-settings-v2 descriptor",
+                    "prepare-api" => "fixture preparation differs from serialized request",
+                    // Must fail at effort resolution, not at the fixture's
+                    // separate native-transport gate after selection.
+                    "native-effort" => "no permitted route",
+                    "budget" => "budget",
+                    _ => unreachable!("unknown fixture problem"),
+                };
+                assert!(err.to_string().contains(reason), "{err:#}");
+            }
             assert!(stub.requests.is_empty());
             assert_eq!(db.snapshot().await?, before);
             return Ok(());

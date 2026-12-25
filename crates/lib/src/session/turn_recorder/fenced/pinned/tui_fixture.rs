@@ -6,7 +6,10 @@ use crate::{
     agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
     inference::{AgentInference, RouteLimits, Selection, Submission},
     security::SecretStore,
-    session::{EntryType, PinnedClientSnapshot, conversation::intent::Request},
+    session::{
+        EntryType, PinnedClientSnapshot,
+        conversation::{intent::Request, settings::Settings},
+    },
     types::ConversationId,
 };
 use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
@@ -118,14 +121,17 @@ impl InferenceFixture {
             };
             messages.extend(recorded.into_iter().map(|(message, _)| message));
         }
+        let cache = crate::cache::CacheOptions::default();
         let wire = crate::openai::serialize_pinned_chat_fixture(
             &resolved,
             "http://unused.invalid",
             &messages,
-            &crate::cache::CacheOptions::default(),
+            &cache,
             &[],
             &SecretStore::new(self.db.clone()).await,
         )?;
+        Settings::from_serialized(&resolved, &cache, &wire)
+            .context("serialized request controls")?;
         self.requests.push(wire);
         Ok(input)
     }

@@ -163,6 +163,8 @@ async fn keys_submit_combined_choices_at_original_cut_to_recording_fixture() -> 
     };
     assert_eq!(wire["model"], "synthetic-chat-o");
     assert_eq!(wire["reasoning_effort"], "none");
+    assert_eq!(wire["max_completion_tokens"], 4000);
+    assert!(wire.get("max_output_tokens").is_none());
     assert!(wire.get("reasoning").is_none());
     assert_eq!(
         wire["messages"].as_array().unwrap().last().unwrap()["content"],
