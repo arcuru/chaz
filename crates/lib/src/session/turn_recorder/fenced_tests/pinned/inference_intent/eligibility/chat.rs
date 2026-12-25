@@ -568,6 +568,7 @@ async fn setup_fixture(
     }
     let cfg = AgentDbConfig {
         inference: Some(serde_json::from_value(profile)?),
+        model: (problem == Some("legacy-model-baseline")).then(|| "old-default".into()),
         max_context_tokens: Some(match (problem, binding) {
             (Some("budget"), Binding::Responses) => 2049,
             (Some("budget"), _) => 4001,
@@ -575,7 +576,9 @@ async fn setup_fixture(
         }),
         ..config(A)
     };
-    let (agent, member) = create_agent_db(&mut user, AGENT, &cfg, &AgentMeta::default()).await?;
+    let unprofiled = problem == Some("unprofiled-activation-pin");
+    let initial = if unprofiled { &config(A) } else { &cfg };
+    let (agent, member) = create_agent_db(&mut user, AGENT, initial, &AgentMeta::default()).await?;
     drop(user);
     let (_, reference) = agent
         .read_config_bound(&agent.database().snapshot().await?)
@@ -587,8 +590,23 @@ async fn setup_fixture(
     } else {
         stage_settings_descriptor(&txn, &db, &at).await?;
     }
-    pins::stage(&txn, reference, false).await?;
-    txn.commit().await?;
+    let missing_pin = problem == Some("missing-activation-pin");
+    if !missing_pin {
+        pins::stage(&txn, reference.clone(), false).await?;
+    }
+    let activation = txn.commit().await?;
+    if missing_pin {
+        let late = db.new_transaction_at(&Snapshot::from([activation])).await?;
+        pins::stage(&late, reference, false).await?;
+        late.commit().await?;
+    } else if unprofiled {
+        agent.write_config(&cfg).await?;
+        assert!(
+            Box::pin(Session::update_agent_pin(&db, &agent))
+                .await?
+                .is_some()
+        );
+    }
     attach(&db, &agent.id(), &member).await?;
     let models: &[&str] = if problem == Some("model") {
         &[t]

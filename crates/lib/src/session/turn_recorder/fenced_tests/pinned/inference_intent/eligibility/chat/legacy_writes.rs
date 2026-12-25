@@ -17,14 +17,15 @@ pub(super) async fn require_compatible(
     let activation = history.fixture_settings_activation().await?;
     let at = Snapshot::from([activation.clone()]);
     let initial = Session::history_at(db, &at).await?;
-    // Setup authored the initial pin and descriptor together. A later pin
+    // A pin and profile must already agree at activation. A later pin
     // (even the input's pin) must not move the Agent boundary past bad writes.
     let (_, reference) = initial
         .agent_pin(&agent.id())
         .await?
         .context("missing Agent pin at fixture activation")?;
+    let baseline = agent.read_config_ref(reference).await?;
     ensure!(
-        agent.read_config_ref(reference).await?.inference.is_some(),
+        baseline.inference.is_some(),
         "missing versioned Agent profile at fixture activation"
     );
 
@@ -72,6 +73,10 @@ pub(super) async fn require_compatible(
                 config.inference.is_some(),
                 "legacy Agent config replacement at {id}"
             );
+            ensure!(
+                config.model == baseline.model,
+                "legacy Agent model drift at {id}"
+            );
         } else {
             ensure!(
                 !delta.is_tombstone_literal(KEY),
@@ -108,8 +113,15 @@ async fn changes(
 #[derive(Clone, Copy)]
 enum Drift {
     AgentConfig,
+    AgentModel,
     SessionModel,
     SessionAgentModels,
+}
+
+impl Drift {
+    fn is_agent(self) -> bool {
+        matches!(self, Self::AgentConfig | Self::AgentModel)
+    }
 }
 
 // Model a signed write from an older client, not today's guarded helper.
@@ -131,6 +143,11 @@ async fn pinned_fixture_chat_refuses_restored_legacy_agent_config() -> anyhow::R
 }
 
 #[tokio::test]
+async fn pinned_fixture_chat_refuses_restored_legacy_agent_model() -> anyhow::Result<()> {
+    Box::pin(exercise_drift(Drift::AgentModel)).await
+}
+
+#[tokio::test]
 async fn pinned_fixture_chat_refuses_restored_legacy_session_model() -> anyhow::Result<()> {
     Box::pin(exercise_drift(Drift::SessionModel)).await
 }
@@ -142,7 +159,9 @@ async fn pinned_fixture_chat_refuses_restored_legacy_session_agent_models() -> a
 
 async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
-    let (shared, db, agent, x) = Box::pin(setup_fixture(&disk, Binding::OpenRouter, None)).await?;
+    let problem = matches!(drift, Drift::AgentModel).then_some("legacy-model-baseline");
+    let (shared, db, agent, x) =
+        Box::pin(setup_fixture(&disk, Binding::OpenRouter, problem)).await?;
     let agent_id = agent.id();
     let root = db.root_id().clone();
     let original_cut = db.snapshot().await?;
@@ -165,6 +184,15 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
                 "legacy Agent config replacement",
             )
         }
+        Drift::AgentModel => {
+            // This replacement round-trips the entire alias profile. Only
+            // the legacy default has drifted, and later returns to its value.
+            assert!(original.inference.is_some() && original.model.is_some());
+            let mut revised = original.clone();
+            revised.model = None;
+            agent.write_config(&revised).await?;
+            (agent.database(), CONFIG_STORE, "legacy Agent model drift")
+        }
         Drift::SessionModel => {
             raw_session_edit(&db, "model", Some("legacy-model")).await?;
             (&db, META_STORE, "legacy Session model write")
@@ -185,7 +213,7 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
     assert_eq!(offending.auth().key, signer);
 
     match drift {
-        Drift::AgentConfig => {
+        Drift::AgentConfig | Drift::AgentModel => {
             agent.write_config(&original).await?;
             // Neither a compatible replacement nor an explicit repin can
             // move the fixture's boundary past the bad revision.
@@ -207,43 +235,19 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
     assert_eq!(agent.read_config().await?, original);
     let meta = crate::session::try_read_meta_from_db(&db).await?;
     assert!(meta.model.is_none() && meta.agent_models.is_empty());
-    let writer = Box::pin(x.fixture_writer(&db)).await?;
-    let (input, attempt, recorder) = Box::pin(Session::submit_pinned_fixture(
-        session(&writer).await,
-        agent.clone(),
-        message("user", "do not send"),
-        AGENT.into(),
-        TurnCancel::new(),
-        intent::Submission {
-            edit: None,
-            one_call: Some(require_o()),
-        },
-    ))
-    .await?;
-    let session_cut = db.snapshot().await?;
-    let agent_cut = agent.database().snapshot().await?;
-    let lookups = x.lookups();
-    let mut stub = Stub::default();
-    let run = Box::pin(execute(
+    let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
+    Box::pin(assert_dispatch_refused(
         &shared,
+        &db,
         &agent,
         &x,
         &input,
         &recorder,
-        &mut stub,
-        Admission::Single,
+        &format!("{reason} at {id}"),
     ))
-    .await;
-    assert!(
-        stub.requests.is_empty(),
-        "legacy write reached the recording transport"
-    );
-    assert_eq!(x.lookups(), lookups, "legacy write reached custody");
-    assert_eq!(run.unwrap_err().to_string(), format!("{reason} at {id}"));
-    assert_eq!(db.snapshot().await?, session_cut);
-    assert_eq!(agent.database().snapshot().await?, agent_cut);
+    .await?;
 
-    let owner = if matches!(drift, Drift::AgentConfig) {
+    let owner = if drift.is_agent() {
         agent.database()
     } else {
         &db
@@ -254,19 +258,186 @@ async fn exercise_drift(drift: Drift) -> anyhow::Result<()> {
     let history = Session::history(&db).await?;
     let current_pin = history.agent_pin(&agent_id).await?.unwrap();
     assert_eq!(history.accepted_agent_pin(&input).await?, Some(current_pin));
-    assert_eq!(current_pin.1 != &pin, matches!(drift, Drift::AgentConfig));
+    assert_eq!(current_pin.1 != &pin, drift.is_agent());
     let original_history = Session::history_at(&db, &original_cut).await?;
     assert_eq!(
         original_history.agent_pin(&agent_id).await?.unwrap().1,
         &pin
     );
     assert_eq!(agent.read_config_ref(&pin).await?, original);
+    if matches!(drift, Drift::AgentModel) {
+        let (offending_config, _) = agent.read_config_bound(&Snapshot::from([id])).await?;
+        assert_eq!(offending_config.inference, original.inference);
+        assert!(offending_config.model.is_none());
+    }
+    Ok(())
+}
+
+async fn submit_probe(
+    db: &Database,
+    agent: &AgentDb,
+    x: &Installation,
+) -> anyhow::Result<(ID, TurnRecorder)> {
+    let writer = Box::pin(x.fixture_writer(db)).await?;
+    let (input, _, recorder) = Box::pin(Session::submit_pinned_fixture(
+        session(&writer).await,
+        agent.clone(),
+        message("user", "probe admission"),
+        AGENT.into(),
+        TurnCancel::new(),
+        intent::Submission {
+            edit: None,
+            one_call: Some(require_o()),
+        },
+    ))
+    .await?;
+    Ok((input, recorder))
+}
+
+async fn assert_dispatch_refused(
+    shared: &Instance,
+    db: &Database,
+    agent: &AgentDb,
+    x: &Installation,
+    input: &ID,
+    recorder: &TurnRecorder,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let session_cut = db.snapshot().await?;
+    let agent_cut = agent.database().snapshot().await?;
+    let lookups = x.lookups();
+    let mut stub = Stub::default();
+    let run = Box::pin(execute(
+        shared,
+        agent,
+        x,
+        input,
+        recorder,
+        &mut stub,
+        Admission::Single,
+    ))
+    .await;
+    assert!(
+        stub.requests.is_empty(),
+        "inadmissible fixture reached transport"
+    );
+    assert_eq!(x.lookups(), lookups, "inadmissible fixture reached custody");
+    assert_eq!(run.unwrap_err().to_string(), reason);
+    assert_eq!(db.snapshot().await?, session_cut);
+    assert_eq!(agent.database().snapshot().await?, agent_cut);
+    let history = Session::history(db).await?;
     assert!(
         history
-            .recorded_call(&recorder.call_id(0), &attempt.attempt_id)
+            .recorded_call(&recorder.call_id(0), &recorder.attempt.attempt_id)
             .await?
             .is_none()
     );
     assert!(history.conversation_accounting().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_missing_activation_pin_after_late_pin() -> anyhow::Result<()> {
+    Box::pin(exercise_pairing(
+        "missing-activation-pin",
+        Some("missing Agent pin at fixture activation"),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_refuses_unprofiled_activation_pin_after_repin() -> anyhow::Result<()> {
+    Box::pin(exercise_pairing(
+        "unprofiled-activation-pin",
+        Some("missing versioned Agent profile at fixture activation"),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn pinned_fixture_chat_allows_profile_edit_and_repin_with_unchanged_legacy_model()
+-> anyhow::Result<()> {
+    Box::pin(exercise_pairing("legacy-model-baseline", None)).await
+}
+
+async fn exercise_pairing(problem: &str, refusal: Option<&str>) -> anyhow::Result<()> {
+    let disk = tempfile::tempdir()?;
+    let (shared, db, agent, x) =
+        Box::pin(setup_fixture(&disk, Binding::OpenRouter, Some(problem))).await?;
+    let agent_id = agent.id();
+    let root = db.root_id().clone();
+    if refusal.is_none() {
+        let mut revised = agent.read_config().await?;
+        let mut profile = json!(revised.inference);
+        profile["aliases"][0]["default_reasoning"] = json!({"effort":"high"});
+        revised.inference = Some(serde_json::from_value(profile)?);
+        revised.system_prompt = B.into();
+        agent.write_config(&revised).await?;
+        assert!(
+            Box::pin(Session::update_agent_pin(&db, &agent))
+                .await?
+                .is_some()
+        );
+    }
+    drop((agent, db, shared));
+
+    let shared = reopen(&disk).await;
+    let user = shared.login_account("test", "test-password").await?;
+    let db = user.open_database(&root).await?;
+    let agent = AgentDb::from_database(user.open_database(&agent_id).await?);
+    let (input, recorder) = Box::pin(submit_probe(&db, &agent, &x)).await?;
+    let history = Session::history(&db).await?;
+    let activation = history.fixture_settings_activation().await?;
+    let initial = Session::history_at(&db, &Snapshot::from([activation.clone()])).await?;
+    let current = history
+        .agent_pin(&agent_id)
+        .await?
+        .context("missing repaired pin")?;
+    let current_config = agent.read_config_ref(current.1).await?;
+    assert!(current_config.inference.is_some());
+    assert_eq!(history.accepted_agent_pin(&input).await?, Some(current));
+    let initial_config = match initial.agent_pin(&agent_id).await? {
+        Some((id, reference)) => {
+            assert_eq!(id, activation);
+            assert_ne!(reference, current.1);
+            Some(agent.read_config_ref(reference).await?)
+        }
+        None => None,
+    };
+    match problem {
+        "missing-activation-pin" => assert!(initial_config.is_none()),
+        "unprofiled-activation-pin" => assert!(initial_config.unwrap().inference.is_none()),
+        "legacy-model-baseline" => {
+            let initial_config = initial_config.unwrap();
+            assert_ne!(initial_config.inference, current_config.inference);
+            assert!(initial_config.model.is_some());
+            assert_eq!(initial_config.model, current_config.model);
+        }
+        _ => unreachable!("unknown pairing fixture"),
+    }
+    if let Some(reason) = refusal {
+        return Box::pin(assert_dispatch_refused(
+            &shared, &db, &agent, &x, &input, &recorder, reason,
+        ))
+        .await;
+    }
+
+    let mut stub = Stub::default();
+    Box::pin(execute(
+        &shared,
+        &agent,
+        &x,
+        &input,
+        &recorder,
+        &mut stub,
+        Admission::Single,
+    ))
+    .await?;
+    assert_eq!(stub.requests.len(), 1);
+    assert_eq!(stub.requests[0]["model"], O);
+    assert_eq!(stub.requests[0]["reasoning"], json!({"effort":"high"}));
+    assert_eq!(stub.requests[0]["messages"][0]["content"], B);
+    let history = Session::history(&db).await?;
+    assert_eq!(history.conversation_accounting().await?.len(), 1);
     Ok(())
 }
