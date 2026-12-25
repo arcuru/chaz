@@ -1021,7 +1021,7 @@ pub enum BackendType {
 
 /// Request protocol, independent of the provider connection and model id.
 /// Unknown YAML values fail deserialization rather than falling back to chat.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelApi {
     ChatCompletions,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     agent_db::{AgentDb, AgentDbConfig, AgentMeta, create_agent_db},
+    inference::selection_tests::{default_model, profile},
     session::{
         CallInput, CallMessageBinding,
         conversation::staging::{
@@ -65,10 +66,15 @@ async fn sqlite_pins_and_steering() {
     let (instance, db) = sqlite_fixture_db(&disk).await;
     let first = agent(&instance, "first", A).await;
     let other = agent(&instance, "other", OTHER).await;
+    let revision = |prompt, model| AgentDbConfig {
+        inference: Some(profile(model)),
+        ..config(prompt)
+    };
+    first.write_config(&revision(A, "g1")).await.unwrap();
     let initial = session(&db).await;
     let a = Session::fixture_join_agent(&initial, &first).await.unwrap();
     let other_pin = Session::fixture_join_agent(&initial, &other).await.unwrap();
-    first.write_config(&config(B)).await.unwrap();
+    first.write_config(&revision(B, "g2")).await.unwrap();
     let (root, first_id, other_id) = (db.root_id().clone(), first.id(), other.id());
     drop((initial, first, other, db, instance));
 
@@ -298,7 +304,9 @@ async fn sqlite_pins_and_steering() {
             .is_some()
     );
     let (_, old) = history.accepted_agent_pin(&input).await.unwrap().unwrap();
-    assert_eq!(first.read_config_ref(old).await.unwrap().system_prompt, A);
+    let original = first.read_config_ref(old).await.unwrap();
+    assert_eq!(original.system_prompt, A);
+    assert_eq!(default_model(&original), "g1");
     let (latest, reference) = history.agent_pin(&first_id).await.unwrap().unwrap();
     assert_eq!(latest, &b);
     assert_eq!(
@@ -323,23 +331,23 @@ async fn sqlite_pins_and_steering() {
     let cancel = TurnCancel::new();
     let (next_input, next, recorder) = Box::pin(Session::start_pinned_fixture(
         current_session.clone(),
-        first,
+        first.clone(),
         message("user", "Next request"),
         AGENT.into(),
         cancel.clone(),
     ))
     .await
     .unwrap();
+    let next_history = Session::history(&db).await.unwrap();
+    let (pin, reference) = next_history
+        .accepted_agent_pin(&next_input)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pin, &b);
     assert_eq!(
-        Session::history(&db)
-            .await
-            .unwrap()
-            .accepted_agent_pin(&next_input)
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        &b
+        default_model(&first.read_config_ref(reference).await.unwrap()),
+        "g2"
     );
     let fx = Box::pin(Fixture::with_recorder(
         reopened,

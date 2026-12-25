@@ -172,6 +172,14 @@ pub struct AgentDbConfig {
     /// every config write so old databases keep their stored data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_config_hash: Option<String>,
+    /// Portable aliases for pinned inference. Only absence denotes legacy;
+    /// malformed or null profiles must not silently re-enable legacy routing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::inference::present_profile"
+    )]
+    pub inference: Option<crate::inference::AgentInference>,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
     /// Worker templates this Agent can invoke via `spawn_worker`.
@@ -462,6 +470,7 @@ impl AgentDbConfig {
             system_prompt_ref: None,
             prompt_sources: None,
             applied_config_hash: None,
+            inference: None,
             model: cfg.model.clone(),
             tools: cfg.tools.clone(),
             workers: cfg
@@ -1755,6 +1764,43 @@ mod tests {
         assert_eq!(cfg.presets["deep"].max_spawn_depth, None);
         assert_eq!(cfg.workers[0].max_spawn_depth, None);
         assert_eq!(cfg.workers[0].presets["deep"].max_spawn_depth, None);
+    }
+
+    #[tokio::test]
+    async fn bound_inference_preserves_bundles_and_rejects_invalid_profiles() {
+        let (_user, agent) = peer_with_agent_db().await;
+        let db = agent.database();
+        let mut raw = serde_json::json!({
+            "inference": crate::inference::selection_tests::profile("release"),
+            "prompt_sources": {"version":1, "files":{"intro.md":"original"}},
+            "system_prompt_files":["intro.md"],
+            "workers":[{"name":"research", "model":"small"}],
+            "presets":{"deep":{"model":"flash"}}
+        });
+        crate::agent_record::write(db, CONFIG_STORE, &raw)
+            .await
+            .unwrap();
+        let at = db.snapshot().await.unwrap();
+        let (cfg, reference) = agent.read_config_bound(&at).await.unwrap();
+        assert_eq!(cfg.workers[0].model.as_deref(), Some("small"));
+        assert_eq!(cfg.presets["deep"].model.as_deref(), Some("flash"));
+        assert_eq!(
+            cfg.prompt_sources.as_ref().unwrap().files["intro.md"],
+            "original"
+        );
+        assert_eq!(db.snapshot().await.unwrap(), at);
+        raw["inference"]["aliases"][0]["candidates"][0] = serde_json::json!("missing");
+        for value in [raw, serde_json::json!({"inference":null})] {
+            crate::agent_record::write(db, CONFIG_STORE, &value)
+                .await
+                .unwrap();
+            assert!(agent.read_config().await.is_err());
+            assert!(matches!(
+                agent.read_config_bound(&db.snapshot().await.unwrap()).await,
+                Err(BoundConfigError::Integrity(_))
+            ));
+            assert_eq!(agent.read_config_ref(&reference).await.unwrap(), cfg);
+        }
     }
 
     #[tokio::test]
