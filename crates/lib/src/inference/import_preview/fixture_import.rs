@@ -95,6 +95,8 @@ async fn apply(
         Preview::NeedsReview(_) => anyhow::bail!("expected a confirmed portable Agent preview"),
     };
 
+    // A fresh review of a stripped record does not authorize reimport.
+    agent.require_legacy_model_history(at).await?;
     config.inference = Some(mapping.profile);
     crate::agent_bundle::validate(&config)?;
     let txn = db.new_transaction_at(at).await?;

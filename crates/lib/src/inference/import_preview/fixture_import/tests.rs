@@ -146,6 +146,63 @@ async fn fixture_pairing_imported_profile_reopens_with_exact_pin() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn controlled_agent_import_refuses_fresh_review_after_profile_removal() -> anyhow::Result<()>
+{
+    let disk = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        disk.path().join("reimport.db").display()
+    );
+    let (instance, mut account) = Instance::create_backend(
+        Box::new(Sqlite::connect(&url).await?),
+        NewAccount::with_password("test", "test-password"),
+    )
+    .await?;
+    let (source, mut config, _) = fixture();
+    let agent = create_agent(&mut account, &config).await;
+    let id = agent.id();
+    let selected = selection(&id);
+    let review = Review::observe(&source, &agent, &selected).await?;
+    let mapping = review.mapping.clone();
+    let confirmation = review.confirm();
+    let Outcome::Imported(imported) =
+        apply(&source, &agent, &selected, Some(&confirmation)).await?
+    else {
+        panic!("profile was not imported");
+    };
+
+    // An older writer can replace the config for an unrelated edit while
+    // preserving the saved model string but dropping the profile it cannot read.
+    config.system_prompt = "updated prompt".into();
+    agent.write_config(&config).await?;
+    let stripped_cut = local_cut(agent.database()).await?;
+    drop((agent, account, instance));
+
+    let instance = Instance::connect(&url).await?;
+    let account = instance.login_account("test", "test-password").await?;
+    let agent = AgentDb::from_database(account.open_database(&id).await?);
+    let db = agent.database();
+    let (stripped, current) = agent.read_config_bound(&stripped_cut).await?;
+    assert_eq!(stripped, config);
+    let fields = stored_fields(db, &stripped_cut).await?;
+    let renewed = Review::observe(&source, &agent, &selected).await?;
+    assert_eq!(renewed.observed, current);
+    assert_eq!(renewed.mapping, mapping);
+    let refused = apply(&source, &agent, &selected, Some(&renewed.confirm())).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        format!(
+            "Agent history contains an inference profile at {}; leave the legacy model unchanged",
+            imported.frontier.tips()[0]
+        )
+    );
+    let after = local_cut(db).await?;
+    assert_eq!(after, stripped_cut);
+    assert_eq!(stored_fields(db, &after).await?, fields);
+    Ok(())
+}
+
+#[tokio::test]
 async fn controlled_agent_import_requires_confirmation_of_this_root_and_projection()
 -> anyhow::Result<()> {
     let (_instance, mut account, _) = test_session_db().await;
