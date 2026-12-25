@@ -81,6 +81,11 @@ impl Installation {
         &self.location.executor
     }
 
+    #[cfg(test)]
+    pub(in crate::session) fn lookups(&self) -> usize {
+        self.stub.lookups()
+    }
+
     /// One fresh signer, one immutable local approval. A failed import leaves
     /// the directory reserved for inspection, never a usable receipt.
     pub(crate) async fn provision(
@@ -249,4 +254,4 @@ impl Installation {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::session) mod tests;

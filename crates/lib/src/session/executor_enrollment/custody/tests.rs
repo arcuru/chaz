@@ -8,8 +8,8 @@ use route::{Api, Egress};
 use std::cell::{Cell, RefCell};
 
 const TOKEN: &str = "synthetic-slot-value-only";
-const BASE: &str = "https://local.example.invalid:8443/v1";
-const UNLOCK: Unlock<'static> = Unlock {
+pub(in crate::session) const BASE: &str = "https://local.example.invalid:8443/v1";
+pub(in crate::session) const UNLOCK: Unlock<'static> = Unlock {
     login: "synthetic-login-password",
     store: "synthetic-store-password",
 };
@@ -21,6 +21,9 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    pub(super) fn lookups(&self) -> usize {
+        self.lookups.get()
+    }
     pub(super) fn lookup(&self) {
         self.lookups.set(self.lookups.get() + 1);
     }
@@ -37,6 +40,25 @@ fn route() -> Route {
         models: vec!["vendor/model".into()],
         egress: Egress::Direct,
     }
+}
+
+pub(in crate::session) async fn enrolled(
+    path: &std::path::Path,
+    agent: &Database,
+    session: &Database,
+    backend: &str,
+    model: &str,
+) -> anyhow::Result<Installation> {
+    let route = Route {
+        backend: backend.into(),
+        models: vec![model.into()],
+        ..route()
+    };
+    let local = Installation::provision(path, &UNLOCK, agent.root_id(), route, TOKEN).await?;
+    let key = local.executor();
+    grant(agent, key, Some(PURPOSE), Permission::Read).await?;
+    grant(session, key, None, Permission::Write(10)).await?;
+    Ok(local)
 }
 
 fn request() -> Request<'static> {
@@ -190,7 +212,7 @@ async fn reopened_slot_requires_exact_route_and_current_enrollment() -> Result<(
             .await
             .is_err()
     );
-    assert_eq!(local.stub.lookups.get(), 0);
+    assert_eq!(local.lookups(), 0);
     assert!(local.stub.headers.borrow().is_empty());
     check(&allowed).await?;
     assert_eq!(*local.stub.headers.borrow(), [format!("Bearer {TOKEN}")]);
@@ -198,7 +220,7 @@ async fn reopened_slot_requires_exact_route_and_current_enrollment() -> Result<(
     tx.get_settings()?.revoke_auth_key(key).await?;
     tx.commit().await?;
     assert!(check(&allowed).await.is_err());
-    assert_eq!(local.stub.lookups.get(), 1);
+    assert_eq!(local.lookups(), 1);
     assert_eq!(local.stub.headers.borrow().len(), 1);
     Ok(())
 }
@@ -219,10 +241,8 @@ async fn shared_history_copy_has_public_grants_but_no_private_custody() -> Resul
         .await?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("executor");
-    let local = Installation::provision(&path, &UNLOCK, agent.root_id(), route(), TOKEN).await?;
+    let local = enrolled(&path, &agent, &session, "local", "vendor/model").await?;
     let key = local.executor();
-    grant(&agent, key, Some(PURPOSE), Permission::Read).await?;
-    grant(&session, key, None, Permission::Write(10)).await?;
     local
         .check(
             &UNLOCK,

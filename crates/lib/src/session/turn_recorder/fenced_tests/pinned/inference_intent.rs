@@ -13,6 +13,9 @@ use crate::{
     },
 };
 
+#[cfg(unix)]
+mod eligibility;
+
 const ALIAS: &str = "~model.a";
 
 fn settings(patch: SettingsPatch) -> Patch {
