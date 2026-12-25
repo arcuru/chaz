@@ -1,4 +1,6 @@
 use super::*;
+
+mod inference_intent;
 use crate::{
     agent_db::{AgentDb, AgentDbConfig, AgentMeta, create_agent_db},
     inference::selection_tests::{default_model, profile},

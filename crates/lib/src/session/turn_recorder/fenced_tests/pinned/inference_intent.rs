@@ -1,0 +1,292 @@
+use super::*;
+use crate::{
+    config::ReasoningEffort,
+    inference::Reasoning::{Effort, ProviderDefault},
+    session::conversation::{
+        ConversationError,
+        intent::{
+            self,
+            Change::{Reset, Set},
+            Edit, Patch, SettingsPatch,
+        },
+        staging::MessageRole,
+    },
+};
+
+const ALIAS: &str = "~model.a";
+
+fn settings(patch: SettingsPatch) -> Patch {
+    Patch {
+        by_alias: [(ALIAS.into(), patch)].into(),
+        ..Default::default()
+    }
+}
+
+fn select(alias: &str) -> Edit {
+    Edit::Patch(Patch {
+        alias: Some(Set(alias.into())),
+        ..Default::default()
+    })
+}
+
+// A synthetic user append gives even a no-op a real Entry to inspect. This
+// exercises staging, not host acceptance or dispatch.
+async fn submit(db: &Database, at: &Snapshot, agent: &ID, edit: Edit, changed: bool) -> ID {
+    let txn = db.new_transaction_at(at).await.unwrap();
+    let value = intent::stage(db, at, &txn, agent, at, edit).await.unwrap();
+    Staging::at(db, at, &txn, "fixture")
+        .await
+        .unwrap()
+        .append(vec![(
+            Payload::Input {
+                sender: "user".into(),
+                text: "hello".into(),
+            },
+            View::Message(MessageRole::User),
+        )])
+        .await
+        .unwrap();
+    let id = txn.commit().await.unwrap();
+    let entry = db.get_entry(&id).await.unwrap();
+    assert_eq!(entry.in_subtree(intent::STORE), changed);
+    assert_eq!(
+        agreed(db, &Snapshot::from([id.clone()]), agent).await,
+        value
+    );
+    id
+}
+
+async fn agreed(db: &Database, at: &Snapshot, agent: &ID) -> intent::Value {
+    intent::read_at(db, at, agent)
+        .await
+        .unwrap()
+        .agreed()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sparse_defaults_reopen_and_reset_without_touching_another_session() {
+    let disk = tempfile::tempdir().unwrap();
+    let (instance, db) = sqlite_fixture_db(&disk).await;
+    let first = agent(&instance, "first", A).await;
+    let id = first.id();
+    let pin = Session::fixture_join_agent(&session(&db).await, &first)
+        .await
+        .unwrap();
+    assert!(!db.get_entry(&pin).await.unwrap().in_subtree(intent::STORE));
+    let base = db.snapshot().await.unwrap();
+    // Even a reset before the first edit must not register a new store.
+    let initial = submit(
+        &db,
+        &base,
+        &id,
+        Edit::Patch(Patch {
+            alias: Some(Reset),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let txn = db.new_transaction().await.unwrap();
+    assert!(
+        txn.get_index()
+            .await
+            .unwrap()
+            .get_entry(intent::STORE)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    drop(txn);
+    let mut patch = settings(SettingsPatch {
+        candidate: Some(Set("route.1".into())),
+        reasoning: Some(Set(ProviderDefault)),
+    });
+    patch.alias = Some(Set(ALIAS.into()));
+    submit(
+        &db,
+        &Snapshot::from([initial]),
+        &id,
+        Edit::Patch(patch.clone()),
+        true,
+    )
+    .await;
+    let root = db.root_id().clone();
+    drop((db, first, instance));
+
+    let instance = reopen(&disk).await;
+    let mut user = instance
+        .login_account("test", "test-password")
+        .await
+        .unwrap();
+    let db = user.open_database(&root).await.unwrap();
+    let first = AgentDb::from_database(user.open_database(&id).await.unwrap());
+    let second = user
+        .create_database(eidetica::crdt::Doc::new(), &user.get_default_key().unwrap())
+        .await
+        .unwrap();
+    Session::fixture_join_agent(&session(&second).await, &first)
+        .await
+        .unwrap();
+    assert_eq!(
+        agreed(&second, &second.snapshot().await.unwrap(), &id).await,
+        intent::Value::default()
+    );
+    let saved = db.snapshot().await.unwrap();
+    let value = agreed(&db, &saved, &id).await;
+    let view = value.intent();
+    assert_eq!(view.alias, Some(ALIAS));
+    assert_eq!(view.by_alias[ALIAS].reasoning, Some(ProviderDefault));
+    assert_eq!(view.by_alias[ALIAS].candidate, Some("route.1"));
+    submit(&db, &saved, &id, Edit::Patch(patch), false).await;
+    let patch = settings(SettingsPatch {
+        reasoning: Some(Set(Effort(ReasoningEffort::None))),
+        ..Default::default()
+    });
+    submit(
+        &db,
+        &db.snapshot().await.unwrap(),
+        &id,
+        Edit::Patch(patch),
+        true,
+    )
+    .await;
+    let at = db.snapshot().await.unwrap();
+    let value = agreed(&db, &at, &id).await;
+    assert_eq!(
+        value.by_alias[ALIAS].reasoning,
+        Some(Effort(ReasoningEffort::None))
+    );
+    assert_eq!(value.by_alias[ALIAS].candidate.as_deref(), Some("route.1"));
+    let mut reset = settings(SettingsPatch {
+        candidate: Some(Reset),
+        reasoning: Some(Reset),
+    });
+    reset.alias = Some(Reset);
+    submit(&db, &at, &id, Edit::Patch(reset.clone()), true).await;
+    let cleared = db.snapshot().await.unwrap();
+    assert_eq!(agreed(&db, &cleared, &id).await, intent::Value::default());
+    submit(&db, &cleared, &id, Edit::Patch(reset), false).await;
+    assert_eq!(
+        agreed(&db, &saved, &id).await.by_alias[ALIAS].reasoning,
+        Some(ProviderDefault)
+    );
+}
+
+#[tokio::test]
+async fn malformed_signed_value_is_not_an_inherited_default() {
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let first = agent(&instance, "first", A).await;
+    let id = first.id();
+    Session::fixture_join_agent(&session(&db).await, &first)
+        .await
+        .unwrap();
+    let base = db.snapshot().await.unwrap();
+    let txn = db.new_transaction_at(&base).await.unwrap();
+    txn.get_store::<intent::IntentStore>(intent::STORE)
+        .await
+        .unwrap()
+        .0
+        .set(
+            crate::native_doc::field_key(&id.to_string()),
+            r#"{"alias":null}"#,
+        )
+        .await
+        .unwrap();
+    let bad = Snapshot::from([txn.commit().await.unwrap()]);
+    assert!(matches!(
+        intent::read_at(&db, &bad, &id).await,
+        Err(ConversationError::Integrity(_))
+    ));
+    assert_eq!(agreed(&db, &base, &id).await, intent::Value::default());
+}
+
+#[tokio::test]
+async fn equal_siblings_agree_but_divergence_requires_an_observed_whole_value() {
+    let (instance, _, db) = crate::session::test_helpers::test_session_db().await;
+    let first = agent(&instance, "first", A).await;
+    let other = agent(&instance, "other", OTHER).await;
+    let session = session(&db).await;
+    Session::fixture_join_agent(&session, &first).await.unwrap();
+    Session::fixture_join_agent(&session, &other).await.unwrap();
+    let base = db.snapshot().await.unwrap();
+    let id = first.id();
+    let left = submit(&db, &base, &id, select(ALIAS), true).await;
+    let right = submit(&db, &base, &id, select(ALIAS), true).await;
+    let both = db.snapshot().await.unwrap();
+    let equal = intent::read_at(&db, &both, &id).await.unwrap();
+    assert_eq!(equal.alternatives().len(), 2);
+    let chosen = equal.agreed().unwrap();
+    assert_eq!(chosen.alias.as_deref(), Some(ALIAS));
+    submit(&db, &both, &id, select(ALIAS), false).await;
+    // A reset descending from only one of the equal heads is a real write.
+    let reset = Edit::Patch(Patch {
+        alias: Some(Reset),
+        ..Default::default()
+    });
+    let cleared = submit(&db, &Snapshot::from([left]), &id, reset, true).await;
+    submit(&db, &base, &other.id(), select("other"), true).await;
+    let joined = db.snapshot().await.unwrap();
+    let conflict = intent::read_at(&db, &joined, &id).await.unwrap();
+    assert!(matches!(
+        conflict.agreed(),
+        Err(ConversationError::IdentityConflict(_))
+    ));
+    assert_eq!(
+        agreed(&db, &joined, &other.id()).await.alias.as_deref(),
+        Some("other")
+    );
+    assert_eq!(conflict.alternatives().len(), 2);
+    assert_eq!(conflict.alternatives()[&right], chosen);
+    assert_eq!(conflict.alternatives()[&cleared], intent::Value::default());
+    let txn = db.new_transaction_at(&joined).await.unwrap();
+    assert!(matches!(
+        intent::stage(
+            &db,
+            &joined,
+            &txn,
+            &id,
+            &both,
+            Edit::Resolve(chosen.clone())
+        )
+        .await,
+        Err(ConversationError::InvalidScope(_))
+    ));
+    assert!(matches!(
+        intent::stage(&db, &joined, &txn, &id, &joined, select(ALIAS)).await,
+        Err(ConversationError::IdentityConflict(_))
+    ));
+    assert!(
+        txn.get_local_data::<eidetica::crdt::Doc>(intent::STORE)
+            .unwrap()
+            .is_none()
+    );
+    // Choose exactly the mutable projection. The resolution must still write.
+    let store = txn
+        .get_store::<intent::IntentStore>(intent::STORE)
+        .await
+        .unwrap();
+    let raw = store
+        .0
+        .get_string(crate::native_doc::field_key(&id.to_string()))
+        .await
+        .unwrap();
+    let projection: intent::Value = serde_json::from_str(&raw).unwrap();
+    drop((store, txn));
+    assert!(conflict.alternatives().values().any(|v| v == &projection));
+    let resolved = submit(&db, &joined, &id, Edit::Resolve(projection.clone()), true).await;
+    let current = db.snapshot().await.unwrap();
+    let heads = intent::read_at(&db, &current, &id).await.unwrap();
+    assert_eq!(heads.alternatives(), &[(resolved, projection)].into());
+    assert_eq!(
+        agreed(&db, &current, &other.id()).await.alias.as_deref(),
+        Some("other")
+    );
+    assert!(
+        intent::read_at(&db, &joined, &id)
+            .await
+            .unwrap()
+            .agreed()
+            .is_err()
+    );
+}

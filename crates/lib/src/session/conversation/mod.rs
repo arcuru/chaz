@@ -3,6 +3,8 @@
 pub(in crate::session) mod atom;
 mod compaction;
 pub(super) mod contract;
+#[cfg(test)]
+pub(super) mod intent;
 mod legacy;
 pub(super) mod paths;
 pub(super) mod pins;
@@ -413,6 +415,8 @@ struct Ancestry {
     parents: BTreeMap<ID, Vec<ID>>,
     path_entries: BTreeMap<String, Vec<Entry>>,
     has_flat_stores: bool,
+    #[cfg(test)]
+    intent_entries: Vec<Entry>,
 }
 
 impl Ancestry {
@@ -429,6 +433,10 @@ impl Ancestry {
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
                 for name in entry.subtrees() {
+                    #[cfg(test)]
+                    if name == intent::STORE {
+                        ancestry.intent_entries.push(entry.clone());
+                    }
                     if paths::is_store(&name) {
                         ancestry
                             .path_entries
