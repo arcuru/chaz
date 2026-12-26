@@ -333,7 +333,9 @@ impl TuiBridge {
                         }
                         draining_approval = None;
                         needs_draw = true;
-                        continue;
+                        // Buffered keys and wheel events can use the previous
+                        // Settings geometry unless we repaint before dispatch.
+                        break;
                     }
                     Action::Terminal(TerminalEvent::Event(Event::Paste(text))) => {
                         Action::Paste(text)

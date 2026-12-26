@@ -342,6 +342,242 @@ async fn queued_palette_enter_opens_session_hub() {
 }
 
 #[tokio::test]
+async fn buffered_settings_input_obeys_resized_geometry() {
+    use chaz_core::agent::Agent;
+    use chaz_core::agent_db::{AgentDbConfig, WorkerDbConfig};
+    use crossterm::event::MouseEventKind;
+    use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Rect, Size};
+    use std::cell::RefCell;
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    // Change the real backend size and inspect the frames while the loop owns
+    // the Terminal, just as a terminal emulator can resize asynchronously.
+    struct Resizable<'a>(&'a RefCell<TestBackend>);
+    impl Backend for Resizable<'_> {
+        type Error = Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.0.borrow_mut().draw(content)
+        }
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.0.borrow_mut().hide_cursor()
+        }
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.0.borrow_mut().show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.0.borrow_mut().get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<Position>>(
+            &mut self,
+            position: P,
+        ) -> Result<(), Self::Error> {
+            self.0.borrow_mut().set_cursor_position(position)
+        }
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.0.borrow_mut().clear()
+        }
+        fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+            self.0.borrow_mut().clear_region(clear_type)
+        }
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.0.borrow().size()
+        }
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.0.borrow_mut().window_size()
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.0.borrow_mut().flush()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let mut server = built.server.clone();
+    server.agents().upsert(Agent::from_db_config(
+        "a",
+        &AgentDbConfig {
+            workers: (0..10)
+                .map(|i| WorkerDbConfig {
+                    name: format!("worker-{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    ));
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut bridge = TuiBridge {
+        config: Config::default(),
+        secrets: built.secret_store.clone(),
+    };
+    let (approval_tx, mut approval_rx) = mpsc::channel(4);
+    let (notify_tx, notify_rx) = presentation::channel();
+    let (_, db) = server.registry().create_session(None).await.unwrap();
+    let tab = open_live_tab(
+        server.clone(),
+        backend.clone(),
+        db,
+        approval_tx.clone(),
+        notify_tx.clone(),
+    )
+    .await
+    .unwrap();
+    let mut app = App::new(HashSet::new(), tab);
+    app.open_settings(SettingsScope::Peer, TuiMode::Chat);
+    app.settings_focus = SettingsFocus::Content;
+
+    let screen = RefCell::new(TestBackend::new(80, 24));
+    let mut terminal = Terminal::new(Resizable(&screen)).unwrap();
+    terminal
+        .draw(|f| view::ui(f, &mut app, &server, &backend, &bridge.config))
+        .unwrap();
+    let reader = app.settings_reader.viewport.unwrap();
+    assert!(app.settings_reader.max_offset >= 3);
+    let reader_text = |area: Rect| {
+        let backend = screen.borrow();
+        area.rows()
+            .map(|row| {
+                (row.left()..row.right())
+                    .map(|x| backend.buffer()[(x, row.y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let wheel = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: reader.x,
+        row: reader.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let (mut events, tx, _) = TerminalInput::controlled();
+    let send = |event| tx.try_send(Ok(TerminalEvent::Event(event))).unwrap();
+    let key = |code| send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    let resize = |width, height| {
+        screen.borrow_mut().resize(width, height);
+        send(Event::Resize(width, height));
+    };
+    let screen_text = || screen.borrow().to_string();
+    let (connection_tx, mut connection_rx) = mpsc::channel(1);
+    let (mut retained, mut probe, mut rebuild) = (None, None, None);
+    let mut components = components::Watches::new();
+    let mut run = Box::pin(tokio::task::unconstrained(bridge.run_terminal(
+        &mut server,
+        &mut retained,
+        dir.path().join("config.yaml"),
+        &connection_tx,
+        &mut connection_rx,
+        &mut probe,
+        &mut rebuild,
+        &mut terminal,
+        &mut events,
+        app,
+        &approval_tx,
+        &mut approval_rx,
+        &notify_tx,
+        &notify_rx,
+        &mut components,
+    )));
+    assert!(futures::poll!(&mut run).is_pending());
+    let at_zero = reader_text(reader);
+    send(wheel.clone());
+    assert!(futures::poll!(&mut run).is_pending());
+    let at_three = reader_text(reader);
+    assert_ne!(at_three, at_zero, "visible wheel must scroll the reader");
+    key(KeyCode::Home);
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(reader_text(reader), at_zero);
+
+    // The loop randomly selects between draining another event and ending a
+    // batch. Repeat buffered pairs so a lucky early redraw can't mask the bug.
+    let mut offset = 0;
+    for _ in 0..16 {
+        resize(39, 7);
+        send(wheel.clone());
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(screen_text().contains("Too small: need 40×8"));
+        resize(80, 24);
+        assert!(futures::poll!(&mut run).is_pending());
+        let actual = reader_text(reader);
+        if actual != at_zero {
+            assert_eq!(actual, at_three, "unexpected reader movement");
+            offset = 3;
+            break;
+        }
+    }
+
+    // A normal queued chord takes us from the reader to the Defaults draft.
+    for c in ['3', 'a', 'c'] {
+        key(KeyCode::Char(c));
+    }
+    assert!(futures::poll!(&mut run).is_pending());
+    let draft_visible = || screen_text().contains("add default agent: c");
+    assert!(draft_visible(), "{}", screen_text());
+
+    let mut hidden_submit = false;
+    for _ in 0..16 {
+        resize(39, 7);
+        key(KeyCode::Enter);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(screen_text().contains("Too small: need 40×8"));
+        resize(80, 24);
+        assert!(futures::poll!(&mut run).is_pending());
+        if !draft_visible() {
+            hidden_submit = true;
+            break;
+        }
+    }
+    let registry = built.server.registry();
+    if hidden_submit {
+        // Let a wrongly accepted operation finish, to report persisted writes
+        // rather than inferring that a vanished editor means a command ran.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while built.server.default_agents() != ["a", "b", "c"] {
+                tokio::task::yield_now().await;
+                assert!(futures::poll!(&mut run).is_pending());
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let hidden_defaults = registry.load_peer_default_agents().await;
+    assert_eq!(
+        (offset, hidden_submit, hidden_defaults),
+        (0, false, None),
+        "hidden Settings input: (reader offset, editor consumed, persisted defaults)"
+    );
+
+    key(KeyCode::Enter);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !screen_text().contains("Added 'c' to defaults") {
+            assert!(futures::poll!(&mut run).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!draft_visible());
+    assert_eq!(
+        registry.load_peer_default_agents().await.unwrap(),
+        ["a", "b", "c"]
+    );
+    send(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(run.await.unwrap().is_none());
+    components.shutdown().await;
+    notify_tx.drain().await;
+    built.shutdown().await;
+}
+
+#[tokio::test]
 async fn approval_requires_matching_post_draw_input_fence() {
     use chaz_core::bridge::ApprovalDecision;
     use crossterm::event::{MouseButton, MouseEventKind};
