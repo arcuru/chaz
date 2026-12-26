@@ -16,17 +16,16 @@ This file is just orientation. Don't duplicate doc content here.
 
 ## Build & Test
 
-Nix flakes + treefmt. Enter dev shell with `direnv allow` or `nix develop .#` (the trailing `.#` is needed because eidetica's flake gets picked up otherwise). `justfile` is the task runner:
+From the repository root, enter the dev shell with `direnv allow` or `nix develop .#`.
+The Nix shell supplies `pkg-config`, OpenSSL, and SQLite via the [build inputs](flake.nix#L72-L85) and [dev shell](flake.nix#L424-L457); no separate installation is needed in that shell.
+Run `just --list` for available recipes.
 
-```bash
-just build          # cargo build
-just test           # cargo test (alias: just t)
-just lint           # clippy (denies all warnings in CI)
-just fmt            # treefmt (rustfmt, alejandra, prettier)
-just ci             # lint + fmt + test + nix build
-```
+**Bare `just ci` edits files.** It runs [`just fix`](justfile#L21-L26) (Clippy autofixes, Nix fixes, and formatting) before local lint, build, and test. It does not run the Nix gate.
+Use [`just ci nix` or `just nix full`](justfile#L166-L208) to run `nix flake check --keep-going -L` against the [flake checks](flake.nix#L379-L388).
+[Local `just lint`](justfile#L84-L115) defaults to Clippy, cargo-deny, statix, and deadnix; the [flake's lint check](flake.nix#L316-L318) runs only Clippy. Use [`just fmt check`](justfile#L121-L136) to check formatting without rewriting files.
 
-Run all workspace tests with `CARGO_TARGET_DIR=target-test cargo test --workspace`. The separate target directory avoids contention with `just build`. To test one package, use `-p <package>` instead of `--workspace` (for example, `-p chaz-core` or `-p chaz`). rustls-based — no openssl/sqlite system deps; `pkg-config` comes from the Nix shell.
+Run all workspace tests with `CARGO_TARGET_DIR=target-test cargo test --workspace`. The separate target directory avoids contention with `just build`. To test one package, use `-p <package>` instead of `--workspace` (for example, `-p chaz-core` or `-p chaz`).
+For separate checks, use [`just doc build`](justfile#L142-L161) for mdBook, [`just tui-pty`](justfile#L40-L55) for the Linux TUI lifecycle, and [`just e2e`](justfile#L60-L63) for Matrix verification against a throwaway homeserver.
 
 ## Workspace
 
