@@ -11,6 +11,13 @@ pub(super) struct SuspendedWait {
     pub deadline: chrono::DateTime<Utc>,
 }
 
+/// Pause after resume fails, then capture only this observer's wake.
+#[cfg(test)]
+pub(super) struct CleanupGate {
+    pub(super) reached: tokio::sync::oneshot::Sender<()>,
+    pub(super) resume: tokio::sync::oneshot::Receiver<mpsc::Sender<ProcessingCommand>>,
+}
+
 impl Server {
     pub(super) fn suspend_job_wait<'a>(
         self: &'a Arc<Self>,
@@ -48,12 +55,25 @@ impl Server {
     }
 
     async fn release_suspended_wait(&self, sid: &str, wait: &SuspendedWait) {
+        let notify_tx = &self.notify_tx;
+        #[cfg(test)]
+        let test_tx = {
+            let gate = self.suspended_wait_cleanup_gate.lock().await.take();
+            if let Some(gate) = gate {
+                let _ = gate.reached.send(());
+                gate.resume.await.ok()
+            } else {
+                None
+            }
+        };
+        #[cfg(test)]
+        let notify_tx = test_tx.as_ref().unwrap_or(notify_tx);
+
         self.suspended_waits.lock().await.remove(sid);
         self.live_attempts.lock().await.remove(&wait.attempt_id);
         self.turns.lock().await.remove(sid);
         self.processing.lock().await.remove(sid);
-        let _ = self
-            .notify_tx
+        let _ = notify_tx
             .send(ProcessingCommand::Wake(sid.to_string()))
             .await;
     }
