@@ -280,6 +280,12 @@ impl Clear<'_> {
                     self.approvals,
                 )
                 .await;
+                if managed {
+                    // Unbind and unexpose commit in different databases.
+                    registry
+                        .finish_channel_detach(&agent, login, "matrix", login, room_id, old)
+                        .await?;
+                }
             }
         }
         // The marker is written in the DB's creation transaction. Recover that
@@ -290,5 +296,84 @@ impl Clear<'_> {
             )
             .await?;
         Ok(db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ApprovalRelay, Channels, attachment_tests::*};
+    use super::*;
+
+    #[tokio::test]
+    async fn managed_clear_retry_finishes_unexposing_the_old_session() {
+        retry_after_unbind(false).await;
+    }
+
+    #[tokio::test]
+    async fn managed_clear_retry_preserves_a_same_login_sibling() {
+        retry_after_unbind(true).await;
+    }
+
+    async fn retry_after_unbind(sibling: bool) {
+        let fx = Fixture::new().await;
+        let old = fx.bound().await;
+        let id = old.root_id().to_string();
+        let agent = fx
+            .registry
+            .open_agent_db(&fx.agent.db_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        agent.expose_session_on(&id, "other").await.unwrap();
+        let server = fx.server().await;
+        let store = Store::new(&server, LOGIN.into());
+        let mut record = Some(Record {
+            event_id: EventId::parse("$clear").unwrap(),
+            after: "after-clear".into(),
+            pending: Some(Pending {
+                agent_id: fx.agent.db_id.to_string(),
+                managed: true,
+                old_session: Some(id.clone()),
+            }),
+        });
+        // Recreate the gap between the session DB and agent DB commits.
+        assert!(
+            chaz_core::session::unbind_transport(&old, "matrix", LOGIN, ROOM)
+                .await
+                .unwrap()
+        );
+        if sibling {
+            fx.legacy_bind(&old, OTHER_ROOM).await;
+        }
+        let (_http, room) = mock_room().await;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let clear = Clear {
+            store: &store,
+            server: &server,
+            owning_agent: "default",
+            attached: &Arc::new(Channels {
+                bindings: Default::default(),
+                stopped,
+                observer_tasks: Default::default(),
+                feedback: Default::default(),
+            }),
+            approvals: &Arc::new(ApprovalRelay {
+                slots: Default::default(),
+            }),
+        };
+        let retry = EventId::parse("$retry").unwrap();
+        let replacement = clear
+            .replace(&room, &retry, &mut record, Some(id.clone()))
+            .await
+            .unwrap();
+        assert_ne!(replacement.root_id(), old.root_id());
+        let exposure = agent
+            .find_session_ref(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .exposed_on;
+        assert!(exposure.iter().any(|label| label == "other"));
+        assert_eq!(exposure.iter().any(|label| label == LOGIN), sibling);
     }
 }
