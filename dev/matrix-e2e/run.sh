@@ -783,6 +783,20 @@ replies_at_least() {
 		jq -e --arg a "$AGENT_MXID" --arg m "${2:-$MARKER}" --argjson n "$n" \
 			'[.chunk[] | select(.sender == $a) | select(.content.body // "" | contains($m))] | length >= $n'
 }
+
+# Count exact bodies, not just new event IDs: a retry can post an old reply
+# under a different ID. At the final barrier use the same page for both checks.
+dm_replies_once() {
+	local total="$1"
+	shift
+	mx GET "/_matrix/client/v3/rooms/$(jq -rn --arg r "$ROOM_ID" '$r|@uri')/messages?dir=b&limit=200" \
+		"$PUPPET_TOKEN" |
+		jq -e --arg a "$AGENT_MXID" --arg m "$MARKER" --argjson total "$total" --args '
+			[.chunk[] | select(.type == "m.room.message" and .sender == $a) | .content.body // ""] as $bodies |
+			($total == null or ([$bodies[] | select(contains($m))] | length) == $total) and
+			all($ARGS.positional[]; . as $suffix | [$bodies[] | select(. == ($m + " " + $suffix))] | length == 1)
+		' "$@"
+}
 wait_for "the agent's reply in the room" "$REPLY_TIMEOUT" reply_arrived
 
 PROMPT_DATE_AFTER="$(date -u +%F)"
@@ -841,7 +855,8 @@ log "sending a turn to the existing channel session after state recovery"
 TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$(jq -rn --arg r "$ROOM_ID" '$r|@uri')/send/m.room.message/$TXN" \
 	"$PUPPET_TOKEN" "$(jq -nc --arg b "existing session after copied state" '{msgtype:"m.text",body:$b}')" >/dev/null
-wait_for "recovered daemon to reply through the existing session" "$REPLY_TIMEOUT" replies_at_least 2
+wait_for "recovered daemon to reply through the existing session" "$REPLY_TIMEOUT" \
+	dm_replies_once null dm-copied-state
 grep -q "Daemon registered bridge-exposed session" "$WORKSPACE/daemon-recovered.log" ||
 	fail "recovered daemon did not register the re-published existing session"
 grep -q "Resolved existing transport channel session" "$BRIDGE_LOG" ||
@@ -857,7 +872,7 @@ mx PUT "/_matrix/client/v3/rooms/$(jq -rn --arg r "$ROOM_ID" '$r|@uri')/send/m.r
 	"$PUPPET_TOKEN" "$(jq -nc --arg b "second turn" '{msgtype:"m.text",body:$b}')" >/dev/null
 
 log "waiting for the third reply"
-wait_for "third reply" "$REPLY_TIMEOUT" replies_at_least 3
+wait_for "third reply" "$REPLY_TIMEOUT" dm_replies_once null dm-before-bridge-restart
 
 log "restarting the bridge"
 kill -TERM "$BRIDGE_PID"
@@ -878,7 +893,7 @@ TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$(jq -rn --arg r "$ROOM_ID" '$r|@uri')/send/m.room.message/$TXN" \
 	"$PUPPET_TOKEN" "$(jq -nc --arg b "third turn after bridge restart" '{msgtype:"m.text",body:$b}')" >/dev/null
 
-wait_for "fourth reply" "$REPLY_TIMEOUT" replies_at_least 4
+wait_for "fourth reply" "$REPLY_TIMEOUT" dm_replies_once null dm-after-bridge-restart
 # An explicit send can precede tool-result persistence and the terminal model
 # call. This case tests a completed-turn restart, not interruption/recovery.
 # Wait on durable attempts, never presentation telemetry or delivered text.
@@ -900,7 +915,7 @@ TXN="e2e-$(date +%s%N)"
 mx PUT "/_matrix/client/v3/rooms/$(jq -rn --arg r "$ROOM_ID" '$r|@uri')/send/m.room.message/$TXN" \
 	"$PUPPET_TOKEN" "$(jq -nc --arg b "fourth turn after daemon restart" '{msgtype:"m.text",body:$b}')" >/dev/null
 
-wait_for "fifth reply" "$REPLY_TIMEOUT" replies_at_least 5
+wait_for "fifth reply" "$REPLY_TIMEOUT" dm_replies_once null dm-after-daemon-restart
 
 printf '\033[1;32mPASS\033[0m — all restart cases passed (bridge + daemon)\n' >&2
 
@@ -2002,19 +2017,17 @@ REJOIN_CONTEXT="$(grep '^stub_llm: turn:' "$WORKSPACE/stub-llm.log" | grep -F "$
 [[ "$REJOIN_CONTEXT" != *"$REJOIN_HISTORY"* ]] || fail "history during the absence reached the model after rejoin"
 [[ "$REJOIN_CONTEXT" != *"$REJOIN_CLEARED"* ]] || fail "history before clear was imported on rejoin"
 [[ "$REJOIN_CONTEXT" != *"second turn"* ]] || fail "previous live room events were reimported on rejoin"
-# Count real Matrix messages, not model finals or bridge progress rows.
-DM_OUTBOUND="$(mx GET "/_matrix/client/v3/rooms/$ROOM_URI/messages?dir=b&limit=200" \
-    "$PUPPET_TOKEN" | jq --arg a "$AGENT_MXID" --arg m "$MARKER" \
-    '[.chunk[] | select(.type == "m.room.message" and .sender == $a) | select(.content.body // "" | contains($m))] | length')"
-[[ "$DM_OUTBOUND" == 8 ]] || fail "expected seven explicit sends and one twelve-round final across the DM lifecycle; found $DM_OUTBOUND"
-
 # The first completion was preserved on the bridge before copied-state
 # recovery. Require all eight attempts in the daemon's room-scoped projection.
 eight_completed_attempts() { [[ "$(completed_attempts)" -ge 8 ]]; }
 wait_for "eight durable completed DM attempts" 60 eight_completed_attempts
+# Recheck after the later replies and completions: the first matching event at
+# each restart does not rule out a duplicate arriving after that wait passed.
+dm_replies_once 8 dm-copied-state dm-before-bridge-restart dm-after-bridge-restart dm-after-daemon-restart >/dev/null ||
+    fail "expected exactly one reply for each recovery/restart prompt and eight marker replies across the DM lifecycle"
 COMPLETED="$(completed_attempts)"
-printf '\033[1;32mPASS\033[0m — rejoin and durable delivery: %s DM sends, %s completed attempts\n' \
-    "$DM_OUTBOUND" "$COMPLETED" >&2
+printf '\033[1;32mPASS\033[0m — rejoin and durable delivery: 8 DM replies, %s completed attempts\n' \
+    "$COMPLETED" >&2
 
 # /context is a bridge-local command, not an agent request. Its persisted
 # report must cross the peer boundary and reach exactly the next model turn.

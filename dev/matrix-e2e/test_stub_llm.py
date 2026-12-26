@@ -1,4 +1,4 @@
-"""Contract checks for the deterministic multi-round stub (no model calls)."""
+"""Contract checks for the deterministic Matrix stub (no model calls)."""
 
 import copy
 import io
@@ -12,6 +12,59 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 with patch.object(sys, "argv", ["stub_llm.py", "0", "reply"]):
     import stub_llm
+
+
+def handle(messages, tools=None):
+    if tools is None:
+        tools = [{"type": "function", "function": {"name": "matrix__send"}}]
+    handler = object.__new__(stub_llm.Handler)
+    body = json.dumps({"messages": messages, "tools": tools}).encode()
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.rfile = io.BytesIO(body)
+    handler.path = "/v1/chat/completions"
+    handler.server = SimpleNamespace(reply="reply", matrix_sends=True)
+    responses = []
+    handler._send = lambda payload, status=200: responses.append((payload, status))
+    log = io.StringIO()
+    with redirect_stderr(log):
+        handler.do_POST()
+    return responses[0], log.getvalue()
+
+
+class DmReplyTests(unittest.TestCase):
+    def test_recovery_and_restart_sends_use_only_the_current_matrix_input(self):
+        prompts = [
+            ("existing session after copied state", "reply dm-copied-state"),
+            ("second turn", "reply dm-before-bridge-restart"),
+            ("third turn after bridge restart", "reply dm-after-bridge-restart"),
+            ("fourth turn after daemon restart", "reply dm-after-daemon-restart"),
+            ("unrelated turn quoting fourth turn after daemon restart", "reply"),
+        ]
+        messages = [{"role": "user", "content": "current_date: 2026-01-01\ntimezone: UTC"}]
+        for prompt, expected in prompts:
+            with self.subTest(prompt=prompt):
+                messages.append({"role": "user", "content": json.dumps({
+                    "kind": "transport_message", "transport": "matrix", "body": prompt,
+                })})
+                request = messages + [{"role": "user", "content": "## Relevant Memories\nNone."}]
+                (response, status), _ = handle(request)
+                self.assertEqual(status, 200)
+                choice = response["choices"][0]
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                send = choice["message"]
+                self.assertIsNone(send["content"])
+                call, = send["tool_calls"]
+                self.assertEqual(call["function"]["name"], "matrix__send")
+                self.assertEqual(json.loads(call["function"]["arguments"]), {"body": expected})
+
+                (response, status), _ = handle(request + [send, {
+                    "role": "tool", "tool_call_id": call["id"],
+                    "content": '<tool_output tool="matrix__send">\nMatrix send queued (fixture-id)\n</tool_output>',
+                }])
+                self.assertEqual(status, 200)
+                choice = response["choices"][0]
+                self.assertEqual(choice["finish_reason"], "stop")
+                self.assertEqual(choice["message"]["content"], "reply")
 
 
 class MultiRoundTests(unittest.TestCase):
@@ -81,22 +134,6 @@ class MultiRoundTests(unittest.TestCase):
             stub_llm.multi_round_response(request, "reply")
 
     def test_compact_barrier_rejects_history_and_denied_current_result(self):
-        def handle(messages, tools=None):
-            if tools is None:
-                tools = [{"type": "function", "function": {"name": "matrix__send"}}]
-            handler = object.__new__(stub_llm.Handler)
-            body = json.dumps({"messages": messages, "tools": tools}).encode()
-            handler.headers = {"Content-Length": str(len(body))}
-            handler.rfile = io.BytesIO(body)
-            handler.path = "/v1/chat/completions"
-            handler.server = SimpleNamespace(reply="reply", matrix_sends=True)
-            responses = []
-            handler._send = lambda payload, status=200: responses.append((payload, status))
-            log = io.StringIO()
-            with redirect_stderr(log):
-                handler.do_POST()
-            return responses[0], log.getvalue()
-
         result = {"role": "tool", "tool_call_id": "call_stub_compact_1",
                   "content": '<tool_output tool="compact">\nContext compacted. Summary written'}
         messages = [result, {"role": "user", "content": "react test"}]

@@ -127,9 +127,11 @@ original session twice. It checks exact-ID errors, no model wake or historical
 output replay, and a new addressed reply after reattachment. Synthetic Rust
 fixtures separately cover ambiguous legacy data without touching live stores.
 
-Both restart cases use `replies_at_least <n>` rather than `reply_arrived`, because
-`reply_arrived` checks `length > 0` and would pass instantly on the first
-reply without testing the restart.
+The copied-state and restart prompts each get a distinct explicit send based
+on the current Matrix input. The harness checks for exactly one bot message
+with the expected body, so a repeated earlier reply cannot satisfy the wait.
+After rejoin and durable completion it checks those bodies again alongside the
+eight-reply total, catching duplicates that arrived after a restart wait passed.
 
 An explicit `matrix__send` can arrive before its turn's final and durable
 completion. Before resetting the daemon to its pre-session snapshot, the
