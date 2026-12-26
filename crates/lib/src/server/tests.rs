@@ -679,6 +679,217 @@ async fn completed_attempt_cannot_be_reused_from_a_stale_in_flight_selection() {
 }
 
 #[tokio::test]
+async fn session_wake_recheck_after_command_survives_full_queue() {
+    session_wake_recheck_after_refill(false).await;
+}
+
+#[tokio::test]
+async fn session_wake_recheck_after_stale_selection_survives_full_queue() {
+    session_wake_recheck_after_refill(true).await;
+}
+
+async fn submit_wake_test_retry(session: &Session, id: &TurnRequestId) {
+    session
+        .submit_command(SessionCommandRequest {
+            command_id: id.clone(),
+            sender: "user".into(),
+            created_at: Utc::now(),
+            command: SessionCommand::Retry {
+                target_request_id: TurnRequestId::parse("missing-target"),
+                expected_interrupted_attempt_id: "unused".into(),
+            },
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn session_wake_recheck_preserves_command_error() {
+    let (_instance, server, registry) = server_fixture().await;
+    let (_, db) = registry.create_session(None).await.unwrap();
+    let sid = db.root_id().to_string();
+    let session = Session::new(ConversationId(sid.clone()), db.clone()).await;
+    let id = TurnRequestId::parse("live-command");
+    submit_wake_test_retry(&session, &id).await;
+    let attempt = session.start_turn_attempt(id).await.unwrap();
+    server
+        .live_attempts
+        .lock()
+        .await
+        .insert(attempt.attempt_id.clone());
+    server.mark_startup_pending();
+
+    let mut recheck = false;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            server.process_session_with_recheck(&sid, &mut recheck),
+            async {
+                while !server.processing.lock().await.contains(&sid) {
+                    tokio::task::yield_now().await;
+                }
+                // The command has selected the live attempt, but has not read
+                // it for execution. Remove it to force a real dispatch error.
+                let tx = db.new_transaction().await.unwrap();
+                let store = tx
+                    .get_store::<eidetica::store::Table<TurnAttempt>>("turn_attempts")
+                    .await
+                    .unwrap();
+                assert!(store.delete(&attempt.attempt_id).await.unwrap());
+                tx.commit().await.unwrap();
+                server.mark_startup_ready();
+            }
+        )
+    })
+    .await
+    .expect("command did not cross its startup gate");
+    assert!(result.unwrap_err().to_string().contains("disappeared"));
+    assert!(recheck);
+    assert!(!server.processing.lock().await.contains(&sid));
+    server.shutdown().await;
+}
+
+async fn session_wake_recheck_after_refill(stale_selection: bool) {
+    use std::time::Duration;
+
+    let (_instance, server, registry) = server_fixture().await;
+    let (alpha, _) = seed_agent(&server, &registry, "alpha").await;
+    register_alpha_agent_runtime(&server);
+    let mock = Arc::new(crate::test_support::MockBackend::new());
+    let backend = BackendManager::with_mock(
+        mock.clone(),
+        crate::security::SecretStore::new(registry.chaz_peer().clone()).await,
+    );
+
+    // Exercise a spare slot, repeated full refills on the same receiver, and
+    // then shutdown while the last round is still blocked with a full queue.
+    let full = server.notify_tx.max_capacity();
+    for (round, hints) in [full - 1, full, full, full].into_iter().enumerate() {
+        // Fresh sessions isolate each refill from prior rounds' rechecks.
+        let (_, a_db) = registry.create_session(None).await.unwrap();
+        let (_, b_db) = registry.create_session(None).await.unwrap();
+        let a = a_db.root_id().to_string();
+        let b = b_db.root_id().to_string();
+        registry.attach_agent_to_session(&a, &alpha).await.unwrap();
+
+        // Install runtime state without on_write callbacks. The fill below
+        // supplies incoming hints; A's follow-up needs the loop's recheck.
+        server.watched.lock().await.insert(a.clone());
+        server
+            .watch_session(&a_db, backend.clone(), Some("alpha".into()), None)
+            .await
+            .unwrap();
+        let mut a_session = Session::new(ConversationId(a.clone()), a_db.clone()).await;
+        let b_session = Session::new(ConversationId(b.clone()), b_db).await;
+        let head = if stale_selection {
+            write_user_message_with_content(&a_db, &a, "selected before completion").await
+        } else {
+            for content in ["one", "two", "three"] {
+                a_session
+                    .add_entry(SessionEntry {
+                        sender: "alpha".into(),
+                        content: content.into(),
+                        timestamp: Utc::now(),
+                        entry_type: EntryType::Message,
+                        metadata: None,
+                        routing: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let id = TurnRequestId::parse("compact-head");
+            a_session
+                .submit_command(SessionCommandRequest {
+                    command_id: id.clone(),
+                    sender: "user".into(),
+                    created_at: Utc::now(),
+                    command: SessionCommand::Compact {
+                        source_snapshot: a_db.snapshot().await.unwrap(),
+                    },
+                })
+                .await
+                .unwrap();
+            id
+        };
+
+        // Both paths reserve A before reading its runtime. On the stale path,
+        // by then the turn has already been selected but not revalidated.
+        let runtimes = server.sessions.lock().await;
+        server
+            .notify_tx
+            .try_send(ProcessingCommand::Wake(a.clone()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !server.processing.lock().await.contains(&a) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A did not reserve its processing slot");
+        if stale_selection {
+            let attempt = a_session.start_turn_attempt(head.clone()).await.unwrap();
+            a_session
+                .complete_turn_attempt(&attempt, None)
+                .await
+                .unwrap();
+        }
+        let followup = TurnRequestId::parse("followup");
+        submit_wake_test_retry(&a_session, &followup).await;
+        submit_wake_test_retry(&b_session, &followup).await;
+        assert_eq!(server.notify_tx.capacity(), full);
+        for _ in 0..hints {
+            server
+                .notify_tx
+                .try_send(ProcessingCommand::Wake(b.clone()))
+                .unwrap();
+        }
+        assert_eq!(server.notify_tx.capacity(), full - hints);
+
+        if round == 3 {
+            tokio::time::timeout(Duration::from_secs(5), server.shutdown())
+                .await
+                .expect("shutdown must cancel the receiver with its queue full");
+            assert!(server.notify_tx.is_closed());
+            assert!(a_session.command_result(&followup).await.unwrap().is_none());
+            assert!(b_session.command_result(&followup).await.unwrap().is_none());
+            break;
+        }
+        drop(runtimes);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if a_session.command_result(&followup).await.unwrap().is_some()
+                    && b_session.command_result(&followup).await.unwrap().is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let free = server.notify_tx.capacity();
+            panic!(
+                "round {round}: A and B did not both advance with {hints} hints; {free} slots free"
+            );
+        });
+        assert_eq!(a_session.attempts_for_test().await.len(), 2);
+        assert_eq!(b_session.attempts_for_test().await.len(), 1);
+        if !stale_selection {
+            let result = a_session.command_result(&head).await.unwrap().unwrap();
+            assert!(matches!(
+                result.outcome,
+                SessionCommandOutcome::Failed { .. }
+            ));
+        }
+    }
+    assert!(mock.recorded_calls().is_empty(), "stale turn must not run");
+    assert_eq!(
+        mock.simple_call_count(),
+        if stale_selection { 0 } else { 3 }
+    );
+}
+
+#[tokio::test]
 async fn fresh_queued_attempt_is_live_and_completed_selection_cannot_restart() {
     let (_instance, server, registry) = server_fixture().await;
     let (_, db) = registry.create_session(None).await.unwrap();

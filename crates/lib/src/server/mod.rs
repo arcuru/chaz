@@ -2501,6 +2501,7 @@ impl Server {
         server: std::sync::Weak<Self>,
         mut notify_rx: mpsc::Receiver<ProcessingCommand>,
     ) {
+        let mut rechecks = Vec::new();
         loop {
             let Some(server) = server.upgrade() else {
                 break;
@@ -2508,35 +2509,65 @@ impl Server {
             if server.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            let command = tokio::select! {
-                command = notify_rx.recv() => command,
-                _ = server.shutdown_notify.notified() => None,
-            };
-            let Some(command) = command else { break };
-            let ProcessingCommand::Wake(session_db_id) = command;
-            // Debounce: drain any pending notifications, dedup
-            let mut to_process = vec![session_db_id];
-            while let Ok(command) = notify_rx.try_recv() {
-                match command {
-                    ProcessingCommand::Wake(sid) => {
-                        if !to_process.contains(&sid) {
-                            to_process.push(sid);
-                        }
-                    }
+            let mut to_process = Vec::new();
+            if rechecks.is_empty() {
+                let command = tokio::select! {
+                    command = notify_rx.recv() => command,
+                    _ = server.shutdown_notify.notified() => None,
+                };
+                let Some(ProcessingCommand::Wake(sid)) = command else {
+                    break;
+                };
+                to_process.push(sid);
+            }
+
+            // Take a snapshot-sized batch: incoming traffic must not extend
+            // this drain indefinitely. Give already queued wakes precedence
+            // over rechecks, but consider both in every round.
+            for _ in 0..notify_rx.len() {
+                let Ok(ProcessingCommand::Wake(sid)) = notify_rx.try_recv() else {
+                    break;
+                };
+                if !to_process.contains(&sid) {
+                    to_process.push(sid);
+                }
+            }
+            for sid in rechecks.drain(..) {
+                if !to_process.contains(&sid) {
+                    to_process.push(sid);
                 }
             }
 
             for sid in to_process {
-                if let Err(e) = server.process_session(&sid).await {
+                let mut recheck = false;
+                if let Err(e) = server
+                    .process_session_with_recheck(&sid, &mut recheck)
+                    .await
+                {
                     error!("Error processing session {sid}: {e}");
+                }
+                // The sole receiver cannot await space in its own channel.
+                if recheck {
+                    rechecks.push(sid);
                 }
             }
         }
     }
 
+    #[cfg(test)]
     async fn process_session(
         self: &Arc<Self>,
         session_db_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        // Direct dispatch tests exercise a single wake, not the receiver loop.
+        self.process_session_with_recheck(session_db_id, &mut false)
+            .await
+    }
+
+    async fn process_session_with_recheck(
+        self: &Arc<Self>,
+        session_db_id: &str,
+        recheck: &mut bool,
     ) -> anyhow::Result<Option<String>> {
         if !self.executor_authorized {
             anyhow::bail!("client server cannot execute agent or tool turns");
@@ -2655,10 +2686,7 @@ impl Server {
                     )
                     .await;
                 self.processing.lock().await.remove(session_db_id);
-                let _ = self
-                    .notify_tx
-                    .send(ProcessingCommand::Wake(session_db_id.to_string()))
-                    .await;
+                *recheck = true;
                 return result.map(Some);
             }
             return Ok(None);
@@ -2975,12 +3003,7 @@ impl Server {
                 Ok(None) => {
                     let current = session.turn_state_for_entry(&request.id, &live_now).await;
                     self.processing.lock().await.remove(session_db_id);
-                    if matches!(current, Ok(TurnRequestState::Completed { .. })) {
-                        let _ = self
-                            .notify_tx
-                            .send(ProcessingCommand::Wake(session_db_id.to_string()))
-                            .await;
-                    }
+                    *recheck = matches!(current, Ok(TurnRequestState::Completed { .. }));
                     current?;
                     return Ok(None);
                 }
