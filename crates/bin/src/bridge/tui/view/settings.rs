@@ -8,7 +8,7 @@ use super::super::SettingsLayout;
 use super::*;
 
 /// No hidden page or modal publishes actions below the supported floor.
-pub(super) fn ui_too_small(f: &mut ratatui::Frame, app: &App) {
+pub(super) fn ui_too_small(f: &mut ratatui::Frame, app: &App, quit_warning: bool) {
     let scope = match app.mode {
         TuiMode::Settings(scope) => scope,
         _ => match app.model_picker_caller {
@@ -20,14 +20,19 @@ pub(super) fn ui_too_small(f: &mut ratatui::Frame, app: &App) {
         SettingsScope::Peer => "Peer Settings",
         SettingsScope::Session => "Session Settings",
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(title),
-            Line::from("Too small: need 40×8"),
-            Line::from("Resize or Esc back"),
-        ]),
-        f.area(),
-    );
+    let lines = [
+        Line::from(title),
+        Line::from("Too small: need 40×8"),
+        Line::from("Resize or Esc back"),
+    ];
+    let mut area = f.area();
+    // Make room for the warning if all three notice lines still fit.
+    // Otherwise it covers the title, not the resize instruction.
+    if quit_warning && usize::from(area.height) > lines.len() {
+        area.y += 1;
+        area.height -= 1;
+    }
+    f.render_widget(Paragraph::new(Vec::from(lines)), area);
 }
 
 /// Compact lists spend only one row on their title, not blank/dash decoration.
