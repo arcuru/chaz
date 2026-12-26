@@ -3311,6 +3311,23 @@ async fn field_sheet_save_survives_escape_and_same_target_revisit() {
                 "{rows:?}"
             );
         }
+        // Validation must not squeeze the field being edited out of the sheet.
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Enter);
+        for banner in [Some("Reconnected"), None] {
+            app.backend_notice = banner.map(str::to_owned);
+            let rows = field_frame(&mut app, &server, &backend, 40, 8);
+            for text in [
+                "Saved:",
+                "> Minimum result bytes",
+                "Draft bytes: 1638x_",
+                "Invalid:",
+            ] {
+                assert!(contains(&rows, text), "{rows:?}");
+            }
+        }
+        key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Esc);
         assert!(app.field_sheet.is_none());

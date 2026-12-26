@@ -2024,7 +2024,10 @@ fn render_field_sheet(
                     + usize::from(detail.is_some())
                     + usize::from(notice.is_some())
                     + 1;
-                let room = usize::from(area.height).saturating_sub(reserved);
+                // With a receipt, draft and validation or restore notice, defer
+                // the source until the receipt is dismissed, not the field.
+                let show_source = usize::from(area.height) > reserved;
+                let room = usize::from(area.height).saturating_sub(reserved).max(1);
                 let start = s.cursor.saturating_sub(room.saturating_sub(1));
                 for (i, row) in rows.iter().enumerate().skip(start).take(room) {
                     let active = i == s.cursor;
@@ -2044,10 +2047,12 @@ fn render_field_sheet(
                         Span::raw("Effective: "),
                         Span::styled(sheet::display(row), theme::accent_bold()),
                     ]));
-                    lines.push(Line::from(format!(
-                        "From: {}",
-                        sheet::source_label(row, target)
-                    )));
+                    if show_source {
+                        lines.push(Line::from(format!(
+                            "From: {}",
+                            sheet::source_label(row, target)
+                        )));
+                    }
                 }
             }
             None => {}
