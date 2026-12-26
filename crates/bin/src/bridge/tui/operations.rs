@@ -50,6 +50,7 @@ pub(super) enum Effect {
     Settings(String),
     Diff(AgentDiffView),
     Fields(Box<super::field_sheet::Update>),
+    FieldEdit(field_sheet::Outcome, Box<field_sheet::Loaded>),
     ForkPreview(Box<Result<chaz_core::session::forks::Preview, String>>),
 }
 struct Pending {
@@ -58,7 +59,13 @@ struct Pending {
     write: bool,
     /// Original accepted draft retained until its outcome is known.
     input: Option<String>,
+    field_target: Option<String>,
     work: Option<Work>,
+}
+
+struct FieldReceipt {
+    ticket: u64,
+    text: Option<String>,
 }
 pub(super) struct Completion {
     pending: Pending,
@@ -73,6 +80,7 @@ pub(super) struct Operations {
     write: bool,
     warned: bool,
     pub(super) notice: Option<String>,
+    field_receipts: VecDeque<FieldReceipt>,
     exit_confirm: bool,
     current_input: Option<String>,
     uncertain_inputs: Vec<String>,
@@ -97,6 +105,7 @@ impl Default for Operations {
             write: false,
             warned: false,
             notice: None,
+            field_receipts: VecDeque::new(),
             exit_confirm: false,
             current_input: None,
             uncertain_inputs: Vec::new(),
@@ -170,11 +179,33 @@ impl Operations {
     pub(super) fn is_pending(&self) -> bool {
         self.task.is_some() || !self.queue.is_empty()
     }
-    pub(super) fn submit(
+    pub(super) fn field_receipt(&self) -> Option<&str> {
+        self.field_receipts.front()?.text.as_deref()
+    }
+
+    pub(super) fn dismiss_field_receipt(&mut self) {
+        if self.field_receipt().is_some() {
+            self.field_receipts.pop_front();
+        }
+    }
+
+    fn settle_field(&mut self, pending: &Pending, outcome: field_sheet::Outcome) {
+        if let Some(target) = &pending.field_target
+            && let Some(receipt) = self
+                .field_receipts
+                .iter_mut()
+                .find(|r| r.ticket == pending.ticket)
+        {
+            receipt.text = Some(format!("{}: {target}", outcome.label()));
+        }
+    }
+
+    fn submit(
         &mut self,
         origin: Origin,
         write: bool,
         input: Option<String>,
+        field_target: Option<String>,
         work: impl Future<Output = Result<Effect, String>> + Send + 'static,
     ) -> bool {
         if !self.has_capacity() {
@@ -184,11 +215,19 @@ impl Operations {
             return false;
         }
         self.next_ticket += 1;
+        if field_target.is_some() {
+            // Reserve FIFO order even if disconnect settles queued edits first.
+            self.field_receipts.push_back(FieldReceipt {
+                ticket: self.next_ticket,
+                text: None,
+            });
+        }
         self.queue.push_back(Pending {
             ticket: self.next_ticket,
             origin,
             write,
             input,
+            field_target,
             work: Some(Box::pin(work)),
         });
         self.exit_confirm = false;
@@ -287,6 +326,8 @@ impl Operations {
 /// ownership of its actual result, even if the socket has been retired.
 pub(super) fn cancel_unstarted(app: &mut App) {
     while let Some(pending) = app.operations.queue.pop_front() {
+        app.operations
+            .settle_field(&pending, field_sheet::Outcome::NotStarted);
         app.operations.unstarted_count += 1;
         app.operations.unstarted_inputs.extend(pending.input);
         if app.operations.creation_ticket == Some(pending.ticket) {
@@ -297,14 +338,6 @@ pub(super) fn cancel_unstarted(app: &mut App) {
                 pending.ticket,
                 "Backend unavailable; queued action not started",
             );
-        }
-        if let Some(sheet) = app
-            .field_sheet
-            .as_mut()
-            .filter(|s| s.pending == Some(pending.ticket))
-        {
-            sheet.pending = None;
-            sheet.notice = Some("Backend unavailable; queued action not started".into());
         }
     }
 }
@@ -371,13 +404,31 @@ pub(super) fn submit(
     input: Option<String>,
     work: impl Future<Output = Result<Effect, String>> + Send + 'static,
 ) -> Option<u64> {
+    submit_action(app, write, input, None, work)
+}
+
+pub(super) fn submit_field_edit(
+    app: &mut App,
+    target: String,
+    work: impl Future<Output = Result<Effect, String>> + Send + 'static,
+) -> Option<u64> {
+    submit_action(app, true, None, Some(target), work)
+}
+
+fn submit_action(
+    app: &mut App,
+    write: bool,
+    input: Option<String>,
+    field_target: Option<String>,
+    work: impl Future<Output = Result<Effect, String>> + Send + 'static,
+) -> Option<u64> {
     if !app.backend_ready() {
         app.operations.notice = Some("Backend unavailable — action not accepted".into());
         return None;
     }
     let origin = Origin::capture(app);
     app.operations
-        .submit(origin, write, input, work)
+        .submit(origin, write, input, field_target, work)
         .then_some(app.operations.next_ticket)
 }
 
@@ -401,8 +452,12 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
         .field_sheet
         .as_ref()
         .is_some_and(|sheet| sheet.pending == Some(pending.ticket));
-    if field_current && !nav_valid {
-        app.field_sheet = None;
+    if field_current {
+        if !nav_valid {
+            app.field_sheet = None;
+        } else if !app.backend_ready() {
+            field_sheet::suspend(app);
+        }
     }
     let target = pending.origin.tab_index(app);
     // Creation stays admitted only while its accepted action continues below
@@ -416,6 +471,17 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
         app.session_catalog_loading = false;
     }
     match result {
+        Err(error) if pending.field_target.is_some() => {
+            tracing::warn!(%error, "Extension settings operation not confirmed");
+            app.operations
+                .settle_field(&pending, field_sheet::Outcome::NotConfirmed);
+            if field_current && let Some(sheet) = app.field_sheet.as_mut() {
+                sheet.apply(field_sheet::Loaded {
+                    rows: Err("Settings unavailable; reopen to check the current value".into()),
+                    notice: None,
+                });
+            }
+        }
         Err(error) => {
             if field_current && let Some(sheet) = app.field_sheet.as_mut() {
                 sheet.apply(super::field_sheet::Loaded {
@@ -565,6 +631,12 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
         Ok(Effect::Fields(loaded)) => {
             if field_current && let Some(sheet) = app.field_sheet.as_mut() {
                 sheet.complete(*loaded);
+            }
+        }
+        Ok(Effect::FieldEdit(outcome, loaded)) => {
+            app.operations.settle_field(&pending, outcome);
+            if field_current && let Some(sheet) = app.field_sheet.as_mut() {
+                sheet.apply(*loaded);
             }
         }
         Ok(Effect::ForkPreview(result)) => {
@@ -874,6 +946,79 @@ mod tests {
     }
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn field_candidates_waiting_at_disconnect_cannot_repopulate_picker() {
+        let mut app = app().await;
+        app.mode = TuiMode::Settings(SettingsScope::Session);
+        let mut sheet = field_sheet::Sheet::picker(Vec::new());
+        sheet.pending = submit(&mut app, false, None, async {
+            Ok(Effect::Fields(Box::new(field_sheet::Update::Candidates(
+                vec![field_sheet::Target::Session {
+                    session_db_id: "a".into(),
+                    agent_db_id: "old".into(),
+                    agent: "stale".into(),
+                    incarnation: 0,
+                }],
+            ))))
+        });
+        app.field_sheet = Some(sheet);
+        let ready = app.operations.recv().await.unwrap();
+        reconnect::disconnect(&mut app, "lost");
+        reconnect::connected(&mut app);
+        app.active_mut().live.unbound = false;
+        apply(&mut app, ready);
+        assert!(app.field_sheet.is_none());
+    }
+
+    #[tokio::test]
+    async fn field_receipts_distinguish_started_failure_from_cancelled_fifo_work() {
+        let mut app = app().await;
+        app.mode = TuiMode::Settings(SettingsScope::Session);
+        let (started, running) = oneshot::channel();
+        let (fail, gate) = oneshot::channel();
+        submit_field_edit(&mut app, "Session a min_bytes".into(), async {
+            started.send(()).unwrap();
+            gate.await.unwrap();
+            Err("backend diagnostic must not surface".into())
+        })
+        .unwrap();
+        running.await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let queued = calls.clone();
+        submit_field_edit(&mut app, "Session a model".into(), async move {
+            queued.fetch_add(1, Ordering::SeqCst);
+            Ok(Effect::Sent)
+        })
+        .unwrap();
+
+        reconnect::disconnect(&mut app, "lost");
+        assert!(
+            app.operations.field_receipt().is_none(),
+            "later receipt overtook started edit"
+        );
+        // New navigation and the recovered connection must not steal the receipt.
+        app.close_settings();
+        reconnect::connected(&mut app);
+        fail.send(()).unwrap();
+        complete(&mut app).await;
+        assert!(!app.operations.is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.operations.field_receipt(),
+            Some("Unconfirmed: Session a min_bytes")
+        );
+        assert!(app.operations.notice.is_none());
+        assert!(app.active().live.input_feedback.is_empty());
+        assert!(app.active().entries.is_empty());
+        app.operations.dismiss_field_receipt();
+        assert_eq!(
+            app.operations.field_receipt(),
+            Some("Not started: Session a model")
+        );
+        app.operations.dismiss_field_receipt();
+        assert!(app.operations.field_receipt().is_none());
     }
 
     #[tokio::test]

@@ -151,10 +151,13 @@ affecting the others.
 | Peer Settings → Extensions    | In the hub, `s`, `5`, then `Enter`; pick a hosted agent and press `Enter`.                                                     | That agent's default.                                                                               |
 | Session Settings → Extensions | In chat, `Ctrl+S`, `7`, then `Enter`; pick an authorized agent to view as.                                                     | A session override shared by all agents in that session. Picking an agent only changes the preview. |
 | Field sheet                   | `↑`/`↓` select; `Enter` edit or save; `r` then `y` removes the selected override/default; `Esc` cancels a prompt or goes back. | One field at a time. Read-only targets show values without edit controls.                           |
+| Edit result                   | `F3` dismisses the result at the top of Settings and shows the next one, if any.                                               | Results name the write's scope, database ID suffix, and field.                                      |
 
 The highlighted field shows its **Effective** value and where it comes **From**. The scope above the fields tells you where a save will write. While editing, the **Draft** is separate from the effective value until you save. A session override wins; otherwise Chaz checks the selected agent's default, then the extension's default. Two agents in the same session can inherit different models. Changing an agent default does not copy it to any session, and sessions with an override keep it. Reset removes only the stored choice at the current scope. It does not mean off, zero, or **Use turn model**.
 
 Only extensions that declare preferences have fields here. The sheet does not show credentials, runtime status or retry markers. Saving a preference does not activate an extension or make a model request. An older executor still uses session settings; upgrade the executors before relying on agent defaults. A retained session settings document can be inspected without writing it; to edit it, follow the [offline conversion procedure](#coordinated-settings-cutover).
+
+Closing the sheet does not cancel an accepted edit. Its result stays at the top of Settings until you dismiss it. If the backend disconnects, reopen the sheet after reconnecting to load current values. To recover a changed but unsubmitted draft, explicitly edit the same field on the same target. Review the draft against the fresh value before saving.
 
 ### Walkthrough: inherit a naming model, then pin it for one session
 
@@ -162,6 +165,7 @@ Only extensions that declare preferences have fields here. The sheet does not sh
 2. Open a session with `alpha`, then open Session Settings → Extensions and view as `alpha`. The model shows `Agent: alpha`. To use the turn's model in this session instead, edit the field and press `Tab` to select `Use turn model`, then save. The field now says `From: Session override`.
 3. Select `context_prune / Minimum result bytes` and try `-1`. The sheet shows `Invalid: expected an unsigned integer from 0 to …` and leaves the prompt open. Correct it to a nonnegative byte count or press `Esc` to discard the draft. This setting does not enable pruning.
 4. Return to the naming model and press `r`, then `y`. The `Session override` disappears and the value inherits from `alpha` again. The agent default and existing retry state are unchanged.
+5. If you leave the sheet while saving, look for a result such as `Saved: Session …19f75fcb model (session_naming)` at the top of Settings. If the connection drops, `Not started` means the edit never ran. `Unconfirmed` means Chaz could not confirm the write. Reopen the field and check its value before deciding whether to edit again. Chaz does not retry either edit for you.
 
 ## Inspecting settings
 

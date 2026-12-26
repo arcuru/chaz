@@ -327,7 +327,8 @@ pub(super) fn ui(
         let mut names = server.agents().names();
         names.sort();
         app.peer_agents_names = names;
-        if app.mode == TuiMode::Settings(SettingsScope::Peer)
+        if app.backend_available
+            && app.mode == TuiMode::Settings(SettingsScope::Peer)
             && PeerSettingsCategory::ALL.get(app.peer_settings_index)
                 == Some(&PeerSettingsCategory::Extensions)
         {

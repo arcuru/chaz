@@ -1706,13 +1706,21 @@ pub(super) fn handle_settings_key(
         return SettingsKey::None;
     }
     app.sync_settings_reader(scope);
+    if key.code == KeyCode::F(3) && key.modifiers.is_empty() {
+        app.operations.dismiss_field_receipt();
+        return SettingsKey::None;
+    }
     // The agent diff/merge modal owns all keys while open — arrows move its
     // row cursor, Esc closes it (not Settings), and r/R/a drive the merge.
     if app.agent_diff.is_some() {
         return handle_agent_diff_key(app, key);
     }
     if app.field_sheet.is_some() {
-        return super::field_sheet::handle_key(&mut app.field_sheet, key)
+        if !app.backend_ready() {
+            super::field_sheet::suspend(app);
+            return SettingsKey::None;
+        }
+        return super::field_sheet::handle_key(app, key)
             .map_or(SettingsKey::None, SettingsKey::Field);
     }
     // When a bottom-strip prompt is active, route keys to it instead of
@@ -1780,7 +1788,9 @@ pub(super) fn handle_settings_key(
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
-        if app.extension_agent_targets.is_empty() {
+        if !app.backend_ready() {
+            app.operations.notice = Some("Backend unavailable — reopen when connected".into());
+        } else if app.extension_agent_targets.is_empty() {
             app.settings_status = Some("No hosted agents to edit".into());
         } else {
             app.field_sheet = Some(super::field_sheet::Sheet::picker(
@@ -1796,6 +1806,10 @@ pub(super) fn handle_settings_key(
         )
         && key.code == KeyCode::Enter
     {
+        if !app.backend_ready() {
+            app.operations.notice = Some("Backend unavailable — reopen when connected".into());
+            return SettingsKey::None;
+        }
         let Some(tab) = app.current() else {
             return SettingsKey::None;
         };
