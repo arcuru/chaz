@@ -475,14 +475,62 @@ impl SessionRegistry {
         let session_lock = self.channel_create_lock(&format!("session:{sid}")).await;
         let _session_guard = session_lock.lock().await;
         unbind_transport(&db, transport, login_id, channel).await?;
-        if !transport_bindings(&db)
+        Self::unexpose_if_unbound(&agent_db, &db, bridge_label, login_id).await?;
+        Ok(Some(sid))
+    }
+
+    /// Finish only the agent DB half of a journaled detach. The caller must
+    /// validate the original owner and session; never unbind a new route.
+    pub async fn finish_channel_detach(
+        &self,
+        agent: &DbEntry,
+        bridge_label: &str,
+        transport: &str,
+        login_id: &str,
+        channel: &str,
+        session_db_id: &str,
+    ) -> anyhow::Result<()> {
+        let agent_db = self
+            .open_agent_db(&agent.db_id, None)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("owning agent DB not available"))?;
+        let lock = self
+            .channel_create_lock(&channel_key(transport, login_id, channel))
+            .await;
+        let _guard = lock.lock().await;
+        let session_lock = self
+            .channel_create_lock(&format!("session:{session_db_id}"))
+            .await;
+        let _session_guard = session_lock.lock().await;
+        // Already cleaned sessions may no longer be readable by this bridge.
+        if agent_db
+            .find_session_ref(session_db_id)
+            .await?
+            .is_some_and(|r| r.exposed_on.iter().any(|label| label == bridge_label))
+        {
+            let (_, db) = self.open_session(session_db_id).await?;
+            Self::unexpose_if_unbound(&agent_db, &db, bridge_label, login_id).await?;
+        }
+        Ok(())
+    }
+
+    // Read under the session lock: a different channel may now need this exposure.
+    async fn unexpose_if_unbound(
+        agent_db: &crate::agent_db::AgentDb,
+        db: &Database,
+        bridge_label: &str,
+        login_id: &str,
+    ) -> anyhow::Result<()> {
+        if !transport_bindings(db)
             .await?
             .iter()
             .any(|(_, login, _)| login == login_id)
         {
-            agent_db.unexpose_session_from(&sid, bridge_label).await?;
+            agent_db
+                .unexpose_session_from(&db.root_id().to_string(), bridge_label)
+                .await?;
         }
-        Ok(Some(sid))
+        Ok(())
     }
 
     /// Strict workspace lookup: prove a unique binding across the agent's

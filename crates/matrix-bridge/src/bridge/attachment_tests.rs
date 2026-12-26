@@ -13,17 +13,17 @@ use wiremock::{
     matchers::{method, path_regex, query_param},
 };
 
-const LOGIN: &str = "@bot:example.com";
-const ROOM: &str = "!one:example.com";
-const OTHER_ROOM: &str = "!two:example.com";
+pub(super) const LOGIN: &str = "@bot:example.com";
+pub(super) const ROOM: &str = "!one:example.com";
+pub(super) const OTHER_ROOM: &str = "!two:example.com";
 
-struct Fixture {
+pub(super) struct Fixture {
     _instance: Instance,
-    registry: Arc<SessionRegistry>,
-    agent: DbEntry,
+    pub(super) registry: Arc<SessionRegistry>,
+    pub(super) agent: DbEntry,
 }
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let (instance, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password("attachment", "test-password"),
@@ -66,14 +66,14 @@ impl Fixture {
             },
         }
     }
-    async fn bound(&self) -> Database {
+    pub(super) async fn bound(&self) -> Database {
         self.registry
             .get_or_create_conversational_channel_session(&self.agent, LOGIN, "matrix", LOGIN, ROOM)
             .await
             .unwrap()
             .1
     }
-    async fn server(&self) -> Arc<Server> {
+    pub(super) async fn server(&self) -> Arc<Server> {
         use chaz_core::{
             backends::BackendManager,
             extension::ExtensionHub,
@@ -122,7 +122,7 @@ impl Fixture {
             feedback: Default::default(),
         })
     }
-    async fn legacy_bind(&self, db: &Database, room: &str) {
+    pub(super) async fn legacy_bind(&self, db: &Database, room: &str) {
         let txn = db.new_transaction().await.unwrap();
         txn.get_store::<DocStore>("transport_bindings")
             .await
