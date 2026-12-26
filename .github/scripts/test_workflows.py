@@ -136,6 +136,44 @@ class Workflows(unittest.TestCase):
         self.assertTrue(pins)
         self.assertEqual(len(set(pins)), 1, pins)
 
+    def test_hold_gate_reports_on_main_pr_changes_and_merge_groups(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/dependency-hold.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        events = workflow["on"]
+        self.assertIn("merge_group", events)
+        pull_request = events["pull_request"]
+        self.assertEqual(pull_request["branches"], ["main"])
+        # Removing the hold label must re-run the required check.
+        self.assertEqual(set(pull_request["types"]), {
+            "opened", "synchronize", "reopened", "labeled", "unlabeled",
+        })
+
+    def test_hold_expiry_runs_on_a_schedule_and_can_be_dispatched(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/update-hold.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        events = workflow["on"]
+        self.assertIn("workflow_dispatch", events)
+        self.assertTrue(any(entry.get("cron", "").strip() for entry in events["schedule"]))
+
+    def test_dependency_update_callers_forward_the_seven_day_default(self):
+        for name in ("actions-update", "cargo-update", "flake-update"):
+            with self.subTest(workflow=name):
+                workflow = yaml.load(
+                    (ROOT / f".github/workflows/{name}.yml").read_text(),
+                    Loader=yaml.BaseLoader,
+                )
+                hold_days = workflow["on"]["workflow_dispatch"]["inputs"]["hold_days"]
+                self.assertEqual(hold_days["type"], "string")
+                self.assertEqual(hold_days["default"], "7")
+                self.assertEqual(hold_days.get("required", "false"), "false")
+                # Scheduled callers have no dispatch input and need the same default.
+                forwarded = workflow["jobs"][name]["with"]["hold-days"]
+                self.assertEqual(expression(forwarded), "${{ inputs.hold_days || '7' }}")
+
     def test_hold_expiry_keeps_the_pat_backed_verification_contract(self):
         workflow = yaml.load(
             (ROOT / ".github/workflows/update-hold.yml").read_text(),
