@@ -2881,13 +2881,17 @@ impl Server {
         }
         self.reset_home_skip(session_db_id, &agent.name).await;
 
-        if job_authority.is_some()
-            && crate::session::jobs::read_job_result(&session_db)
-                .await?
-                .is_some()
-        {
-            self.processing.lock().await.remove(session_db_id);
-            return Ok(None);
+        if job_authority.is_some() {
+            #[cfg(test)]
+            tests::publish_late_job_result(&session_db).await;
+            match crate::session::jobs::read_job_result(&session_db).await {
+                Ok(None) => {}
+                result => {
+                    // No capacity waiter or turn owns this reservation yet.
+                    self.processing.lock().await.remove(session_db_id);
+                    return result.map(|_| None);
+                }
+            }
         }
 
         // An accepted job does not start its durable attempt until it owns a

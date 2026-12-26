@@ -7521,6 +7521,146 @@ async fn published_job_is_adopted_without_creating_another_child() {
     .await;
 }
 
+tokio::task_local! {
+    static LATE_JOB_RESULT_JSON: String;
+}
+
+// Simulate a receipt landing between the two reads without racing a watcher.
+pub(super) async fn publish_late_job_result(db: &eidetica::Database) {
+    if let Ok(json) = LATE_JOB_RESULT_JSON.try_with(Clone::clone) {
+        let txn = db.new_transaction().await.unwrap();
+        txn.get_store::<eidetica::store::DocStore>("job_result")
+            .await
+            .unwrap()
+            .set_string("v1", &json)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn accepted_job_result_reads_preserve_processing_ownership() {
+    use crate::session::jobs::{JobResult, JobState, JobTerminal, read_job_result};
+    use crate::test_support::{MockBackend, MockHost};
+
+    Box::pin(async {
+        let host = Arc::new(MockHost::new());
+        let (_owner, server, registry) = server_fixture_with_host(host.clone()).await;
+        // Drive wakes explicitly, but use real admission and execution. The
+        // processing loop is the only owned task on a fresh fixture.
+        let processing_loop = {
+            let mut tasks = server.owned_tasks.lock().unwrap();
+            assert_eq!(tasks.len(), 1);
+            tasks.pop().unwrap()
+        };
+        processing_loop.abort();
+        assert!(processing_loop.await.unwrap_err().is_cancelled());
+
+        let (agent, _) = seed_agent(&server, &registry, "default").await;
+        let (parent_id, _) = registry.create_session(Some("cli")).await.unwrap();
+        registry
+            .attach_agent_to_session(&parent_id.0, &agent)
+            .await
+            .unwrap();
+        let mock = Arc::new(MockBackend::new());
+        mock.push_text("finished");
+        let backend = BackendManager::with_mock(
+            mock.clone(),
+            crate::security::SecretStore::new(registry.chaz_peer().clone()).await,
+        );
+        let submit = async |task| {
+            let sid = server
+                .submit_agent_job(&parent_id.0, "default", task)
+                .await
+                .unwrap();
+            let (id, db) = registry.open_session(&sid).await.unwrap();
+            assert!(server.register_accepted_job(&db).await.unwrap());
+            server.sessions.lock().await.get_mut(&sid).unwrap().backend = backend.clone();
+            (sid, Session::new(id, db).await)
+        };
+
+        let (sid, session) = submit("retry after a read error").await;
+        let error = LATE_JOB_RESULT_JSON
+            .scope("not json".into(), server.process_session(&sid))
+            .await
+            .unwrap_err();
+        assert!(error.is::<serde_json::Error>(), "{error:#}");
+        assert!(!server.processing.lock().await.contains(&sid));
+        assert!(session.attempts_for_test().await.is_empty());
+        assert_eq!(
+            server.semaphore.available_permits(),
+            MAX_CONCURRENT_LLM_CALLS
+        );
+        assert!(mock.recorded_calls().is_empty());
+        assert!(host.recorded_calls().is_empty());
+
+        // The same stored error now hits the first read. This wake must not
+        // clear the reservation held by a different owner.
+        assert!(server.processing.lock().await.insert(sid.clone()));
+        let error = server.process_session(&sid).await.unwrap_err();
+        assert!(error.is::<serde_json::Error>(), "{error:#}");
+        assert!(server.processing.lock().await.remove(&sid));
+
+        let txn = session.database().new_transaction().await.unwrap();
+        assert!(
+            txn.get_store::<eidetica::store::DocStore>("job_result")
+                .await
+                .unwrap()
+                .delete("v1")
+                .await
+                .unwrap()
+        );
+        txn.commit().await.unwrap();
+        assert_eq!(
+            server.job_status(&sid).await.unwrap().state,
+            JobState::Queued
+        );
+        assert!(server.process_session(&sid).await.unwrap().is_none());
+        await_no_processing(&server, &sid).await;
+        assert_eq!(
+            server.job_status(&sid).await.unwrap().state,
+            JobState::Succeeded {
+                text: Some("finished".into())
+            }
+        );
+        let attempts = session.attempts_for_test().await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].status,
+            crate::session::TurnAttemptStatus::Completed
+        );
+        assert_eq!(mock.recorded_calls().len(), 1);
+
+        let (sid, session) = submit("receipt arrives during admission").await;
+        let receipt = JobResult {
+            attempt_id: "already-delivered".into(),
+            terminal: JobTerminal::Success {
+                text: Some("done elsewhere".into()),
+            },
+            execution_id: None,
+        };
+        let outcome = LATE_JOB_RESULT_JSON
+            .scope(
+                serde_json::to_string(&receipt).unwrap(),
+                server.process_session(&sid),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert!(!server.processing.lock().await.contains(&sid));
+        assert!(session.attempts_for_test().await.is_empty());
+        assert_eq!(
+            read_job_result(session.database()).await.unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(mock.recorded_calls().len(), 1);
+        assert!(host.recorded_calls().is_empty());
+        server.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
     use crate::commands::{Command, CommandContext, CommandOutcome, dispatch};
