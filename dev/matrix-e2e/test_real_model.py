@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 import cbor2
-from real_evidence import inspect
+from real_evidence import inspect, readonly
 from real_model import MAX_BYTES, MAX_CALLS, MAX_OUTPUT, Budget
 
 
@@ -81,20 +81,32 @@ class EvidenceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "state-daemon").mkdir()
-        self.db = sqlite3.connect(self.root / "state-daemon/eidetica.db")
+        self.primary = self.root / "state-daemon/eidetica.db"
+        self.cache = self.primary.with_suffix(".db.cache")
+        self.db = sqlite3.connect(self.primary)
         self.addCleanup(self.db.close)
+        self.db.execute("attach database ? as cache", (str(self.cache),))
         self.db.executescript(
-            "create table store_state_namespaces(namespace_id,store_name);"
-            "create table store_state_records(namespace_id,record_value);"
-            "create table entries(entry_cbor);"
+            "create table entries(tree_id,entry_cbor);"
+            "create table cache.store_state_namespaces(namespace_id,database_id,"
+            "store_name,lifecycle,status,scope_user_uuid,projection_name,projection_version);"
+            "create table cache.store_state_records(namespace_id,record_value);"
+            "insert into cache.store_state_namespaces values"
+            "(1,'target','turn_attempts',0,1,'','eidetica/table/rows',0),"
+            "(2,'other','turn_attempts',0,1,'','eidetica/table/rows',0),"
+            "(3,'target','turn_attempts',0,1,'','eidetica/table/rows',0);"
         )
-        self.db.executemany(
-            "insert into store_state_namespaces values(?,?)",
-            [(1, "turn_attempts"), (2, "turn_transcript")],
+        self.log = self.root / "bridge.log"
+        self.binding = (
+            'Channel bound to session transport="matrix" login_id="@agent:e2e.test" '
+            'channel="!room:e2e.test" \x1b[3msession_db_id\x1b[0m=target\n'
         )
-        self.row(1, {"attempt_id": "attempt", "status": "Completed"})
-        self.row(
-            2,
+        self.log.write_text(
+            self.binding.replace("room:", "room2:").replace("target", "other")
+            + self.binding
+        )
+        self.attempt(1, "Completed")
+        self.transcript(
             {
                 "attempt_id": "attempt",
                 "message": {
@@ -109,8 +121,7 @@ class EvidenceTests(unittest.TestCase):
                 },
             },
         )
-        self.row(
-            2,
+        self.transcript(
             {
                 "attempt_id": "attempt",
                 "message": {
@@ -122,8 +133,7 @@ class EvidenceTests(unittest.TestCase):
                 },
             },
         )
-        self.row(
-            2,
+        self.transcript(
             {
                 "attempt_id": "attempt",
                 "message": {
@@ -164,20 +174,18 @@ class EvidenceTests(unittest.TestCase):
         ]
         self.save()
 
-    def row(self, namespace, obj):
-        if namespace == 1:
-            self.db.execute(
-                "insert into store_state_records values(?,?)",
-                (namespace, json.dumps(obj)),
-            )
-        else:
-            data = json.dumps(
-                {"children": {"record": {"Text": json.dumps(obj)}}}
-            ).encode()
-            self.db.execute(
-                "insert into entries values(?)",
-                (cbor2.dumps({"subtrees": [{"data": data}]}),),
-            )
+    def attempt(self, namespace, status, attempt_id="attempt"):
+        obj = {"attempt_id": attempt_id, "status": status}
+        self.db.execute(
+            "insert into cache.store_state_records values(?,?)",
+            (namespace, json.dumps(obj).encode()),
+        )
+        self.db.commit()
+
+    def transcript(self, obj, store="turn_transcript", tree="target"):
+        data = json.dumps({"children": {"record": {"Text": json.dumps(obj)}}}).encode()
+        entry = {"subtrees": [{"name": store, "data": data}]}
+        self.db.execute("insert into entries values(?,?)", (tree, cbor2.dumps(entry)))
         self.db.commit()
 
     def save(self):
@@ -186,43 +194,107 @@ class EvidenceTests(unittest.TestCase):
         )
         (self.root / "room.json").write_text(json.dumps({"chunk": self.room}))
 
+    def inspect(self):
+        return inspect(self.root, "marker", "!room:e2e.test")
+
     def test_positive_correlation(self):
-        self.assertEqual(inspect(self.root, "marker")["completed_turns"], 1)
+        self.assertEqual(self.inspect()["completed_turns"], 1)
+
+    def test_missing_or_ambiguous_binding(self):
+        for log in ("", self.binding + self.binding.replace("target", "other")):
+            self.log.write_text(log)
+            with self.assertRaises(ValueError):
+                self.inspect()
+
+    def test_readonly_connections(self):
+        for path in (self.cache, self.primary):
+            with readonly(path) as db, self.assertRaisesRegex(
+                sqlite3.OperationalError, "readonly"
+            ):
+                db.execute("create table probe(x)")
+
+    def test_missing_files_are_not_created(self):
+        self.db.close()
+        for path in (self.cache, self.primary):
+            saved = path.rename(path.with_suffix(".saved"))
+            with self.assertRaises(sqlite3.OperationalError):
+                self.inspect()
+            self.assertFalse(path.exists())
+            saved.rename(path)
+        self.assertEqual(self.inspect()["completed_turns"], 1)
+
+    def test_cache_lag_and_other_session_completion(self):
+        self.db.execute("delete from cache.store_state_records")
+        self.attempt(2, "Completed")
+        self.attempt(3, "Started")
+        with self.assertRaises(AssertionError):
+            self.inspect()
+        self.attempt(1, "Completed")
+        self.assertEqual(self.inspect()["completed_turns"], 1)
+
+    def test_unrelated_rows_do_not_change_result(self):
+        self.attempt(2, "Started", "other")
+        decoy = {"message": {"ModelResponse": {"terminal": True}}, "attempt_id": "other"}
+        self.transcript(decoy, tree="other")
+        self.transcript(decoy, store="entries")
+        self.assertEqual(self.inspect()["completed_turns"], 1)
+
+    def test_missing_primary_record_not_supplied_by_other_tree(self):
+        self.db.execute("update entries set tree_id='other' where rowid=1")
+        self.db.commit()
+        with self.assertRaises(AssertionError):
+            self.inspect()
+
+    def test_unpublished_or_incompatible_projection(self):
+        for projection in (
+            (0, 0, "turn_attempts"),
+            (1, 1, "turn_attempts"),
+            (1, 0, "entries"),
+        ):
+            with self.subTest(projection=projection):
+                self.db.execute(
+                    "update cache.store_state_namespaces set status=?, projection_version=?, "
+                    "store_name=? where namespace_id=1",
+                    projection,
+                )
+                self.db.commit()
+                with self.assertRaises(AssertionError):
+                    self.inspect()
 
     def test_duplicate_or_missing_outbound_fails(self):
         for room in ([], self.room * 2):
             self.room = room
             self.save()
             with self.assertRaises(AssertionError):
-                inspect(self.root, "marker")
+                self.inspect()
 
     def test_provider_tool_arguments_mismatch_fails(self):
         self.trace[-2]["tool_calls"][0]["function"]["arguments"] = '{"body":"wrong"}'
         self.save()
         with self.assertRaises(AssertionError):
-            inspect(self.root, "marker")
+            self.inspect()
 
     def test_old_started_projection_does_not_hide_completion(self):
-        self.row(1, {"attempt_id": "attempt", "status": "Started"})
-        self.assertEqual(inspect(self.root, "marker")["completed_turns"], 1)
+        self.attempt(3, "Started")
+        self.assertEqual(self.inspect()["completed_turns"], 1)
 
     def test_provider_id_mismatch_fails(self):
         self.trace[-1]["response_id"] = "other"
         self.save()
         with self.assertRaises(AssertionError):
-            inspect(self.root, "marker")
+            self.inspect()
 
     def test_incomplete_turn_fails(self):
-        self.db.execute("delete from store_state_records where namespace_id=1")
+        self.db.execute("delete from cache.store_state_records where namespace_id=1")
         self.db.commit()
         with self.assertRaises(AssertionError):
-            inspect(self.root, "marker")
+            self.inspect()
 
     def test_halted_gate_fails(self):
         self.trace.append({"type": "halt"})
         self.save()
         with self.assertRaises(AssertionError):
-            inspect(self.root, "marker")
+            self.inspect()
 
 
 class SmokeShellTests(unittest.TestCase):
@@ -247,6 +319,8 @@ source "$2"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             checks = (Path(temp) / "checks").read_text().splitlines()
+            for check in checks:
+                self.assertIn("marker room", check)
             self.assertEqual(
                 ["--final" in check for check in checks], [False, True, True]
             )
