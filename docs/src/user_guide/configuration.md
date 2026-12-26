@@ -32,6 +32,11 @@ eidetica:
     http_listen: 127.0.0.1:8765
 ```
 
+Sync listeners are opt-in for direct owners: set `eidetica.sync.iroh: true`
+for Iroh, `eidetica.sync.http_listen` to bind an HTTP address, or both as shown
+above. If `eidetica.sync` is omitted, Chaz does not configure a sync listener.
+The legacy top-level `sync_listen` key is accepted but ignored.
+
 Direct owners can also set these fields under `eidetica.sync`:
 
 | Field        | Purpose                                                                                                                                                |
@@ -284,11 +289,6 @@ web_search:
     - type: brave
       api_key: "${BRAVE_API_KEY}"
     - type: duckduckgo
-
-# Optional: expose eidetica sync on an HTTP port alongside the default iroh P2P transport.
-# Useful for debugging or when the remote peer doesn't have iroh connectivity.
-# Omit this field to use iroh P2P only (stable peer identity, no address needed).
-# sync_listen: "0.0.0.0:8765"
 
 # Extension capabilities — operator-level scoping.
 #
