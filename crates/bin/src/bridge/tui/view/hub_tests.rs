@@ -142,18 +142,23 @@ async fn hub_launch_creates_nothing_and_is_a_safe_base_view() {
         Some(input::MouseOutcome::PickerOpenSelected)
     ));
 
-    // Peer Settings works with no conversation and returns to the hub.
-    assert!(input::handle_picker_key(&mut app, key(KeyCode::Char('s'))).is_none());
-    assert_eq!(app.mode, TuiMode::Settings(SettingsScope::Peer));
-    for (w, h) in [(80, 24), (120, 40), (40, 8)] {
+    // Peer Settings returns to the tabless hub even below either size limit.
+    for (w, h) in [(80, 24), (120, 40), (40, 8), (39, 8), (40, 7)] {
+        assert!(input::handle_picker_key(&mut app, key(KeyCode::Char('s'))).is_none());
+        assert_eq!(app.mode, TuiMode::Settings(SettingsScope::Peer));
         let screen = frame(&mut app, &server, &backend, w, h);
-        assert!(screen.contains("Peer"), "{w}x{h}: {screen}");
+        let expected = if w < 40 || h < 8 {
+            "Too small: need 40×8"
+        } else {
+            "Peer"
+        };
+        assert!(screen.contains(expected), "{w}x{h}: {screen}");
+        send_mouse(&mut app, MouseEventKind::ScrollDown, 30, 5);
+        super::list_tests::settings_key(&mut app, KeyCode::Down);
+        super::list_tests::settings_key(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, TuiMode::SessionPicker, "{w}x{h}");
+        assert!(app.tabs.is_empty(), "{w}x{h}");
     }
-    send_mouse(&mut app, MouseEventKind::ScrollDown, 30, 5);
-    super::list_tests::settings_key(&mut app, KeyCode::Down);
-    super::list_tests::settings_key(&mut app, KeyCode::Esc);
-    assert_eq!(app.mode, TuiMode::SessionPicker);
-    assert!(app.tabs.is_empty());
     assert_eq!(session_ids(&server).await, before);
 }
 
