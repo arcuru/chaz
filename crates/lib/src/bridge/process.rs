@@ -217,7 +217,6 @@ pub async fn bring_up_login(
             match establish_login(
                 &mut connected.user,
                 &bootstrap,
-                &sync,
                 identity,
                 &ticket,
                 login_ref,
