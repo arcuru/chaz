@@ -471,14 +471,130 @@ async fn new_open_switch_and_close_preserve_sessions_drafts_and_scroll() {
 }
 
 #[tokio::test]
-async fn hub_failures_stay_in_the_hub_and_peer_actions_need_no_conversation() {
-    let (_instance, server, backend, _) = fixture().await;
+async fn hub_open_uses_the_selected_root_even_when_it_is_another_sessions_name() {
+    use super::super::{apply_session_catalog, handle_chat_action};
+
+    let (_instance, server, backend, fixture_app) = fixture().await;
+    let a = fixture_app.active().session_db_id.clone();
+    let (b, _) = server.registry().create_session(Some("tui")).await.unwrap();
+    server
+        .registry()
+        .set_session_name(&b.0, a.clone())
+        .await
+        .unwrap();
+    let rows = server.registry().list_sessions().await.unwrap();
     let before = session_ids(&server).await;
+    let (approval, notify) = channels();
+    let mut app = App::hub(HashSet::new());
+    for mouse in [false, true] {
+        for warm in [false, true] {
+            open_session_picker(&mut app);
+            apply_session_catalog(&mut app, rows.clone());
+            let row = app
+                .session_list
+                .iter()
+                .position(|row| row.session_db_id == a)
+                .unwrap();
+            let selected = if mouse {
+                let _ = frame(&mut app, &server, &backend, 80, 24);
+                let region = app.click_regions.iter().find(|r| {
+                    matches!(r.target, super::super::ClickTarget::PickerSelect(i) if i == row)
+                }).unwrap();
+                let event = super::list_tests::mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    region.x,
+                    region.y,
+                );
+                assert!(input::handle_mouse(&mut app, event).is_none());
+                assert!(matches!(
+                    input::handle_mouse(&mut app, event),
+                    Some(input::MouseOutcome::PickerOpenSelected)
+                ));
+                app.picker_selection()
+            } else {
+                for _ in 0..=row {
+                    assert!(input::handle_picker_key(&mut app, key(KeyCode::Down)).is_none());
+                }
+                input::handle_picker_key(&mut app, key(KeyCode::Enter)).unwrap()
+            };
+            assert_eq!(selected, a);
+            dispatch_picker_selection(selected, &mut app, &server, &backend, &approval, &notify);
+            assert_eq!(
+                app.operations.is_pending(),
+                !warm,
+                "warm focus must not reopen"
+            );
+            settle(&mut app).await;
+            assert_eq!(app.mode, TuiMode::Chat);
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.active().session_db_id, a, "mouse={mouse}, warm={warm}");
+            if warm {
+                assert_eq!((app.input.as_str(), app.cursor), ("A draft", 3));
+            } else {
+                app.input = "A draft".into();
+                app.cursor = 3;
+            }
+        }
+
+        if !mouse {
+            app.close_tab_at(app.active_tab);
+        }
+    }
+
+    assert!(!server.is_watching_session(&b.0).await);
+    app.input = format!("/join {a}");
+    app.cursor = app.input.len();
+    let action = input::handle_chat_key(&mut app, key(KeyCode::Enter)).unwrap();
+    let secrets = SecretStore::new(server.registry().chaz_peer().clone()).await;
+    let models = mpsc::channel(8).0;
+    handle_chat_action(
+        action, &mut app, &server, &backend, &secrets, &approval, &notify, &models,
+    );
+    settle(&mut app).await;
+    assert_eq!(
+        app.active().session_db_id,
+        b.0,
+        "textual /join remains name-first"
+    );
+    assert_eq!(session_ids(&server).await, before);
+}
+
+#[tokio::test]
+async fn hub_failures_stay_in_the_hub_and_peer_actions_need_no_conversation() {
+    let (_instance, server, backend, fixture_app) = fixture().await;
+    let a = fixture_app.active().session_db_id.clone();
+    let (b, _) = server.registry().create_session(Some("tui")).await.unwrap();
+    server
+        .registry()
+        .set_session_name(&b.0, a.clone())
+        .await
+        .unwrap();
+    let rows = server.registry().list_sessions().await.unwrap();
+    let before = session_ids(&server).await;
+    fixture_app
+        .active()
+        .session_db
+        .with_transaction(|txn| async move {
+            txn.get_store::<eidetica::store::DocStore>("meta")
+                .await?
+                .set_string("agents", "not-json")
+                .await
+        })
+        .await
+        .unwrap();
     let (approval_tx, notify_tx) = channels();
     let mut app = App::hub(HashSet::new());
     open_session_picker(&mut app);
+    super::super::apply_session_catalog(&mut app, rows);
+    app.picker_index = app
+        .session_list
+        .iter()
+        .position(|row| row.session_db_id == a)
+        .unwrap()
+        + 1;
+    let selected = input::handle_picker_key(&mut app, key(KeyCode::Enter)).unwrap();
     dispatch_picker_selection(
-        "missing-session".into(),
+        selected,
         &mut app,
         &server,
         &backend,
@@ -488,6 +604,8 @@ async fn hub_failures_stay_in_the_hub_and_peer_actions_need_no_conversation() {
     settle(&mut app).await;
     assert_eq!(app.mode, TuiMode::SessionPicker);
     assert!(app.tabs.is_empty());
+    assert!(!server.is_watching_session(&a).await);
+    assert!(!server.is_watching_session(&b.0).await);
     let notice = app.hub_notice.clone().expect("failure notice");
     assert!(notice.contains("Failed to switch session"), "{notice}");
     let screen = frame(&mut app, &server, &backend, 80, 24);
@@ -1012,7 +1130,7 @@ async fn session_shortcuts_respect_modes_and_modals() {
 
 #[tokio::test]
 async fn worker_hub_open_is_inspection_only_and_preserves_parent_draft() {
-    use super::super::{ChatAction, Command, handle_chat_action, workers};
+    use super::super::{ChatAction, Command, handle_chat_action};
     let (_instance, server, backend, mut app) = fixture().await;
     let parent = app.active().session_db_id.clone();
     app.input = "retained parent draft".into();
@@ -1086,9 +1204,23 @@ async fn worker_hub_open_is_inspection_only_and_preserves_parent_draft() {
         assert!(!app.operations.is_pending());
     }
     assert_eq!(child.snapshot().await.unwrap(), before);
-    assert!(
-        matches!(workers::switch_session(&id.0, &server).await, chaz_core::commands::CommandOutcome::SessionSwitched(switch) if switch.session_db_id == id.0)
+    app.close_tab_at(app.active_tab);
+    handle_chat_action(
+        ChatAction::Dispatch(Command::SwitchSession(id.0.clone())),
+        &mut app,
+        &server,
+        &backend,
+        &secrets,
+        &approval,
+        &notify,
+        &models,
     );
+    settle(&mut app).await;
+    assert_eq!(app.active().session_db_id, id.0);
+    assert!(app.active().live.worker_observer);
+    assert!(!server.is_watching_session(&id.0).await);
+    assert!(server.runtime_owner_of(&id.0).is_none());
+    assert_eq!(child.snapshot().await.unwrap(), before);
     app.set_active_tab(0);
     assert_eq!(app.active().session_db_id, parent);
     assert_eq!(app.input, "retained parent draft");

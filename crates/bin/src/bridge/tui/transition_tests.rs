@@ -670,18 +670,13 @@ async fn ordinary_open_candidates_do_not_register_before_view_ownership() {
     let (approval, _) = mpsc::channel(8);
     let (notify, _) = presentation::channel();
     let mut app = App::hub(HashSet::new());
-    let ctx = operation_context(
+    dispatch_picker_selection(
+        id.clone(),
+        &mut app,
         &built.server,
         &backend,
-        &built.secret_store,
         &approval,
         &notify,
-    );
-    operations::submit(
-        &mut app,
-        true,
-        None,
-        ctx.command(Command::SwitchSession(id.clone()), None, None),
     );
     let result = app.operations.recv().await.unwrap();
     assert!(

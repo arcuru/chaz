@@ -2256,39 +2256,39 @@ fn dispatch_picker_selection(
         app.mode = TuiMode::Chat;
         return;
     }
-    let cmd = if selected == "__new__" {
-        if !operations::begin_creation(app) {
-            return;
-        }
-        Command::NewSession(None)
-    } else {
-        Command::SwitchSession(selected)
-    };
-    // Lookup/hydration are cancellable reads; registration/create can have
-    // effects and are never rolled back by a timeout.
-    let write = !operations::command_is_read(&cmd);
+    let create = selected == "__new__";
+    if create && !operations::begin_creation(app) {
+        return;
+    }
 
     let server = server.clone();
     let backend = backend.clone();
     let approval_tx = approval_tx.clone();
     let notify_tx = notify_tx.clone();
-    operations::submit(app, write, None, async move {
-        let outcome = if let Command::SwitchSession(identifier) = cmd {
-            let server = server.clone();
-            supervised::read(async move { Ok(workers::switch_session(&identifier, &server).await) })
-                .await?
-        } else {
-            commands::dispatch_without_session(cmd, &server)
-                .await
-                .map_err(|_| "Session command needs an open conversation".to_owned())?
-        };
+    // The lookup is supervised separately; the FIFO action can create or
+    // register a conversation and must not be cancelled as a read.
+    operations::submit(app, true, None, async move {
+        if !create {
+            return operations::inspect_open(
+                &server,
+                &backend,
+                approval_tx,
+                notify_tx,
+                operations::InspectionTarget::Root(selected),
+            )
+            .await;
+        }
+        let outcome = commands::dispatch_without_session(Command::NewSession(None), &server)
+            .await
+            .map_err(|_| "Session command needs an open conversation".to_owned())?;
         match outcome {
             CommandOutcome::SessionSwitched(switch) => Ok(operations::resolved_open(
                 &server,
                 &backend,
                 approval_tx,
                 notify_tx,
-                switch,
+                switch.session_db_id,
+                switch.db,
             )),
             CommandOutcome::Error(e) => Err(e),
             outcome => Ok(operations::Effect::Outcome(outcome)),
