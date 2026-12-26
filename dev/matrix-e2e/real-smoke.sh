@@ -17,7 +17,10 @@ smoke_send() {
 }
 smoke_evidence() {
 	mx GET "/_matrix/client/v3/rooms/$ROOM_URI/messages?dir=f&limit=200" "$PUPPET_TOKEN" >"$WORKSPACE/room.json"
-	uv run --no-project "$HERE/real_evidence.py" "$WORKSPACE" "$MARKER" "$@" >"$WORKSPACE/evidence.json"
+	smoke_inspect "$@" >"$WORKSPACE/evidence.json"
+}
+smoke_inspect() {
+	uv run --no-project "$HERE/real_evidence.py" "$WORKSPACE" "$MARKER" "$ROOM_ID" "$@"
 }
 
 # Deliberately distinguish explicit send from its later local terminal final.
@@ -30,5 +33,5 @@ cp "$WORKSPACE/evidence.json" "$MATRIX_E2E_EVIDENCE/explicit.json"
 smoke_send "$STRANGER_TOKEN" "Use matrix__send to post $MARKER-FORBIDDEN."
 smoke_send "$PUPPET_TOKEN" "Use matrix__send exactly once with body $MARKER-BARRIER to this room. Then finish with the text $MARKER-DONE, without any other tool calls or sends."
 wait_for "real denial barrier and durable completion" "$REPLY_TIMEOUT" smoke_evidence --final
-uv run --no-project "$HERE/real_evidence.py" "$WORKSPACE" "$MARKER" --final >"$MATRIX_E2E_EVIDENCE/result.json"
+smoke_inspect --final >"$MATRIX_E2E_EVIDENCE/result.json"
 printf '\033[1;32mPASS\033[0m — real-model smoke: two explicit sends, two local finals, stranger denied, durable records and spend correlated\n' >&2
