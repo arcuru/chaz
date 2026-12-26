@@ -44,6 +44,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TOOL_CALL_TRIGGER = "react test"
 MULTI_ROUND_TRIGGER = "native tools twelve rounds"
 MULTI_ROUND_SUFFIX = " twelve-round-complete"
+DM_REPLY_SUFFIXES = {
+    "existing session after copied state": "dm-copied-state",
+    "second turn": "dm-before-bridge-restart",
+    "third turn after bridge restart": "dm-after-bridge-restart",
+    "fourth turn after daemon restart": "dm-after-daemon-restart",
+}
 
 
 def calculate_call(round_number):
@@ -349,9 +355,8 @@ class Handler(BaseHTTPRequestHandler):
         has_tool_result = self._has_tool_result(messages)
         user_text = self._user_text(messages)
 
-        # One line per request, carrying what the turn was given. Every reply
-        # this stub sends is the same string, so the room cannot show which
-        # turn produced which reply — a case that needs to know asserts here.
+        # One line per request, carrying what the turn was given. Generic
+        # replies share a marker, so some cases also assert on this log.
         sys.stderr.write("stub_llm: request: " + user_text + "\n")
         if not has_tool_result:
             sys.stderr.write("stub_llm: turn: " + user_text + "\n")
@@ -660,13 +665,24 @@ class Handler(BaseHTTPRequestHandler):
             if "matrix__send" not in tools:
                 self._send({"error": "matrix__send unavailable"}, status=400)
                 return
+            # Only the current Matrix input identifies a recovery/restart
+            # reply. Earlier prompts are still present in the conversation.
+            reply = self.server.reply
+            try:
+                envelope = json.loads(latest_user)
+            except ValueError:
+                envelope = None
+            if (isinstance(envelope, dict) and envelope.get("kind") == "transport_message"
+                    and envelope.get("transport") == "matrix" and isinstance(envelope.get("body"), str)
+                    and (suffix := DM_REPLY_SUFFIXES.get(envelope["body"]))):
+                reply += " " + suffix
             sys.stderr.write("stub_llm: explicit matrix__send call\n")
             self._send({
                 "id": "chatcmpl-e2e", "object": "chat.completion", "created": 0,
                 "model": "stub", "choices": [{"index": 0, "message": {
                     "role": "assistant", "content": None, "tool_calls": [{
                         "id": "matrix-e2e", "type": "function", "function": {
-                            "name": "matrix__send", "arguments": json.dumps({"body": self.server.reply}),
+                            "name": "matrix__send", "arguments": json.dumps({"body": reply}),
                         },
                     }]}, "finish_reason": "tool_calls"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
