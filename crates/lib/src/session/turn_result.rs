@@ -51,18 +51,24 @@ impl Session {
         let history = table_history_at(db, TURN_ATTEMPTS_STORE, &at).await?;
         let mut settlement = None;
         for commit in &history {
-            for (written_key, written) in
-                table_delta_rows::<TurnAttempt>(commit, TURN_ATTEMPTS_STORE)?
+            let rows = table_delta_rows::<TurnAttempt>(commit, TURN_ATTEMPTS_STORE)?;
+            let mut completions = rows
+                .iter()
+                .filter(|(_, written)| written.status == TurnAttemptStatus::Completed);
+            let Some((written_key, written)) =
+                completions.clone().find(|(written_key, written)| {
+                    written.request_id == *request_id || written_key == &key
+                })
+            else {
+                continue;
+            };
+            // Co-written terminals only prove attribution when the delta settles one attempt.
+            if written_key != &key
+                || written != &attempt
+                || completions.nth(1).is_some()
+                || settlement.replace(commit).is_some()
             {
-                if written.status != TurnAttemptStatus::Completed
-                    || (written.request_id != *request_id && written_key != key)
-                {
-                    continue;
-                }
-                if written_key != key || written != attempt || settlement.replace(commit).is_some()
-                {
-                    return Ok(Unattributable);
-                }
+                return Ok(Unattributable);
             }
         }
         let Some(commit) = settlement else {
@@ -270,6 +276,52 @@ mod tests {
                 TurnResult::Unattributable
             ));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_result_rejects_shared_completion() -> anyhow::Result<()> {
+        let (_instance, session) = fresh_session().await;
+        let mut session = session.lock().await;
+        let mut attempts = Vec::new();
+        for text in ["first prompt", "second prompt"] {
+            let request = session
+                .add_entry(row("user", EntryType::Message, text))
+                .await?;
+            attempts.push(session.start_turn_attempt(request).await?);
+        }
+
+        let txn = session.database.new_transaction().await?;
+        txn.get_store::<Table<SessionEntry>>("entries")
+            .await?
+            .insert(row("agent", EntryType::Error, "unlinked error"))
+            .await?;
+        let store = txn
+            .get_store::<Table<TurnAttempt>>(TURN_ATTEMPTS_STORE)
+            .await?;
+        for attempt in &attempts {
+            store
+                .set(
+                    &attempt.attempt_id,
+                    TurnAttempt {
+                        status: TurnAttemptStatus::Completed,
+                        completed_at: Some(Utc::now()),
+                        ..attempt.clone()
+                    },
+                )
+                .await?;
+        }
+        txn.commit().await?;
+
+        let first = session.turn_result(&attempts[0].request_id, agent).await?;
+        let second = session.turn_result(&attempts[1].request_id, agent).await?;
+        assert!(
+            matches!(
+                (&first, &second),
+                (TurnResult::Unattributable, TurnResult::Unattributable)
+            ),
+            "expected neither request to claim the shared error, got {first:?} and {second:?}"
+        );
         Ok(())
     }
 
