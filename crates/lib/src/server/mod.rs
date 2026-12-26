@@ -2701,7 +2701,6 @@ impl Server {
         if let Some(job) = &job_authority
             && !self.participate_in_accepted_job(&session_db, job).await?
         {
-            self.processing.lock().await.remove(session_db_id);
             return Ok(None);
         }
         let latest = request.entry.clone();

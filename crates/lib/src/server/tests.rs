@@ -7730,6 +7730,150 @@ async fn accepted_job_result_reads_preserve_processing_ownership() {
 }
 
 #[tokio::test]
+async fn job_participation_refusal_preserves_processing_reservation() {
+    use eidetica::store::{DocStore, Table};
+    use tracing::instrument::WithSubscriber;
+
+    let mock = Arc::new(crate::test_support::MockBackend::new());
+    let backend =
+        BackendManager::with_mock(mock.clone(), crate::test_support::empty_secrets().await);
+    let (_instance, server, registry) = server_fixture_backend(
+        Arc::new(crate::test_support::MockHost::new()),
+        Arc::new(crate::test_support::context_hub().await),
+        Some(backend),
+    )
+    .await;
+    // Drive wakes directly; leave the server running so it can retain capacity waiters.
+    let dispatcher = server.owned_tasks.lock().unwrap().pop().unwrap();
+    dispatcher.abort();
+    assert!(dispatcher.await.unwrap_err().is_cancelled());
+
+    let (agent, _) = seed_agent(&server, &registry, "default").await;
+    let (parent, _) = registry.create_session(Some("cli")).await.unwrap();
+    registry
+        .attach_agent_to_session(&parent.0, &agent)
+        .await
+        .unwrap();
+
+    for held in [false, true] {
+        let prepared = registry
+            .prepare_agent_job(&parent.0, "default", "queued task")
+            .await
+            .unwrap();
+        let child = prepared.db.clone();
+        let sid = registry.publish_agent_job(prepared).await.unwrap().0;
+        assert!(server.register_accepted_job(&child).await.unwrap());
+        let permits = if held {
+            let permits = server
+                .semaphore
+                .clone()
+                .try_acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32)
+                .unwrap();
+            assert!(
+                Box::pin(server.process_session(&sid))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(server.processing.lock().await.contains(&sid));
+            assert!(!server.owned_tasks.lock().unwrap()[0].is_finished());
+            Some(permits)
+        } else {
+            // Match the held case's activation record without admitting a waiter.
+            crate::session::execution::activate_fresh(&child)
+                .await
+                .unwrap();
+            None
+        };
+        // Simulate a legacy write after activation. Admission remains valid,
+        // but the next wake must stop at the execution participation gate.
+        let txn = child.new_transaction().await.unwrap();
+        txn.get_store::<DocStore>("job_owner")
+            .await
+            .unwrap()
+            .set_string("v1", "legacy")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert!(
+            server
+                .validate_accepted_job(&child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("chaz_core::server::jobs=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        assert!(
+            Box::pin(server.process_session(&sid))
+                .with_subscriber(subscriber)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            logs.lines().any(|line| line.contains(&sid)
+                && line.contains(
+                    "Job session is not on the execution-participation protocol; holding"
+                )
+                && line.contains("legacy ownership writes after execution activation")),
+            "{logs}"
+        );
+        assert_eq!(
+            server.processing.lock().await.contains(&sid),
+            held,
+            "refusal does not own the reservation"
+        );
+        assert_eq!(server.owned_tasks.lock().unwrap().len(), usize::from(held));
+        assert_eq!(
+            server.semaphore.available_permits(),
+            if held { 0 } else { MAX_CONCURRENT_LLM_CALLS }
+        );
+
+        if held {
+            // Withdraw the runtime so the original waiter releases its marker
+            // when capacity returns, without starting an attempt.
+            server.deregister_session(&sid).await;
+            assert!(server.processing.lock().await.contains(&sid));
+            let waiter = server.owned_tasks.lock().unwrap().pop().unwrap();
+            drop(permits);
+            tokio::time::timeout(ASYNC_TEST_TIMEOUT, waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!server.processing.lock().await.contains(&sid));
+        }
+        assert_eq!(
+            server.semaphore.available_permits(),
+            MAX_CONCURRENT_LLM_CALLS
+        );
+        assert!(server.live_attempts.lock().await.is_empty());
+        assert!(
+            child
+                .new_transaction()
+                .await
+                .unwrap()
+                .get_store::<Table<crate::session::TurnAttempt>>("turn_attempts")
+                .await
+                .unwrap()
+                .search(|_| true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(mock.recorded_calls().is_empty());
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
     use crate::commands::{Command, CommandContext, CommandOutcome, dispatch};
     use crate::session::jobs::{JobState, read_accepted_job};
