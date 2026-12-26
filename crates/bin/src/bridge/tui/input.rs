@@ -1695,7 +1695,7 @@ pub(super) fn handle_settings_key(
         if key.code != KeyCode::Esc {
             return SettingsKey::None;
         }
-        if app.active().pending_approval.is_some() && app.overlay.is_none() {
+        if app.has_pending_approval() && app.overlay.is_none() {
             apply_approval(app, ApprovalDecision::Deny);
             return SettingsKey::None;
         }
