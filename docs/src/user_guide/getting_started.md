@@ -129,21 +129,27 @@ See [Matrix Bot](matrix.md) for setup, including a scripted bring-up.
 
 ## Running one command
 
-Run slash commands such as these without opening the TUI:
+`chaz cmd` runs one slash command without opening the TUI. The result goes to
+stdout, and a command that reports an error exits non-zero.
+
+- **Direct store access:** Stop the daemon or quit the TUI before running `cmd`
+  against the same local store. Use that store from one process at a time.
+- **Concurrent service access:** To leave the executor running, configure
+  `execution: client` with the same `unix://` Eidetica service and login as the
+  executor. See [Eidetica connection and execution role](configuration.md#eidetica-connection-and-execution-role).
+
+For example, with that service client configured in `client.yaml`, list agents:
 
 ```bash
-chaz --config config.yaml cmd '/agents'
-chaz --config config.yaml cmd '/sharing requests'
+chaz --config client.yaml cmd '/agents'
 ```
 
-The result goes to stdout, and a command that reports an error exits non-zero,
-so scripts can branch on it. Configure `execution: client` with the same
-`unix://` service connection to run commands concurrently with the executor.
-Daemon-owned ticket/bootstrap and sync-administration commands must instead be
-run on the Eidetica owner and fail before mutation from a service client. This
-includes memory/skill bank share, unshare, import, and ticket-aware attach;
-ordinary bank list, attach-by-name, detach, and configuration remain native
-session data operations.
+Service clients can also run unshare commands to change their login's sharing
+preference, not to revoke access. Ticket and sync administration still require
+the Eidetica owner. For example, `chaz --config client.yaml cmd '/sharing requests'`
+exits non-zero with a message to run it on the Eidetica owner. See
+[Service clients and sharing preferences](session_sharing.md#service-clients-and-sharing-preferences)
+for the full rule and an unshare example.
 
 ## Single-shot print mode
 

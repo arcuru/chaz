@@ -52,14 +52,15 @@ enum Subcommand {
 
     /// Run one `/command` non-interactively, print its result, and exit.
     ///
-    /// Reaches the same command grammar as the TUI and the Matrix bridge, so
-    /// peer administration is scriptable — notably the bridge bring-up
-    /// sequence (`/pubkey`, `/agent invite`, `/agent share`, `/sharing
-    /// approve`), which otherwise needs a human at a terminal.
+    /// For direct store access, stop any other Chaz process using that store
+    /// first. To run alongside the executor, configure `execution: client`
+    /// with the same `unix://` Eidetica service and login.
     ///
-    /// Exits non-zero when the command reports an error. Run it with the
-    /// daemon stopped: it opens the same state directory, and two processes
-    /// on one backend do not observe each other's writes.
+    /// Service clients can run unshare commands to change their login's
+    /// sharing preference, but ticket and sync administration commands such
+    /// as `/sharing requests` require the Eidetica owner.
+    ///
+    /// Exits non-zero when the command reports an error.
     Cmd(CmdArgs),
 
     /// Compare one Agent's default and its effective model in an existing session.
@@ -89,7 +90,7 @@ enum Subcommand {
 
 #[derive(clap::Args)]
 struct CmdArgs {
-    /// The command to run, including its leading `/` — e.g. '/sharing requests'.
+    /// The command to run, including its leading `/` — e.g. '/agents'.
     #[arg(value_name = "COMMAND")]
     command: String,
 
