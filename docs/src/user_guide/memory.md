@@ -113,20 +113,20 @@ Dated history is not stored in display order. Browsing scans up to 512 source ro
 
 Bank management is shared across transports. TUI uses `/memory <sub>`; Matrix uses `!chaz memory <sub>`.
 
-| Command                                                    | What                                                                                                                                                                              |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/memory new <name> [description]`                         | Create a new standalone bank DB on this peer. The peer holds the bank's key.                                                                                                      |
-| `/memory new-for <agent> <name>`                           | Create a standalone bank and grant the agent Write. Specify its hosted name or full DB ID; no session attachment is required.                                                     |
-| `/memory list`                                             | List banks hosted by this peer.                                                                                                                                                   |
-| `/memory delete <ref>`                                     | Unregister the bank from this peer's index. The DB itself is preserved as an archive.                                                                                             |
-| `/memory grant <bank> <agent> <read\|write>`               | Authorise an agent on a bank. Writes bank AuthSettings first, then mirrors a ref into the agent's DB.                                                                             |
-| `/memory revoke <bank> <agent>`                            | Reverse a grant. Revokes auth, then best-effort removes the ref.                                                                                                                  |
-| `/memory share <bank>`                                     | Generate a DatabaseTicket URL for the bank (like `/agent share`).                                                                                                                 |
-| `/memory unshare <bank>`                                   | Disable the logged-in user's sync preference for the bank (also from a service client). Does not revoke existing keys.                                                            |
-| `/memory import <ticket> [admin\|write\|read]`             | Sync a shared bank from another peer's ticket. Optional permission (default `write`) is the level requested when bootstrapping. Requires the ticket to carry a key for this peer. |
-| `/memory attach <bank>`                                    | Select a bank for [auto-recall](#autonomous-memory-auto-recall) in this session. Does not grant Read.                                                                             |
-| `/memory detach <bank>`                                    | Detach a previously-attached bank from this session.                                                                                                                              |
-| `/memory config [show\|set\|reset] [--agent <name-or-id>]` | View or change an agent's auto-recall settings. See [Auto-recall config](#auto-recall-configuration).                                                                             |
+| Command                                                    | What                                                                                                                                                      |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/memory new <name> [description]`                         | Create a new standalone bank DB on this peer. The peer holds the bank's key.                                                                              |
+| `/memory new-for <agent> <name>`                           | Create a standalone bank and grant the agent Write. Specify its hosted name or full DB ID; no session attachment is required.                             |
+| `/memory list`                                             | List banks hosted by this peer.                                                                                                                           |
+| `/memory delete <ref>`                                     | Unregister the bank from this peer's index. The DB itself is preserved as an archive.                                                                     |
+| `/memory grant <bank> <agent> <read\|write>`               | Authorise an agent on a bank. Writes bank AuthSettings first, then mirrors a ref into the agent's DB.                                                     |
+| `/memory revoke <bank> <agent>`                            | Reverse a grant. Revokes auth, then best-effort removes the ref.                                                                                          |
+| `/memory share <bank>`                                     | Generate a DatabaseTicket URL for the bank (like `/agent share`).                                                                                         |
+| `/memory unshare <bank>`                                   | Disable the logged-in user's sync preference for the bank (also from a service client). Does not revoke existing keys.                                    |
+| `/memory import <ticket> [admin\|write\|read]`             | Import a shared bank, requesting peer access (default `write`) if needed. See [sharing and approval](session_sharing.md#sharing-an-agent-or-memory-bank). |
+| `/memory attach <name\|db_id\|ticket>`                     | Add a [session selection](#attaching-banks-to-a-session), importing first if needed for a ticket. Does not grant the Agent Read.                          |
+| `/memory detach <bank_name>`                               | Remove only the session selection by display name. Does not remove Agent references or revoke access.                                                     |
+| `/memory config [show\|set\|reset] [--agent <name-or-id>]` | View or change an agent's auto-recall settings. See [Auto-recall config](#auto-recall-configuration).                                                     |
 
 Refs accept either a display name or an eidetica DB ID.
 
@@ -151,7 +151,7 @@ Use an ordinary standalone bank, preferably dedicated to one source. Bank Write 
 
 ### Walkthrough: refresh a dedicated source bank
 
-1. As the operator, create a normal bank with `/memory new reference-notes` (or reuse its existing DB). Record the stable DB ID from `/memory list`. Use `/memory grant reference-notes chaz read` so the consuming Agent can recall but cannot write. If you want auto-recall in this version, also use `/memory attach reference-notes` in the session.
+1. As the operator, create a normal bank with `/memory new reference-notes` (or reuse its existing DB). Record the stable DB ID from `/memory list`. Run `/memory grant reference-notes chaz read` so `chaz` can recall but cannot write. The grant also adds a persistent Agent reference, making the bank eligible for auto-recall without `/memory attach`; see [how banks are selected](#attaching-banks-to-a-session).
 2. As bank admin, on an already-open admin handle for that ID (`bank` below), authorize a fresh public key on **only** that bank. Store the resulting single-key bundle and its password in separate protected files or use your secret manager. Do not give the importer the Chaz account password, the admin key, or any Agent key. This example uses the bank ID as the bundle locator. The locator names the credential; the ACL is what grants access.
 
    ```rust,ignore
@@ -190,7 +190,8 @@ Use an ordinary standalone bank, preferably dedicated to one source. Bank Write 
 
    `recall` with `bank: "reference-notes"` can now find the lens. Run the same batch again and the receipt is `inserted=0 updated=0 removed=0`. Edit the value using the same ID to update it, or put that ID in `deletes` (not in `upserts`) to remove it. An empty batch does not clear a bank.
 
-4. To stop recall in one session, run `/memory detach reference-notes`. To remove the Agent's actual bank access, run `/memory revoke reference-notes chaz`; detaching alone does not revoke Read. Neither action stops the importer. To stop refreshes, the bank admin revokes `writer_pubkey` with `tx.get_settings()?.revoke_auth_key(&writer_pubkey).await?` and commits. After the service observes revocation, the next fresh refresh fails, for example with `Error: I/O error: [auth::PermissionDenied] Permission denied: … not permitted for Read`. Check the exact ID and grant if the denial was not intended. The importer cannot restore either grant. Revocation does not withdraw text already read or cancel an in-flight operation.
+4. If you also attached the bank, `/memory detach reference-notes` reports `Detached bank 'reference-notes' from this session.` The Agent reference and Read grant from step 1 remain, so `chaz` can still auto-recall **in this session**. To keep named `recall` but exclude the bank from automatic search, set `chaz`'s [`auto_recall_banks` allowlist](#auto-recall-configuration) to omit `reference-notes`. That filter applies to `chaz` in every session, not just this one. To remove `chaz`'s actual access, run `/memory revoke reference-notes chaz` instead. None of these actions withdraws text already surfaced.
+5. The importer's Write grant is independent of `chaz`'s Read. To stop refreshes, the bank admin revokes `writer_pubkey` with `tx.get_settings()?.revoke_auth_key(&writer_pubkey).await?` and commits. After the service observes revocation, the next fresh refresh fails, for example with `Error: I/O error: [auth::PermissionDenied] Permission denied: … not permitted for Read`. Check the exact ID and grant if the denial was not intended. The importer cannot restore either grant. Revocation does not cancel an in-flight operation.
 
 ## Autonomous Memory Auto-recall
 
@@ -216,7 +217,7 @@ _(from bank: project-conventions)_
 
 ### Attaching banks to a session
 
-Attachment selects a bank to search; it does not lend the host's bank key to the responding Agent. In a session shared by two Agents, only an Agent with its own active bank Read (or stronger) can receive the bank's results. Revoking that grant stops future recall even if the attachment remains. It does not erase text already disclosed.
+Auto-recall combines the responding Agent's persistent bank references with the current session's selections. The Agent's [`auto_recall_banks` allowlist](#auto-recall-configuration) can narrow that list. A selected bank is only a candidate: it must be hosted on the executing peer, the responding Agent must have its own current Read (or stronger), and a search may find no relevant entries. Sharing a session does not lend another Agent's or the peer's key.
 
 **Per-session** — attach for the current conversation only:
 
@@ -225,6 +226,10 @@ Attachment selects a bank to search; it does not lend the host's bank key to the
 /memory detach project-conventions
 ```
 
+Use a hosted display name or DB ID to attach; detach uses the display name. Detaching leaves any persistent Agent reference and grant in place.
+
+On the Eidetica owner, `/memory attach <ticket>` can import and then select the bank in one step; when bootstrapping it requests peer Write, not an Agent grant. If approval is pending, nothing is attached yet: rerun the same attach command after the source owner runs `/sharing approve <id>`. Service clients can attach a hosted bank but cannot attach by ticket. See [service clients and sharing preferences](session_sharing.md#service-clients-and-sharing-preferences).
+
 **Access** — if the Agent needs a grant, the bank owner can grant Read without granting Write:
 
 ```text
@@ -232,7 +237,7 @@ Attachment selects a bank to search; it does not lend the host's bank key to the
 /memory grant project-conventions chaz read
 ```
 
-The grant writes the bank's AuthSettings and a persistent `MemoryBankRef` into the Agent DB. Explicit `recall` and auto-recall both use this reference: a granted bank is auto-recalled in every session of that Agent without an attachment, until `/memory revoke` removes it. An attachment alone creates no grant or reference. Root config does not attach banks: the old per-agent `default_memory_banks` YAML list is gone with root agent definitions, and a config still carrying it refuses to start with these steps (see [legacy root `agents:` blocks](configuration.md#legacy-root-agents-blocks)). The same bank can be granted to several agents to share it between them.
+The grant writes the bank's AuthSettings and a persistent `MemoryBankRef` into the Agent DB, selecting the bank for that Agent in every session without needing an attachment. Explicit `recall` by name needs that Agent reference and current Read, but ignores session selections and the auto-recall allowlist. Revoking the grant stops future bank reads by that Agent even if a session selection or stale reference remains; it does not erase text already disclosed. Root config does not attach banks: the old per-agent `default_memory_banks` YAML list is gone with root agent definitions, and a config still carrying it refuses to start (see [legacy root `agents:` blocks](configuration.md#legacy-root-agents-blocks)).
 
 ### Auto-recall configuration
 
@@ -283,7 +288,7 @@ An unknown agent or misplaced/unknown flag is rejected. If a session unexpectedl
 
 The pre-rename keys `max_entries` / `max_entry_chars` are still honored as aliases, both in stored per-agent configs and on `/memory config set` (which saves them under the canonical names). A stored config that sets both spellings of one setting is invalid: chaz logs a warning and uses the defaults.
 
-Disabling auto-recall stops the `## Relevant Memories` block but doesn't change explicit `remember` or `recall`. When enabled, auto-recall searches legacy self memory if present, plus the granted or attached banks selected by `auto_recall_banks` (all if unset). This setting doesn't change what a named `recall` can search; that tool needs a reference on the Agent DB and current Read on the bank.
+Disabling auto-recall stops the `## Relevant Memories` block but doesn't change explicit `remember` or `recall`. The `(all attached)` label above means all [bank candidates](#attaching-banks-to-a-session), including persistent Agent references, not just session attachments.
 
 ### Trust model
 
