@@ -11,6 +11,7 @@
 //! No interactive approval — tools requiring approval are auto-denied
 //! (see [`SecurityContext::request_approval`] when `approval_callback` is None).
 
+use anyhow::Context as _;
 use chaz_core::backends::BackendManager;
 use chaz_core::bridge::Bridge;
 use chaz_core::config::Config;
@@ -21,7 +22,6 @@ use chaz_core::session::{EntryType, Session, SessionEntry};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::warn;
 
 pub struct CliBridge {
     config: Config,
@@ -56,21 +56,20 @@ pub(crate) async fn resolve_cli_session(
     session_name: Option<&str>,
 ) -> anyhow::Result<(chaz_core::types::ConversationId, eidetica::Database)> {
     if let Some(name) = session_name {
-        if let Some(id) = server.registry().find_by_name(name).await? {
-            match server.registry().open_session(&id).await {
-                Ok(r) => return Ok(r),
-                Err(e) => warn!(id, "Named CLI session '{name}' unreadable, recreating: {e}"),
-            }
+        if let Some(id) = server.registry().find_by_name_strict(name).await? {
+            return server
+                .registry()
+                .open_session(&id)
+                .await
+                .with_context(|| format!("Failed to open named session '{name}' ({id})"));
         }
         let (conv_id, db) = server.registry().create_session(Some(name)).await?;
         let session_db_id = db.root_id().to_string();
-        if let Err(e) = server
+        server
             .registry()
             .set_session_name(&session_db_id, name.to_string())
             .await
-        {
-            warn!("Failed to name CLI session '{name}': {e}");
-        }
+            .with_context(|| format!("Failed to bind session '{name}' ({session_db_id})"))?;
         let _ = server.auto_attach_default_agent(&session_db_id).await;
         Ok((conv_id, db))
     } else {

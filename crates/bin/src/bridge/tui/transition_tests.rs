@@ -52,6 +52,7 @@ default_agents: [a, b]
             extra_auto_approved_tools: Vec::new(),
             mcp_readiness: McpReadiness::Deferred,
             targeted_session: None,
+            strict_targeted_session_name: false,
         },
     )
     .await

@@ -402,13 +402,9 @@ async fn preflight(cmd: &Command, server: &Arc<Server>) -> Option<CommandOutcome
     None
 }
 
-/// Run a command whose handler needs only the server, for a frontend with no
-/// open conversation. Session-scoped commands come back as `Err` unchanged.
-pub async fn dispatch_without_session(
-    cmd: Command,
-    server: &Arc<Server>,
-) -> Result<CommandOutcome, Command> {
-    if !matches!(
+/// Whether [`dispatch_without_session`] can handle this command.
+pub fn can_dispatch_without_session(cmd: &Command) -> bool {
+    matches!(
         cmd,
         Command::NewSession(_)
             | Command::SwitchSession(_)
@@ -418,7 +414,16 @@ pub async fn dispatch_without_session(
             | Command::AgentSet { .. }
             | Command::AgentReload(_)
             | Command::AgentProject(_)
-    ) {
+    )
+}
+
+/// Run a command whose handler needs only the server, for a frontend with no
+/// open conversation. Session-scoped commands come back as `Err` unchanged.
+pub async fn dispatch_without_session(
+    cmd: Command,
+    server: &Arc<Server>,
+) -> Result<CommandOutcome, Command> {
+    if !can_dispatch_without_session(&cmd) {
         return Err(cmd);
     }
     if let Some(outcome) = preflight(&cmd, server).await {

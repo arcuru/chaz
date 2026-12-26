@@ -53,6 +53,8 @@ pub struct BuildOptions {
     /// to configured defaults when the session will be created by the gateway.
     /// Used only by service-client TUI and one-shot paths.
     pub targeted_session: Option<String>,
+    /// Named CLI submissions must distinguish an absent alias from a read failure.
+    pub strict_targeted_session_name: bool,
 }
 
 impl BuildOptions {
@@ -76,6 +78,7 @@ impl BuildOptions {
                 == crate::instance::InstanceOwnership::Service
                 && !executor)
                 .then_some(String::new()),
+            strict_targeted_session_name: false,
         }
     }
 
@@ -99,6 +102,7 @@ impl BuildOptions {
                 == crate::instance::InstanceOwnership::Service
                 && !executor)
                 .then_some(String::new()),
+            strict_targeted_session_name: false,
         }
     }
 }
@@ -202,6 +206,7 @@ mod build_options_tests {
                 extra_auto_approved_tools: Vec::new(),
                 mcp_readiness: McpReadiness::Deferred,
                 targeted_session: None,
+                strict_targeted_session_name: false,
             },
         )
         .await
@@ -282,6 +287,7 @@ eidetica:
                 extra_auto_approved_tools: Vec::new(),
                 mcp_readiness: McpReadiness::Deferred,
                 targeted_session: None,
+                strict_targeted_session_name: false,
             },
         )
         .await
@@ -464,7 +470,12 @@ pub async fn build(
         .as_deref()
         .filter(|identifier| !identifier.is_empty())
     {
-        let session_db_id = registry.find_by_name(identifier).await?.or_else(|| {
+        let alias = if opts.strict_targeted_session_name {
+            registry.find_by_name_strict(identifier).await?
+        } else {
+            registry.find_by_name(identifier).await?
+        };
+        let session_db_id = alias.or_else(|| {
             eidetica::entry::ID::parse(identifier)
                 .ok()
                 .map(|id| id.to_string())
