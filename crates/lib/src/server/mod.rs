@@ -626,6 +626,8 @@ pub struct Server {
     #[cfg(test)]
     suspended_wait_reconciliations: AtomicUsize,
     #[cfg(test)]
+    suspended_wait_cleanup_gate: Mutex<Option<suspended_wait::CleanupGate>>,
+    #[cfg(test)]
     transcript_fail_after: Arc<std::sync::Mutex<Option<usize>>>,
     #[cfg(test)]
     local_adoption_events: OnceLock<mpsc::UnboundedSender<LocalAdoptionEvent>>,
@@ -809,6 +811,8 @@ impl Server {
             suspended_wait_hints: AtomicBool::new(true),
             #[cfg(test)]
             suspended_wait_reconciliations: AtomicUsize::new(0),
+            #[cfg(test)]
+            suspended_wait_cleanup_gate: Default::default(),
             schedule_accounting: Arc::new(Mutex::new(HashMap::new())),
             skip_counters: Arc::new(Mutex::new(HashMap::new())),
             active_extensions: Arc::new(Mutex::new(HashMap::new())),
@@ -3186,7 +3190,10 @@ impl Server {
             return Ok(Some(None));
         }
         let release = || async {
-            self.processing.lock().await.remove(session_db_id);
+            // A suspended observer owns cleanup until the new turn takes over.
+            if !suspended {
+                self.processing.lock().await.remove(session_db_id);
+            }
         };
         let runtime = {
             let sessions = self.sessions.lock().await;
