@@ -171,6 +171,16 @@ after deciding that replay is safe:
 chaz --config config.yaml cmd '/retry <request_id>'
 ```
 
+If print mode saves a prompt but has no Agent names to match against, it warns
+once on stderr:
+
+```text
+Warning: Prompt saved, but this invocation cannot match a reply. Check the session before resubmitting.
+```
+
+The warning does not end the wait. The saved prompt can still run, so if you
+interrupt print mode, inspect the session in the TUI before sending it again.
+
 `/compact` follows the same topology: the client writes a stable typed command,
 the executor performs the one summarization call, and the client prints the
 persisted result. A disconnect or 30-second wait timeout reports the command ID;
