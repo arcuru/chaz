@@ -286,37 +286,51 @@ Revoke doesn't block on this — but the warning surfaces what's about to go sil
 
 ## Example: Watching a Matrix Bot's Session
 
-1. Run the Matrix bot on a server. The bot is the standalone `chaz-matrix`
-   bridge running alongside the `chaz` daemon (see [Transport Bridges](bridges.md)):
+1. Start with an existing [shared-service deployment](bridges.md#connection-settings)
+   and a Matrix room (or thread) already bound to the session you want to watch.
+   Have the full session DB ID from that binding. If you need to confirm it,
+   use `!chaz info` only in the known bound room or thread and compare the
+   `Session:` line. Don't probe an unknown room with `!chaz info`: in an
+   ordinary unbound room it can create a session.
+2. If the processes aren't already running, start them separately, daemon
+   first. The Chaz daemon runs the agent (`execution: executor`); the bridge
+   handles Matrix I/O (`execution: client`). Both use the same Eidetica service
+   login. See [Matrix setup](matrix.md#setup) for the bridge config.
 
    ```bash
-   chaz --config /etc/chaz/config.yaml             # the daemon (runs the agent)
-   chaz-matrix --config /etc/chaz/matrix-bridge.yaml   # the bridge (carries Matrix I/O)
-   # Each logs its eidetica sync address on startup.
+   chaz --config /etc/chaz/config.yaml daemon
    ```
-
-2. Start a local TUI:
 
    ```bash
-   chaz --config ~/chaz-local.yaml
+   chaz-matrix --config /etc/chaz/matrix-bridge.yaml
    ```
 
-3. On the peer hosting the session (a second TUI on the daemon, or programmatically), get the session ticket:
+3. On the same host, start the TUI with `execution: client` and the same
+   `unix://` endpoint and Eidetica login as the daemon. Use a [service client
+   config](configuration.md#eidetica-connection-and-execution-role), not a
+   second direct connection to the store.
 
-   ```text
-   /join !roomid:matrix.org
-   /share
-   # Output: eidetica:?db=<id>&pr=http:myserver.com:12345
+   ```bash
+   chaz --config ~/chaz-watch.yaml
    ```
 
-4. On the local TUI, sync and open:
+4. In the [session hub](tui.md#session-hub), select the existing session and
+   press `Enter`. If you already have a conversation open, you can also type
+   `/join <session-db-id>` there. Use the full value after `Session:`, not the
+   Matrix room ID (`!…:example.org`). In the opened tab, run `/info` and confirm
+   its `Session:` line matches. You can now watch the transcript without
+   sending a message.
+5. If the session is missing, opening it reports `Failed to switch session: …`,
+   or `/info` shows a different ID, return to the hub and check the service
+   endpoint, Eidetica login, and original binding. Retry only with a verified
+   ID. Don't use **New session**, launch with `--session`, rebind the room, or
+   send a test message to find the target.
 
-   ```text
-   /sync eidetica:?db=<id>&pr=http:myserver.com:12345
-   /sessions
-   ```
-
-5. Select the synced session. You'll see the full conversation history. New messages from Matrix should appear in real time — see _Troubleshooting_ if they don't.
+The TUI above reads the same account's existing session; it needs no ticket.
+A separate Eidetica peer instead follows [Sharing a Session](#sharing-a-session):
+create the ticket on the Eidetica owner and, if bootstrap is pending, have the
+owner [approve the request](#after-approval) before the receiving peer retries.
+A service client cannot create or import tickets or approve bootstrap requests.
 
 ## Requirements
 
