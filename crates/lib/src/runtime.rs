@@ -707,7 +707,10 @@ impl TurnCancel {
 pub enum TurnError {
     /// A persisted read-only wait, not a terminal error. The executor must
     /// drop this turn and keep its processing reservation until readmission.
-    Suspended { wait: JobWaitIntent },
+    Suspended {
+        wait: Box<JobWaitIntent>,
+        wake_deadline: chrono::DateTime<chrono::Utc>,
+    },
     /// The turn failed; the message says why.
     Failed(String),
     /// A native continuation cannot run on this target. Keep its attempt and
@@ -3053,6 +3056,11 @@ async fn run_prepared_turn(
                                     && !approve_all
                                     && !hooks_injected
                                     && let Some(timeout) = timeout
+                                    && let Some(policy_deadline) =
+                                        crate::session::wait_resume::checked_policy_deadline(
+                                            checkpointed_at,
+                                            timeout.as_secs(),
+                                        )
                                     && let Some(recorder) = &recorder
                                 {
                                     let wait = JobWaitIntent {
@@ -3108,7 +3116,10 @@ async fn run_prepared_turn(
                                                 );
                                             } else if !cancel.is_some_and(TurnCancel::is_cancelled)
                                             {
-                                                return Err(TurnError::Suspended { wait });
+                                                return Err(TurnError::Suspended {
+                                                    wait: Box::new(wait),
+                                                    wake_deadline: deadline.min(policy_deadline),
+                                                });
                                             }
                                         }
                                         Ok(()) => info!(
@@ -3117,7 +3128,7 @@ async fn run_prepared_turn(
                                     }
                                 } else {
                                     info!(
-                                        "Keeping job wait resident: pending batch, approval scope or injected turn input cannot be restored"
+                                        "Keeping job wait resident: call, turn state or policy deadline cannot be restored"
                                     );
                                 }
                             }
@@ -3268,7 +3279,16 @@ async fn invoke_tool(
                 .await?;
         }
         call_ctx.call_timeout = timeout;
-        call_ctx.call_deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+        call_ctx.call_deadline = timeout.and_then(|limit| {
+            let now = tokio::time::Instant::now();
+            if name == JOB_WAIT_TOOL {
+                // A resident wait still has its bounded observation deadline.
+                // A policy beyond the monotonic clock's range cannot expire first.
+                now.checked_add(limit)
+            } else {
+                Some(now + limit)
+            }
+        });
         // Shell enforces the exact execution ceiling in its host. Give only
         // cleanup/reporting a short grace period, not the command itself.
         let outer_deadline = call_ctx.call_deadline.map(|deadline| {

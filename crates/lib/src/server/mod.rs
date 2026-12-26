@@ -4332,7 +4332,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 return;
             }
 
-            if let Err(runtime::TurnError::Suspended { wait }) = &result {
+            if let Err(runtime::TurnError::Suspended { wait, wake_deadline }) = &result {
                 // The single descriptor owns this pickup. An observer failure
                 // must not turn its cleanup wake into another automatic run.
                 considered_wait_checkpoints.lock().unwrap().insert(format!(
@@ -4341,9 +4341,7 @@ If you need clarification from your parent, end this turn with ONLY {"chaz_needs
                 suspended = Some(suspended_wait::SuspendedWait {
                     attempt_id: attempt.attempt_id.clone(),
                     child: wait.child_session_db_id.clone(),
-                    // A shorter policy budget is also absolute; readmission
-                    // still uses the unchanged original observation deadline.
-                    deadline: wait.deadline.min(wait.checkpointed_at + chrono::Duration::seconds(wait.policy_timeout_seconds as i64)),
+                    deadline: *wake_deadline,
                 });
                 return;
             }

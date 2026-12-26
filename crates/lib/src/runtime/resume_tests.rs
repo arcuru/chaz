@@ -162,7 +162,10 @@ async fn only_a_final_wait_in_a_restorable_turn_is_checkpointed() {
         "approve-all",
         "invalid",
         "boundary-input",
+        "zero-policy",
         "unbounded-policy",
+        "out-of-range-policy",
+        "max-policy",
     ] {
         let deadlines = Arc::new(Mutex::new(Vec::new()));
         let effects = Arc::new(AtomicUsize::new(0));
@@ -170,7 +173,7 @@ async fn only_a_final_wait_in_a_restorable_turn_is_checkpointed() {
         tools.register(Wait {
             deadlines: deadlines.clone(),
             capacity: None,
-            hang: false,
+            hang: case == "zero-policy",
         });
         tools.register(Effect {
             calls: effects.clone(),
@@ -203,31 +206,45 @@ async fn only_a_final_wait_in_a_restorable_turn_is_checkpointed() {
             } else {
                 Vec::new()
             }),
-            suspend: case == "boundary-input",
+            suspend: matches!(
+                case,
+                "boundary-input"
+                    | "zero-policy"
+                    | "unbounded-policy"
+                    | "out-of-range-policy"
+                    | "max-policy"
+            ),
             ..Default::default()
         });
-        let policies = if case == "unbounded-policy" {
-            ToolPolicyRegistry::new(std::collections::HashMap::from([(
-                "job_wait".into(),
-                serde_yaml::from_str("timeout: null").unwrap(),
-            )]))
-        } else {
-            ToolPolicyRegistry::empty()
+        let policy_yaml = match case {
+            "zero-policy" => "timeout: 0",
+            "unbounded-policy" => "timeout: null",
+            "out-of-range-policy" => "timeout: 10000000000000",
+            "max-policy" => "timeout: 18446744073709551615",
+            _ => "{}",
         };
-        let outcome = execute_with_recorder(
-            None,
-            vec![RuntimeMessage::User("go".into())],
-            &backend,
-            &security,
-            &ctx,
-            &policies,
-            Some(recorder.clone()),
-            None,
-            None,
-            ModelCallScope::default(),
+        let policies = ToolPolicyRegistry::new(std::collections::HashMap::from([(
+            JOB_WAIT_TOOL.into(),
+            serde_yaml::from_str(policy_yaml).unwrap(),
+        )]));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_with_recorder(
+                None,
+                vec![RuntimeMessage::User("go".into())],
+                &backend,
+                &security,
+                &ctx,
+                &policies,
+                Some(recorder.clone()),
+                None,
+                None,
+                ModelCallScope::default(),
+            ),
         )
         .await
-        .unwrap();
+        .expect(case)
+        .expect(case);
         assert_eq!(outcome.body, "done", "{case}");
         let intents = recorder.intents.lock().unwrap().clone();
         let deadlines = deadlines.lock().unwrap().clone();
@@ -249,9 +266,35 @@ async fn only_a_final_wait_in_a_restorable_turn_is_checkpointed() {
                     "the live wait uses the persisted deadline"
                 );
             }
-            "not-final" | "approve-all" | "unbounded-policy" => {
+            "not-final" | "approve-all" => {
                 assert!(intents.is_empty(), "{case} must not checkpoint");
                 assert!(deadlines[0].is_some(), "{case} still uses a fixed deadline");
+            }
+            "zero-policy" | "unbounded-policy" | "out-of-range-policy" | "max-policy" => {
+                assert!(intents.is_empty(), "{case} must not checkpoint");
+                assert!(matches!(&deadlines[..], [Some(_)]), "{case} observes once");
+                let (expected_outcome, expected_output) = if case == "zero-policy" {
+                    (
+                        ToolResultOutcome::TimedOut,
+                        "Tool timed out after 0 seconds",
+                    )
+                } else {
+                    (ToolResultOutcome::Success, "observed")
+                };
+                assert!(
+                    matches!(&recorder.records.lock().unwrap()[1],
+                        RuntimeRecord::ToolResult { model_sequence: 0, call_index: 0, call_id, output, outcome, .. }
+                            if call_id == "w" && outcome == &expected_outcome && output.contains(expected_output)
+                    ),
+                    "{case} must record the resident result against the original call"
+                );
+                assert!(
+                    mock.recorded_calls()[1].messages.iter().any(|message| {
+                        matches!(message, RuntimeMessage::ToolResult { call_id, content }
+                        if call_id == "w" && content.contains(expected_output))
+                    }),
+                    "{case} must pair the resident result for the next model call"
+                );
             }
             "boundary-input" => {
                 assert_eq!(intents.len(), 1, "durable steering still checkpoints");

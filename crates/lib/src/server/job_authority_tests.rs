@@ -153,6 +153,7 @@ impl AuthorityFixture {
             mock,
             Arc::new(crate::test_support::context_hub().await),
             false,
+            ToolPolicyRegistry::empty(),
         )
         .await;
         server.agent_index().register(self.entries[1].clone());
