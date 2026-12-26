@@ -23,6 +23,8 @@ use crate::tool::{
     ToolPolicyRegistry, ToolRegistry,
 };
 
+mod retry_cancellation;
+
 // ---- Helper tools ----------------------------------------------------------
 
 /// Echoes the `text` argument back; counts invocations.
