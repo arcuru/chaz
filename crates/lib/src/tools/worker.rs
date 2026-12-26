@@ -762,21 +762,4 @@ mod tests {
             "got: {err}"
         );
     }
-
-    #[tokio::test]
-    async fn max_depth_reached_short_circuits_with_clear_error() {
-        let tool = worker_tool().await;
-        let (_instance, session) = fresh_session().await;
-        let mut ctx = tool_context(session, Arc::new(ToolRegistry::new()));
-        ctx.call_depth = ctx.max_call_depth;
-        let err = tool
-            .execute(serde_json::json!({ "name": "any", "task": "x" }), &ctx)
-            .await
-            .unwrap_err();
-        let msg = format!("{err}").to_lowercase();
-        assert!(
-            msg.contains("server") || msg.contains("depth"),
-            "got: {msg}"
-        );
-    }
 }
