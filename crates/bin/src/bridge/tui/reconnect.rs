@@ -222,6 +222,7 @@ pub(super) fn disconnect(app: &mut App, reason: &str) {
     app.backend_available = false;
     app.backend_notice = Some(format!("{reason} · cached data stale"));
     operations::cancel_unstarted(app);
+    field_sheet::suspend(app);
     jobs::cancel(app);
     app.jobs.error = Some("Retained snapshot is stale".into());
     peer_pages::suspend(app);

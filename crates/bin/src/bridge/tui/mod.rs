@@ -867,6 +867,7 @@ pub(super) struct App {
     pub(super) agent_diff: Option<AgentDiffView>,
     /// Declared extension preference sheet; owns keys while open.
     pub(in crate::bridge::tui) field_sheet: Option<field_sheet::Sheet>,
+    interrupted_field: Option<field_sheet::Interrupted>,
     /// One-shot status line shown in the Settings status strip in place
     /// of the regular hints. Set by action keys (`[r]` reload, `[d]`
     /// remove, etc.) to confirm what just happened; cleared on the next
@@ -992,6 +993,7 @@ impl App {
             settings_picker: None,
             agent_diff: None,
             field_sheet: None,
+            interrupted_field: None,
             settings_status: None,
             model_picker_caller: TuiMode::Chat,
             settings_focus: SettingsFocus::Category,

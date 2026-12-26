@@ -163,11 +163,30 @@ pub(super) fn ui_settings(
     config: &Config,
 ) {
     app.sync_settings_reader(scope);
+    if app.field_sheet.is_some() && !app.backend_ready() {
+        super::super::field_sheet::suspend(app);
+    }
+    let mut area = f.area();
+    let receipt = app.operations.field_receipt();
+    if let Some(text) = receipt {
+        // The outer view paints its connection/quit banner over row zero.
+        // Keep the edit result separately visible, including after reconnect.
+        if app.operations.exit_warning().is_some() || super::backend_status(app).is_some() {
+            area.y += 1;
+            area.height -= 1;
+        }
+        f.render_widget(
+            Paragraph::new(text).style(theme::accent()),
+            Rect { height: 1, ..area },
+        );
+        area.y += 1;
+        area.height -= 1;
+    }
     if app.field_sheet.is_some() {
         app.click_regions.clear();
         app.settings_list_area = None;
         app.settings_reader.viewport = None;
-        render_field_sheet(f, f.area(), app, scope);
+        render_field_sheet(f, area, app, scope, receipt.is_some());
         render_settings_approval(f, app);
         return;
     }
@@ -176,14 +195,16 @@ pub(super) fn ui_settings(
         Constraint::Min(1),    // sidebar + detail
         Constraint::Length(1), // status strip
     ])
-    .split(f.area());
+    .split(area);
 
     let (title, subtitle): (&str, Option<String>) = match scope {
         SettingsScope::Peer => ("Peer Settings", None),
         SettingsScope::Session => ("Session Settings", app.current().map(|tab| tab.title())),
     };
 
-    let hint = if app.overlay.is_none()
+    let hint = if receipt.is_some() {
+        "[F3 ack · Esc back]"
+    } else if app.overlay.is_none()
         && app.agent_diff.is_none()
         && app.settings_prompt.is_none()
         && app.settings_picker.is_none()
@@ -1889,29 +1910,49 @@ fn render_settings_detail_placeholder(
 
 /// A keyboard-only overlay: reserve scope, selected row and prompt before
 /// windowing the list, even when resized to 40×8.
-fn render_field_sheet(f: &mut ratatui::Frame, area: Rect, app: &App, scope: SettingsScope) {
+fn render_field_sheet(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    app: &App,
+    scope: SettingsScope,
+    receipt: bool,
+) {
     use super::super::field_sheet::{self as sheet, Draft, Mode, Target};
     let Some(s) = app.field_sheet.as_ref() else {
         return;
     };
     let compact = app.settings_layout == SettingsLayout::Compact;
-    let title = match scope {
+    let mut title = match scope {
         SettingsScope::Peer => "Peer Settings / Extensions".into(),
         SettingsScope::Session => {
             let name = app.current().map(|t| t.title()).unwrap_or_default();
             format!("Session: {}", sheet::one_line(&name))
         }
     };
-    let mut lines = vec![Line::from(Span::styled(title, theme::accent_bold()))];
+    if receipt {
+        title = format!("[F3 ack] {title}");
+    }
+    // When both banners are up, give the field and the draft their rows
+    // instead of repeating the Settings title.
+    let short = receipt && area.height < 7;
+    let mut lines = Vec::new();
+    if !short {
+        lines.push(Line::from(Span::styled(title, theme::accent_bold())));
+    }
     let notice = s.notice.as_ref().or(app.operations.notice.as_ref());
     let (hints, detail) = if let Some(target) = &s.target {
         let name = sheet::one_line(target.label());
-        lines.push(Line::from(match target {
+        let scope = match target {
             Target::Agent { .. } => format!("Agent defaults: {name}"),
             Target::Session { .. } if compact => format!("Session overrides (all) · As: {name}"),
             Target::Session { .. } => {
                 format!("Session overrides (all agents) · Viewing as: {name}")
             }
+        };
+        lines.push(Line::from(if short {
+            format!("[F3] {scope}")
+        } else {
+            scope
         }));
         let selected = s.selected();
         let (hints, detail) = match (&s.mode, selected) {
@@ -1967,7 +2008,8 @@ fn render_field_sheet(f: &mut ratatui::Frame, area: Rect, app: &App, scope: Sett
                 } else {
                     "↑↓ select · Read only · Esc back"
                 },
-                Some(row.field.help.to_owned()),
+                (!(compact && receipt && (short || notice.is_some())))
+                    .then(|| row.field.help.to_owned()),
             ),
             _ => ("Esc back", None),
         };
@@ -2012,9 +2054,14 @@ fn render_field_sheet(f: &mut ratatui::Frame, area: Rect, app: &App, scope: Sett
         }
         (hints, detail)
     } else {
-        lines.push(Line::from(match scope {
+        let picker_title = match scope {
             SettingsScope::Peer => "Choose a hosted agent to edit:",
             SettingsScope::Session => "Choose an agent to preview inheritance:",
+        };
+        lines.push(Line::from(if short {
+            format!("[F3] {picker_title}")
+        } else {
+            picker_title.into()
         }));
         let room = usize::from(area.height.saturating_sub(4));
         let start = s.pick_cursor.saturating_sub(room.saturating_sub(1));

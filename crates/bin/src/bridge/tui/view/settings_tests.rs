@@ -3247,6 +3247,85 @@ fn field_frame(
 }
 
 #[tokio::test]
+async fn field_sheet_save_survives_escape_and_same_target_revisit() {
+    use super::super::short_session_id;
+    use tokio::sync::oneshot;
+    for scope in [SettingsScope::Peer, SettingsScope::Session] {
+        let (_instance, server, backend, mut app) = super::list_tests::fixture_with_extensions(
+            None,
+            vec![Arc::new(chaz_core::extensions::pruner::ContextPruner)],
+        )
+        .await;
+        let agent = hosted_agent(&server, "agent-00").await;
+        let session_id = app.active().session_db_id.clone();
+        let (category, id) = match scope {
+            SettingsScope::Peer => (
+                PeerSettingsCategory::ALL
+                    .iter()
+                    .position(|c| *c == PeerSettingsCategory::Extensions)
+                    .unwrap(),
+                agent.db_id.to_string(),
+            ),
+            SettingsScope::Session => {
+                server
+                    .registry()
+                    .attach_agent_to_session(&session_id, &agent)
+                    .await
+                    .unwrap();
+                (SessionSettingsCategory::ALL.len() - 1, session_id)
+            }
+        };
+        open(&mut app, scope, category);
+        field_frame(&mut app, &server, &backend, 100, 30);
+        let pick = key(&mut app, KeyCode::Enter);
+        if scope == SettingsScope::Session {
+            drive_field(&mut app, &server, pick).await;
+        }
+        let load = key(&mut app, KeyCode::Enter);
+        drive_field(&mut app, &server, load).await;
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Backspace);
+        let (written, wait) = oneshot::channel();
+        let (resume, gate) = oneshot::channel();
+        app.field_sheet.as_mut().unwrap().before_reread = Some((written, gate));
+        let save = key(&mut app, KeyCode::Enter);
+        submit_field(&mut app, &server, save);
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        key(&mut app, KeyCode::Esc);
+        let revisit = key(&mut app, KeyCode::Enter);
+        submit_field(&mut app, &server, revisit);
+        resume.send(()).unwrap();
+        settle_field(&mut app).await;
+        assert!(app.field_sheet.as_ref().unwrap().rows.is_none());
+        settle_field(&mut app).await;
+        assert!(app.field_sheet.as_ref().unwrap().notice.is_none());
+        for (w, h) in [(40, 8), (100, 30)] {
+            let rows = field_frame(&mut app, &server, &backend, w, h);
+            assert!(contains(&rows, "Effective: 1638"), "{rows:?}");
+            assert_eq!(rows.join("\n").matches("Saved").count(), 1, "{rows:?}");
+            assert!(
+                rows[0].contains(&short_session_id(&id)) && rows[0].contains("min_bytes"),
+                "{rows:?}"
+            );
+        }
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.field_sheet.is_none());
+        let rows = field_frame(&mut app, &server, &backend, 40, 8);
+        assert!(rows[0].starts_with("Saved: "), "{rows:?}");
+        key(&mut app, KeyCode::F(3));
+        assert!(
+            app.operations.field_receipt().is_none(),
+            "one write produced duplicate receipts"
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn overview_advertises_and_dispatches_generate_now() {
     let (_instance, server, backend, mut app) = fixture().await;
     open(&mut app, SettingsScope::Session, 0);
@@ -3564,4 +3643,304 @@ async fn field_sheet_edits_agent_defaults_and_session_overrides_with_real_keys()
         super::super::field_sheet::Mode::View
     ));
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_field_sheet_requires_fresh_picker_and_load_after_disconnect() {
+    field_sheet_reconnect(SettingsScope::Peer).await;
+}
+
+#[tokio::test]
+async fn session_field_sheet_requires_fresh_picker_and_load_after_disconnect() {
+    field_sheet_reconnect(SettingsScope::Session).await;
+}
+
+async fn field_sheet_reconnect(scope: SettingsScope) {
+    use super::super::{field_sheet::Request, operations, presentation, reconnect};
+    use chaz_core::{
+        extension::{SettingEdit, read_agent_settings, read_settings_checked},
+        hosted_index::HostedIndex,
+        security::{LeakDetector, LeakPolicy, SecurityContext},
+    };
+    use tokio::sync::oneshot;
+
+    let (_instance, server, backend, mut app) = super::list_tests::fixture_with_extensions(
+        None,
+        vec![
+            Arc::new(chaz_core::extensions::pruner::ContextPruner),
+            Arc::new(chaz_core::extensions::session_naming::SessionNaming),
+        ],
+    )
+    .await;
+    let agent = hosted_agent(&server, "agent-00").await;
+    let agent_db = server
+        .registry()
+        .open_agent_db(&agent.db_id, Some(&agent.pubkey))
+        .await
+        .unwrap()
+        .unwrap();
+    let session_id = app.active().session_db_id.clone();
+    let incarnation = app.active().live.incarnation;
+    let session_db = app.active().session_db.clone();
+    server
+        .registry()
+        .attach_agent_to_session(&session_id, &agent)
+        .await
+        .unwrap();
+    let set_upstream = async |server: &Server, value: u64| {
+        let edit = SettingEdit::Set(value.into());
+        let hub = server.extensions();
+        match scope {
+            SettingsScope::Peer => {
+                hub.edit_agent_setting(
+                    &agent.db_id.to_string(),
+                    agent_db.database(),
+                    "context_prune",
+                    "min_bytes",
+                    edit,
+                )
+                .await
+            }
+            SettingsScope::Session => {
+                hub.edit_session_setting(
+                    &session_id,
+                    &session_db,
+                    "context_prune",
+                    "min_bytes",
+                    edit,
+                )
+                .await
+            }
+        }
+        .unwrap();
+    };
+    let persisted = async || match scope {
+        SettingsScope::Peer => read_agent_settings(agent_db.database(), "context_prune")
+            .await
+            .unwrap(),
+        SettingsScope::Session => read_settings_checked(&session_db, "context_prune")
+            .await
+            .unwrap(),
+    };
+    let pick = async |app: &mut App, server: &Arc<Server>| {
+        let picker = key(app, KeyCode::Enter);
+        match scope {
+            SettingsScope::Peer => assert!(matches!(picker, input::SettingsKey::None)),
+            SettingsScope::Session => {
+                assert!(matches!(
+                    picker,
+                    input::SettingsKey::Field(Request::SessionAgents { .. })
+                ));
+                drive_field(app, server, picker).await;
+            }
+        }
+        let sheet = app.field_sheet.as_ref().unwrap();
+        assert!(sheet.picking() && sheet.rows.is_none());
+        assert_eq!(sheet.picks.len(), 1);
+        assert_eq!(sheet.picks[0].label(), "agent-00");
+        let load = key(app, KeyCode::Enter);
+        assert!(matches!(load, input::SettingsKey::Field(Request::Load(_))));
+        load
+    };
+    let load = async |app: &mut App, server: &Arc<Server>| {
+        let load = pick(app, server).await;
+        submit_field(app, server, load);
+        assert!(app.field_sheet.as_ref().unwrap().rows.is_none());
+        for code in [KeyCode::Char('r'), KeyCode::Char('y'), KeyCode::Enter] {
+            assert!(matches!(key(app, code), input::SettingsKey::None));
+        }
+        settle_field(app).await;
+    };
+    let frame = |app: &mut App, server: &Arc<Server>, expected: Option<&str>| {
+        for (w, h) in [(40, 8), (80, 24)] {
+            let rows = field_frame(app, server, &backend, w, h);
+            assert_regions(app, w, h);
+            for value in ["4321", "8765", "9876"] {
+                assert_eq!(
+                    contains(&rows, &format!("Effective: {value}")),
+                    expected == Some(value),
+                    "{scope:?} {w}×{h}: {rows:?}"
+                );
+            }
+            assert_eq!(contains(&rows, "Enter edit · r reset"), expected.is_some());
+        }
+    };
+
+    set_upstream(&server, 4321).await;
+    let category = match scope {
+        SettingsScope::Peer => PeerSettingsCategory::ALL
+            .iter()
+            .position(|c| *c == PeerSettingsCategory::Extensions),
+        SettingsScope::Session => SessionSettingsCategory::ALL
+            .iter()
+            .position(|c| *c == SessionSettingsCategory::Extensions),
+    };
+    open(&mut app, scope, category.unwrap());
+    frame(&mut app, &server, None);
+    load(&mut app, &server).await;
+    frame(&mut app, &server, Some("4321"));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Backspace);
+
+    reconnect::disconnect(&mut app, "Backend disconnected");
+    assert!(
+        app.field_sheet.is_none(),
+        "disconnect retained populated rows"
+    );
+    assert!(app.extension_agent_targets.is_empty());
+    // The old server still renders during the outage; it must not seed a picker.
+    frame(&mut app, &server, None);
+    assert!(app.extension_agent_targets.is_empty());
+    for code in [KeyCode::Char('r'), KeyCode::Char('y'), KeyCode::Enter] {
+        assert!(matches!(key(&mut app, code), input::SettingsKey::None));
+        assert!(
+            app.field_sheet.is_none(),
+            "offline key {code:?} opened a sheet"
+        );
+    }
+
+    // Replace the server runtime, not the tab or its persistent target.
+    let replacement = Server::new(
+        server.registry_arc(),
+        server.agents_arc(),
+        server.agent_index().clone(),
+        HostedIndex::empty("bank"),
+        HostedIndex::empty("skill_bank"),
+        Arc::new(chaz_core::tool::ToolRegistry::new()),
+        Arc::new(chaz_core::tool::ToolPolicyRegistry::empty()),
+        SecurityContext {
+            leak_detector: LeakDetector::new(LeakPolicy::default()),
+            auto_approved_tools: Default::default(),
+            approval_callback: None,
+        },
+        Default::default(),
+        Default::default(),
+        Arc::new(chaz_core::tool_host::NativeToolHost::new()),
+        server.extensions().clone(),
+        backend.clone(),
+        Arc::new(chaz_core::mcp::McpRegistry::new()),
+        None,
+    );
+    server.shutdown().await;
+    set_upstream(&replacement, 8765).await;
+    let rebind = async |app: &mut App| {
+        reconnect::connected(app);
+        let (approval, _rx) = tokio::sync::mpsc::channel(8);
+        let (notify, _wake) = presentation::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        reconnect::request_tabs(app, &replacement, &backend, &approval, &notify, &tx);
+        let reconnect::ResultMessage::Tab { ticket, reopened } =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected tab rebind");
+        };
+        assert_eq!(
+            reconnect::apply_retry(app, ticket, *reopened).as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(app.active().live.incarnation, incarnation);
+    };
+    rebind(&mut app).await;
+
+    frame(&mut app, &replacement, None);
+    for code in [KeyCode::Char('r'), KeyCode::Char('y')] {
+        assert!(matches!(key(&mut app, code), input::SettingsKey::None));
+        assert!(app.field_sheet.is_none());
+    }
+    load(&mut app, &replacement).await;
+    frame(&mut app, &replacement, Some("8765"));
+    // A different fresh field must not consume or display the old draft.
+    // Only a deliberate edit of the exact freshly loaded field restores it.
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    let rows = field_frame(&mut app, &replacement, &backend, 40, 8);
+    assert!(contains(&rows, "Space toggle · Enter save"), "{rows:?}");
+    assert!(!contains(&rows, "Restored draft"), "{rows:?}");
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Enter);
+    let rows = field_frame(&mut app, &replacement, &backend, 40, 8);
+    assert!(contains(&rows, "Draft bytes: 432_"), "{rows:?}");
+    assert!(contains(&rows, "Effective: 8765"), "{rows:?}");
+    assert_eq!(persisted().await, serde_json::json!({"min_bytes": 8765}));
+    key(&mut app, KeyCode::Esc);
+
+    // A reset's commit is known, but its final reread is still attached to
+    // the retired view. Reconnect before applying that completion.
+    key(&mut app, KeyCode::Char('r'));
+    let (written, wait) = oneshot::channel();
+    let (resume, gate) = oneshot::channel();
+    app.field_sheet.as_mut().unwrap().before_reread = Some((written, gate));
+    let reset = key(&mut app, KeyCode::Char('y'));
+    submit_field(&mut app, &replacement, reset);
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted().await, serde_json::json!({}));
+    // The cancellation banner must not obscure a field receipt, even at 40×8.
+    operations::submit(&mut app, false, None, async {
+        Ok(operations::Effect::Sent)
+    })
+    .unwrap();
+    reconnect::disconnect(&mut app, "Backend disconnected");
+    resume.send(()).unwrap();
+    let old = tokio::time::timeout(std::time::Duration::from_secs(5), app.operations.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    set_upstream(&replacement, 9876).await;
+    rebind(&mut app).await;
+    frame(&mut app, &replacement, None);
+    let request = key(&mut app, KeyCode::Enter);
+    if scope == SettingsScope::Session {
+        submit_field(&mut app, &replacement, request);
+    }
+    operations::apply(&mut app, old);
+    assert!(app.field_sheet.as_ref().unwrap().picking());
+    assert!(app.field_sheet.as_ref().unwrap().rows.is_none());
+    if scope == SettingsScope::Session {
+        settle_field(&mut app).await;
+    }
+    let read = key(&mut app, KeyCode::Enter);
+    drive_field(&mut app, &replacement, read).await;
+    for (w, h) in [(40, 8), (100, 30)] {
+        let rows = field_frame(&mut app, &replacement, &backend, w, h);
+        assert!(contains(&rows, "Effective: 9876"), "{rows:?}");
+        assert!(contains(&rows, "Enter edit · r reset"), "{rows:?}");
+        assert!(rows[0].contains("not started"), "{rows:?}");
+        assert!(
+            rows[1].starts_with("Removed: ") && rows[1].contains("min_bytes"),
+            "{rows:?}"
+        );
+    }
+    assert_eq!(persisted().await, serde_json::json!({"min_bytes": 9876}));
+    assert!(app.field_sheet.as_ref().unwrap().notice.is_none());
+    key(&mut app, KeyCode::F(3));
+    assert!(app.operations.field_receipt().is_none());
+
+    // Lose hosted authorization before an otherwise valid reset. The real
+    // write path must withhold its diagnostics, not claim a reset or retry.
+    key(&mut app, KeyCode::Char('r'));
+    replacement.agent_index().unregister(&agent.db_id);
+    let reset = key(&mut app, KeyCode::Char('y'));
+    drive_field(&mut app, &replacement, reset).await;
+    for (w, h) in [(40, 8), (100, 30)] {
+        let rows = field_frame(&mut app, &replacement, &backend, w, h);
+        assert!(
+            rows[1].starts_with("Unconfirmed: ") && rows[1].contains("min_bytes"),
+            "{rows:?}"
+        );
+        assert!(
+            !contains(&rows, "agent is not an authorized hosted agent"),
+            "{rows:?}"
+        );
+    }
+    assert_eq!(persisted().await, serde_json::json!({"min_bytes": 9876}));
+    assert!(app.active().live.input_feedback.is_empty());
+    assert!(app.active().entries.is_empty());
+    replacement.shutdown().await;
 }

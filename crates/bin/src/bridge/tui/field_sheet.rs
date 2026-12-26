@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 /// The single layer this sheet edits, bound when it was opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum Target {
     /// Defaults in one exact hosted Agent DB.
     Agent {
@@ -29,6 +29,38 @@ impl Target {
     pub fn label(&self) -> &str {
         match self {
             Self::Agent { name, .. } | Self::Session { agent: name, .. } => name,
+        }
+    }
+
+    fn receipt_target(&self, extension: &str, key: &str) -> String {
+        let (layer, id) = match self {
+            Self::Agent { db_id, .. } => ("Peer", db_id.to_string()),
+            Self::Session { session_db_id, .. } => ("Session", session_db_id.clone()),
+        };
+        one_line(&format!(
+            "{layer} {} {key} ({extension})",
+            super::short_session_id(&id)
+        ))
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Agent { db_id, .. }, Self::Agent { db_id: other, .. }) => db_id == other,
+            (
+                Self::Session {
+                    session_db_id,
+                    agent_db_id,
+                    incarnation,
+                    ..
+                },
+                Self::Session {
+                    session_db_id: session,
+                    agent_db_id: agent,
+                    incarnation: inc,
+                    ..
+                },
+            ) => (session_db_id, agent_db_id, incarnation) == (session, agent, inc),
+            _ => false,
         }
     }
 
@@ -56,11 +88,27 @@ pub(super) struct Row {
     pub editable: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Draft {
     Bool(bool),
     Model { input: String, turn_model: bool },
     Number(String),
+}
+
+impl Draft {
+    fn from_row(row: &Row) -> Self {
+        match row.field.kind {
+            SettingKind::Boolean => Self::Bool(row.value == Value::Bool(true)),
+            SettingKind::NullableModel => Self::Model {
+                input: row.value.as_str().unwrap_or_default().to_owned(),
+                turn_model: row.value.is_null(),
+            },
+            SettingKind::Unsigned { .. } => Self::Number(match &row.value {
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +116,31 @@ pub(super) enum Mode {
     View,
     Edit(Draft),
     ConfirmReset,
+}
+
+/// Only unpublished input survives a generation change, never the old row,
+/// its permissions or reset confirmation. Resume only on explicit edit.
+pub(super) struct Interrupted {
+    target: Target,
+    extension: String,
+    field: &'static SettingField,
+    draft: Draft,
+}
+
+pub(super) fn suspend(app: &mut super::App) {
+    app.extension_agent_targets.clear();
+    if let Some(mut sheet) = app.field_sheet.take()
+        && let Mode::Edit(draft) = std::mem::replace(&mut sheet.mode, Mode::View)
+        && let Some(row) = sheet.selected()
+        && draft != Draft::from_row(row)
+    {
+        app.interrupted_field = Some(Interrupted {
+            target: sheet.target.clone().expect("editing a bound field"),
+            extension: row.extension.clone(),
+            field: row.field,
+            draft,
+        });
+    }
 }
 
 pub(super) struct Sheet {
@@ -81,7 +154,15 @@ pub(super) struct Sheet {
     pub notice: Option<String>,
     /// Only the accepted operation for this visit may populate its rows.
     pub pending: Option<u64>,
+    #[cfg(test)]
+    pub before_reread: Option<RereadGate>,
 }
+
+#[cfg(test)]
+pub(super) type RereadGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 pub(super) struct Loaded {
     pub rows: Result<Vec<Row>, String>,
@@ -91,6 +172,24 @@ pub(super) struct Loaded {
 pub(super) enum Update {
     Candidates(Vec<Target>),
     Rows(Loaded),
+}
+
+pub(super) enum Outcome {
+    Saved,
+    Removed,
+    NotConfirmed,
+    NotStarted,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Saved => "Saved",
+            Self::Removed => "Removed",
+            Self::NotConfirmed => "Unconfirmed",
+            Self::NotStarted => "Not started",
+        }
+    }
 }
 
 /// Requests for the event loop; it submits them to the operations queue.
@@ -119,6 +218,8 @@ impl Sheet {
             mode: Mode::View,
             notice: None,
             pending: None,
+            #[cfg(test)]
+            before_reread: None,
         }
     }
 
@@ -193,7 +294,8 @@ pub(super) fn source_label(row: &Row, target: &Target) -> String {
 }
 
 /// Keys while the sheet is open. Returns a request for the event loop.
-pub(super) fn handle_key(sheet: &mut Option<Sheet>, key: KeyEvent) -> Option<Request> {
+pub(super) fn handle_key(app: &mut super::App, key: KeyEvent) -> Option<Request> {
+    let sheet = &mut app.field_sheet;
     let s = sheet.as_mut()?;
     if key
         .modifiers
@@ -244,17 +346,19 @@ pub(super) fn handle_key(sheet: &mut Option<Sheet>, key: KeyEvent) -> Option<Req
             }
             KeyCode::Enter => {
                 let row = s.selected().filter(|r| r.editable)?;
-                let draft = match row.field.kind {
-                    SettingKind::Boolean => Draft::Bool(row.value == Value::Bool(true)),
-                    SettingKind::NullableModel => Draft::Model {
-                        input: row.value.as_str().unwrap_or_default().to_owned(),
-                        turn_model: row.value.is_null(),
-                    },
-                    SettingKind::Unsigned { .. } => Draft::Number(match &row.value {
-                        Value::Number(n) => n.to_string(),
-                        _ => String::new(),
-                    }),
-                };
+                if let Some(saved) = app.interrupted_field.take_if(|saved| {
+                    s.target
+                        .as_ref()
+                        .is_some_and(|target| saved.target.same_target(target))
+                        && saved.extension == row.extension
+                        && saved.field.key == row.field.key
+                        && saved.field.kind == row.field.kind
+                }) {
+                    s.notice = Some("Restored draft; review before saving".into());
+                    s.mode = Mode::Edit(saved.draft);
+                    return None;
+                }
+                let draft = Draft::from_row(row);
                 s.notice = None;
                 s.mode = Mode::Edit(draft);
             }
@@ -362,6 +466,11 @@ pub(super) fn submit(app: &mut super::App, server: &Arc<Server>, request: Reques
         }
         return;
     }
+    #[cfg(test)]
+    let gate = app
+        .field_sheet
+        .as_mut()
+        .and_then(|s| s.before_reread.take());
     let (loading, ticket) = match request {
         Request::SessionAgents { id, incarnation } => (
             None,
@@ -383,11 +492,18 @@ pub(super) fn submit(app: &mut super::App, server: &Arc<Server>, request: Reques
             edit: change,
         } => (
             None,
-            super::operations::submit(
+            super::operations::submit_field_edit(
                 app,
-                true,
-                None,
-                edit(server.clone(), target, extension, key, change),
+                target.receipt_target(&extension, key),
+                edit(
+                    server.clone(),
+                    target,
+                    extension,
+                    key,
+                    change,
+                    #[cfg(test)]
+                    gate,
+                ),
             ),
         ),
     };
@@ -519,6 +635,7 @@ async fn edit(
     extension: String,
     key: &'static str,
     edit: SettingEdit,
+    #[cfg(test)] gate: Option<RereadGate>,
 ) -> Result<Effect, String> {
     let reset = matches!(edit, SettingEdit::Reset);
     let hub = server.extensions();
@@ -542,20 +659,32 @@ async fn edit(
         }
     }
     .await;
-    let notice = match &result {
-        Ok(()) if reset => Some("Removed".into()),
-        Ok(()) => Some("Saved".into()),
+    let outcome = match &result {
+        Ok(()) if reset => Outcome::Removed,
+        Ok(()) => Outcome::Saved,
         Err(error) => {
             tracing::warn!(%error, extension, key, "Extension setting write not confirmed");
-            Some("Save not confirmed; check the current value".into())
+            Outcome::NotConfirmed
         }
     };
-    let rows = rows(&server, &target).await.map_err(|error| {
+    #[cfg(test)]
+    if let Some((written, resume)) = gate {
+        written.send(()).unwrap();
+        resume.await.unwrap();
+    }
+    // A failed, panicking or stalled refresh must not change the write verdict.
+    let rows = super::supervised::read(async move {
+        rows(&server, &target)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| {
         tracing::warn!(%error, "Extension settings read failed");
         UNAVAILABLE.to_owned()
     });
-    Ok(Effect::Fields(Box::new(Update::Rows(Loaded {
-        rows,
-        notice,
-    }))))
+    Ok(Effect::FieldEdit(
+        outcome,
+        Box::new(Loaded { rows, notice: None }),
+    ))
 }
