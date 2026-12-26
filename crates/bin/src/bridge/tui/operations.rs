@@ -337,6 +337,7 @@ pub(super) fn cancel_closed_reads(app: &mut App) {
         app.operations.current_ticket = None;
         app.operations.current_origin = None;
         app.operations.started = None;
+        app.operations.current_input = None;
         app.operations.start();
     }
 }
@@ -1182,6 +1183,118 @@ mod tests {
         drop(app);
         tokio::task::yield_now().await;
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_typed_read_is_not_reported_on_exit() {
+        let mut app = app().await;
+        assert!(
+            submit(
+                &mut app,
+                false,
+                Some("/info".into()),
+                std::future::pending()
+            )
+            .is_some()
+        );
+        app.close_tab_at(0);
+        cancel_closed_reads(&mut app);
+
+        assert!(!app.operations.is_pending());
+        assert!(app.operations.request_exit());
+        assert_eq!(app.operations.exit_report(), None);
+    }
+
+    #[tokio::test]
+    async fn typed_read_completed_before_close_is_not_reported_on_exit() {
+        let mut app = app().await;
+        submit(&mut app, false, Some("/info".into()), async {
+            Ok(Effect::Outcome(CommandOutcome::Text("session info".into())))
+        });
+        complete(&mut app).await;
+        assert_eq!(app.active().entries[0].content, "session info");
+        app.close_tab_at(0);
+        cancel_closed_reads(&mut app);
+
+        assert!(!app.operations.is_pending());
+        assert!(app.operations.request_exit());
+        assert_eq!(app.operations.exit_report(), None);
+    }
+
+    #[tokio::test]
+    async fn cancelling_typed_read_preserves_prior_write_uncertainty() {
+        let mut app = app().await;
+        submit(&mut app, true, Some("uncertain draft".into()), async {
+            Err("lost write result".into())
+        });
+        complete(&mut app).await;
+        let prior_report = app.operations.exit_report().unwrap();
+        assert!(prior_report.contains("uncertain draft"));
+        assert!(prior_report.contains("lost write result"));
+
+        submit(
+            &mut app,
+            false,
+            Some("/info".into()),
+            std::future::pending(),
+        );
+        app.close_tab_at(0);
+        cancel_closed_reads(&mut app);
+
+        assert!(!app.operations.is_pending());
+        assert!(app.operations.request_exit());
+        assert_eq!(
+            app.operations.exit_report().as_deref(),
+            Some(prior_report.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_read_completion_does_not_settle_queued_write() {
+        let mut app = app().await;
+        let read = submit(&mut app, false, Some("/info".into()), async {
+            Ok(Effect::Outcome(CommandOutcome::Text("stale info".into())))
+        })
+        .unwrap();
+        // Wait for the real completion to be sent without consuming it.
+        app.operations.task.as_mut().unwrap().await.unwrap();
+        let (release, gate) = oneshot::channel();
+        let write = submit(&mut app, true, Some("successor draft".into()), async move {
+            gate.await.unwrap();
+            Ok(Effect::Sent)
+        })
+        .unwrap();
+        assert_eq!(app.operations.current_ticket, Some(read));
+        assert_eq!(app.operations.queue.len(), 1);
+
+        app.close_tab_at(0);
+        cancel_closed_reads(&mut app);
+        assert_eq!(app.operations.current_ticket, Some(write));
+        assert!(app.operations.queue.is_empty());
+        let stale = app.operations.rx.try_recv().unwrap();
+        assert_eq!(stale.pending.ticket, read);
+        apply(&mut app, stale);
+
+        assert_eq!(app.operations.current_ticket, Some(write));
+        assert!(app.operations.is_pending());
+        assert!(!app.operations.request_exit());
+        assert!(
+            app.operations
+                .exit_warning()
+                .unwrap()
+                .contains("in-flight write")
+        );
+        let report = app.operations.exit_report().unwrap();
+        assert!(!report.contains("/info"));
+        assert_eq!(report.matches("successor draft").count(), 1);
+
+        release.send(()).unwrap();
+        let settled = app.operations.recv().await.unwrap();
+        assert_eq!(settled.pending.ticket, write);
+        apply(&mut app, settled);
+        assert!(!app.operations.is_pending());
+        assert!(app.operations.request_exit());
+        assert_eq!(app.operations.exit_report(), None);
     }
 
     #[tokio::test]
