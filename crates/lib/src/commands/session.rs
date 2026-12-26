@@ -241,9 +241,10 @@ pub(super) async fn info(ctx: &CommandContext<'_>) -> CommandOutcome {
 /// Roll up `ResponseMetadata` across every entry in the session and render
 /// it as one or two extra lines for `/info`. Returns the empty string when
 /// no entries carry metadata (legacy sessions or sessions whose backend
-/// didn't surface usage), so the output stays clean for those cases.
+/// didn't surface usage). One entry's metadata can summarize multiple model
+/// requests, so neither count represents individual calls.
 fn format_usage_summary(entries: &[crate::session::SessionEntry]) -> String {
-    let mut calls = 0u32;
+    let mut summaries = 0u32;
     let mut prompt = 0u64;
     let mut completion = 0u64;
     let mut cached = 0u64;
@@ -252,7 +253,7 @@ fn format_usage_summary(entries: &[crate::session::SessionEntry]) -> String {
     let mut models: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     for entry in entries {
         let Some(m) = &entry.metadata else { continue };
-        calls += 1;
+        summaries += 1;
         prompt += m.usage.prompt_tokens as u64;
         completion += m.usage.completion_tokens as u64;
         cached += m.usage.cached_tokens.unwrap_or(0) as u64;
@@ -264,9 +265,11 @@ fn format_usage_summary(entries: &[crate::session::SessionEntry]) -> String {
             *models.entry(m.model.clone()).or_insert(0) += 1;
         }
     }
-    if calls == 0 {
-        return String::new();
-    }
+    let summary_label = match summaries {
+        0 => return String::new(),
+        1 => "usage summary",
+        _ => "usage summaries",
+    };
     let cached_part = if cached > 0 {
         format!(" ({cached} cached)")
     } else {
@@ -278,8 +281,7 @@ fn format_usage_summary(entries: &[crate::session::SessionEntry]) -> String {
         String::new()
     };
     let mut out = format!(
-        "\nLLM usage: {calls} call{} | {prompt} prompt + {completion} completion{cached_part}{cost_part}",
-        if calls == 1 { "" } else { "s" }
+        "\nLLM usage: {summaries} {summary_label} | {prompt} prompt + {completion} completion{cached_part}{cost_part}"
     );
     if !models.is_empty() {
         let mut pairs: Vec<(String, u32)> = models.into_iter().collect();
@@ -288,7 +290,10 @@ fn format_usage_summary(entries: &[crate::session::SessionEntry]) -> String {
             .into_iter()
             .map(|(name, n)| format!("{name} ({n})"))
             .collect();
-        out.push_str(&format!("\nModels: {}", rendered.join(", ")));
+        out.push_str(&format!(
+            "\nModels (usage summaries): {}",
+            rendered.join(", ")
+        ));
     }
     out
 }
@@ -924,6 +929,10 @@ pub(super) async fn list_backends(ctx: &CommandContext<'_>) -> CommandOutcome {
 #[cfg(test)]
 #[path = "description_tests.rs"]
 mod description_tests;
+
+#[cfg(test)]
+#[path = "info_usage_tests.rs"]
+mod info_usage_tests;
 
 #[cfg(test)]
 mod listing_tests {

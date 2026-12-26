@@ -79,6 +79,23 @@ legacy summaries. A filtered-out call does not reappear as a final summary.
    Reopen the session or run `chaz usage --json` to read the same evidence.
    This is an accounting observation, not a provider invoice.
 
+## `/info` (current session)
+
+`/info` counts session entries with usage metadata, not individual provider
+calls. A tool-using turn can make several requests but leave one usage summary
+with their combined totals. The model breakdown counts those same summaries by
+the model stored on each entry (the last model for an aggregated turn).
+
+For example, after one such turn, `/info` might include:
+
+```text
+LLM usage: 1 usage summary | 6000 prompt + 300 completion (3000 cached) | $0.0300
+Models (usage summaries): test-model (1)
+```
+
+If no entry has usage metadata, `/info` omits these lines. Use `/costs` for the
+rollup based on recorded call evidence where available.
+
 ## `/costs` (TUI)
 
 From inside the TUI, type:
