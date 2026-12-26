@@ -120,27 +120,54 @@ class ServicePty(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="chaz-startup-pty-")
+        self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
         self.env = environment(self.home)
         self.env["RUST_LOG"] = "info"
-        self.owner = subprocess.Popen(
-            [TARGET / "debug/examples/tui_service_fixture", self.home / "owner.sock", *self.fixture_args],
-            env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True)
+        self.owner_log = self.home / "owner.stderr"
+        with self.owner_log.open("w") as stderr:
+            self.owner = subprocess.Popen(
+                [TARGET / "debug/examples/tui_service_fixture", self.home / "owner.sock", *self.fixture_args],
+                env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr, text=True)
+        self.addCleanup(self.close_owner)
         self.reply("READY")
         self.process = self.gate = None
         self.out = evidence(self._testMethodName)
 
+    def owner_status(self):
+        return f"fixture exit={self.owner.poll()}, stderr:\n{self.owner_log.read_text()}"
+
     def reply(self, prefix):
-        self.assertTrue(select.select([self.owner.stdout], [], [], 15)[0], "fixture deadline")
-        line = self.owner.stdout.readline().strip()
-        self.assertTrue(line.startswith(prefix), (prefix, line))
+        if not select.select([self.owner.stdout], [], [], 15)[0]:
+            self.fail(f"timed out waiting for {prefix!r}; {self.owner_status()}")
+        raw = self.owner.stdout.readline()
+        if not raw:
+            # stdout may close just before waitpid reports the exit.
+            try:
+                self.owner.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        line = raw.strip()
+        if not line.startswith(prefix):
+            self.fail(f"expected {prefix!r}, got {line!r}; {self.owner_status()}")
         return line
 
     def control(self, command, prefix):
-        self.owner.stdin.write(command + "\n")
-        self.owner.stdin.flush()
+        try:
+            self.owner.stdin.write(command + "\n")
+            self.owner.stdin.flush()
+        except BrokenPipeError:
+            self.fail(f"could not send {command!r}; {self.owner_status()}")
         return self.reply(prefix)
+
+    def close_owner(self):
+        try:
+            self.owner.communicate(input="quit\n", timeout=10)
+        except subprocess.TimeoutExpired:
+            self.owner.kill()
+            self.owner.communicate(timeout=5)
+            raise
 
     def launch(self, predicate, *args, username="pty-service", hold_replies=False):
         self.gate = Gate(self.home / "proxy.sock", self.home / "owner.sock", predicate, hold_replies)
@@ -230,22 +257,8 @@ eidetica:
                 if self.gate:
                     self.gate.close()
             finally:
-                try:
-                    if self.process:
-                        self.process.close()
-                finally:
-                    try:
-                        self.owner.stdin.write("quit\n")
-                        self.owner.stdin.flush()
-                        self.owner.wait(timeout=10)
-                    finally:
-                        if self.owner.poll() is None:
-                            self.owner.kill()
-                            self.owner.wait(timeout=5)
-                        self.owner.stdin.close()
-                        self.owner.stdout.close()
-                        self.owner.stderr.close()
-                        self.temp.cleanup()
+                if self.process:
+                    self.process.close()
 
     def logs(self):
         return "\n".join(log.read_text() for log in sorted((self.home / "state").glob("chaz-tui*.log*")))

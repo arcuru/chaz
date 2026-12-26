@@ -1,4 +1,5 @@
 //! Disposable IPC owner for the TUI loss/recovery PTY regression. No model.
+use anyhow::Context;
 use chaz_core::{
     agent::AgentRegistry,
     agent_db::{AgentDbConfig, AgentMeta, create_agent_db},
@@ -8,7 +9,7 @@ use chaz_core::{
     session::{EntryType, Session, SessionEntry, SessionRegistry},
 };
 use eidetica::{Instance, NewAccount, backend::database::InMemory, service::ServiceServer};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::watch,
@@ -195,10 +196,19 @@ async fn main() -> anyhow::Result<()> {
                 println!("SESSIONS {}", registry.list_sessions().await?.len());
             }
             "lock-folder" => {
+                anyhow::ensure!(
+                    folder_lock.is_none(),
+                    "fixture already holds the folder lock"
+                );
                 let root = Path::new(&socket).parent().unwrap().join("agent-folders");
                 let folders = AgentFolders::new(root);
                 let agent_id = agent_db.id().to_string();
-                folder_lock = Some(folders.lock(&agent_id)?);
+                // The completed journal is visible before the TUI drops its flock.
+                folder_lock = Some(
+                    tokio::time::timeout(Duration::from_secs(5), folders.lock_wait(&agent_id))
+                        .await
+                        .context("timed out waiting for the fixture folder lock")??,
+                );
                 println!("LOCKED {}", folders.folder("chaz", &agent_id).display());
             }
             "unlock-folder" => {
