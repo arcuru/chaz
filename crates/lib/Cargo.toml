@@ -34,7 +34,6 @@ eidetica.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 lazy_static.workspace = true
-matrix-sdk.workspace = true
 meval.workspace = true
 regex.workspace = true
 reqwest.workspace = true
