@@ -1378,6 +1378,8 @@ async fn settings_resize_through_too_small_retains_reader_selection_and_recovers
 async fn settings_too_small_freezes_modals_and_refuses_invisible_submit_or_confirmation() {
     let (_instance, server, backend, mut app) = fixture().await;
     agent(&server, "agent-00", 20, true);
+    app.input = "unsent draft".into();
+    app.cursor = 6;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     for modal in 0..7 {
         open(&mut app, SettingsScope::Peer, 0);
@@ -1425,7 +1427,10 @@ async fn settings_too_small_freezes_modals_and_refuses_invisible_submit_or_confi
                     cursor: 5,
                 })
             }
-            4 => app.overlay = Some(Overlay::Help { scroll: 2 }),
+            4 => {
+                rx = Some(approval(&mut app));
+                app.overlay = Some(Overlay::Help { scroll: 2 });
+            }
             5 => rx = Some(approval(&mut app)),
             _ => {
                 app.model_picker_caller = app.mode;
@@ -1551,9 +1556,18 @@ async fn settings_too_small_freezes_modals_and_refuses_invisible_submit_or_confi
             assert_eq!(app.agent_diff.as_ref().unwrap().mode, AgentDiffMode::View);
             key(&mut app, KeyCode::Esc);
         }
-        if modal == 5 {
+        if modal == 4 {
+            assert!(app.overlay.is_none());
             assert!(matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(1), rx.unwrap())
+                rx.as_mut().unwrap().try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            // A second Esc denies the still-pending approval, not Settings.
+            key(&mut app, KeyCode::Esc);
+        }
+        if let Some(rx) = rx {
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), rx)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -1573,6 +1587,8 @@ async fn settings_too_small_freezes_modals_and_refuses_invisible_submit_or_confi
         );
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.mode, TuiMode::SessionPicker);
+        assert_eq!(app.input, "unsent draft");
+        assert_eq!(app.cursor, 6);
     }
     server.shutdown().await;
 }
