@@ -26,16 +26,15 @@ just fmt            # treefmt (rustfmt, alejandra, prettier)
 just ci             # lint + fmt + test + nix build
 ```
 
-Tests: `CARGO_TARGET_DIR=target-test cargo test` (separate target dir avoids contention with `just build`; runs both workspace members). Add `-p chaz-core` or `-p chaz` to scope to one crate. rustls-based — no openssl/sqlite system deps; `pkg-config` comes from the Nix shell.
+Run all workspace tests with `CARGO_TARGET_DIR=target-test cargo test --workspace`. The separate target directory avoids contention with `just build`. To test one package, use `-p <package>` instead of `--workspace` (for example, `-p chaz-core` or `-p chaz`). rustls-based — no openssl/sqlite system deps; `pkg-config` comes from the Nix shell.
 
 ## Workspace
 
-Two-crate Cargo workspace.
+See `[workspace].members` in the root [Cargo.toml](Cargo.toml) for the full workspace. Shared dependency versions are defined in `[workspace.dependencies]`.
 
-- **`crates/lib/`** — `chaz-core` library. Runtime, tools, extensions, session model, security, MCP, backends, commands, sandbox hosts, bridge trait + approval types. The testable surface (~10k lines).
-- **`crates/bin/`** — `chaz` binary. Entrypoint (`main.rs`) and the concrete bridge implementations (Matrix, TUI, CLI). Structurally hard to test without mocking matrix-sdk / ratatui (~3k lines).
-
-Shared dependency versions live in the workspace-root `Cargo.toml` `[workspace.dependencies]` block; each crate pulls them with `workspace = true`.
+- **`crates/lib/`** (`chaz-core`) owns the agent runtime and shared bridge API.
+- **`crates/bin/`** (`chaz`) owns the daemon and local CLI, slash-command, and TUI entry points.
+- **`crates/matrix-bridge/`** and **`crates/discord-bridge/`** own the separate `chaz-matrix` and `chaz-discord` transport executables, respectively. Cargo's `-p` selects a package (`chaz-matrix-bridge` or `chaz-discord-bridge`), not the executable name.
 
 ## Source Map
 
@@ -65,7 +64,7 @@ tools/               Built-in tools: agent, task, compact, describe, time, calcu
 security/            SecurityContext, SecretStore, LeakDetector, NetworkPolicy, Sanitizer
 runtime.rs           ReAct loop: approval, timeouts, leak/injection scanning, retry, loop detection
 server.rs            Callback-driven Server: on_write → process_session → spawn agent → deliver response
-bridge.rs            Bridge trait + ApprovalExchange + ApprovalDecision — concrete impls live in the bin crate
+bridge/              Bridge trait, approval types, and shared transport helpers
 error.rs             Error + LlmError (retryable/permanent classification)
 backends.rs          BackendManager, LLMBackend trait, ChatContext, Message
 openai.rs            OpenAI-compatible backend
@@ -94,7 +93,7 @@ bridge/tui/          TuiBridge — ratatui-based local interactive surface (defa
 - **Tools access system resources through `ToolHost`.** The host (`ctx.host()`) enforces grants at the capability boundary. Tools request capabilities (Shell, FileRead, FileWrite, HttpRequest) rather than calling OS APIs directly. New capability types go in `tool_host.rs`.
 - **Context entries**: only `Message`, `Directive`, and `Summary` enter the LLM context window. `ToolCall`/`ToolResult`/`Ack`/`Error` are audit-only.
 - **System prompts rebuild every turn from coherent synchronized sources.** A versioned `prompt_sources` bundle retains individual parent/worker fragments and relative paths inside the same AgentDbConfig blob. Runtime hydration never imports pending managed files or depends on another peer's `chaz_peer` snapshot. Legacy migration preserves saved effective text or reports a concrete blocker. Upgrade all config-writing peers before using bundles; old writers and hostile native same-user shell are not isolated by this feature.
-- **A bridge is a transport, not a CLI mode.** Matrix exposes a session to a room; CLI prints one turn; `cmd` runs one slash command; TUI is the local user interface; `daemon` is all of the runtime and none of the interface. Transport bridges do not live in this binary at all — `chaz-matrix` and `chaz-discord` are separate binaries running as their own peers, each holding its own key and bootstrapping into an agent's DB through a ticket. One bridge process per login; a login belongs to one agent, declared in that agent's `type`-tagged `logins:` list.
+- **Chat transports run outside the `chaz` daemon.** Matrix and Discord bridges run as separate processes, one per login; the configured executor runs the agent. See [Transport Bridges](docs/src/user_guide/bridges.md) for how the processes connect in direct-owner and service-client setups.
 
 ## Test Instance
 
