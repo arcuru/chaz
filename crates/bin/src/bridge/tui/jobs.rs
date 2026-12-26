@@ -157,7 +157,7 @@ pub(super) fn open(
     let server = server.clone();
     let backend = backend.clone();
     let tx = tx.clone();
-    operations::submit(app, false, None, async move {
+    operations::submit_navigation(app, async move {
         open_tab(&server, &backend, &id, tx)
             .await
             .map(|tab| operations::Effect::Opened(Box::new(tab)))

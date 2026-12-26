@@ -62,6 +62,16 @@ impl Sender {
             .unwrap()
     }
 
+    #[cfg(test)]
+    pub(super) async fn hold_preparations(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.preparations
+            .permits
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap()
+    }
+
     pub(super) async fn drain(&self) {
         tokio::join!(self.preparations.drain(), self.reads.drain());
     }

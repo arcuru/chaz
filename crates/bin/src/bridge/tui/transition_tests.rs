@@ -724,6 +724,250 @@ async fn sessionless_jobs_escape_and_pending_exit_preserve_batch_view_contract()
 }
 
 #[tokio::test]
+async fn jobs_latest_accepted_open_wins_focus() {
+    use bridge_impl::Navigation;
+    use chaz_core::{server::JobMonitorNode, session::jobs::JobState};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let server = &built.server;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let (parent, _) = server.registry().create_session(Some("tui")).await.unwrap();
+    // Only stage/publish to the in-memory catalog. No executor or model runs.
+    let a = server
+        .submit_agent_job(&parent.0, "a", "Observer A")
+        .await
+        .unwrap();
+    let b = server
+        .submit_agent_job(&parent.0, "b", "Observer B")
+        .await
+        .unwrap();
+
+    for case in [
+        "single",
+        "cursor",
+        "full",
+        "escape",
+        "sequential",
+        "warm",
+        "cold",
+    ] {
+        let (notify, _) = presentation::channel();
+        let (jobs_tx, _) = mpsc::channel(1);
+        let mut app = session_app(&built, &backend).await;
+        let origin = app.active().session_db_id.clone();
+        let warm = case == "warm" || case == "sequential";
+        if warm {
+            app.insert_tab(
+                jobs::open_tab(server, &backend, &b, notify.clone())
+                    .await
+                    .unwrap(),
+            );
+            app.drafts
+                .insert(b.clone(), ("B draft".into(), 7, Default::default()));
+        }
+        app.input = "origin draft".into();
+        app.cursor = app.input.len();
+        app.mode = TuiMode::Jobs;
+        app.jobs.data.nodes = [&a, &b]
+            .map(|id| JobMonitorNode {
+                session_db_id: id.clone(),
+                parent_id: Some(parent.0.clone()),
+                agent: "a".into(),
+                executor: String::new(),
+                claimed: false,
+                state: Some(JobState::Pending),
+                artifact: None,
+                unavailable: None,
+                task: "Observer fixture".into(),
+                waits: vec![],
+                preview: vec![],
+            })
+            .into();
+        let key = |app: &mut App, code| {
+            let navigation = Navigation::capture(app);
+            jobs::handle_key(
+                app,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                server,
+                &backend,
+                &notify,
+                &jobs_tx,
+            );
+            navigation.finish(app);
+        };
+        let gate = notify.hold_preparations().await;
+        key(&mut app, KeyCode::Enter);
+        assert!(app.operations.indicator().contains("1 action(s) pending"));
+        assert!(app.operations.notice.is_none());
+        assert_eq!(app.mode, TuiMode::Jobs);
+        let a_navigation = app.navigation_generation;
+
+        if case == "full" {
+            while app.operations.has_capacity() {
+                assert!(
+                    operations::submit(&mut app, false, None, async {
+                        Ok(operations::Effect::Sent)
+                    })
+                    .is_some()
+                );
+            }
+        }
+        if matches!(case, "cursor" | "full" | "warm" | "cold") {
+            key(&mut app, KeyCode::Down);
+            assert_eq!(app.jobs.selected, 1);
+            assert_eq!(
+                app.navigation_generation, a_navigation,
+                "cursor move superseded A"
+            );
+        }
+        if matches!(case, "full" | "warm" | "cold") {
+            key(&mut app, KeyCode::Enter);
+            if case == "full" {
+                assert!(
+                    app.operations
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("not accepted")
+                );
+                assert_eq!(app.navigation_generation, a_navigation);
+            } else {
+                assert!(app.operations.notice.is_none());
+                if case == "warm" {
+                    assert_eq!(app.mode, TuiMode::Chat);
+                    assert_eq!(app.active().session_db_id, b);
+                    assert!(app.operations.indicator().contains("1 action(s) pending"));
+                } else {
+                    assert_eq!(app.mode, TuiMode::Jobs);
+                    assert!(app.operations.indicator().contains("2 action(s) pending"));
+                }
+            }
+        } else if case == "escape" {
+            key(&mut app, KeyCode::Esc);
+            assert!(app.navigation_generation > a_navigation);
+        }
+        let after_keys = app.navigation_generation;
+        drop(gate);
+
+        let mut opens = Vec::new();
+        let ordered = if case == "cold" {
+            vec![a.as_str(), b.as_str()]
+        } else {
+            vec![a.as_str()]
+        };
+        while app.operations.is_pending() {
+            let completion = tokio::time::timeout(Duration::from_secs(10), app.operations.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(id) = completion.opened_session_id() {
+                opens.push(if id == a {
+                    "A"
+                } else if id == b {
+                    "B"
+                } else {
+                    "unknown"
+                });
+                assert_eq!(
+                    Some(&id),
+                    ordered.get(opens.len() - 1),
+                    "{case}: FIFO open order"
+                );
+            }
+            let navigation = Navigation::capture(&app);
+            operations::apply(&mut app, completion);
+            navigation.finish(&mut app);
+        }
+        assert_eq!(
+            opens.len(),
+            ordered.len(),
+            "{case}: opens {opens:?}, notice {:?}",
+            app.operations.notice
+        );
+
+        if case == "sequential" {
+            assert_eq!(app.mode, TuiMode::Chat);
+            assert_eq!(app.active().session_db_id, a);
+            let navigation = Navigation::capture(&app);
+            app.mode = TuiMode::Jobs;
+            navigation.finish(&mut app);
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Enter);
+            assert!(!app.operations.is_pending());
+        }
+
+        let label = |id: &str| {
+            if id == a {
+                "A"
+            } else if id == b {
+                "B"
+            } else if id == origin {
+                "origin"
+            } else {
+                "unknown"
+            }
+        };
+        let tabs: Vec<_> = app
+            .tabs
+            .iter()
+            .map(|tab| label(&tab.session_db_id))
+            .collect();
+        let focused = label(&app.active().session_db_id);
+        println!(
+            "{case}: nav {a_navigation} -> {after_keys} -> {}, opens {opens:?}, {:?}/{focused}, tabs {tabs:?}, draft {:?}, notice {:?}",
+            app.navigation_generation, app.mode, app.input, app.operations.notice
+        );
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| view::ui(f, &mut app, server, &backend, &Config::default()))
+            .unwrap();
+        let (expected, expected_tabs) = match case {
+            "warm" => ("B", vec!["origin", "B"]),
+            "cold" => ("B", vec!["origin", "B"]),
+            "sequential" => ("B", vec!["origin", "B", "A"]),
+            "escape" => ("origin", vec!["origin"]),
+            _ => ("A", vec!["origin", "A"]),
+        };
+        assert_eq!(app.mode, TuiMode::Chat, "{case}");
+        assert_eq!(focused, expected, "{case}");
+        assert_eq!(tabs, expected_tabs, "{case}");
+        assert_eq!(
+            app.input,
+            match case {
+                "escape" => "origin draft",
+                "warm" | "sequential" => "B draft",
+                _ => "",
+            },
+            "{case}"
+        );
+        if case != "escape" {
+            assert_eq!(app.drafts.get(&origin).unwrap().0, "origin draft", "{case}");
+        }
+        if matches!(case, "warm" | "escape") {
+            assert!(
+                app.operations
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("current view unchanged"),
+                "{case}"
+            );
+        } else {
+            assert!(
+                app.operations.notice.is_none(),
+                "{case}: {:?}",
+                app.operations.notice
+            );
+        }
+        drop(app);
+        notify.drain().await;
+    }
+    built.shutdown().await;
+}
+
+#[tokio::test]
 async fn uncertain_job_publication_identity_survives_close_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let built = runtime(dir.path()).await;
