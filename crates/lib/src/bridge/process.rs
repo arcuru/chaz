@@ -377,6 +377,14 @@ impl BridgeGeneration {
         self.outbound.clone()
     }
 
+    /// Keep the generation owned until ordinary setup failure has drained it.
+    pub async fn finish_setup(&mut self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        if result.is_err() {
+            self.shutdown_complete(CleanupCause::Explicit).await;
+        }
+        result
+    }
+
     /// Run one transport task as part of this generation.
     pub fn spawn(
         &mut self,
@@ -441,6 +449,97 @@ pub async fn run_direct(mut generation: BridgeGeneration) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn setup_error_drains_transport_outbound_and_server_before_returning() {
+        use crate::mcp::{McpServerStatus, test_support::Fixture};
+        use crate::server::{BuildOptions, McpReadiness};
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let fixture = Fixture::new("eof");
+            let (instance, user) = crate::test_support::fresh_eidetica().await;
+            let mut config: Config = serde_yaml::from_str(
+                "execution: executor\neidetica:\n  connection: sqlite:///tmp/unused-fixture.db\n  login: {username: test, password: test-password}\n",
+            )
+            .unwrap();
+            config.backends = Some(Vec::new());
+            config.default_agents = Some(Vec::new());
+            config.mcp_servers = Some(vec![fixture.config.clone()]);
+            let built = crate::server::build(
+                &mut config,
+                instance,
+                user,
+                BuildOptions {
+                    config_path: fixture.dir.path().join("config.yaml"),
+                    run_routine_engine: false,
+                    run_agent_loop: true,
+                    extra_auto_approved_tools: Vec::new(),
+                    mcp_readiness: McpReadiness::AwaitReady,
+                    targeted_session: None,
+                },
+            )
+            .await
+            .unwrap();
+            let mut generation = BridgeGeneration::new(built, Arc::new(Notify::new()));
+            let server = generation.server();
+            server.mcp_registry().wait_ready().await;
+            let mcp = match &server.mcp_registry().snapshot()[0].status {
+                McpServerStatus::Running { server, .. } => server.clone(),
+                _ => panic!("fixture MCP did not start"),
+            };
+            let pid = mcp.process_id().await.expect("fixture MCP child missing");
+            let tracked = tokio::spawn(std::future::pending::<()>());
+            let tracked_abort = tracked.abort_handle();
+            server.track_task(tracked);
+
+            let (admitted, admission) = oneshot::channel();
+            let (release_outbound, hold_outbound) = oneshot::channel();
+            let (stopped, stopping) = oneshot::channel();
+            let (release_transport, hold_transport) = oneshot::channel();
+            let (exited, exit) = oneshot::channel();
+            let shutdown = generation.shutdown_signal();
+            let outbound = generation.outbound_scope();
+            generation.spawn(async move {
+                tokio::select! {
+                    () = shutdown.notified() => {},
+                    result = outbound.register(async move {
+                        admitted.send(()).unwrap();
+                        hold_outbound.await.unwrap();
+                        Ok(())
+                    }) => panic!("outbound completed before shutdown: {result:?}"),
+                }
+                stopped.send(()).unwrap();
+                hold_transport.await.unwrap();
+                exited.send(()).unwrap();
+                Ok(())
+            });
+            admission.await.unwrap();
+            generation.finish_setup(Ok(())).await.unwrap();
+            assert!(!generation.outbound_scope().is_stopped());
+
+            let original = anyhow::Error::new(std::io::Error::other("fixture cause"))
+                .context("bridge setup failed");
+            let failed = generation.finish_setup(Err(original));
+            tokio::pin!(failed);
+            assert!(futures::poll!(&mut failed).is_pending(), "returned before transport join");
+            stopping.await.unwrap();
+            release_transport.send(()).unwrap();
+            exit.await.unwrap();
+            assert!(futures::poll!(&mut failed).is_pending(), "returned before outbound drain");
+            assert!(!tracked_abort.is_finished());
+            assert_eq!(mcp.process_id().await, Some(pid));
+
+            release_outbound.send(()).unwrap();
+            let error = failed.await.unwrap_err();
+            assert_eq!(error.to_string(), "bridge setup failed");
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().to_string(), "fixture cause");
+            assert!(tracked_abort.is_finished());
+            assert!(mcp.process_id().await.is_none());
+        })
+        .await
+        .expect("generation did not drain within the test deadline");
+    }
 
     #[test]
     fn the_example_names_the_legacy_store_and_login_and_the_service_form() {
