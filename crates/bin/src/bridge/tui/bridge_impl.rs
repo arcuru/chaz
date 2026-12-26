@@ -11,6 +11,39 @@ use crossterm::event::{MouseButton, MouseEventKind};
 /// still repaints regularly.
 const MAX_ACTIONS_PER_FRAME: usize = 64;
 
+#[derive(PartialEq, Eq)]
+pub(super) struct Navigation(TuiMode, Option<u64>, usize, usize, usize);
+
+impl Navigation {
+    pub(super) fn capture(app: &App) -> Self {
+        Self(
+            app.mode,
+            app.focused_incarnation(),
+            app.peer_settings_index,
+            app.session_settings_index,
+            app.peer_agents_cursor,
+        )
+    }
+
+    pub(super) fn finish(self, app: &mut App) {
+        if self != Self::capture(app) {
+            app.navigation_generation += 1;
+            // A background operation can replace the overlay's caller.
+            if matches!(
+                app.overlay,
+                Some(
+                    Overlay::ContextHelp(_)
+                        | Overlay::SessionPreview(_)
+                        | Overlay::Branches { .. }
+                        | Overlay::CommandPalette(_)
+                )
+            ) {
+                app.overlay = None;
+            }
+        }
+    }
+}
+
 pub(super) fn dispatch_mouse(
     app: &mut App,
     event: MouseEvent,
@@ -357,13 +390,7 @@ impl TuiBridge {
 
                 let approval_before = app.approval_context();
                 let confirming = app.approval_code.is_some();
-                let navigation_before = (
-                    app.mode,
-                    app.focused_incarnation(),
-                    app.peer_settings_index,
-                    app.session_settings_index,
-                    app.peer_agents_cursor,
-                );
+                let navigation_before = Navigation::capture(&app);
                 let mut palette_opened = false;
                 match action {
                     Action::Terminal(_) => unreachable!(),
@@ -778,28 +805,7 @@ impl TuiBridge {
                 peer_pages::update(&mut app, server, &peer_pages_tx);
                 session_pages::update(&mut app, server, &backend, &session_pages_tx);
 
-                let navigation_after = (
-                    app.mode,
-                    app.focused_incarnation(),
-                    app.peer_settings_index,
-                    app.session_settings_index,
-                    app.peer_agents_cursor,
-                );
-                if navigation_before != navigation_after {
-                    app.navigation_generation += 1;
-                    // A background operation can replace the overlay's caller.
-                    if matches!(
-                        app.overlay,
-                        Some(
-                            Overlay::ContextHelp(_)
-                                | Overlay::SessionPreview(_)
-                                | Overlay::Branches { .. }
-                                | Overlay::CommandPalette(_)
-                        )
-                    ) {
-                        app.overlay = None;
-                    }
-                }
+                navigation_before.finish(&mut app);
                 if approval_before != app.approval_context() {
                     app.disarm_approval();
                     app.approval_scroll = Default::default();

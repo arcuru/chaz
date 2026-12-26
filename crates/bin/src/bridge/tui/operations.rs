@@ -64,6 +64,16 @@ pub(super) struct Completion {
     pending: Pending,
     result: Result<Effect, String>,
 }
+#[cfg(test)]
+impl Completion {
+    pub(super) fn opened_session_id(&self) -> Option<&str> {
+        match &self.result {
+            Ok(Effect::Opened(tab)) => Some(&tab.session_db_id),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Operations {
     queue: VecDeque<Pending>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -372,11 +382,35 @@ pub(super) fn submit(
     input: Option<String>,
     work: impl Future<Output = Result<Effect, String>> + Send + 'static,
 ) -> Option<u64> {
+    let origin = Origin::capture(app);
+    submit_from(app, origin, write, input, work)
+}
+
+/// Queue a read that requests focus, even though the displayed view has not
+/// changed yet. A refused request leaves the previous navigation valid.
+pub(super) fn submit_navigation(
+    app: &mut App,
+    work: impl Future<Output = Result<Effect, String>> + Send + 'static,
+) {
+    let mut origin = Origin::capture(app);
+    let navigation = origin.navigation + 1;
+    origin.navigation = navigation;
+    if submit_from(app, origin, false, None, work).is_some() {
+        app.navigation_generation = navigation;
+    }
+}
+
+fn submit_from(
+    app: &mut App,
+    origin: Origin,
+    write: bool,
+    input: Option<String>,
+    work: impl Future<Output = Result<Effect, String>> + Send + 'static,
+) -> Option<u64> {
     if !app.backend_ready() {
         app.operations.notice = Some("Backend unavailable — action not accepted".into());
         return None;
     }
-    let origin = Origin::capture(app);
     app.operations
         .submit(origin, write, input, work)
         .then_some(app.operations.next_ticket)
