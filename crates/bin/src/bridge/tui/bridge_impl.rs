@@ -33,6 +33,11 @@ pub(super) fn dispatch_mouse(
         } else {
             None
         };
+    let model_row_at = |app: &App| match input::click_target_at(app, event.column, event.row) {
+        target @ Some(ClickTarget::ModelPickerSelect(..)) => target,
+        _ => None,
+    };
+    let prior_model_row = if is_click { model_row_at(app) } else { None };
     // Draw first if earlier events in this batch moved the hit regions.
     if needs_draw
         && matches!(
@@ -45,6 +50,11 @@ pub(super) fn dispatch_mouse(
     // A queued click may now land on an approval that wasn't under the
     // pointer in the previous frame. Never treat that as a decision.
     if is_click && approval_at(app).is_some_and(|target| Some(target) != prior_target) {
+        return Ok(None);
+    }
+    // Drawing for a queued click must not reinterpret an old model row
+    // against the replacement catalog (even if that row is highlighted now).
+    if is_click && model_row_at(app).is_some_and(|target| Some(target) != prior_model_row) {
         return Ok(None);
     }
     Ok(input::handle_mouse(app, event))

@@ -511,8 +511,8 @@ pub(super) enum ClickTarget {
     OpenWorker(usize),
     OpenWorkers,
     OpenParent,
-    /// Select model picker row `i` (index into `App::model_list`).
-    ModelPickerSelect(usize),
+    /// Select a filtered model picker row from the painted catalog revision.
+    ModelPickerSelect(usize, u64),
     /// Jump to Settings sidebar category `i` and pin focus to the sidebar.
     /// Index is into `PeerSettingsCategory::ALL` or `SessionSettingsCategory::ALL`
     /// depending on the active scope.
@@ -760,9 +760,11 @@ pub(super) struct App {
     /// model store. A refresh bypasses this cache, retaining last-good rows
     /// until a successful replacement; restart discards the in-memory cache.
     pub(super) session_catalog: Option<Vec<ModelInfo>>,
-    /// Index into `model_picker_filtered`, NOT into `model_list`. Resolved
-    /// to a `ModelInfo` via `model_list[model_picker_filtered[idx]]`.
-    pub(super) model_picker_index: usize,
+    /// Index into `model_picker_filtered`. `None` after an open catalog
+    /// replacement loses the highlight, until the user selects a row again.
+    pub(super) model_picker_index: Option<usize>,
+    /// Invalidates hit regions from before an open catalog replacement.
+    pub(super) model_picker_catalog_revision: u64,
     /// Indices into `model_list` that survive the current `model_search`
     /// filter, ordered by fuzzy-match score (best first) when there's a
     /// query, or in `model_list` order when the query is empty.
@@ -953,7 +955,8 @@ impl App {
             scroll: ListScroll::default(),
             model_list: Vec::new(),
             session_catalog: None,
-            model_picker_index: 0,
+            model_picker_index: Some(0),
+            model_picker_catalog_revision: 0,
             model_picker_filtered: Vec::new(),
             model_picker_scroll: 0,
             model_search: String::new(),
@@ -1361,6 +1364,7 @@ impl App {
         self.model_picker_error = None;
         self.model_search.clear();
         self.model_picker_scroll = 0;
+        self.model_picker_index = Some(self.model_picker_index.unwrap_or(0));
 
         self.model_picker_current_pin = current_pin;
         self.model_picker_scope = scope;
@@ -1481,8 +1485,8 @@ impl App {
         use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 
         let prev_selected_idx = self
-            .model_picker_filtered
-            .get(self.model_picker_index)
+            .model_picker_index
+            .and_then(|index| self.model_picker_filtered.get(index))
             .copied();
 
         if self.model_search.is_empty() {
@@ -1516,16 +1520,20 @@ impl App {
         }
 
         // Preserve cursor on the same model where possible, else snap to top.
-        self.model_picker_index = prev_selected_idx
-            .and_then(|orig| self.model_picker_filtered.iter().position(|&i| i == orig))
-            .unwrap_or(0);
+        if self.model_picker_index.is_some() {
+            self.model_picker_index = Some(
+                prev_selected_idx
+                    .and_then(|orig| self.model_picker_filtered.iter().position(|&i| i == orig))
+                    .unwrap_or(0),
+            );
+        }
         self.model_picker_scroll = 0;
     }
 
     /// Resolve the currently highlighted picker row to its model id, if any.
     pub(super) fn model_picker_selection(&self) -> Option<String> {
         self.model_picker_filtered
-            .get(self.model_picker_index)
+            .get(self.model_picker_index?)
             .and_then(|&i| self.model_list.get(i))
             .map(|m| m.id.clone())
     }
@@ -1814,7 +1822,18 @@ fn apply_model_catalog(app: &mut App, completion: ModelCatalog) {
         Ok(catalog) => {
             app.model_picker_error = None;
             app.session_catalog = Some(catalog.clone());
+            let open = app.mode == TuiMode::ModelPicker;
+            let highlighted = open.then(|| app.model_picker_selection()).flatten();
             app.rebuild_model_list(catalog);
+            if open {
+                app.model_picker_catalog_revision += 1;
+                if let Some(id) = highlighted {
+                    app.model_picker_index = app
+                        .model_picker_filtered
+                        .iter()
+                        .position(|&i| app.model_list[i].id == id);
+                }
+            }
         }
         Err(msg) => app.model_picker_error = Some(msg),
     }
