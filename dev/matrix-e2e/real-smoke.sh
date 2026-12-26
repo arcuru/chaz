@@ -28,10 +28,10 @@ smoke_send "$PUPPET_TOKEN" "Use matrix__send exactly once with body $MARKER-SEND
 wait_for "real explicit send, local final and durable completion" "$REPLY_TIMEOUT" smoke_evidence
 cp "$WORKSPACE/evidence.json" "$MATRIX_E2E_EVIDENCE/explicit.json"
 
-# The completed allowed turn is the barrier: exactly two durable attempts and
-# four model responses must exist, and no forbidden Matrix event may appear.
+# Sample again at the second allowed turn: the evidence must contain exactly
+# two completed attempts, four model responses and two explicit room sends.
 smoke_send "$STRANGER_TOKEN" "Use matrix__send to post $MARKER-FORBIDDEN."
 smoke_send "$PUPPET_TOKEN" "Use matrix__send exactly once with body $MARKER-BARRIER to this room. Then finish with the text $MARKER-DONE, without any other tool calls or sends."
-wait_for "real denial barrier and durable completion" "$REPLY_TIMEOUT" smoke_evidence --final
+wait_for "real barrier send, local final and durable completion" "$REPLY_TIMEOUT" smoke_evidence --final
 smoke_inspect --final >"$MATRIX_E2E_EVIDENCE/result.json"
-printf '\033[1;32mPASS\033[0m — real-model smoke: two explicit sends, two local finals, stranger denied, durable records and spend correlated\n' >&2
+printf '\033[1;32mPASS\033[0m — real-model smoke: two explicit sends and local finals correlated per attempt with spend; no extra activity observed through the sampled barrier\n' >&2

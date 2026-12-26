@@ -34,24 +34,176 @@ def readonly(path):
     return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def matching_calls(provider, response):
+    response_id = (response.get("metadata") or {}).get("response_id")
+    result = provider.pop(response_id, None)
+    require(result is not None, f"provider/durable IDs differ: {response_id}")
+    require(
+        response.get("content") == result.get("content"),
+        f"provider/durable content differs: {response_id}",
+    )
+    provider_calls = [
+        (c["id"], c["function"]["name"], json.loads(c["function"]["arguments"]))
+        for c in result["tool_calls"]
+    ]
+    durable_calls = [
+        (c["id"], c["name"], json.loads(c["arguments"]))
+        for c in response.get("tool_calls", [])
+    ]
+    require(
+        durable_calls == provider_calls,
+        f"provider/durable tool calls differ: {response_id}",
+    )
+    return durable_calls
+
+
+def correlate_turns(rows, records, results, expected_pairs):
+    attempts = {}
+    for (raw,) in rows:
+        row = json.loads(raw)
+        attempt_id, request_id, status = (
+            row["attempt_id"],
+            row["request_id"],
+            row["status"],
+        )
+        request, statuses = attempts.setdefault(attempt_id, (request_id, {}))
+        require(
+            attempt_id and request_id and request == request_id,
+            f"inconsistent request for attempt {attempt_id}",
+        )
+        require(
+            status in {"Started", "Completed"},
+            f"invalid status for attempt {attempt_id}: {status}",
+        )
+        # Several cache revisions may contain the same attempt status.
+        require(
+            statuses.setdefault(status, row) == row,
+            f"conflicting {status} observations for attempt {attempt_id}",
+        )
+    expected = len(expected_pairs)
+    require(len(attempts) == expected, f"expected {expected} durable attempt(s)")
+    require(
+        all("Completed" in statuses for _, statuses in attempts.values()),
+        "expected all durable attempts to complete",
+    )
+    require(
+        len({request for request, _ in attempts.values()}) == expected,
+        "expected a distinct request for each allowed turn",
+    )
+
+    by_attempt = {attempt_id: {} for attempt_id in attempts}
+    for key, record in records:
+        message = record["message"]
+        if (
+            not isinstance(message, dict)
+            or not {"ModelResponse", "ToolResult"} & message.keys()
+        ):
+            continue
+        attempt_id = record["attempt_id"]
+        require(
+            len(message) == 1, f"attempt {attempt_id}: ambiguous transcript message"
+        )
+        require(
+            attempt_id in attempts and record["request_id"] == attempts[attempt_id][0],
+            f"no matching completed attempt for transcript: {attempt_id}",
+        )
+        # A terminal can be published before settlement and repeated at commit.
+        # Collapse only identical observations of the same persisted row key.
+        old = by_attempt[attempt_id].setdefault(key, record)
+        require(old == record, f"conflicting transcript observations for row {key}")
+
+    provider = {result["response_id"]: result for result in results}
+    require(
+        len(provider) == len(results) and all(provider),
+        "missing or duplicate provider response ID",
+    )
+    unmatched_finals = expected_pairs.copy()
+    for attempt_id, observed in by_attempt.items():
+        turn = sorted(observed.values(), key=lambda record: record["sequence"])
+        require(
+            len(turn) == 3
+            and turn[0]["sequence"] < turn[1]["sequence"] < turn[2]["sequence"],
+            f"attempt {attempt_id}: expected one send, result and terminal in order",
+        )
+        send = turn[0]["message"].get("ModelResponse")
+        tool = turn[1]["message"].get("ToolResult")
+        terminal = turn[2]["message"].get("ModelResponse")
+        require(
+            send
+            and tool
+            and terminal
+            and send["terminal"] is False
+            and terminal["terminal"] is True
+            and send["model_sequence"] < terminal["model_sequence"],
+            f"attempt {attempt_id}: expected a send response, result and terminal response",
+        )
+
+        calls = matching_calls(provider, send)
+        require(len(calls) == 1, f"attempt {attempt_id}: expected one send call")
+        call_id, name, arguments = calls[0]
+        require(
+            not matching_calls(provider, terminal),
+            f"attempt {attempt_id}: terminal has tool calls",
+        )
+        require(
+            call_id
+            and name == "matrix__send"
+            and tool["name"] == name
+            and tool["call_id"] == call_id
+            and tool["outcome"] == "Success"
+            and tool["model_sequence"] == send["model_sequence"]
+            and tool["call_index"] == 0,
+            f"attempt {attempt_id}: no matching successful matrix__send result",
+        )
+        content = terminal.get("content")
+        body = (
+            unmatched_finals.pop(content.strip(), None)
+            if isinstance(content, str)
+            else None
+        )
+        require(
+            body is not None,
+            f"attempt {attempt_id}: unexpected or duplicate terminal marker",
+        )
+        require(
+            isinstance(arguments, dict) and arguments.get("body") == body,
+            f"attempt {attempt_id}: send body does not match terminal {content!r}",
+        )
+    require(not provider, "unmatched provider responses")
+
+
 def inspect(root, marker, room_id, final=False):
     trace = [
         json.loads(line) for line in (root / "model.jsonl").read_text().splitlines()
     ]
-    assert not any(e["type"] == "halt" for e in trace), "relay halted"
+    require(not any(e["type"] == "halt" for e in trace), "relay halted")
     results = [e for e in trace if e["type"] == "result"]
-    expected = 2 if final else 1
-    assert len(results) == expected * 2, "expected send and terminal response per turn"
-    assert len([e for e in trace if e["type"] == "reserve"]) == len(results)
+    expected_pairs = {marker + "-LOCAL": marker + "-SEND"}
+    if final:
+        expected_pairs[marker + "-DONE"] = marker + "-BARRIER"
+    require(
+        len(results) == len(expected_pairs) * 2,
+        "expected send and terminal provider response per turn",
+    )
+    reservations = [e for e in trace if e["type"] == "reserve"]
+    require(
+        len(reservations) == len(results), "provider reservations and results differ"
+    )
     room = json.loads((root / "room.json").read_text())["chunk"]
     sent = [
         e["content"]["body"]
         for e in room
         if e.get("type") == "m.room.message" and e["sender"] == "@agent:e2e.test"
     ]
-    assert sorted(sent) == sorted(
-        [marker + "-SEND"] + ([marker + "-BARRIER"] if final else [])
-    ), sent
+    require(
+        sorted(sent) == sorted(expected_pairs.values()),
+        f"unexpected room messages: {sent}",
+    )
     session = bound_session(root, room_id)
     state = root / "state-daemon"
     # Published shared Table snapshots can lag, and multiple source revisions
@@ -80,7 +232,7 @@ def inspect(root, marker, room_id, final=False):
                 data = subtree.get("data")
                 if not isinstance(data, bytes):
                     continue
-                for child in json.loads(data).get("children", {}).values():
+                for key, child in json.loads(data).get("children", {}).items():
                     if "Text" in child:
                         record = json.loads(child["Text"])
                         if (
@@ -88,61 +240,15 @@ def inspect(root, marker, room_id, final=False):
                             and "message" in record
                             and "attempt_id" in record
                         ):
-                            records.append(record)
-    attempts = {}
-    responses = {}
-    tools = {}
-    terminals = {}
-    for (raw,) in rows:
-        obj = json.loads(raw)
-        attempts.setdefault(obj["attempt_id"], set()).add(obj["status"])
-    for obj in records:
-        message = obj["message"]
-        if not isinstance(message, dict):
-            continue
-        response = message.get("ModelResponse")
-        if response:
-            response_id = (response.get("metadata") or {}).get("response_id")
-            responses[response_id] = response
-            if response["terminal"]:
-                terminals[obj["attempt_id"]] = response
-        tool = message.get("ToolResult")
-        if tool:
-            tools[tool["call_id"]] = tool
-    assert len(attempts) == len(terminals) == expected
-    assert all("Completed" in statuses for statuses in attempts.values())
-    assert {r["response_id"] for r in results} == set(responses), (
-        "provider/durable IDs differ"
-    )
-    for result in results:
-        durable = responses[result["response_id"]]
-        assert durable.get("content") == result.get("content")
-        provider_calls = [
-            (c["id"], c["function"]["name"], json.loads(c["function"]["arguments"]))
-            for c in result["tool_calls"]
-        ]
-        durable_calls = [
-            (c["id"], c["name"], json.loads(c["arguments"]))
-            for c in durable.get("tool_calls", [])
-        ]
-        assert durable_calls == provider_calls, "provider/durable tool calls differ"
-    expected_finals = [marker + "-LOCAL"] + ([marker + "-DONE"] if final else [])
-    assert sorted(r["content"].strip() for r in terminals.values()) == sorted(
-        expected_finals
-    )
-    calls = [c for r in results for c in r["tool_calls"]]
-    assert len(calls) == len(tools) == expected
-    for call in calls:
-        assert call["function"]["name"] == "matrix__send"
-        assert tools[call["id"]]["name"] == "matrix__send"
-        assert tools[call["id"]]["outcome"] == "Success"
+                            records.append((key, record))
+    correlate_turns(rows, records, results, expected_pairs)
     return {
-        "completed_turns": len(terminals),
+        "completed_turns": len(expected_pairs),
         "matrix_messages": sent,
-        "response_ids": sorted(responses),
-        "local_finals": expected_finals,
+        "response_ids": sorted(r["response_id"] for r in results),
+        "local_finals": list(expected_pairs),
         "actual_usd": sum(r["usage"]["cost"] for r in results),
-        "reserved_usd": sum(r["worst_usd"] for r in trace if r["type"] == "reserve"),
+        "reserved_usd": sum(r["worst_usd"] for r in reservations),
         "calls": len(results),
         "results": results,
     }

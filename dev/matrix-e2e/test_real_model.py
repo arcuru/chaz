@@ -105,102 +105,115 @@ class EvidenceTests(unittest.TestCase):
             self.binding.replace("room:", "room2:").replace("target", "other")
             + self.binding
         )
-        self.attempt(1, "Completed")
-        self.transcript(
-            {
-                "attempt_id": "attempt",
-                "message": {
-                    "ModelResponse": {
-                        "metadata": {"response_id": "send"},
-                        "terminal": False,
-                        "content": None,
-                        "tool_calls": [
-                            {"id": "call", "name": "matrix__send", "arguments": "{}"}
-                        ],
-                    }
-                },
-            },
-        )
-        self.transcript(
-            {
-                "attempt_id": "attempt",
-                "message": {
-                    "ModelResponse": {
-                        "metadata": {"response_id": "final"},
-                        "terminal": True,
-                        "content": "marker-LOCAL",
-                    }
-                },
-            },
-        )
-        self.transcript(
-            {
-                "attempt_id": "attempt",
-                "message": {
+        self.trace = []
+        self.room = []
+        self.records = []
+        self.add_turn("SEND", "LOCAL")
+
+    def add_turn(self, send, final, call_id="call"):
+        attempt = {"attempt_id": f"attempt-{send}", "request_id": f"request-{send}"}
+        self.attempt(1, "Completed", send)
+        body = f"marker-{send}"
+        final_text = f"marker-{final}"
+        function = {"name": "matrix__send", "arguments": json.dumps({"body": body})}
+        for response_id, model_sequence, sequence, terminal, content in (
+            (f"send-{send}", 0, 0, False, None),
+            (f"final-{send}", 1, 2, True, final_text),
+        ):
+            self.trace.extend(
+                [
+                    {"type": "reserve", "worst_usd": 0.01},
+                    {
+                        "type": "result",
+                        "response_id": response_id,
+                        "content": content,
+                        "usage": {"cost": 0.001},
+                        "tool_calls": []
+                        if terminal
+                        else [{"id": call_id, "function": function.copy()}],
+                    },
+                ]
+            )
+            self.records.append(
+                dict(
+                    attempt,
+                    sequence=sequence,
+                    message={
+                        "ModelResponse": {
+                            "metadata": {"response_id": response_id},
+                            "model_sequence": model_sequence,
+                            "terminal": terminal,
+                            "content": content,
+                            "tool_calls": []
+                            if terminal
+                            else [{"id": call_id, **function}],
+                        },
+                    },
+                )
+            )
+        self.records.append(
+            dict(
+                attempt,
+                sequence=1,
+                message={
                     "ToolResult": {
-                        "call_id": "call",
+                        "call_id": call_id,
+                        "call_index": 0,
+                        "model_sequence": 0,
                         "name": "matrix__send",
                         "outcome": "Success",
-                    }
+                    },
                 },
-            },
+            )
         )
-        self.trace = [{"type": "reserve", "worst_usd": 0.01}] * 2 + [
-            {
-                "type": "result",
-                "response_id": "send",
-                "usage": {"cost": 0.001},
-                "tool_calls": [
-                    {
-                        "id": "call",
-                        "function": {"name": "matrix__send", "arguments": "{}"},
-                    }
-                ],
-            },
-            {
-                "type": "result",
-                "response_id": "final",
-                "content": "marker-LOCAL",
-                "usage": {"cost": 0.001},
-                "tool_calls": [],
-            },
-        ]
-        self.room = [
+        self.room.append(
             {
                 "type": "m.room.message",
                 "sender": "@agent:e2e.test",
-                "content": {"body": "marker-SEND"},
+                "content": {"body": body},
             }
-        ]
-        self.save()
+        )
 
-    def attempt(self, namespace, status, attempt_id="attempt"):
-        obj = {"attempt_id": attempt_id, "status": status}
+    def attempt(self, namespace, status, send="SEND"):
+        obj = {
+            "attempt_id": f"attempt-{send}",
+            "request_id": f"request-{send}",
+            "status": status,
+        }
         self.db.execute(
             "insert into cache.store_state_records values(?,?)",
             (namespace, json.dumps(obj).encode()),
         )
         self.db.commit()
 
-    def transcript(self, obj, store="turn_transcript", tree="target"):
-        data = json.dumps({"children": {"record": {"Text": json.dumps(obj)}}}).encode()
+    def transcript(self, obj, store="turn_transcript", tree="target", key=None):
+        if key is None:
+            key = f"{obj['sequence']:020}:{obj['attempt_id']}:"
+        data = json.dumps({"children": {key: {"Text": json.dumps(obj)}}}).encode()
         entry = {"subtrees": [{"name": store, "data": data}]}
         self.db.execute("insert into entries values(?,?)", (tree, cbor2.dumps(entry)))
         self.db.commit()
 
     def save(self):
+        for obj in self.records:
+            self.transcript(obj)
         (self.root / "model.jsonl").write_text(
             "\n".join(json.dumps(x) for x in self.trace) + "\n"
         )
         (self.root / "room.json").write_text(json.dumps({"chunk": self.room}))
 
-    def inspect(self):
-        return inspect(self.root, "marker", "!room:e2e.test")
+    def check(self, final=False):
+        self.save()
+        return self.inspect(final)
+
+    def inspect(self, final=False):
+        return inspect(self.root, "marker", "!room:e2e.test", final)
 
     def test_positive_correlation(self):
-        self.assertEqual(self.inspect()["completed_turns"], 1)
+        self.assertEqual(self.check()["completed_turns"], 1)
 
     def test_missing_or_ambiguous_binding(self):
+        self.save()
         for log in ("", self.binding + self.binding.replace("target", "other")):
             self.log.write_text(log)
             with self.assertRaises(ValueError):
@@ -214,6 +227,7 @@ class EvidenceTests(unittest.TestCase):
                 db.execute("create table probe(x)")
 
     def test_missing_files_are_not_created(self):
+        self.save()
         self.db.close()
         for path in (self.cache, self.primary):
             saved = path.rename(path.with_suffix(".saved"))
@@ -227,25 +241,28 @@ class EvidenceTests(unittest.TestCase):
         self.db.execute("delete from cache.store_state_records")
         self.attempt(2, "Completed")
         self.attempt(3, "Started")
-        with self.assertRaises(AssertionError):
+        self.save()
+        with self.assertRaisesRegex(ValueError, "attempts to complete"):
             self.inspect()
         self.attempt(1, "Completed")
         self.assertEqual(self.inspect()["completed_turns"], 1)
 
     def test_unrelated_rows_do_not_change_result(self):
         self.attempt(2, "Started", "other")
-        decoy = {"message": {"ModelResponse": {"terminal": True}}, "attempt_id": "other"}
+        decoy = dict(self.records[1], attempt_id="other")
         self.transcript(decoy, tree="other")
         self.transcript(decoy, store="entries")
-        self.assertEqual(self.inspect()["completed_turns"], 1)
+        self.assertEqual(self.check()["completed_turns"], 1)
 
     def test_missing_primary_record_not_supplied_by_other_tree(self):
+        self.save()
         self.db.execute("update entries set tree_id='other' where rowid=1")
         self.db.commit()
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, "expected one send, result and terminal"):
             self.inspect()
 
     def test_unpublished_or_incompatible_projection(self):
+        self.save()
         for projection in (
             (0, 0, "turn_attempts"),
             (1, 1, "turn_attempts"),
@@ -258,43 +275,103 @@ class EvidenceTests(unittest.TestCase):
                     projection,
                 )
                 self.db.commit()
-                with self.assertRaises(AssertionError):
+                with self.assertRaisesRegex(ValueError, "expected .* durable attempt"):
                     self.inspect()
+
+    def test_two_turns_can_reuse_call_id_and_repeat_terminal_observation(self):
+        self.add_turn("BARRIER", "DONE")
+        self.transcript(self.records[1])  # Same keyed terminal observed before settlement.
+        self.assertEqual(self.check(final=True)["completed_turns"], 2)
 
     def test_duplicate_or_missing_outbound_fails(self):
         for room in ([], self.room * 2):
-            self.room = room
-            self.save()
-            with self.assertRaises(AssertionError):
-                self.inspect()
+            with self.subTest(room=room):
+                self.room = room
+                with self.assertRaisesRegex(ValueError, "room messages"):
+                    self.check()
 
     def test_provider_tool_arguments_mismatch_fails(self):
-        self.trace[-2]["tool_calls"][0]["function"]["arguments"] = '{"body":"wrong"}'
-        self.save()
-        with self.assertRaises(AssertionError):
-            self.inspect()
+        self.trace[1]["tool_calls"][0]["function"]["arguments"] = '{"body":"wrong"}'
+        with self.assertRaisesRegex(ValueError, "provider/durable tool calls differ"):
+            self.check()
 
     def test_old_started_projection_does_not_hide_completion(self):
         self.attempt(3, "Started")
-        self.assertEqual(self.inspect()["completed_turns"], 1)
+        self.attempt(3, "Completed")  # Later cache snapshot.
+        self.assertEqual(self.check()["completed_turns"], 1)
 
     def test_provider_id_mismatch_fails(self):
         self.trace[-1]["response_id"] = "other"
-        self.save()
-        with self.assertRaises(AssertionError):
-            self.inspect()
+        with self.assertRaisesRegex(ValueError, "provider/durable IDs differ"):
+            self.check()
 
     def test_incomplete_turn_fails(self):
         self.db.execute("delete from cache.store_state_records where namespace_id=1")
         self.db.commit()
-        with self.assertRaises(AssertionError):
-            self.inspect()
+        with self.assertRaisesRegex(ValueError, "expected .* durable attempt"):
+            self.check()
+
+    def test_disjoint_completed_attempt_fails(self):
+        for record in self.records:
+            record["attempt_id"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "no matching completed attempt"):
+            self.check()
+
+    def test_terminal_request_mismatch_fails(self):
+        self.records[1]["request_id"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "no matching completed attempt"):
+            self.check()
+
+    def test_swapped_send_final_pair_fails(self):
+        self.add_turn("BARRIER", "DONE", call_id="barrier-call")
+        # Both final markers and both provider IDs still exist, but on the wrong turns.
+        first, second = self.records[1], self.records[4]
+        first["message"], second["message"] = second["message"], first["message"]
+        with self.assertRaisesRegex(ValueError, "send body does not match terminal"):
+            self.check(final=True)
+
+    def test_swapped_tool_results_fail(self):
+        self.add_turn("BARRIER", "DONE", call_id="barrier-call")
+        first, second = self.records[2], self.records[5]
+        first["message"], second["message"] = second["message"], first["message"]
+        with self.assertRaisesRegex(
+            ValueError, "no matching successful matrix__send result"
+        ):
+            self.check(final=True)
+
+    def test_wrong_tool_result_position_fails(self):
+        self.records[2]["message"]["ToolResult"]["call_index"] = 1
+        with self.assertRaisesRegex(
+            ValueError, "no matching successful matrix__send result"
+        ):
+            self.check()
+
+    def test_duplicate_terminal_row_fails(self):
+        self.transcript(self.records[1], key="extra-terminal")
+        with self.assertRaisesRegex(
+            ValueError, "expected one send, result and terminal"
+        ):
+            self.check()
+
+    def test_conflicting_tool_result_row_fails(self):
+        tool = self.records[2]["message"]["ToolResult"]
+        failed = dict(
+            self.records[2], message={"ToolResult": dict(tool, outcome="Error")}
+        )
+        for key, error in (
+            ("extra-result", "expected one send, result and terminal"),
+            (None, "conflicting transcript observations"),
+        ):
+            with self.subTest(key=key), self.db:
+                self.db.execute("delete from entries")
+                self.transcript(failed, key=key)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.check()
 
     def test_halted_gate_fails(self):
         self.trace.append({"type": "halt"})
-        self.save()
-        with self.assertRaises(AssertionError):
-            self.inspect()
+        with self.assertRaisesRegex(ValueError, "relay halted"):
+            self.check()
 
 
 class SmokeShellTests(unittest.TestCase):
