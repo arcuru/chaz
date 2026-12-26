@@ -1,9 +1,6 @@
 //! Frontend bootstrap against a real, disposable authenticated service.
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chaz_core::{
@@ -15,52 +12,70 @@ use chaz_core::{
     server::{self, BuildOptions, BuiltServer, McpReadiness},
     session::SessionRegistry,
 };
-use eidetica::{Instance, NewAccount, backend::database::InMemory, service::ServiceServer};
+use eidetica::{
+    Instance, NewAccount, backend::database::InMemory, crdt::Doc, service::ServiceServer,
+};
 use tokio::sync::watch;
 
-/// Delay the actual signed executor credential writes, not a replacement
-/// storage result. The owner's authentication and persistence still run.
-fn spawn_delay_proxy(
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CredentialWrites {
+    web_search: usize,
+    embedding: usize,
+}
+
+/// Each generation gets its own connection and counts. Forward the original
+/// signed requests to the owner for authentication and persistence.
+fn spawn_credential_probe(
     proxy_socket: &Path,
     socket: PathBuf,
-    delayed: Arc<AtomicUsize>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<eidetica::Result<CredentialWrites>> {
     let listener = tokio::net::UnixListener::bind(proxy_socket).unwrap();
     tokio::spawn(async move {
         use eidetica::service::protocol::{DatabaseOp, ServiceRequest, read_frame, write_frame};
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let (client, _) = accepted.unwrap();
-                    let service = tokio::net::UnixStream::connect(&socket).await.unwrap();
-                    let delayed = delayed.clone();
-                    connections.spawn(async move {
-                        let (mut from_client, mut to_client) = client.into_split();
-                        let (mut from_service, mut to_service) = service.into_split();
-                        let requests = async {
-                            while let Some(frame) = read_frame::<_, serde_json::Value>(&mut from_client).await? {
-                                if let Ok(ServiceRequest::AuthenticatedDb(request)) = serde_json::from_value(frame.clone())
-                                    && let DatabaseOp::SubmitSignedEntry { entry } = request.op
-                                    && let Ok(data) = entry.data("credentials")
-                                    && (String::from_utf8_lossy(data).contains("secret:web_search")
-                                        || String::from_utf8_lossy(data).contains("embedding:openai/"))
-                                {
-                                    delayed.fetch_add(1, Ordering::SeqCst);
-                                    tokio::time::sleep(Duration::from_millis(500)).await;
-                                }
-                                write_frame(&mut to_service, &frame).await?;
-                            }
-                            Ok::<_, eidetica::Error>(())
-                        };
-                        let responses = async {
-                            tokio::io::copy(&mut from_service, &mut to_client).await?;
-                            Ok::<_, eidetica::Error>(())
-                        };
-                        tokio::select! { result = requests => result, result = responses => result }
-                    });
-                },
-                Some(result) = connections.join_next() => { result.unwrap().unwrap(); },
+        let (client, _) = listener.accept().await?;
+        let service = tokio::net::UnixStream::connect(&socket).await?;
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_service, mut to_service) = service.into_split();
+        let requests = async {
+            let mut writes = CredentialWrites::default();
+            loop {
+                let frame = match read_frame::<_, serde_json::Value>(&mut from_client).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    // Eidetica retires the connection if shutdown cancels a
+                    // write mid-frame. That tail was never a submitted entry.
+                    Err(eidetica::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Ok(ServiceRequest::AuthenticatedDb(request)) =
+                    serde_json::from_value(frame.clone())
+                    && let DatabaseOp::SubmitSignedEntry { entry } = request.op
+                    && let Ok(data) = entry.data("credentials")
+                {
+                    // DocStore encodes a JSON delta with nested dotted paths.
+                    let delta: Doc = serde_json::from_slice(data)
+                        .unwrap_or_else(|_| panic!("invalid credentials delta"));
+                    writes.web_search +=
+                        usize::from(delta.get("secret:web_search.0.api_key").is_some());
+                    writes.embedding += usize::from(
+                        delta
+                            .get("embedding:openai/text-embedding-3-small")
+                            .is_some(),
+                    );
+                }
+                write_frame(&mut to_service, &frame).await?;
+            }
+            Ok(writes)
+        };
+        tokio::select! {
+            result = requests => result,
+            result = tokio::io::copy(&mut from_service, &mut to_client) => {
+                result?;
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "owner closed before startup connection").into())
             }
         }
     })
@@ -96,12 +111,10 @@ embedding:
 
 struct StartupFixture {
     dir: tempfile::TempDir,
+    socket: PathBuf,
     agent_db: AgentDb,
     db: eidetica::Database,
     sid: String,
-    config: Config,
-    delayed: Arc<AtomicUsize>,
-    proxy: tokio::task::JoinHandle<()>,
     shutdown: watch::Sender<()>,
     service_task: tokio::task::JoinHandle<eidetica::Result<()>>,
 }
@@ -110,7 +123,6 @@ impl StartupFixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("owner.sock");
-        let proxy_socket = dir.path().join("proxy.sock");
         let (owner, mut user) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::with_password("startup", "test-password"),
@@ -156,18 +168,12 @@ impl StartupFixture {
         let (shutdown, receiver) = watch::channel(());
         let service_task = tokio::spawn(service.run(receiver));
 
-        let delayed = Arc::new(AtomicUsize::new(0));
-        let proxy = spawn_delay_proxy(&proxy_socket, socket, delayed.clone());
-        let config = startup_config(&proxy_socket);
-
         Self {
             dir,
+            socket,
             agent_db,
             db,
             sid,
-            config,
-            delayed,
-            proxy,
             shutdown,
             service_task,
         }
@@ -187,25 +193,15 @@ impl StartupFixture {
             .unwrap()
     }
 
-    async fn exercise_client(&self) -> usize {
+    async fn exercise_client(&self, mut client_config: Config) {
         let Self {
-            agent_db,
-            db,
-            sid,
-            delayed,
-            ..
+            agent_db, db, sid, ..
         } = self;
         let started = Instant::now();
-        let mut client_config = self.config.clone();
         let built = self
             .build(&mut client_config, Some("selected-session".into()))
             .await;
-        println!(
-            "client bootstrap: {:?}; executor credential delays: {}",
-            started.elapsed(),
-            delayed.load(Ordering::SeqCst)
-        );
-        let client_delays = delayed.load(Ordering::SeqCst);
+        println!("client bootstrap: {:?}", started.elapsed());
         let backend = BackendManager::new(&client_config.backends, built.secret_store.clone());
         assert_eq!(backend.resolve_model_name(None), "fallback-model");
         assert_eq!(
@@ -284,24 +280,21 @@ impl StartupFixture {
         );
         // Tear down this generation before the executor positive control.
         built.shutdown().await;
-        client_delays
     }
 
-    async fn exercise_executor(&self, client_delays: usize) -> usize {
-        let Self {
-            agent_db, delayed, ..
-        } = self;
-        // Positive control: the identical executor config reaches both delayed
-        // writes and registers the schedule saved by the client. The fixture
-        // queues no turns and the schedule is not due.
-        let mut executor_config = self.config.clone();
+    async fn exercise_executor(&self, mut executor_config: Config) {
+        // Positive control: the executor writes both keys and registers the
+        // schedule saved by the client. The fixture queues no turns and the
+        // schedule is not due.
         executor_config.execution = Some(ExecutionRole::Executor);
         executor_config.web_search.as_mut().unwrap().backends[0].api_key =
             Some("positive-search-key".into());
         executor_config.embedding.as_mut().unwrap().api_key = Some("positive-embedding-key".into());
         let built = self.build(&mut executor_config, None).await;
-        let routine_id =
-            chaz_core::routine::RoutineId::new(format!("agent:{}:client-schedule", agent_db.id()));
+        let routine_id = chaz_core::routine::RoutineId::new(format!(
+            "agent:{}:client-schedule",
+            self.agent_db.id()
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(engine) = built.server.routine_engine()
@@ -314,14 +307,30 @@ impl StartupFixture {
         })
         .await
         .unwrap();
-        let executor_delays = delayed.load(Ordering::SeqCst) - client_delays;
         built.shutdown().await;
-        executor_delays
+    }
+
+    async fn observe_credentials(&self, role: ExecutionRole) -> CredentialWrites {
+        let socket = self.dir.path().join(match role {
+            ExecutionRole::Client => "client.sock",
+            ExecutionRole::Executor => "executor.sock",
+        });
+        let probe = spawn_credential_probe(&socket, self.socket.clone());
+        let config = startup_config(&socket);
+        match role {
+            ExecutionRole::Client => self.exercise_client(config).await,
+            ExecutionRole::Executor => self.exercise_executor(config).await,
+        }
+        // Drain requests through EOF after shutdown before sampling. A late
+        // client frame stays on the client connection, not the executor's.
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .expect("startup connection did not close after shutdown")
+            .unwrap()
+            .unwrap()
     }
 
     async fn shutdown(self) {
-        self.proxy.abort();
-        let _ = self.proxy.await;
         drop(self.shutdown);
         self.service_task.await.unwrap().unwrap();
     }
@@ -331,17 +340,21 @@ impl StartupFixture {
 async fn client_readiness_skips_executor_credentials_and_schedule_engine() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let fixture = StartupFixture::new().await;
-    let client_delays = fixture.exercise_client().await;
-    // Keep the positive control in the same scenario, through the same proxy.
-    let executor_delays = fixture.exercise_executor(client_delays).await;
+    let client_writes = fixture.observe_credentials(ExecutionRole::Client).await;
+    let executor_writes = fixture.observe_credentials(ExecutionRole::Executor).await;
     fixture.shutdown().await;
 
     assert_eq!(
-        client_delays, 0,
-        "client readiness waited on executor credentials"
+        client_writes,
+        CredentialWrites::default(),
+        "client wrote executor credentials"
     );
     assert_eq!(
-        executor_delays, 2,
-        "delay probe must detect both real executor operations"
+        executor_writes,
+        CredentialWrites {
+            web_search: 1,
+            embedding: 1,
+        },
+        "executor must write each credential once"
     );
 }
