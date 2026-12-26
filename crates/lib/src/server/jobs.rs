@@ -779,7 +779,9 @@ impl Server {
                 }
             }
         };
-        match tokio::time::timeout(deadline, observation).await {
+        // Keep the nested status read out of the timeout's inline storage.
+        // Moving it through the timeout can overflow a spawned turn's debug stack.
+        match tokio::time::timeout(deadline, Box::pin(observation)).await {
             Ok(result) => result,
             Err(_) => self.job_status(session_db_id).await,
         }
