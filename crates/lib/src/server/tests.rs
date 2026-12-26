@@ -1669,6 +1669,48 @@ fn pinned_schedule_payload(
     }
 }
 
+/// Register the target and persist the exact one-shot row before testing a Pinned guard.
+async fn register_pinned_one_shot(
+    server: &Server,
+    session_db: &eidetica::Database,
+    entry: &DbEntry,
+    adb: &crate::agent_db::AgentDb,
+    schedule_id: &str,
+) -> (AgentSchedulePayload, Schedule) {
+    let sid = session_db.root_id().to_string();
+    server
+        .register_session(
+            session_db,
+            server.default_backend.clone(),
+            Some(entry.display_name.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    let payload = pinned_schedule_payload(&entry.db_id.to_string(), schedule_id, "wake", &sid);
+    let schedule = Schedule::new(
+        schedule_id,
+        Trigger::OneShot {
+            fire_at: Utc::now(),
+        },
+        &payload.prompt,
+        serde_json::from_value(payload.target.clone()).unwrap(),
+    );
+    adb.upsert_schedule(schedule.clone()).await.unwrap();
+
+    assert!(
+        server.is_session_open(&sid).await,
+        "Pinned target must be open"
+    );
+    assert!(schedule.enabled);
+    assert_eq!(
+        adb.find_schedule(schedule_id).await.unwrap().as_ref(),
+        Some(&schedule),
+        "the enabled one-shot row must match the Pinned payload"
+    );
+    (payload, schedule)
+}
+
 #[tokio::test]
 async fn agent_schedule_host_check_skips_non_hosted() {
     let (_instance, server, registry) = server_fixture().await;
@@ -1940,29 +1982,44 @@ async fn agent_schedule_pinned_closed_session_self_disables() {
 #[tokio::test]
 async fn agent_schedule_processing_lock_skips_busy_session() {
     let (_instance, server, registry) = server_fixture().await;
+    let (entry, adb) = seed_agent(&server, &registry, "gamma").await;
 
-    let (entry, _adb) = seed_agent(&server, &registry, "gamma").await;
-
-    // Create a session and attach the agent.
     let (_conv, session_db) = registry.create_session(Some("chat")).await.unwrap();
-    let session_db_id = session_db.root_id().to_string();
+    let sid = session_db.root_id().to_string();
     registry
-        .attach_agent_to_session(&session_db_id, &entry)
+        .attach_agent_to_session(&sid, &entry)
         .await
         .unwrap();
+    let (payload, schedule) =
+        register_pinned_one_shot(&server, &session_db, &entry, &adb, "t1").await;
+    assert!(server.peer_is_home_for(&sid, &entry.display_name).await);
 
-    // Manually insert the session into the processing set to simulate
-    // a busy session.
-    server.processing.lock().await.insert(session_db_id.clone());
+    // Reserve the session as if another turn were processing it.
+    assert!(server.processing.lock().await.insert(sid.clone()));
+    let result = server.fire_agent_schedule(payload.clone()).await;
+    assert!(
+        server.processing.lock().await.contains(&sid),
+        "busy skip must leave the existing reservation in place"
+    );
+    assert!(result.is_ok(), "busy session should be skipped: {result:?}");
+    assert_eq!(
+        adb.find_schedule("t1").await.unwrap().as_ref(),
+        Some(&schedule),
+        "busy skip must leave the one-shot row unchanged"
+    );
+    assert!(adb.list_schedule_fires().await.unwrap().is_empty());
 
-    let payload = pinned_schedule_payload(&entry.db_id.to_string(), "t1", "wake", &session_db_id);
-    let result = server.fire_agent_schedule(payload).await;
-    assert!(result.is_ok(), "busy session should be skipped gracefully");
-
-    // The lock should still be held (we inserted it manually).
-    assert!(server.processing.lock().await.contains(&session_db_id));
-    // Clean up.
-    server.processing.lock().await.remove(&session_db_id);
+    // Release only the reservation and dispatch the very same fire again.
+    assert!(server.processing.lock().await.remove(&sid));
+    if let Err(e) = server.fire_agent_schedule(payload).await {
+        assert!(e.to_string().contains("No backends configured"), "{e}");
+    }
+    let fires = adb.list_schedule_fires().await.unwrap();
+    assert_eq!(fires.len(), 1, "the free home session must record a fire");
+    assert_eq!(fires[0].schedule_id, "t1");
+    assert_eq!(fires[0].session_db_id, sid);
+    assert!(!fires[0].fresh);
+    assert!(adb.find_schedule("t1").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -3201,15 +3258,26 @@ async fn fire_pinned_skips_when_session_home_is_another_peer() {
     .await
     .unwrap();
 
-    let payload = pinned_schedule_payload(&entry.db_id.to_string(), "p1", "wake", &sid);
-    let result = server.fire_agent_schedule(payload).await;
-    assert!(result.is_ok(), "skip path returns Ok: {result:?}");
+    let (payload, schedule) =
+        register_pinned_one_shot(&server, &session_db, &entry, &adb, "p1").await;
+    assert!(!server.peer_is_home_for(&sid, &entry.display_name).await);
+    assert_eq!(server.home_skip_count(&sid, &entry.display_name).await, 0);
 
-    // No ScheduleFire — gate fires before bookkeeping.
-    let fires = adb.list_schedule_fires().await.unwrap();
+    let result = server.fire_agent_schedule(payload).await;
+    assert_eq!(
+        server.home_skip_count(&sid, &entry.display_name).await,
+        1,
+        "the Pinned home guard must record the skip"
+    );
+    assert!(result.is_ok(), "skip path returns Ok: {result:?}");
+    assert_eq!(
+        adb.find_schedule("p1").await.unwrap().as_ref(),
+        Some(&schedule),
+        "foreign-home skip must leave the one-shot row unchanged"
+    );
     assert!(
-        fires.is_empty(),
-        "non-home pinned fire should not record a fire"
+        adb.list_schedule_fires().await.unwrap().is_empty(),
+        "foreign-home skip must not record a fire"
     );
 }
 
