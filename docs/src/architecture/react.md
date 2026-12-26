@@ -75,8 +75,8 @@ Wall-clock timestamps do not choose the target.
 The runtime races cancellation against model requests (including retry backoff), pending approval, and tool execution, and checks it before each tool call.
 It drops the losing work future, but never abandons transcript persistence.
 Every remaining call in a recorded native batch gets an awaited `ToolResultOutcome::Cancelled`, including calls not yet started.
-The runtime fires `agent_end` and returns `TurnError::Cancelled` with completed-call usage.
-The recorder persists cancellation before `agent_end`. The server then commits the same terminal record, visible `Error`, and attempt completion together, and releases the processing slot for the next request.
+The runtime awaits `agent_end`, then records cancellation and returns `TurnError::Cancelled` with completed-call usage.
+The server then commits the same terminal record, visible `Error`, and attempt completion together, and releases the processing slot for the next request.
 Complete cancelled exchanges can replay; incomplete persistence leaves an interrupted attempt instead.
 
 On Unix the native shell host places each shell in its own process group and kills that group when its wait is dropped.
