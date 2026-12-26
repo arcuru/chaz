@@ -621,11 +621,17 @@ mod tests {
             .unwrap(),
         );
         let bootstrap = SyncBootstrap::new(sync);
+        let err = bootstrap
+            .request_access(&mut user, &ticket, &key, Permission::Write(10), None)
+            .await
+            .expect_err("expected a ticket without routes to be rejected");
         assert!(
-            bootstrap
-                .request_access(&mut user, &ticket, &key, Permission::Write(10), None)
-                .await
-                .is_err()
+            matches!(
+                err.downcast_ref::<eidetica::Error>(),
+                Some(eidetica::Error::Sync(sync_err))
+                    if matches!(sync_err.as_ref(), SyncError::InvalidAddress(message) if message == "Ticket has no address hints")
+            ),
+            "unexpected bootstrap error: {err:?}"
         );
     }
 
