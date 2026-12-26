@@ -309,7 +309,11 @@ pub(super) fn ui(
 
     app.settings_layout = super::SettingsLayout::for_size(f.area().width, f.area().height);
     if app.settings_too_small() {
-        settings::ui_too_small(f, app);
+        let warning = app.operations.exit_warning();
+        settings::ui_too_small(f, app, warning.is_some());
+        if let Some(warning) = warning {
+            draw_top_status_strip(f, app, &warning);
+        }
         return;
     }
 
@@ -376,12 +380,18 @@ pub(super) fn ui(
             .then(|| backend_status(app))
             .flatten()
     }) {
-        let area = Rect {
-            height: f.area().height.min(1),
-            ..f.area()
-        };
+        draw_top_status_strip(f, app, &warning);
+    }
+}
+
+fn draw_top_status_strip(f: &mut ratatui::Frame, app: &mut App, text: &str) {
+    let area = Rect {
+        height: f.area().height.min(1),
+        ..f.area()
+    };
+    if !area.is_empty() {
         theme::clear_surface(f, area);
-        widgets::status_strip(f, area, &warning);
+        widgets::status_strip(f, area, text);
         app.click_regions.retain(|r| r.y >= area.bottom());
     }
 }

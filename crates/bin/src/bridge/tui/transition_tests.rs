@@ -646,6 +646,7 @@ async fn pending_exit_banner_wins_in_all_modes_without_consuming_edits() {
             assert!(text.contains("Quit again"), "armed quit hidden in {mode:?}");
             assert_eq!(app.input, "composer-draft");
             assert_eq!(app.settings_prompt.as_ref().unwrap().input, "inline-draft");
+            assert_eq!(app.model_search, "model-draft");
             assert!(app.operations.is_pending());
         }
     }
@@ -657,6 +658,126 @@ async fn pending_exit_banner_wins_in_all_modes_without_consuming_edits() {
             .contains("accepted-write")
     );
     drop(app);
+    built.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_exit_banner_survives_undersized_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut bridge = TuiBridge {
+        config: Config::default(),
+        secrets: built.secret_store.clone(),
+    };
+    for (width, height) in [(39, 8), (40, 7), (40, 0)] {
+        for scope in [SettingsScope::Peer, SettingsScope::Session] {
+            for picker in [false, true] {
+                let mut app = session_app(&built, &backend).await;
+                app.mode = TuiMode::Settings(scope);
+                app.settings_prompt = Some(SettingsPrompt {
+                    label: "edit".into(),
+                    input: "inline-draft".into(),
+                    cursor: 12,
+                    intent: SettingsPromptIntent::AddPeerDefault,
+                });
+                if picker {
+                    app.model_picker_caller = app.mode;
+                    app.mode = TuiMode::ModelPicker;
+                    app.model_list.push(ModelInfo {
+                        id: "model-draft".into(),
+                        ..ModelInfo::default()
+                    });
+                    app.model_search = "model-draft".into();
+                    app.recompute_model_filter();
+                    assert_eq!(app.model_picker_selection().as_deref(), Some("model-draft"));
+                }
+                app.backend_notice = Some("unrelated backend status".into());
+                let mut terminal =
+                    Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|f| view::ui(f, &mut app, &built.server, &backend, &bridge.config))
+                    .unwrap();
+                let screen = terminal.backend().to_string();
+                assert!(!screen.contains("Quit again"), "{screen}");
+                assert!(!screen.contains("unrelated backend status"), "{screen}");
+                assert!(app.click_regions.is_empty());
+
+                let (started, writing) = oneshot::channel();
+                operations::submit(&mut app, true, Some("started-write".into()), async move {
+                    started.send(()).unwrap();
+                    std::future::pending().await
+                });
+                writing.await.unwrap();
+                operations::submit(&mut app, true, Some("queued-write".into()), async {
+                    panic!("queued write must not start while the first write is held")
+                });
+
+                let mut server = built.server.clone();
+                let (approval_tx, mut approval_rx) = mpsc::channel(4);
+                let (notify_tx, notify_rx) = presentation::channel();
+                let (connection_tx, mut connection_rx) = mpsc::channel(1);
+                let (mut retained, mut probe, mut rebuild) = (None, None, None);
+                let mut components = components::Watches::new();
+                let (mut events, tx, _) = TerminalInput::controlled();
+                let send = |code, modifiers| {
+                    tx.try_send(Ok(TerminalEvent::Event(Event::Key(KeyEvent::new(
+                        code, modifiers,
+                    )))))
+                    .unwrap();
+                };
+                let mut run = Box::pin(tokio::task::unconstrained(bridge.run_terminal(
+                    &mut server,
+                    &mut retained,
+                    dir.path().join("config.yaml"),
+                    &connection_tx,
+                    &mut connection_rx,
+                    &mut probe,
+                    &mut rebuild,
+                    &mut terminal,
+                    &mut events,
+                    app,
+                    &approval_tx,
+                    &mut approval_rx,
+                    &notify_tx,
+                    &notify_rx,
+                    &mut components,
+                )));
+                send(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                // Give the loop a chance to paint before the second Ctrl+C.
+                assert!(futures::poll!(&mut run).is_pending());
+                send(KeyCode::Enter, KeyModifiers::NONE);
+                assert!(futures::poll!(&mut run).is_pending());
+                send(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                let report = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+                    .await
+                    .expect("second quit should exit; Enter must not submit")
+                    .unwrap()
+                    .unwrap();
+                components.shutdown().await;
+                notify_tx.drain().await;
+
+                let screen = terminal.backend().to_string();
+                if height != 0 {
+                    assert!(
+                        screen.contains("Quit again to exit: 1 queued"),
+                        "warning hidden at {width}×{height}, {scope:?}, picker={picker}:\n{screen}"
+                    );
+                    assert!(screen.contains("Too small: need 40×8"), "{screen}");
+                    let title = match scope {
+                        SettingsScope::Peer => "Peer Settings",
+                        SettingsScope::Session => "Session Settings",
+                    };
+                    assert!(screen.contains(title), "{screen}");
+                    assert!(screen.contains("Resize or Esc back"), "{screen}");
+                }
+                assert!(report.contains("queued actions were cancelled before starting"));
+                assert!(report.contains("a started write may already have committed"));
+                assert!(report.contains("started-write\n---\nqueued-write"));
+                assert!(!report.contains("inline-draft"));
+            }
+        }
+    }
     built.shutdown().await;
 }
 
