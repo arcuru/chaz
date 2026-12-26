@@ -1917,11 +1917,19 @@ fn build_transcript(
                 } else {
                     let dest = entry.routing.as_ref().and_then(|r| r.destinations.first());
                     let id = dest.and_then(|d| d.message_id.as_deref());
-                    let delivered = tab.entries.iter().any(|e| {
-                        e.bridge_role() == Some(BridgeEventRole::Receipt)
-                            && e.routing.as_ref().and_then(|r| r.reply_to.as_deref()) == id
-                    });
-                    (if delivered { "sent" } else { "pending" }, dest)
+                    let delivered = id.is_some()
+                        && tab.entries.iter().any(|e| {
+                            e.bridge_role() == Some(BridgeEventRole::Receipt)
+                                && e.routing.as_ref().and_then(|r| r.reply_to.as_deref()) == id
+                        });
+                    let status = if delivered {
+                        "sent"
+                    } else if role == BridgeEventRole::MatrixImage {
+                        "unconfirmed"
+                    } else {
+                        "pending"
+                    };
+                    (status, dest)
                 };
                 let transport = address.map(|a| a.transport.as_str()).unwrap_or("external");
                 let channel = address
@@ -2875,6 +2883,51 @@ mod chat_frame_tests {
             })
             .collect();
         (rows, (cursor.x, cursor.y))
+    }
+
+    #[tokio::test]
+    async fn matrix_image_is_unconfirmed_until_a_matching_receipt() {
+        use chaz_core::session::{BridgeEventRole, EntryRouting, SessionEntry, TransportRef};
+
+        let mut app = test_app("", 0).await;
+        let image = SessionEntry::new_bridge_event(
+            "chaz",
+            BridgeEventRole::MatrixImage,
+            "Generated PNG",
+            Some(EntryRouting {
+                destinations: vec![TransportRef {
+                    transport: "matrix".into(),
+                    login_id: "login".into(),
+                    channel: "thread:example".into(),
+                    sender: None,
+                    sender_display: None,
+                    message_id: Some("image-id".into()),
+                }],
+                ..Default::default()
+            }),
+        );
+        let receipt = |id: &str| {
+            SessionEntry::new_bridge_event(
+                "chaz",
+                BridgeEventRole::Receipt,
+                "",
+                Some(EntryRouting {
+                    reply_to: Some(id.into()),
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut entries = vec![image, receipt("different-id")];
+        app.active_mut().set_entries(entries.clone());
+        let screen = draw(&mut app, 80, 24).0.join("\n");
+        assert!(
+            screen.contains("matrix unconfirmed in thread:example"),
+            "{screen}"
+        );
+        entries.push(receipt("image-id"));
+        app.active_mut().set_entries(entries);
+        let screen = draw(&mut app, 80, 24).0.join("\n");
+        assert!(screen.contains("matrix sent in thread:example"), "{screen}");
     }
 
     #[tokio::test]

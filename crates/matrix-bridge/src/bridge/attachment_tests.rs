@@ -120,6 +120,8 @@ impl Fixture {
             active: Mutex::new(true),
             stop,
             feedback: Default::default(),
+            #[cfg(unix)]
+            image: None,
         })
     }
     async fn legacy_bind(&self, db: &Database, room: &str) {
@@ -153,6 +155,8 @@ async fn pending_startup_room_does_not_hold_healthy_persisted_delivery() {
         stopped,
         observer_tasks: Default::default(),
         feedback: Default::default(),
+        #[cfg(unix)]
+        image_handoff: None,
     });
     let startup = Arc::new(HashMap::from([(
         ROOM.into(),
@@ -806,6 +810,8 @@ async fn incomplete_clear_recovers_one_replacement_and_keeps_the_old_transcript(
         stopped,
         observer_tasks: Default::default(),
         feedback: Default::default(),
+        #[cfg(unix)]
+        image_handoff: None,
     });
     let approvals = Arc::new(ApprovalRelay {
         slots: Mutex::default(),
@@ -959,6 +965,8 @@ async fn detach_recovers_delivery_after_startup_refused_legacy_ambiguity() {
             stopped,
             observer_tasks: Default::default(),
             feedback: Default::default(),
+            #[cfg(unix)]
+            image_handoff: None,
         });
         let pending = Arc::new(ApprovalRelay {
             slots: Mutex::new(HashMap::new()),
@@ -1090,6 +1098,8 @@ async fn reattach_waits_for_the_old_observers_to_finish() {
         stopped,
         observer_tasks: Default::default(),
         feedback: Default::default(),
+        #[cfg(unix)]
+        image_handoff: None,
     });
     let pending = Arc::new(ApprovalRelay {
         slots: Mutex::new(HashMap::new()),
@@ -1288,6 +1298,8 @@ async fn room_watcher_shutdown_drains_sends_and_releases_the_client_lease() {
             stopped,
             observer_tasks: Default::default(),
             feedback: Default::default(),
+            #[cfg(unix)]
+            image_handoff: None,
         });
         attach_once(
             &attached,

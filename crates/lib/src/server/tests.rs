@@ -119,6 +119,8 @@ async fn mentioned_agent_writes_local_final_and_unmentioned_agent_does_not_wake(
 #[tokio::test]
 async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_not() {
     use crate::agent_db::LoginRef;
+    use crate::bridge::matrix_image::TOOL;
+    use crate::mcp::test_support::{Fixture, start_initialized};
     use crate::test_support::MockBackend;
 
     let (_instance, server, registry) = server_fixture().await;
@@ -144,7 +146,18 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
         .await
         .unwrap();
 
+    // An MCP tool can share the built-in's name and output without queuing an image.
+    let fixture = Fixture::new("matrix-image");
+    let mcp = Arc::new(start_initialized(&fixture.config).await.unwrap());
+    for tool in mcp
+        .discover_and_wrap_tools(&fixture.config.name)
+        .await
+        .unwrap()
+    {
+        server.tools.register(tool);
+    }
     let mock = Arc::new(MockBackend::new());
+    mock.push_tool_calls(vec![("mcp-image".into(), TOOL.into(), "{}".into())]);
     mock.push_text("room answer");
     mock.push_text("local answer");
     mock.push_tool_calls(vec![("stop".into(), "no_reply".into(), "{}".into())]);
@@ -178,9 +191,28 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
         .add_entry(inbound("answer this", "$one"))
         .await
         .unwrap();
-    await_call_count(&mock, 1).await;
+    await_call_count(&mock, 2).await;
     await_no_processing(&server, &sid).await;
+    mcp.shutdown().await.unwrap();
+    assert!(fixture.has("call"));
     let answered = Session::new(ConversationId(sid.clone()), db.clone()).await;
+    let attempts = answered.attempts_for_test().await;
+    let transcript = answered
+        .turn_transcript(&attempts[0].attempt_id)
+        .await
+        .unwrap();
+    assert!(transcript.iter().any(|record| matches!(
+        &record.message,
+        crate::session::TurnTranscriptMessage::ToolResult {
+            call_index: 0,
+            call_id,
+            name,
+            output,
+            outcome: crate::runtime::ToolResultOutcome::Success,
+            ..
+        } if call_id == "mcp-image" && name == TOOL
+            && output == "Matrix image queued; a separate bridge confirms delivery."
+    )));
     assert!(answered.entries().iter().any(|entry| {
         entry.entry_type == EntryType::Message
             && entry.sender == "alpha"
@@ -224,7 +256,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
         })
         .await
         .unwrap();
-    await_call_count(&mock, 2).await;
+    await_call_count(&mock, 3).await;
     await_no_processing(&server, &sid).await;
     let local = Session::new(ConversationId(sid.clone()), db.clone()).await;
     let local_final = local
@@ -256,7 +288,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
     };
     assert_eq!(
         tool_names(0),
-        tool_names(1),
+        tool_names(2),
         "Matrix binding must keep the model tool prefix stable across wake sources"
     );
 
@@ -264,7 +296,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
         .add_entry(inbound("nothing useful", "$two"))
         .await
         .unwrap();
-    await_call_count(&mock, 3).await;
+    await_call_count(&mock, 4).await;
     await_no_processing(&server, &sid).await;
     let silent = Session::new(ConversationId(sid.clone()), db.clone()).await;
     assert_eq!(
@@ -292,7 +324,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
             .count(),
         3
     );
-    assert_eq!(tool_names(0), tool_names(2));
+    assert_eq!(tool_names(0), tool_names(3));
 
     session
         .add_entry(SessionEntry {
@@ -305,7 +337,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
         })
         .await
         .unwrap();
-    await_call_count(&mock, 4).await;
+    await_call_count(&mock, 5).await;
     await_no_processing(&server, &sid).await;
     let local_silent = Session::new(ConversationId(sid.clone()), db).await;
     assert_eq!(
@@ -333,7 +365,7 @@ async fn matrix_origin_final_queues_room_reply_but_local_final_and_no_reply_do_n
             .count(),
         4
     );
-    assert_eq!(tool_names(0), tool_names(3));
+    assert_eq!(tool_names(0), tool_names(4));
 }
 
 #[tokio::test]

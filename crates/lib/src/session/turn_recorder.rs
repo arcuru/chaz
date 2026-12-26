@@ -203,8 +203,9 @@ impl TurnRecorder {
         Ok(())
     }
 
-    pub(crate) fn has_explicit_bridge_send(&self) -> bool {
+    pub(crate) fn has_explicit_bridge_send(&self, session: &Session) -> bool {
         self.explicit_bridge_send.load(Ordering::Acquire)
+            || session.queued_matrix_image(&self.attempt.request_id)
     }
 
     /// Recover a question candidate from the model fact even when the runtime

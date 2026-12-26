@@ -473,6 +473,10 @@ fn host_write_result(
 ) -> i64 {
     let json = match result {
         Ok(r) => match r {
+            #[cfg(unix)]
+            crate::tool_host::CapabilityResult::Png(_) => serde_json::json!({
+                "ok": false, "error": "Matrix image generation is not available to WASM tools"
+            }),
             crate::tool_host::CapabilityResult::Shell(o) => serde_json::json!({
                 "ok": true, "stdout": o.stdout, "stderr": o.stderr, "exit_code": o.exit_code
             }),

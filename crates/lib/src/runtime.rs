@@ -2602,7 +2602,11 @@ async fn run_prepared_turn(
                                 .into(),
                         );
                     }
-                    if matrix_send_queued {
+                    let image_queued = match &tool_ctx.turn_request_id {
+                        Some(request) => tool_ctx.session.lock().await.queued_matrix_image(request),
+                        None => false,
+                    };
+                    if matrix_send_queued || image_queued {
                         return Err("no_reply cannot retract a queued Matrix send".into());
                     }
                 }
