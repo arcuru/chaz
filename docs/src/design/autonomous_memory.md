@@ -237,10 +237,10 @@ existing memory stores but never writes. The write path stays with the
 existing `remember` tool and the `MemoryAccess::remember` cap method
 (both gated by eidetica AuthSettings on the target DB).
 
-Bank attachment (`default_memory_banks` + `/memory attach`) grants Write
-by default (matching the existing `/memory grant` convention). Session-scoped
-attachment only affects which banks are searched for surfacing — the
-underlying grant is per-agent, not per-session.
+The original plan described bank attachment (`default_memory_banks` +
+`/memory attach`) as granting Write by default. That is historical, not the
+current behavior: see [how banks are selected](../user_guide/memory.md#attaching-banks-to-a-session)
+for the distinction between session selection and an Agent grant.
 
 ## Implementation plan
 
