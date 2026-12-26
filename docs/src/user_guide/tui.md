@@ -530,7 +530,7 @@ When a tool approval appears, the completion popup is hidden and the draft stays
 | `/name`               | Clear the session alias                                                                           |
 | `/description <text>` | Set a browse-only description (up to 200 characters)                                              |
 | `/description`        | Clear the session description                                                                     |
-| `/info`               | Show current session details (name, DB ID, entry counts)                                          |
+| `/info`               | Show session details, entry counts, and [usage summaries](usage.md#info-current-session)          |
 | `/costs`              | Aggregate LLM usage and cost across all sessions ([details](usage.md))                            |
 | `/interrupted`        | List turns that require an explicit retry decision                                                |
 | `/retry <id>`         | Ask the executor to retry the currently observed interrupted attempt                              |
