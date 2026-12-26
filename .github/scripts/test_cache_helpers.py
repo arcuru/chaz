@@ -145,6 +145,9 @@ class Publication(unittest.TestCase):
             with self.subTest(failed=failed):
                 executed = []
                 self.calls_file.unlink(missing_ok=True)
+                # The replay must produce both lists, not reuse helper fixtures.
+                (self.root / "chaz-checks-paths").unlink(missing_ok=True)
+                (self.root / "chaz-final-paths").unlink(missing_ok=True)
                 for step in steps:
                     changes = {}
                     if step["name"] == "Publish successful outputs":
@@ -157,8 +160,11 @@ class Publication(unittest.TestCase):
                         break
                 self.assertEqual(result.returncode, 42 if failed else 0, result.stderr)
                 self.assertEqual(executed[-1], failed or "Publish successful outputs")
-                if failed and failed != "Publish successful outputs":
-                    self.assertFalse(any(c[0] == "copy" for c in self.calls()))
+                copies = [c[3:] for c in self.calls() if c[0] == "copy"]
+                if failed is None:
+                    self.assertEqual(copies, [[OUT, OTHER]])
+                elif failed != "Publish successful outputs":
+                    self.assertEqual(copies, [])
 
 
 if __name__ == "__main__":
