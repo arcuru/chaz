@@ -88,6 +88,18 @@ approval steps.
    delivers ordinary agent messages even if the turn began in a local client. Use a
    separate session for private work.
 
+### If Discord redelivers a message
+
+For ordinary chat messages, the bridge remembers the Discord message ID in memory
+before it tries to write to the session. The same handler skips a second delivery
+of that ID, even if the first write failed and left no transcript entry.
+
+A new handler, such as after a bridge restart, starts with no remembered IDs. If
+Discord delivers an already-written message to it, the same session can get a
+second copy. A restart does not guarantee redelivery. If a message gets no reply,
+check the bound session's transcript before sending it again. The
+[delivery guarantees for outbound replies](bridges.md#delivery-guarantees) are separate.
+
 ## Rate limiting
 
 `message_limit` is a top-level setting. Each login counts ordinary messages per
