@@ -639,7 +639,7 @@ async fn configure_sync(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use eidetica::NewAccount;
@@ -652,7 +652,7 @@ mod tests {
     use super::*;
     use crate::config::EideticaSyncConfig;
 
-    fn settings(connection: String, username: &str) -> EideticaConfig {
+    pub(crate) fn settings(connection: String, username: &str) -> EideticaConfig {
         EideticaConfig {
             connection,
             login: EideticaLoginConfig {
@@ -690,7 +690,7 @@ mod tests {
         (dir, identity, root)
     }
 
-    async fn service_fixture(
+    pub(crate) async fn service_fixture(
         username: &str,
     ) -> (
         tempfile::TempDir,

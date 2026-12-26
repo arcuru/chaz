@@ -103,6 +103,9 @@ impl BuildOptions {
     }
 }
 
+#[cfg(all(test, unix))]
+mod disconnect_tests;
+
 #[cfg(test)]
 mod build_options_tests {
     use super::*;
@@ -777,6 +780,10 @@ pub async fn build(
         security: security_ctx.clone(),
         tool_policies: policies.clone(),
     });
+    #[cfg(all(test, unix))]
+    if let Ok(extension) = disconnect_tests::SHUTDOWN_HOOK.try_with(Arc::clone) {
+        extensions.push(extension);
+    }
     if opts.run_agent_loop && !mcp_configs.is_empty() {
         for config in &mcp_configs {
             extensions.push(Arc::new(extensions::mcp::McpExtension::new(config.clone())));
