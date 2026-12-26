@@ -456,6 +456,322 @@ async fn explicit_matrix_send_counts_as_reply_and_no_reply_cannot_retract_it() {
             .any(|entry| entry.entry_type == EntryType::Message && entry.content == "already sent")
     );
 }
+
+#[tokio::test]
+async fn matrix_send_result_routing() {
+    check_matrix_send_routing(false).await;
+}
+
+#[tokio::test]
+async fn matrix_send_result_routing_at_pending_wait() {
+    check_matrix_send_routing(true).await;
+}
+
+async fn check_matrix_send_routing(with_wait: bool) {
+    use crate::agent_db::LoginRef;
+    use crate::extension::handler::{HandlerFuture, HookHandlerToolResult};
+    use crate::extension::instance::InstantiateFuture;
+    use crate::extension::manifest::ExtensionManifest;
+    use crate::extension::{Extension, ExtensionInstance, HookKind, ScopeCtx};
+    use crate::runtime::ToolResultOutcome;
+    use crate::session::{BridgeEventRole, TurnAttemptStatus, TurnTranscriptMessage};
+    use crate::test_support::MockBackend;
+    use crate::test_support::roots_backend::{BackendProbe, CountingBackend};
+    use crate::tool::{Tool, ToolContext, ToolDescriptor, ToolError};
+    use crate::tools::MatrixSend;
+    use std::{future::Future, pin::Pin};
+
+    const REWRITE_PREFIX: &str = "Tool error: synthetic rewrite of ";
+    struct Rewrite;
+    #[derive(Clone)]
+    struct RewriteHook(ExtensionManifest);
+
+    impl Extension for Rewrite {
+        fn name(&self) -> &'static str {
+            "rewrite-matrix-send-result"
+        }
+
+        fn supported_hooks(&self) -> &[HookKind] {
+            &[HookKind::ToolResult]
+        }
+
+        fn instantiate<'a>(&'a self, _: ScopeCtx<'a>) -> InstantiateFuture<'a> {
+            Box::pin(async move {
+                Ok(Arc::new(RewriteHook(self.manifest())) as Arc<dyn ExtensionInstance>)
+            })
+        }
+    }
+
+    impl ExtensionInstance for RewriteHook {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.0
+        }
+
+        fn tool_result_hook(&self) -> Option<Arc<dyn HookHandlerToolResult>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    impl HookHandlerToolResult for RewriteHook {
+        fn on_tool_result<'a>(&'a self, name: &'a str, text: String) -> HandlerFuture<'a, String> {
+            Box::pin(async move {
+                if name == "matrix__send" {
+                    format!("{REWRITE_PREFIX}{text}")
+                } else {
+                    text
+                }
+            })
+        }
+    }
+
+    struct FailCommit(MatrixSend, BackendProbe);
+
+    impl Tool for FailCommit {
+        fn descriptor(&self) -> ToolDescriptor {
+            self.0.descriptor()
+        }
+
+        fn execute<'a>(
+            &'a self,
+            args: serde_json::Value,
+            ctx: &'a ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+            Box::pin(async move {
+                // Arm the one-shot fault after the runtime records the tool call.
+                let root = ctx.session.lock().await.database().root_id().clone();
+                self.1.fail_put(root);
+                self.0.execute(args, ctx).await
+            })
+        }
+    }
+
+    // Read the real pending checkpoint before the runtime retires it. A result
+    // hook keeps the turn resident, so suspension alone wouldn't test replay.
+    struct InspectWait(Arc<std::sync::OnceLock<bool>>);
+
+    impl Tool for InspectWait {
+        fn descriptor(&self) -> ToolDescriptor {
+            crate::tools::JobWaitTool {
+                server: Default::default(),
+            }
+            .descriptor()
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _: serde_json::Value,
+            ctx: &'a ToolContext,
+        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+            Box::pin(async move {
+                let session = ctx.session.lock().await;
+                let attempt = ctx.turn_attempt.as_ref().unwrap();
+                let checkpoint = session
+                    .latest_job_wait_checkpoint(&attempt.attempt_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let plan = session
+                    .resumable_job_wait(ctx.turn_request_id.as_ref().unwrap(), checkpoint)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                self.0.set(plan.runtime.matrix_send_queued).unwrap();
+                Ok("observed".into())
+            })
+        }
+    }
+
+    for (case, rewrite, fail_commit) in [
+        ("ordinary", false, false),
+        ("failed commit", false, true),
+        ("rewritten", true, false),
+    ] {
+        let mut hub = crate::test_support::context_hub().await;
+        if rewrite {
+            hub.install_all(vec![Arc::new(Rewrite)]).await.unwrap();
+        }
+        let hub = Arc::new(hub);
+        let fault = BackendProbe::default();
+        let (_instance, server, registry) = server_fixture_with_storage(
+            Arc::new(crate::test_support::MockHost::new()),
+            hub.clone(),
+            None,
+            &[],
+            Box::new(CountingBackend::new(InMemory::new(), fault.clone())),
+        )
+        .await;
+        let (alpha, adb) = seed_agent(&server, &registry, "alpha").await;
+        register_alpha_agent_runtime(&server);
+        let tool = MatrixSend {
+            registry: registry.clone(),
+        };
+        if fail_commit {
+            server.tools.register(FailCommit(tool, fault));
+        } else {
+            server.tools.register(tool);
+        }
+        let (_conv, db) = registry.create_session(Some("room")).await.unwrap();
+        let sid = db.root_id().to_string();
+        registry
+            .attach_agent_to_session(&sid, &alpha)
+            .await
+            .unwrap();
+        adb.register_login(LoginRef {
+            kind: "matrix".into(),
+            identifier: "@alpha:s".into(),
+            bridge_db_id: sid.clone(),
+            peer_pubkey: None,
+            agent_pubkey: None,
+            sync_addresses: Vec::new(),
+        })
+        .await
+        .unwrap();
+        crate::session::bind_transport(&db, "matrix", "@alpha:s", "!room:s")
+            .await
+            .unwrap();
+        hub.record_active(&db).await.unwrap();
+
+        let mock = Arc::new(MockBackend::new());
+        let reconstructed = Arc::new(std::sync::OnceLock::new());
+        let mut calls = vec![(
+            "send-one".into(),
+            "matrix__send".into(),
+            r#"{"body":"explicit reply"}"#.into(),
+        )];
+        if with_wait {
+            server.tools.register(InspectWait(reconstructed.clone()));
+            calls.push((
+                "wait".into(),
+                "job_wait".into(),
+                r#"{"session_db_id":"child","timeout_seconds":1}"#.into(),
+            ));
+        }
+        mock.push_tool_calls(calls);
+        mock.push_text("final answer");
+        server
+            .register_session(
+                &db,
+                BackendManager::with_mock(
+                    mock.clone(),
+                    crate::security::SecretStore::new(registry.chaz_peer().clone()).await,
+                ),
+                Some("alpha".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut session = Session::new(ConversationId(sid.clone()), db.clone()).await;
+        let request = session
+            .add_entry(crate::bridge::inbound_user_entry(
+                "matrix",
+                "@alpha:s",
+                "!room:s",
+                "@human:s",
+                None,
+                "question",
+                Some("$one".into()),
+            ))
+            .await
+            .unwrap();
+        await_call_count(&mock, 2).await;
+        await_no_processing(&server, &sid).await;
+        assert_eq!(mock.recorded_calls().len(), 2, "{case}");
+        if with_wait {
+            assert_eq!(reconstructed.get(), Some(&!fail_commit), "{case}");
+        }
+
+        let persisted = Session::new(ConversationId(sid), db).await;
+        let final_entry = persisted
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.entry_type == EntryType::Message
+                    && entry.sender == "alpha"
+                    && entry.content == "final answer"
+            })
+            .unwrap_or_else(|| panic!("{case}: missing final answer in session"));
+        let auto_id = final_entry
+            .routing
+            .as_ref()
+            .and_then(|r| r.outbound_id.as_deref());
+        let outbox: Vec<_> = persisted
+            .entries()
+            .iter()
+            .filter(|entry| entry.bridge_role() == Some(BridgeEventRole::Outbound))
+            .collect();
+        let [outbound] = outbox.as_slice() else {
+            panic!("{case}: expected one room post, got {}", outbox.len());
+        };
+        let [dest] = outbound.routing.as_ref().unwrap().destinations.as_slice() else {
+            panic!("{case}: expected exactly one destination");
+        };
+        assert_eq!(
+            (
+                dest.transport.as_str(),
+                dest.login_id.as_str(),
+                dest.channel.as_str()
+            ),
+            ("matrix", "@alpha:s", "!room:s"),
+            "{case}"
+        );
+        let outbound_id = dest.message_id.as_deref().unwrap();
+        let expected_body = if fail_commit {
+            "final answer"
+        } else {
+            "explicit reply"
+        };
+        assert_eq!(
+            outbound.bridge_body().as_deref(),
+            Some(expected_body),
+            "{case}"
+        );
+        assert_eq!(auto_id, fail_commit.then_some(outbound_id), "{case}");
+
+        let attempts = persisted.attempts_for_test().await;
+        let [attempt] = attempts.as_slice() else {
+            panic!("{case}: expected exactly one turn attempt");
+        };
+        assert_eq!(attempt.request_id, request);
+        assert_eq!(attempt.status, TurnAttemptStatus::Completed);
+        let transcript = persisted
+            .turn_transcript(&attempt.attempt_id)
+            .await
+            .unwrap();
+        let mut results = transcript.iter().filter_map(|row| match &row.message {
+            TurnTranscriptMessage::ToolResult {
+                name,
+                call_id,
+                output,
+                outcome,
+                ..
+            } if name == "matrix__send" => Some((call_id, output, outcome)),
+            _ => None,
+        });
+        let (call_id, output, outcome) = results.next().expect("missing Matrix send result");
+        assert!(
+            results.next().is_none(),
+            "{case}: duplicate Matrix send result"
+        );
+        assert_eq!(call_id, "send-one");
+        if fail_commit {
+            assert_eq!(*outcome, ToolResultOutcome::Error);
+            assert!(
+                output.starts_with("Tool error:")
+                    && output.contains("failed to commit to eidetica")
+                    && output.contains("injected root write failure"),
+                "{output}"
+            );
+        } else {
+            let prefix = if rewrite { REWRITE_PREFIX } else { "" };
+            let expected = format!(
+                "{prefix}Matrix send queued ({outbound_id}); a separate bridge confirms delivery."
+            );
+            assert_eq!(*output, expected, "{case}");
+            assert_eq!(*outcome, ToolResultOutcome::Success, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn matrix_origin_reply_requires_owner_and_current_single_room_binding() {
     use crate::agent_db::LoginRef;
@@ -1149,13 +1465,27 @@ pub(super) async fn server_fixture_backend_with_approvals(
     backend_override: Option<BackendManager>,
     auto_approved: &[&str],
 ) -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>) {
-    let backend = InMemory::new();
-    let (instance, user) = Instance::create_backend(
-        Box::new(backend),
-        NewAccount::with_password("test", "test-password"),
+    server_fixture_with_storage(
+        host,
+        hub,
+        backend_override,
+        auto_approved,
+        Box::new(InMemory::new()),
     )
     .await
-    .unwrap();
+}
+
+async fn server_fixture_with_storage(
+    host: Arc<dyn ToolHost>,
+    hub: Arc<crate::extension::ExtensionHub>,
+    backend_override: Option<BackendManager>,
+    auto_approved: &[&str],
+    storage: Box<dyn eidetica::backend::BackendImpl>,
+) -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>) {
+    let (instance, user) =
+        Instance::create_backend(storage, NewAccount::with_password("test", "test-password"))
+            .await
+            .unwrap();
     let agents = Arc::new(AgentRegistry::with_default_agent());
     let registry = Arc::new(
         crate::session::SessionRegistry::new(instance.clone(), user, agents.clone())

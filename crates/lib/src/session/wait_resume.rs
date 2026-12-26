@@ -421,7 +421,7 @@ pub(super) fn plan_exact_wait(
             ) {
                 rate_limited_calls.push((name.clone(), result.timestamp));
             }
-            matrix_send_queued |= name == "matrix__send" && outcome.is_success();
+            matrix_send_queued |= outcome.queued_matrix_send(name);
             message_sequences.push(*sequence);
             messages.push(RuntimeMessage::ToolResult {
                 call_id: call.id.clone(),
