@@ -191,6 +191,182 @@ async fn session_app(built: &BuiltServer, backend: &BackendManager) -> App {
     )
 }
 
+fn replace_picker_catalog(app: &mut App, ids: &[&str]) {
+    let catalog = ids
+        .iter()
+        .map(|id| ModelInfo {
+            id: (*id).into(),
+            ..Default::default()
+        })
+        .collect();
+    app.model_catalog_ticket += 1;
+    app.model_picker_loading = true;
+    apply_model_catalog(
+        app,
+        ModelCatalog {
+            ticket: app.model_catalog_ticket,
+            result: Ok(catalog),
+        },
+    );
+}
+
+fn picker_key(app: &mut App, code: KeyCode) -> input::ModelPickerKey {
+    input::handle_model_picker_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+async fn assert_picker_pin(
+    app: &mut App,
+    built: &BuiltServer,
+    backend: &BackendManager,
+    model: String,
+    expected: &str,
+) {
+    let db = app.current().unwrap().session_db.clone();
+    let (approval, _) = mpsc::channel(1);
+    let (notify, _) = presentation::channel();
+    dispatch_model_selection(
+        model,
+        app,
+        &built.server,
+        backend,
+        &built.secret_store,
+        &approval,
+        &notify,
+    );
+    let result = app.operations.recv().await.unwrap();
+    operations::apply(app, result);
+    let meta = chaz_core::session::try_read_meta_from_db(&db)
+        .await
+        .unwrap();
+    assert_eq!(meta.model, None, "picker wrote the session-wide pin");
+    assert_eq!(meta.agent_models, [("a".into(), expected.into())].into());
+}
+
+#[tokio::test]
+async fn model_picker_catalog_enter_preserves_identity_before_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    for query in ["", "fixture"] {
+        for pin in [None, Some("fixture/c")] {
+            let mut app = session_app(&built, &backend).await;
+            app.seed_model_picker(&backend, None, ModelPickerScope::Agent("a".into()));
+            app.mode = TuiMode::ModelPicker;
+            replace_picker_catalog(&mut app, &["fixture/c", "fixture/b", "other"]);
+            input::handle_paste(&mut app, query.into());
+            while app.model_picker_selection().as_deref() != Some("fixture/c") {
+                let before = app.model_picker_selection();
+                picker_key(&mut app, KeyCode::Down);
+                assert_ne!(before, app.model_picker_selection());
+            }
+            // Cover sort-only replacement as well as insertion. Also float
+            // the highlighted model to the top if the active pin changed.
+            replace_picker_catalog(&mut app, &["other", "fixture/b", "fixture/c"]);
+            assert_eq!(app.model_picker_selection().as_deref(), Some("fixture/c"));
+            app.model_picker_current_pin = pin.map(str::to_string);
+            replace_picker_catalog(&mut app, &["fixture/c", "other", "fixture/b", "fixture/a"]);
+            let input::ModelPickerKey::Select(model) = picker_key(&mut app, KeyCode::Enter) else {
+                panic!("highlighted model was lost");
+            };
+            assert_picker_pin(&mut app, &built, &backend, model, "fixture/c").await;
+        }
+    }
+    built.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_picker_catalog_removal_requires_fresh_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut app = session_app(&built, &backend).await;
+    app.seed_model_picker(&backend, None, ModelPickerScope::Agent("a".into()));
+    app.mode = TuiMode::ModelPicker;
+    replace_picker_catalog(&mut app, &["b", "c"]);
+    picker_key(&mut app, KeyCode::End);
+    let stale_ticket = app.model_catalog_ticket - 1;
+    apply_model_catalog(
+        &mut app,
+        ModelCatalog {
+            ticket: stale_ticket,
+            result: Ok(Vec::new()),
+        },
+    );
+    assert!(
+        matches!(picker_key(&mut app, KeyCode::Enter), input::ModelPickerKey::Select(id) if id == "c")
+    );
+    replace_picker_catalog(&mut app, &["b", "d"]);
+    for catalog in [&[][..], &["b", "d"][..]] {
+        assert!(matches!(
+            picker_key(&mut app, KeyCode::Enter),
+            input::ModelPickerKey::None
+        ));
+        assert!(!app.operations.is_pending());
+        replace_picker_catalog(&mut app, catalog);
+    }
+    assert!(matches!(
+        picker_key(&mut app, KeyCode::Enter),
+        input::ModelPickerKey::None
+    ));
+    picker_key(&mut app, KeyCode::Down);
+    let input::ModelPickerKey::Select(model) = picker_key(&mut app, KeyCode::Enter) else {
+        panic!("navigation did not recover selection");
+    };
+    assert_picker_pin(&mut app, &built, &backend, model, "b").await;
+    built.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_picker_catalog_mouse_rejects_replaced_row_before_draw() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let built = runtime(dir.path()).await;
+    let backend = BackendManager::new(&None, built.secret_store.clone());
+    let mut app = session_app(&built, &backend).await;
+    app.seed_model_picker(&backend, None, ModelPickerScope::Agent("a".into()));
+    app.mode = TuiMode::ModelPicker;
+    replace_picker_catalog(&mut app, &["b", "c"]);
+    picker_key(&mut app, KeyCode::End);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|frame| view::ui(frame, app, &built.server, &backend, &Config::default()))?;
+        Ok(())
+    };
+    draw(&mut app).unwrap();
+    let hit = app
+        .click_regions
+        .iter()
+        .filter(|r| matches!(r.target, ClickTarget::ModelPickerSelect(..)))
+        .nth(1)
+        .unwrap();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.x,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    replace_picker_catalog(&mut app, &["a", "b", "c"]);
+    assert!(
+        bridge_impl::dispatch_mouse(&mut app, click, true, &mut draw)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(app.model_picker_selection().as_deref(), Some("c"));
+    // The same model is now one row lower. Only the newly painted hit
+    // region should allow it to be committed.
+    let click = MouseEvent {
+        row: click.row + 1,
+        ..click
+    };
+    assert!(matches!(
+        bridge_impl::dispatch_mouse(&mut app, click, false, &mut draw).unwrap(),
+        Some(input::MouseOutcome::ModelPickerOpenSelected)
+    ));
+    let model = app.model_picker_selection().unwrap();
+    assert_picker_pin(&mut app, &built, &backend, model, "c").await;
+    built.shutdown().await;
+}
+
 async fn close_then_next_event(event: Event) {
     let dir = tempfile::tempdir().unwrap();
     let built = runtime(dir.path()).await;

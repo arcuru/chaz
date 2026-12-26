@@ -614,11 +614,13 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     picker.selected = wheel_step(picker.selected, down, picker.filtered().len());
                 }
             } else if app.mode == TuiMode::ModelPicker {
-                app.model_picker_index = wheel_step(
-                    app.model_picker_index,
-                    down,
-                    app.model_picker_filtered.len(),
-                );
+                let len = app.model_picker_filtered.len();
+                if len != 0 {
+                    app.model_picker_index = Some(
+                        app.model_picker_index
+                            .map_or(0, |i| wheel_step(i, down, len)),
+                    );
+                }
             } else if app.mode == TuiMode::Jobs {
                 let selected = wheel_step(app.jobs.selected, down, app.jobs.data.nodes.len());
                 super::jobs::select(&mut app.jobs, selected);
@@ -804,15 +806,18 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 tab.touch_transcript();
             }
         }
-        ClickTarget::ModelPickerSelect(i) => {
+        ClickTarget::ModelPickerSelect(i, revision) => {
             // Same dance as the session picker: first click selects, second
             // click on the same row commits. `i` indexes the filtered
             // (post-search) list — view sets it that way.
-            if i < app.model_picker_filtered.len() {
-                if app.model_picker_index == i {
+            if app.mode == TuiMode::ModelPicker
+                && revision == app.model_picker_catalog_revision
+                && i < app.model_picker_filtered.len()
+            {
+                if app.model_picker_index == Some(i) {
                     return Some(MouseOutcome::ModelPickerOpenSelected);
                 }
-                app.model_picker_index = i;
+                app.model_picker_index = Some(i);
             }
         }
         ClickTarget::SettingsSidebarItem(i) => {
@@ -1582,33 +1587,24 @@ pub(super) fn handle_model_picker_key(app: &mut App, key: KeyEvent) -> ModelPick
             ModelPickerKey::None
         }
 
-        KeyCode::Up => {
-            if app.model_picker_index > 0 {
-                app.model_picker_index -= 1;
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::Home
+        | KeyCode::End => {
+            if let Some(last) = app.model_picker_filtered.len().checked_sub(1) {
+                app.model_picker_index = Some(match key.code {
+                    KeyCode::End => last,
+                    _ => app.model_picker_index.map_or(0, |i| match key.code {
+                        KeyCode::Up => i.saturating_sub(1),
+                        KeyCode::Down => (i + 1).min(last),
+                        KeyCode::PageUp => i.saturating_sub(10),
+                        KeyCode::PageDown => (i + 10).min(last),
+                        _ => 0, // Home
+                    }),
+                });
             }
-            ModelPickerKey::None
-        }
-        KeyCode::Down => {
-            if app.model_picker_index + 1 < app.model_picker_filtered.len() {
-                app.model_picker_index += 1;
-            }
-            ModelPickerKey::None
-        }
-        KeyCode::PageUp => {
-            app.model_picker_index = app.model_picker_index.saturating_sub(10);
-            ModelPickerKey::None
-        }
-        KeyCode::PageDown => {
-            let last = app.model_picker_filtered.len().saturating_sub(1);
-            app.model_picker_index = (app.model_picker_index + 10).min(last);
-            ModelPickerKey::None
-        }
-        KeyCode::Home => {
-            app.model_picker_index = 0;
-            ModelPickerKey::None
-        }
-        KeyCode::End => {
-            app.model_picker_index = app.model_picker_filtered.len().saturating_sub(1);
             ModelPickerKey::None
         }
 

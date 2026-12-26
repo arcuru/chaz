@@ -1431,7 +1431,7 @@ async fn settings_too_small_freezes_modals_and_refuses_invisible_submit_or_confi
                 app.model_picker_caller = app.mode;
                 app.mode = TuiMode::ModelPicker;
                 app.model_search = "draft".into();
-                app.model_picker_index = 0;
+                app.model_picker_index = Some(0);
             }
         }
         // Supported compact modals keep ownership; covered Settings cannot scroll.
