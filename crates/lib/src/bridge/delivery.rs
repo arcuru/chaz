@@ -141,13 +141,19 @@ pub struct DeliveryProgress {
 #[derive(Clone)]
 pub struct DeliveryStore {
     db: Database,
+    #[cfg(test)]
+    fail_fold_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DeliveryStore {
     /// `db` is the peer-local `chaz_peer` database; it never syncs, which is
     /// what keeps one peer's transport progress from leaking to another.
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            #[cfg(test)]
+            fail_fold_once: Default::default(),
+        }
     }
 
     pub async fn load(
@@ -172,6 +178,15 @@ impl DeliveryStore {
         store
             .set_string(binding.key(), serde_json::to_string(progress)?)
             .await?;
+        #[cfg(test)]
+        if progress.delivered_through.is_some()
+            && progress.entries.is_empty()
+            && self
+                .fail_fold_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("injected precommit delivery fold failure");
+        }
         txn.commit().await?;
         Ok(())
     }
@@ -730,14 +745,15 @@ impl DeliveryReconciler {
             warn!(session_db_id = %self.binding.session_db_id, "Unsupported addressed event left pending for a newer reader");
             return Ok(false);
         }
-        // Everything actionable at `snapshot` is delivered. Fold the marks
-        // into the snapshot so the record stays small.
+        // Everything actionable at `snapshot` is delivered. Keep the marks
+        // until the fold is durable so a failed save can be retried.
         if !state.progress.entries.is_empty() {
-            state.progress = DeliveryProgress {
+            let folded = DeliveryProgress {
                 delivered_through: Some(snapshot.clone()),
                 entries: BTreeMap::new(),
             };
-            self.store.save(&self.binding, &state.progress).await?;
+            self.store.save(&self.binding, &folded).await?;
+            state.progress = folded;
             state.baseline = Some((
                 snapshot,
                 rows.iter().map(|(id, _)| id.as_str().to_string()).collect(),
@@ -1445,6 +1461,96 @@ mod tests {
         assert_eq!(transport.bodies().await, vec!["blocked"]);
         assert!(transport.attempts.load(Ordering::SeqCst) >= 2);
         reconciler.stop();
+    }
+
+    #[tokio::test]
+    async fn a_failed_fold_retries_on_the_timer_without_a_database_write() {
+        let fx = fixture().await;
+        crate::session::bind_conversational_transport(&fx.session_db, "test", "login", "room")
+            .await
+            .unwrap();
+        let binding = binding("room", &fx.session_db);
+        let mut session = Session::new(
+            ConversationId(binding.session_db_id.clone()),
+            fx.session_db.clone(),
+        )
+        .await;
+        let outbound_id = session
+            .add_entry(SessionEntry::new_bridge_event(
+                "default",
+                BridgeEventRole::Outbound,
+                "reply",
+                Some(EntryRouting {
+                    destinations: vec![crate::session::TransportRef {
+                        transport: binding.transport.clone(),
+                        login_id: binding.login_id.clone(),
+                        channel: binding.channel.clone(),
+                        sender: None,
+                        sender_display: None,
+                        message_id: Some("reply-id".into()),
+                    }],
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap();
+        // Start in the restart window after a shared receipt but before the
+        // local acknowledgement. The replay writes no new receipt, so its
+        // fold cannot be retried by a session callback instead of the timer.
+        session
+            .add_entry(SessionEntry::new_bridge_event(
+                "default",
+                BridgeEventRole::Receipt,
+                "",
+                Some(EntryRouting {
+                    reply_to: Some("reply-id".into()),
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap();
+        let quiet_snapshot = fx.session_db.snapshot().await.unwrap();
+        let wire = Arc::new(Transport::default());
+        fx.store.fail_fold_once.store(true, Ordering::SeqCst);
+        let attach = |store| {
+            DeliveryReconciler::attach_with_backoff(
+                fx.session_db.clone(),
+                store,
+                binding.clone(),
+                fx.agents.clone(),
+                "default".into(),
+                one_chunk,
+                wire.send_fn(),
+                |_| Duration::from_secs(1),
+            )
+        };
+        let reconciler = attach(fx.store.clone()).await.unwrap();
+        let marked = fx.store.load(&binding).await.unwrap().unwrap();
+        assert_eq!(marked.delivered_through, None);
+        assert_eq!(
+            marked.entries.get(outbound_id.as_str()),
+            Some(&DeliveryMark::Complete)
+        );
+        wait_until("the timer to persist the folded snapshot", async || {
+            let progress = fx.store.load(&binding).await.unwrap().unwrap();
+            progress.delivered_through.as_ref() == Some(&quiet_snapshot)
+                && progress.entries.is_empty()
+        })
+        .await;
+        reconciler.shutdown().await;
+        drop(reconciler);
+
+        let reopened_store = DeliveryStore::new(fx.store.db.clone());
+        let folded = reopened_store.load(&binding).await.unwrap().unwrap();
+        assert_eq!(folded.delivered_through, Some(quiet_snapshot.clone()));
+        assert!(folded.entries.is_empty());
+        let reopened = attach(reopened_store).await.unwrap();
+        assert_eq!(wire.bodies().await, ["reply"]);
+        assert_eq!(wire.attempts.load(Ordering::SeqCst), 1);
+        // An unchanged snapshot proves there was no duplicate confirmation
+        // (or other session write) during replay, retry, or reattachment.
+        assert_eq!(fx.session_db.snapshot().await.unwrap(), quiet_snapshot);
+        reopened.shutdown().await;
     }
 
     #[tokio::test]
