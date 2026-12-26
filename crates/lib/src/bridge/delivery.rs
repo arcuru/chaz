@@ -427,7 +427,8 @@ impl DeliveryReconciler {
                     && !reconciler.is_stopped()
                 {
                     // Reconciliation can itself write a Matrix confirmation.
-                    tokio::spawn(async move { reconciler.run_pass().await });
+                    let this = reconciler.clone();
+                    reconciler.spawn_detached(async move { this.run_pass().await });
                 }
                 std::future::ready(Ok(()))
             })
@@ -449,6 +450,15 @@ impl DeliveryReconciler {
 
     fn is_stopped(&self) -> bool {
         *self.stop.borrow() || self.scope.as_ref().is_some_and(OutboundScope::is_stopped)
+    }
+
+    fn spawn_detached(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        // Scoped work must outlive the runtime invoking a transport callback.
+        if let Some(scope) = &self.scope {
+            scope.runtime().spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
     }
 
     async fn scope_stopped(&self) {
@@ -522,7 +532,7 @@ impl DeliveryReconciler {
         state.retry_attempt = state.retry_attempt.saturating_add(1);
         let this = self.clone();
         let mut stop = self.stop.subscribe();
-        tokio::spawn(async move {
+        self.spawn_detached(async move {
             let _permit = permit;
             tokio::select! {
                 biased;
@@ -1213,6 +1223,47 @@ mod tests {
             Some(&DeliveryMark::Chunks(1))
         );
         assert!(scope.register(async { Ok(()) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn scoped_retry_survives_scheduling_runtime_exit() {
+        let fx = fixture().await;
+        write(&fx.session_db, "default", "pending").await;
+        let transport = Arc::new(Transport::default());
+        transport.fail.lock().await.insert("pending".into());
+        let (_fence, scope) = OutboundScope::new();
+        let registration = DeliveryReconciler::attach_scoped(
+            scope,
+            fx.session_db.clone(),
+            fx.store.clone(),
+            binding("room", &fx.session_db),
+            fx.agents.clone(),
+            "default".into(),
+            one_chunk,
+            transport.send_fn(),
+        );
+        let reconciler = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            // The inline first pass fails and schedules the retry here.
+            runtime.block_on(registration).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(transport.attempts.load(Ordering::SeqCst) >= 1);
+        assert!(transport.bodies().await.is_empty());
+
+        // Let the transport recover only after the scheduling runtime is gone.
+        // No session write or explicit pass can wake delivery here.
+        transport.fail.lock().await.clear();
+        wait_until("scoped timer retry", async || {
+            !transport.bodies().await.is_empty()
+        })
+        .await;
+        assert_eq!(transport.bodies().await, ["pending"]);
+        reconciler.shutdown().await;
     }
 
     #[tokio::test]
