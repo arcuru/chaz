@@ -4137,6 +4137,212 @@ async fn in_process_wait_unloads_parent_and_orders_new_turns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_suspended_resume_keeps_its_reservation_until_observer_cleanup() {
+    let fx = Fixture::new("unload-resume-refused").await;
+    let parent = waiting_parent(&fx, 240, false, false).await;
+    await_unloaded(&parent).await;
+    let server = &parent.process.server;
+    let sid = &parent.sid;
+    let attempt = &parent.checkpoint.attempt_id;
+    let key = parent.checkpoint.key();
+    let mut replacement = server.agents.get("default").unwrap();
+    replacement.name = "replacement".into();
+    server.agents.register(replacement.clone()).unwrap();
+    server
+        .sessions
+        .lock()
+        .await
+        .get_mut(sid)
+        .unwrap()
+        .agent_override = Some(replacement.name.clone());
+
+    let history = wait_history(&parent.db).await;
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume) = tokio::sync::oneshot::channel();
+    *server.suspended_wait_cleanup_gate.lock().await =
+        Some(suspended_wait::CleanupGate { reached, resume });
+    crate::session::jobs::reject_job(&parent.child.db, "child refused")
+        .await
+        .unwrap();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, reached_rx)
+        .await
+        .expect("resume refusal must reach observer cleanup")
+        .unwrap();
+    assert!(
+        server
+            .considered_wait_checkpoints
+            .lock()
+            .unwrap()
+            .contains(&key)
+    );
+    assert!(!server.suspended_waits.lock().await.contains_key(sid));
+    assert!(server.live_attempts.lock().await.contains(attempt));
+    {
+        let turns = server.turns.lock().await;
+        let turn = &turns[sid];
+        assert_eq!(&turn.attempt.attempt_id, attempt);
+        assert!(!turn.cancel.is_cancelled());
+    }
+    assert!(
+        !server.processing.lock().await.insert(sid.clone()),
+        "a competing reservation must be excluded until the observer cleans up"
+    );
+
+    // Backpressure only the observer's wake. Its successor acquires while
+    // the old observer is still alive, then the wake is delivered exactly once.
+    let (wake_tx, mut wakes) = mpsc::channel(1);
+    assert!(
+        wake_tx
+            .try_send(ProcessingCommand::Wake("sentinel".into()))
+            .is_ok()
+    );
+    assert!(resume_tx.send(wake_tx).is_ok());
+    await_no_processing(server, sid).await;
+    assert!(server.processing.lock().await.insert(sid.clone()));
+    assert!(matches!(wakes.try_recv().unwrap(), ProcessingCommand::Wake(id) if id == "sentinel"));
+    let wake = tokio::time::timeout(ASYNC_TEST_TIMEOUT, wakes.recv())
+        .await
+        .unwrap();
+    assert!(matches!(wake, Some(ProcessingCommand::Wake(id)) if id == *sid));
+    assert!(
+        tokio::time::timeout(ASYNC_TEST_TIMEOUT, wakes.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server.processing.lock().await.remove(sid),
+        "cleanup erased the successor"
+    );
+    assert!(!server.live_attempts.lock().await.contains(attempt));
+    assert!(!server.turns.lock().await.contains_key(sid));
+    assert_eq!(
+        server.semaphore.available_permits(),
+        MAX_CONCURRENT_LLM_CALLS
+    );
+    assert_eq!(parent.mock.recorded_calls().len(), 1);
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(wait_history(&parent.db).await, history);
+    server.shutdown().await;
+
+    // Fresh executor, same durable refusal. Its catch-up owns a fresh
+    // reservation and must release it itself; there is no suspended observer.
+    let mock = Arc::new(MockBackend::new());
+    let (restart, _) = published_executor_using_mock_and_hub(
+        &fx.settings,
+        Arc::new(AgentRegistry::with_default_agent()),
+        fx.agent.clone(),
+        mock.clone(),
+        Arc::new(crate::test_support::context_hub().await),
+        false,
+    )
+    .await;
+    let name = replacement.name.clone();
+    restart.agents.register(replacement).unwrap();
+    restart
+        .watch_session(
+            &parent.db,
+            restart.default_backend.clone(),
+            Some(name),
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        while !restart
+            .considered_wait_checkpoints
+            .lock()
+            .unwrap()
+            .contains(&key)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restart must refuse the same checkpoint");
+    assert!(
+        restart.processing.lock().await.insert(sid.clone()),
+        "restart leaked its own reservation"
+    );
+    assert!(!restart.live_attempts.lock().await.contains(attempt));
+    assert!(!restart.turns.lock().await.contains_key(sid));
+    assert!(mock.recorded_calls().is_empty());
+    assert_eq!(wait_history(&parent.db).await, history);
+    restart.processing.lock().await.remove(sid);
+    restart.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readmitted_wait_can_immediately_suspend_again_on_the_same_attempt() {
+    let fx = Fixture::new("unload-resuspend").await;
+    let parent = waiting_parent(&fx, 240, false, false).await;
+    await_unloaded(&parent).await;
+    let server = &parent.process.server;
+    let sid = &parent.sid;
+    let attempt = &parent.checkpoint.attempt_id;
+    let child = server
+        .registry
+        .prepare_agent_job(sid, "default", "second child")
+        .await
+        .unwrap();
+    let child_id = child.db.root_id().to_string();
+    parent.mock.push_text("finished after both waits");
+    let continuation = parent.mock.block_next_call();
+    crate::session::jobs::reject_job(&parent.child.db, "first child refused")
+        .await
+        .unwrap();
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, continuation.wait_started())
+        .await
+        .unwrap();
+    let (_, name, arguments) = wait_call(&child_id, 240);
+    continuation.release_with(runtime::LLMResponse::ToolCalls {
+        content: None,
+        tool_calls: vec![runtime::ToolCallRequest {
+            id: "second-wait".into(),
+            name,
+            arguments,
+        }],
+        provider_extra: Default::default(),
+        metadata: None,
+    });
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        loop {
+            if server
+                .suspended_waits
+                .lock()
+                .await
+                .get(sid)
+                .is_some_and(|wait| wait.child == child_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("readmitted turn must publish its next suspension");
+    await_unloaded(&parent).await;
+    assert_eq!(&server.turns.lock().await[sid].attempt.attempt_id, attempt);
+    crate::session::jobs::reject_job(&child.db, "second child refused")
+        .await
+        .unwrap();
+    await_calls(&parent.mock, 3).await;
+    await_no_processing(server, sid).await;
+    let calls = parent.mock.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(wait_result(&calls[1]).contains("first child refused"));
+    assert!(calls[2].messages.iter().any(|message| matches!(message,
+        runtime::RuntimeMessage::ToolResult { call_id, content }
+        if call_id == "second-wait" && content.contains("second child refused"))));
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1);
+    assert!(!server.suspended_waits.lock().await.contains_key(sid));
+    assert!(!server.live_attempts.lock().await.contains(attempt));
+    assert!(!server.turns.lock().await.contains_key(sid));
+    assert!(server.interrupted_turns(sid).await.unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unloaded_drop_probe_detects_a_retained_strong_reference() {
     let fx = Fixture::new("unload-control").await;
     fx.keep.store(true, Ordering::SeqCst);
