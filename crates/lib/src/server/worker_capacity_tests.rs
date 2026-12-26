@@ -348,6 +348,64 @@ async fn children(server: &Server, expected: usize) -> Vec<String> {
     result
 }
 
+const WORKER_DEPTH_LIMIT: usize = 2;
+
+#[tokio::test]
+async fn spawn_worker_depth_at_limit_refuses_before_template_lookup() {
+    assert_worker_depth_refusal(
+        WORKER_DEPTH_LIMIT,
+        "Maximum spawn depth (2) reached. Cannot spawn further workers.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn spawn_worker_depth_below_limit_reaches_template_lookup() {
+    assert_worker_depth_refusal(
+        WORKER_DEPTH_LIMIT - 1,
+        "Unknown worker 'missing'. Caller agent 'default' has: [helper]",
+    )
+    .await;
+}
+
+async fn assert_worker_depth_refusal(depth: usize, expected: &str) {
+    let (_owner, server, slot, child) = worker_fixture().await;
+    let (sid, db) = server
+        .registry
+        .create_session(Some("parent"))
+        .await
+        .unwrap();
+    let session = Arc::new(Mutex::new(Session::new(sid, db.clone()).await));
+    let mut ctx = tool_context(session, server.tools.clone());
+    ctx.agent_name = "default".into();
+    ctx.call_depth = depth;
+    ctx.max_call_depth = WORKER_DEPTH_LIMIT;
+
+    // Use the same missing template at both depths: it cannot start a child
+    // even if the depth guard incorrectly lets the call through.
+    let result = server
+        .tools
+        .get("spawn_worker")
+        .unwrap()
+        .execute(
+            serde_json::json!({"name": "missing", "task": "do not run"}),
+            &ctx,
+        )
+        .await;
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+    assert!(child.recorded_calls().is_empty());
+    assert!(
+        crate::session::worker_links::worker_spawns(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    children(&server, 0).await;
+    server.shutdown().await;
+    slot.clear();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn synchronous_worker_yields_at_capacity_one_and_ten_saturated_parents() {
     for count in [1, MAX_CONCURRENT_LLM_CALLS] {
