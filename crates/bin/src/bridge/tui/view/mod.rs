@@ -2670,10 +2670,12 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
     let visible_rows = inner_h.saturating_sub(1).max(1) as usize;
     let sel = app.model_picker_index;
     let mut scroll = app.model_picker_scroll as usize;
-    if sel < scroll {
-        scroll = sel;
-    } else if sel >= scroll + visible_rows {
-        scroll = sel + 1 - visible_rows;
+    if let Some(sel) = sel {
+        if sel < scroll {
+            scroll = sel;
+        } else if sel >= scroll + visible_rows {
+            scroll = sel + 1 - visible_rows;
+        }
     }
     let max_scroll = app.model_picker_filtered.len().saturating_sub(visible_rows);
     scroll = scroll.min(max_scroll);
@@ -2695,7 +2697,7 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
         let Some(info) = app.model_list.get(model_idx) else {
             continue;
         };
-        let is_selected = filtered_i == sel;
+        let is_selected = Some(filtered_i) == sel;
         let is_current = info.id == current;
 
         let marker = if is_selected { "▸ " } else { "  " };
@@ -2739,7 +2741,10 @@ fn render_model_list_block(f: &mut ratatui::Frame, area: ratatui::layout::Rect, 
                 y: inner_y + y_off,
                 w: inner_w,
                 h: 1,
-                target: ClickTarget::ModelPickerSelect(filtered_i),
+                target: ClickTarget::ModelPickerSelect(
+                    filtered_i,
+                    app.model_picker_catalog_revision,
+                ),
             });
         }
         lines.push(Line::from(vec![Span::styled(row, style)]));

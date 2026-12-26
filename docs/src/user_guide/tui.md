@@ -1627,6 +1627,8 @@ Typing in the search box does fzf-style fuzzy matching across model ids and capa
 
 `Enter` writes the highlighted model to whichever scope the picker is locked to and returns you to the Models page. The scope is set when you open the picker — there's no in-picker scope switching; pick a different row to edit a different scope.
 
+A catalog refresh keeps the same model highlighted even if it moves. If it disappears from the results, use the arrow keys or click a row to highlight a model before confirming.
+
 | Key                   | Action                                              |
 | --------------------- | --------------------------------------------------- |
 | (typing)              | Append to fuzzy-search query                        |
