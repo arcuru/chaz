@@ -410,7 +410,7 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
     let creating = creation::matches(app, pending.ticket);
     let continues = app.backend_available
         && matches!(&result, Ok(Effect::Open(open))
-        if creating || (nav_valid && app.tab_index_for(&open.switch.session_db_id).is_none()));
+        if creating || (nav_valid && app.tab_index_for(&open.id).is_none()));
     if app.operations.creation_ticket == Some(pending.ticket) && !continues {
         app.operations.creation_ticket = None;
         app.session_catalog_loading = false;
@@ -478,14 +478,14 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
                 }
             } else if creating {
                 if let Some(view) = app.creation.as_mut() {
-                    view.status = format!("Loading session… ({})", open.switch.session_db_id);
+                    view.status = format!("Loading session… ({})", open.id);
                 }
                 app.operations.queue.push_front(Pending {
                     work: Some(Box::pin(open.prepare())),
                     ..pending
                 });
             } else if nav_valid {
-                if let Some(i) = app.tab_index_for(&open.switch.session_db_id) {
+                if let Some(i) = app.tab_index_for(&open.id) {
                     app.tabs[i].live.jump_reply = open.jump_reply;
                     app.set_active_tab(i);
                     app.mode = TuiMode::Chat;
@@ -672,13 +672,8 @@ impl Context {
             backend: self.backend,
             approval_tx: self.approval_tx,
             notify_tx: self.notify_tx,
-            switch: Box::new(commands::SessionSwitch {
-                conv_id: chaz_core::types::ConversationId(id.clone()),
-                session_db_id: id,
-                db,
-                agent_name: String::new(),
-                session_name: None,
-            }),
+            id,
+            db,
             jump_reply: Some(reply),
         })))
     }
@@ -689,34 +684,38 @@ impl Context {
         target: Option<Target>,
         selected_info: Option<ModelInfo>,
     ) -> Result<Effect, String> {
-        let outcome = if let Command::SwitchSession(identifier) = cmd {
-            let server = self.server.clone();
-            supervised::read(async move { Ok(workers::switch_session(&identifier, &server).await) })
-                .await?
-        } else {
-            match commands::dispatch_without_session(cmd, &self.server).await {
-                Ok(outcome) => outcome,
-                Err(cmd) => {
-                    let mut target = target.ok_or("No conversation is open")?;
-                    // Do not turn a dead backend into a default command context.
-                    target.name = chaz_core::session::try_read_meta_from_db(&target.db)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .name;
-                    commands::dispatch(
-                        cmd,
-                        &CommandContext {
-                            server: &self.server,
-                            secrets: &self.secrets,
-                            backend: &self.backend,
-                            session_db_id: &target.id,
-                            session_db: &target.db,
-                            current_agent: &target.agent,
-                            session_name: target.name.as_deref(),
-                        },
-                    )
+        if let Command::SwitchSession(identifier) = cmd {
+            return inspect_open(
+                &self.server,
+                &self.backend,
+                self.approval_tx,
+                self.notify_tx,
+                InspectionTarget::NameOrRoot(identifier),
+            )
+            .await;
+        }
+        let outcome = match commands::dispatch_without_session(cmd, &self.server).await {
+            Ok(outcome) => outcome,
+            Err(cmd) => {
+                let mut target = target.ok_or("No conversation is open")?;
+                // Do not turn a dead backend into a default command context.
+                target.name = chaz_core::session::try_read_meta_from_db(&target.db)
                     .await
-                }
+                    .map_err(|e| e.to_string())?
+                    .name;
+                commands::dispatch(
+                    cmd,
+                    &CommandContext {
+                        server: &self.server,
+                        secrets: &self.secrets,
+                        backend: &self.backend,
+                        session_db_id: &target.id,
+                        session_db: &target.db,
+                        current_agent: &target.agent,
+                        session_name: target.name.as_deref(),
+                    },
+                )
+                .await
             }
         };
         if let Some(info) = selected_info {
@@ -731,7 +730,8 @@ impl Context {
                 &self.backend,
                 self.approval_tx.clone(),
                 self.notify_tx.clone(),
-                switch,
+                switch.session_db_id,
+                switch.db,
             )),
             CommandOutcome::SessionsList(list) => Ok(Effect::Outcome(CommandOutcome::Text(
                 list.into_iter()
@@ -745,6 +745,46 @@ impl Context {
     }
 }
 
+pub(super) enum InspectionTarget {
+    Root(String),
+    NameOrRoot(String),
+}
+
+pub(super) async fn inspect_open(
+    server: &Arc<Server>,
+    backend: &BackendManager,
+    approval_tx: mpsc::Sender<TaggedApproval>,
+    notify_tx: presentation::Sender,
+    target: InspectionTarget,
+) -> Result<Effect, String> {
+    let registry = server.registry_arc();
+    let (id, db) = supervised::read(async move {
+        let result = async {
+            let id = match target {
+                InspectionTarget::Root(id) => id,
+                InspectionTarget::NameOrRoot(text) => {
+                    registry.find_by_name(&text).await?.unwrap_or(text)
+                }
+            };
+            let (id, db) = registry.open_session_for_inspection(&id).await?;
+            // Reject unreadable metadata before navigation can install a watcher.
+            chaz_core::session::try_read_meta_from_db(&db).await?;
+            Ok::<_, anyhow::Error>((id.0, db))
+        }
+        .await;
+        result.map_err(|e| format!("Failed to switch session: {e}"))
+    })
+    .await?;
+    Ok(resolved_open(
+        server,
+        backend,
+        approval_tx,
+        notify_tx,
+        id,
+        db,
+    ))
+}
+
 /// Resolution and observation installation have different ownership points.
 /// The UI first chooses an existing view or discards stale navigation; only a
 /// new accepted destination continues preparation, ahead of later FIFO actions.
@@ -753,7 +793,8 @@ pub(super) struct Open {
     backend: BackendManager,
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
-    switch: Box<chaz_core::commands::SessionSwitch>,
+    id: String,
+    db: eidetica::Database,
     jump_reply: Option<String>,
 }
 pub(super) fn resolved_open(
@@ -761,46 +802,38 @@ pub(super) fn resolved_open(
     backend: &BackendManager,
     approval_tx: mpsc::Sender<TaggedApproval>,
     notify_tx: presentation::Sender,
-    switch: Box<chaz_core::commands::SessionSwitch>,
+    id: String,
+    db: eidetica::Database,
 ) -> Effect {
     Effect::Open(Box::new(Open {
         server: server.clone(),
         backend: backend.clone(),
         approval_tx,
         notify_tx,
-        switch,
+        id,
+        db,
         jump_reply: None,
     }))
 }
 impl Open {
     async fn prepare(self) -> Result<Effect, String> {
-        if chaz_core::session::workers::is_worker_session(&self.switch.db)
+        if chaz_core::session::workers::is_worker_session(&self.db)
             .await
             .map_err(|e| e.to_string())?
         {
-            return workers::open_tab(
-                &self.server,
-                &self.backend,
-                &self.switch.session_db_id,
-                self.notify_tx,
-            )
-            .await
-            .map(|tab| Effect::Opened(Box::new(tab)));
+            return workers::open_tab(&self.server, &self.backend, &self.id, self.notify_tx)
+                .await
+                .map(|tab| Effect::Opened(Box::new(tab)));
         }
-        if chaz_core::session::jobs::is_job_session(&self.switch.db).await {
-            return jobs::open_tab(
-                &self.server,
-                &self.backend,
-                &self.switch.session_db_id,
-                self.notify_tx,
-            )
-            .await
-            .map(|tab| Effect::Opened(Box::new(tab)));
+        if chaz_core::session::jobs::is_job_session(&self.db).await {
+            return jobs::open_tab(&self.server, &self.backend, &self.id, self.notify_tx)
+                .await
+                .map(|tab| Effect::Opened(Box::new(tab)));
         }
         open_live_tab(
             self.server,
             self.backend,
-            self.switch.db,
+            self.db,
             self.approval_tx,
             self.notify_tx,
         )

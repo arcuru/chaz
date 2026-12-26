@@ -6,33 +6,6 @@ use chaz_core::session::{
 };
 use futures::{StreamExt, stream};
 
-pub(super) async fn switch_session(identifier: &str, server: &Server) -> CommandOutcome {
-    let result = async {
-        let id = server
-            .registry()
-            .find_by_name(identifier)
-            .await?
-            .unwrap_or_else(|| identifier.to_owned());
-        let (conv_id, db) = server.registry().open_session_for_inspection(&id).await?;
-        let meta = chaz_core::session::try_read_meta_from_db(&db).await?;
-        let agent = server
-            .registry()
-            .resolve_agent(&id, None, server.agent_index())
-            .await;
-        Ok::<_, anyhow::Error>(CommandOutcome::SessionSwitched(Box::new(
-            commands::SessionSwitch {
-                session_db_id: id,
-                conv_id,
-                db,
-                agent_name: agent.map(|agent| agent.name).unwrap_or_default(),
-                session_name: meta.name,
-            },
-        )))
-    }
-    .await;
-    result.unwrap_or_else(|e| CommandOutcome::Error(format!("Failed to switch session: {e}")))
-}
-
 pub(super) async fn open_tab(
     server: &Arc<Server>,
     backend: &BackendManager,
