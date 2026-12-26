@@ -1062,6 +1062,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matrix_receipted_tail_replays_without_reply_pairing() {
+        let fx = fixture().await;
+        let (login, room) = ("@default:s", "!room:s");
+        crate::session::bind_transport(&fx.session_db, "matrix", login, room)
+            .await
+            .unwrap();
+        let binding =
+            DeliveryBinding::new("matrix", login, room, fx.session_db.root_id().to_string());
+        let request_id = write(&fx.session_db, "user", "question").await;
+        let mut session = Session::new(
+            ConversationId(fx.session_db.root_id().to_string()),
+            fx.session_db.clone(),
+        )
+        .await;
+        let outbound_id = "outbound-reply";
+        let body = "first|tail";
+        let final_id = session
+            .add_entry(SessionEntry {
+                sender: "default".into(),
+                content: body.into(),
+                timestamp: Utc::now(),
+                entry_type: EntryType::Message,
+                metadata: None,
+                routing: Some(EntryRouting {
+                    outbound_id: Some(outbound_id.into()),
+                    reply_to: Some(request_id.to_string()),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+        let row_id = session
+            .add_entry(SessionEntry::new_bridge_event(
+                "default",
+                BridgeEventRole::Outbound,
+                body,
+                Some(EntryRouting {
+                    destinations: vec![crate::session::TransportRef {
+                        transport: "matrix".into(),
+                        login_id: login.into(),
+                        channel: room.into(),
+                        sender: None,
+                        sender_display: None,
+                        message_id: Some(outbound_id.into()),
+                    }],
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let attach = async |wire: &Arc<Transport>| {
+            DeliveryReconciler::attach(
+                fx.session_db.clone(),
+                fx.store.clone(),
+                binding.clone(),
+                fx.agents.clone(),
+                "default".into(),
+                pipe_chunks,
+                wire.send_fn(),
+            )
+            .await
+            .unwrap()
+        };
+        let wire = Arc::new(Transport::default());
+        let first = attach(&wire).await;
+        first.shutdown().await;
+        let initial = wire.sent.lock().await.clone();
+        assert_eq!(initial.len(), 2);
+        for (index, (chunk, expected_body)) in initial.iter().zip(["first", "tail"]).enumerate() {
+            assert_eq!(chunk.body, expected_body);
+            assert_eq!(
+                chunk.idempotency_key,
+                binding.idempotency_key(row_id.as_str(), index)
+            );
+            assert_eq!(
+                chunk.matrix_reply,
+                Some(MatrixReplyChunk {
+                    final_id: final_id.clone(),
+                    outbound_id: outbound_id.into(),
+                    request_id: request_id.clone(),
+                    index,
+                    total: 2,
+                })
+            );
+        }
+        assert_ne!(initial[0].idempotency_key, initial[1].idempotency_key);
+        let receipted = fx.session_db.snapshot().await.unwrap();
+        let rows = Session::entries_with_ids_at_snapshot(&fx.session_db, &receipted)
+            .await
+            .unwrap();
+        let receipts: Vec<_> = rows
+            .iter()
+            .filter(|(_, row)| row.bridge_role() == Some(BridgeEventRole::Receipt))
+            .map(|(_, row)| row.routing.as_ref().and_then(|r| r.reply_to.as_deref()))
+            .collect();
+        assert_eq!(receipts, [Some(outbound_id)]);
+
+        // Keep the shared receipt but restore only the peer-local chunk prefix.
+        fx.store
+            .save(
+                &binding,
+                &DeliveryProgress {
+                    delivered_through: None,
+                    entries: BTreeMap::from([(row_id.to_string(), DeliveryMark::Chunks(1))]),
+                },
+            )
+            .await
+            .unwrap();
+        let wire = Arc::new(Transport::default());
+        let replay = attach(&wire).await;
+        replay.shutdown().await;
+        assert_eq!(wire.attempts.load(Ordering::SeqCst), 1);
+        let replayed = wire.sent.lock().await.clone();
+        let [tail] = replayed.as_slice() else {
+            panic!("expected only the acknowledged tail: {replayed:?}");
+        };
+        assert_eq!(tail.body, initial[1].body);
+        assert_eq!(tail.idempotency_key, initial[1].idempotency_key);
+        assert_eq!(
+            tail.matrix_reply, None,
+            "a receipt suppresses Matrix reply pairing on replay"
+        );
+        assert_eq!(
+            fx.session_db.snapshot().await.unwrap(),
+            receipted,
+            "the shared receipt is unchanged"
+        );
+        let progress = fx.store.load(&binding).await.unwrap().unwrap();
+        assert_eq!(progress.delivered_through, Some(receipted));
+        assert!(progress.entries.is_empty());
+
+        let third = attach(&wire).await;
+        third.shutdown().await;
+        assert_eq!(
+            wire.attempts.load(Ordering::SeqCst),
+            1,
+            "the third attach must be silent"
+        );
+    }
+
+    #[tokio::test]
     async fn generic_test_transport_is_addressed_receipted_and_future_safe() {
         let fx = fixture().await;
         crate::session::bind_conversational_transport(&fx.session_db, "test", "login", "room")
