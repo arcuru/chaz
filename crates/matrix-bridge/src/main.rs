@@ -599,11 +599,34 @@ async fn build_generation(
     )
     .await?;
     let mut generation = BridgeGeneration::new(built, Arc::new(Notify::new()));
+    let setup = setup_generation(
+        &mut generation,
+        config,
+        capabilities.ownership(),
+        bridge_key,
+        bridge_db_id,
+        bridge_db,
+        ready,
+    )
+    .await;
+    generation.finish_setup(setup).await?;
+    Ok(generation)
+}
+
+async fn setup_generation(
+    generation: &mut BridgeGeneration,
+    config: &Config,
+    ownership: InstanceOwnership,
+    bridge_key: &PublicKey,
+    bridge_db_id: &str,
+    bridge_db: BridgeDb,
+    ready: &[ReadyLogin],
+) -> anyhow::Result<()> {
     let server = generation.server();
     let secret_store = generation.secret_store();
     let shutdown = generation.shutdown_signal();
 
-    if capabilities.ownership() == InstanceOwnership::Service {
+    if ownership == InstanceOwnership::Service {
         let identity = BridgeIdentity {
             key: bridge_key,
             key_name: BRIDGE_KEY_NAME,
@@ -646,7 +669,7 @@ async fn build_generation(
         info!(login = %login.spec.login_id, agent = %login.spec.agent, "Matrix login spawned");
         generation.spawn(async move { bridge.run(server).await });
     }
-    Ok(generation)
+    Ok(())
 }
 
 /// Resolve the bridge config path: explicit `--config`, else

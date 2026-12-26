@@ -272,22 +272,27 @@ async fn build_generation(
     let shutdown = generation.shutdown_signal();
     let outbound = generation.outbound_scope();
 
-    if capabilities.ownership() == InstanceOwnership::Service {
-        let identity = BridgeIdentity {
-            key: bridge_key,
-            key_name: BRIDGE_KEY_NAME,
-        };
-        for login in ready {
-            process::publish_service_login(
-                &server,
-                process::DISCORD,
-                bridge_db_id,
-                &identity,
-                &login.spec,
-            )
-            .await?;
+    let setup = async {
+        if capabilities.ownership() == InstanceOwnership::Service {
+            let identity = BridgeIdentity {
+                key: bridge_key,
+                key_name: BRIDGE_KEY_NAME,
+            };
+            for login in ready {
+                process::publish_service_login(
+                    &server,
+                    process::DISCORD,
+                    bridge_db_id,
+                    &identity,
+                    &login.spec,
+                )
+                .await?;
+            }
         }
+        Ok(())
     }
+    .await;
+    generation.finish_setup(setup).await?;
 
     for login in ready {
         let bridge = DiscordBridge::new(
