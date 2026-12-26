@@ -363,6 +363,7 @@ pub struct BuiltServer {
     pub secret_store: security::SecretStore,
     tasks: Vec<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     server_slot: crate::instance::ServerSlot,
+    pub(crate) disconnected: bool,
 }
 
 impl BuiltServer {
@@ -373,21 +374,52 @@ impl BuiltServer {
     }
 
     pub(crate) async fn try_shutdown_with_cause(&self, cause: CleanupCause) -> Result<(), String> {
+        if self.disconnected {
+            // The SDK has already fenced the socket and woken its waiters.
+            // Fence local work too, before the first fallible or async step.
+            self.server.begin_disconnected_shutdown();
+        }
         self.server.mcp_registry().begin_close()?;
         self.server_slot.clear();
+        if self.disconnected {
+            // Stop producers before taking the final session snapshot.
+            self.stop_background_tasks().await;
+            self.server.shutdown().await;
+        }
         let cause = cause.as_str();
         let start = Instant::now();
         info!(cause, "Registered-session cleanup begin");
-        let sessions = self.server.registered_session_ids().await;
+        let mut sessions = self.server.registered_session_ids().await;
+        if self.disconnected {
+            // A cancelled session_start hook can leave a claim before its
+            // session runtime is visible. Include it in the same local cleanup.
+            sessions.extend(self.server.runtime_lease.claimed_sessions());
+            sessions.sort_unstable();
+            sessions.dedup();
+        }
         for session in sessions {
-            self.server.deregister_session(&session).await;
+            if self.disconnected {
+                // Auxiliary tasks are joined; hook context needs a live DB.
+                self.server.remove_session_runtime(&session).await;
+            } else {
+                self.server.deregister_session(&session).await;
+            }
         }
         info!(
             cause,
             elapsed_ms = start.elapsed().as_millis() as u64,
             "Registered-session cleanup end"
         );
-        self.server.shutdown().await;
+        if !self.disconnected {
+            self.server.shutdown().await;
+            self.stop_background_tasks().await;
+        }
+        self.server.mcp_registry().shutdown().await?;
+        info!("Runtime cleanup complete");
+        Ok(())
+    }
+
+    async fn stop_background_tasks(&self) {
         for slot in &self.tasks {
             let mut slot = slot.lock().await;
             if let Some(task) = slot.as_mut() {
@@ -396,9 +428,6 @@ impl BuiltServer {
                 slot.take();
             }
         }
-        self.server.mcp_registry().shutdown().await?;
-        info!("Runtime cleanup complete");
-        Ok(())
     }
 
     /// Terminal callers keep this generation in place until explicit cleanup
@@ -992,6 +1021,7 @@ pub async fn build(
             .map(|task| tokio::sync::Mutex::new(Some(task)))
             .collect(),
         server_slot,
+        disconnected: false,
     })
 }
 
@@ -1109,9 +1139,9 @@ pub(super) async fn run_deferred_startup(
         }
 
         let engine_clone = engine.clone();
-        server.track_task(tokio::spawn(async move {
+        server.spawn_task(async move {
             engine_clone.run().await;
-        }));
+        });
     }
 
     // 4. Watch each hosted agent DB's session registry so the daemon runs the
@@ -1215,12 +1245,14 @@ async fn watch_agent_session_registries(
         registry,
         default_backend,
     });
-    server.track_task(super::exposed_sessions::spawn(
-        acquirer,
-        exposers,
-        super::exposed_sessions::RetryPolicy::default(),
-        shutdown,
-    ));
+    server.admit(|tasks| {
+        tasks.push(super::exposed_sessions::spawn(
+            acquirer,
+            exposers,
+            super::exposed_sessions::RetryPolicy::default(),
+            shutdown,
+        ))
+    });
 }
 
 /// One synchronous discovery-and-acquisition pass over every hosted agent,
@@ -1356,20 +1388,21 @@ async fn register_exposed_session_from_local(
     // Proxy tool approvals over the session DB: the runtime blocks on this
     // channel, the proxy writes a request entry, and the exposing bridge
     // renders it + writes the decision.
-    let (approval_tx, approval_tasks) = super::approval_proxy::spawn_session_db_approval_proxy(
+    let (approval_tx, start_proxy) = super::approval_proxy::prepare_session_db_approval_proxy(
         sdb.clone(),
         entry.display_name.clone(),
         server.approval_timeout(),
         signing_key,
     )
     .await;
-    let approval_aborts: Vec<_> = approval_tasks
-        .iter()
-        .map(|task| task.abort_handle())
-        .collect();
-    for task in approval_tasks {
-        server.track_task(task);
-    }
+    let Some(approval_aborts) = server.admit(|tasks| {
+        let proxy = start_proxy();
+        let aborts: Vec<_> = proxy.iter().map(|task| task.abort_handle()).collect();
+        tasks.extend(proxy);
+        aborts
+    }) else {
+        return LocalOutcome::Retry;
+    };
     let admission = async {
         check_session_attachment(&sdb, &agent_db_id).await?;
         check_exposure(adb, session_db_id).await
