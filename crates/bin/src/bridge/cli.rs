@@ -11,12 +11,13 @@
 //! No interactive approval — tools requiring approval are auto-denied
 //! (see [`SecurityContext::request_approval`] when `approval_callback` is None).
 
+use anyhow::Context;
 use chaz_core::backends::BackendManager;
 use chaz_core::bridge::Bridge;
 use chaz_core::config::Config;
 use chaz_core::security::SecretStore;
 use chaz_core::server::Server;
-use chaz_core::session::{EntryType, Session, SessionEntry};
+use chaz_core::session::{EntryType, Session, SessionEntry, TurnResult};
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -128,7 +129,7 @@ impl Bridge for CliBridge {
 
         // Send the prompt as a user message.
         let mut session = Session::new(conv_id.clone(), session_db.clone()).await;
-        session
+        let request_id = session
             .add_entry(SessionEntry {
                 sender: "user".to_string(),
                 content: self.prompt.clone(),
@@ -139,28 +140,50 @@ impl Bridge for CliBridge {
             })
             .await?;
 
-        // Wait for an agent reply (Message from a sender in agent_names) or an Error.
+        if self.session_name.is_some() {
+            // Notifications are only wakeups. Reconcile once before waiting in
+            // case the executor already settled this request during submission.
+            loop {
+                match session
+                    .turn_result(&request_id, |sender| agent_names.contains(sender))
+                    .await
+                    .with_context(|| format!("Could not read result for request {request_id}"))?
+                {
+                    TurnResult::Reply(reply) => return print_reply(&reply),
+                    TurnResult::Unattributable => {
+                        anyhow::bail!(
+                            "Request {request_id} completed without an attributable reply"
+                        );
+                    }
+                    TurnResult::Pending => {}
+                }
+                if notify_rx.recv().await.is_none() {
+                    anyhow::bail!(
+                        "CLI session ended before agent responded to request {request_id}"
+                    );
+                }
+            }
+        }
+
+        // A fresh, unnamed session still uses its original one-shot reply path.
         while notify_rx.recv().await.is_some() {
             let session = Session::new(conv_id.clone(), session_db.clone()).await;
-            if let Some(latest) = session.latest_entry() {
-                match latest.entry_type {
-                    EntryType::Message if agent_names.contains(&latest.sender) => {
-                        println!("{}", latest.content);
-                        return Ok(());
-                    }
-                    // An agent error is a failed run, not a completed one. Print
-                    // mode is driven by scripts and timers that branch on the exit
-                    // code, so returning Ok here reports success for a request that
-                    // produced no answer, making a provider outage indistinguishable
-                    // from a clean run.
-                    EntryType::Error if agent_names.contains(&latest.sender) => {
-                        anyhow::bail!("{}", latest.content);
-                    }
-                    _ => {}
-                }
+            if let Some(latest) = session.latest_entry()
+                && matches!(latest.entry_type, EntryType::Message | EntryType::Error)
+                && agent_names.contains(&latest.sender)
+            {
+                return print_reply(latest);
             }
         }
 
         anyhow::bail!("CLI session ended before agent responded")
     }
+}
+
+fn print_reply(reply: &SessionEntry) -> anyhow::Result<()> {
+    if reply.entry_type == EntryType::Error {
+        anyhow::bail!("{}", reply.content);
+    }
+    println!("{}", reply.content);
+    Ok(())
 }
