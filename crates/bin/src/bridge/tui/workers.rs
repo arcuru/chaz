@@ -111,6 +111,10 @@ pub(super) fn update(app: &mut App, server: &Arc<Server>, tx: &mpsc::Sender<Load
     let Some(tab) = app.current_mut() else {
         return;
     };
+    // The backend can recover before this tab gets a fresh handle.
+    if tab.live.unbound {
+        return;
+    }
     let view = &mut tab.live.workers;
     if view.task.is_some()
         || view
@@ -545,35 +549,165 @@ pub(super) fn focus(tab: &mut Tab, call: tool_activity::CallKey) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
     #[tokio::test]
-    async fn worker_read_from_retired_binding_cannot_clear_stale_evidence() {
-        let mut app = App::new(
-            HashSet::new(),
-            super::super::session_picker_tests::test_tab().await,
+    async fn worker_poll_waits_for_tab_reopen() {
+        worker_poll_across_reopen(false).await;
+    }
+
+    #[tokio::test]
+    async fn worker_poll_resumes_with_fresh_db_even_if_watch_failed() {
+        worker_poll_across_reopen(true).await;
+    }
+
+    async fn worker_poll_across_reopen(watch_failed: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let built = Box::pin(transition_tests::runtime(dir.path())).await;
+        let backend = BackendManager::new(&None, built.secret_store.clone());
+        let (_, db) = built.registry.create_session(None).await.unwrap();
+        let id = db.root_id().to_string();
+        let mut tab = build_tab(&built.server, &backend, db, id.clone())
+            .await
+            .unwrap();
+        // Exercise read-side reopen without registering an executor.
+        tab.live.worker_observer = true;
+        tab.live
+            .workers
+            .data
+            .evidence
+            .insert("cached".into(), Err("child temporarily unavailable".into()));
+        let mut app = App::new(HashSet::new(), tab);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (approval, _approvals) = mpsc::channel(1);
+        let (notify, _wake) = presentation::channel();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::channel(1);
+        let deadline = Duration::from_secs(10);
+
+        update(&mut app, &built.server, &tx);
+        let old = tokio::time::timeout(deadline, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(old.result.is_ok());
+        reconnect::disconnect(&mut app, "test disconnect");
+        let assert_cached_stale = |app: &App| {
+            let view = &app.active().live.workers;
+            assert!(view.data.evidence.contains_key("cached"));
+            assert!(view.error.as_deref().is_some_and(|e| e.contains("stale")));
+        };
+        let stale = || Loaded {
+            id: old.id.clone(),
+            incarnation: old.incarnation,
+            generation: old.generation,
+            result: Ok(Data::default()),
+        };
+        apply(&mut app, stale());
+        assert_cached_stale(&app);
+        reconnect::connected(&mut app);
+        reconnect::request_tabs(
+            &mut app,
+            &built.server,
+            &backend,
+            &approval,
+            &notify,
+            &reconnect_tx,
         );
-        let id = app.active().session_db_id.clone();
-        let incarnation = app.active().live.incarnation;
-        let generation = app.active().live.workers.generation;
-        app.active_mut().live.cancel_reads();
+        // Hold the reopen completion out of the event loop. Global recovery
+        // must not admit a read on the still-retained tab handle.
+        let reconnect::ResultMessage::Tab {
+            ticket,
+            mut reopened,
+        } = tokio::time::timeout(deadline, reconnect_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected tab reopen");
+        };
+        assert!(app.active().live.unbound);
+        update(&mut app, &built.server, &tx);
+        let view = &app.active().live.workers;
+        assert!(
+            view.task.is_none(),
+            "started a Worker read on the retired binding"
+        );
+        assert!(
+            view.last.is_none(),
+            "retired binding consumed the poll cadence"
+        );
+        assert_cached_stale(&app);
+
+        let state = reopened.result.as_mut().unwrap();
+        assert!(state.observation.is_ok());
+        if watch_failed {
+            state.observation = Err("fixture watch setup failed".into());
+        }
+        assert_eq!(
+            reconnect::apply_retry(&mut app, ticket, *reopened).as_deref(),
+            Some(id.as_str())
+        );
+        assert!(!app.active().live.unbound);
+        assert_eq!(app.active().live.rebind_needed, watch_failed);
+        update(&mut app, &built.server, &tx);
+        let view = &app.active().live.workers;
+        assert!(
+            view.task.is_some(),
+            "fresh binding did not start a Worker read immediately"
+        );
+        let last = view.last.unwrap();
+        let generation = view.generation;
+        apply(&mut app, stale());
+        // A result with the current read generation but a different tab
+        // incarnation must also leave the replacement task alone.
         apply(
             &mut app,
             Loaded {
-                id,
-                incarnation,
+                incarnation: old.incarnation.wrapping_add(1),
                 generation,
-                result: Ok(Data::default()),
+                ..stale()
             },
         );
+        assert_cached_stale(&app);
+        assert!(app.active().live.workers.task.is_some());
+
+        let fresh = tokio::time::timeout(deadline, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (fresh.incarnation, fresh.generation),
+            (old.incarnation, generation)
+        );
+        assert!(fresh.result.is_ok());
+        apply(&mut app, fresh);
+        assert!(app.active().live.workers.error.is_none());
         assert!(
-            app.active()
+            !app.active()
                 .live
                 .workers
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("stale")
+                .data
+                .evidence
+                .contains_key("cached")
         );
-        assert_ne!(app.active().live.workers.generation, generation);
+
+        update(&mut app, &built.server, &tx);
+        let view = &mut app.active_mut().live.workers;
+        assert!(
+            view.task.is_none(),
+            "started a second read before cadence elapsed"
+        );
+        assert_eq!(view.last, Some(last));
+        view.last = Some(Instant::now() - Duration::from_secs(5));
+        update(&mut app, &built.server, &tx);
+        assert!(app.active().live.workers.task.is_some());
+        let next = tokio::time::timeout(deadline, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        apply(&mut app, next);
+        drop(app);
+        built.shutdown().await;
     }
 
     #[test]

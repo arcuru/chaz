@@ -22,7 +22,7 @@ pub(super) struct Reopened {
 }
 pub(super) struct ReopenedState {
     db: eidetica::Database,
-    observation: Result<Observation, String>,
+    pub(super) observation: Result<Observation, String>,
 }
 pub(super) enum ResultMessage {
     Probe(Result<(), ProbeFailure>),
