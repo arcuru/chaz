@@ -18,6 +18,19 @@ use serde::{Deserialize, Serialize};
 pub(crate) const JOB_WAIT_CHECKPOINTS_STORE: &str = "job_wait_checkpoints";
 pub(crate) const JOB_WAIT_CHECKPOINT_VERSION: u32 = 1;
 
+/// A checkpoint can only carry a positive policy budget with a representable
+/// absolute deadline. Both the writer and restart loader use this calculation.
+pub(crate) fn checked_policy_deadline(
+    checkpointed_at: DateTime<Utc>,
+    seconds: u64,
+) -> Option<DateTime<Utc>> {
+    if seconds == 0 {
+        return None;
+    }
+    let seconds = i64::try_from(seconds).ok()?;
+    checkpointed_at.checked_add_signed(chrono::Duration::try_seconds(seconds)?)
+}
+
 /// Durable record of one pending `job_wait` call in a parent session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobWaitCheckpoint {
@@ -78,9 +91,7 @@ impl JobWaitCheckpoint {
     }
 
     pub(crate) fn policy_deadline(&self) -> Option<DateTime<Utc>> {
-        let seconds = i64::try_from(self.policy_timeout_seconds).ok()?;
-        self.checkpointed_at
-            .checked_add_signed(chrono::Duration::try_seconds(seconds)?)
+        checked_policy_deadline(self.checkpointed_at, self.policy_timeout_seconds)
     }
 }
 

@@ -6746,6 +6746,7 @@ async fn published_executor_using_mock(
         mock,
         Arc::new(crate::test_support::context_hub().await),
         true,
+        ToolPolicyRegistry::empty(),
     )
     .await
 }
@@ -6757,6 +6758,7 @@ async fn published_executor_using_mock_and_hub(
     mock: Arc<crate::test_support::MockBackend>,
     hub: Arc<crate::extension::ExtensionHub>,
     resident_adoption: bool,
+    policies: ToolPolicyRegistry,
 ) -> (Arc<Server>, Arc<crate::test_support::MockBackend>) {
     let connection =
         crate::instance::connect_with(settings, crate::config::ExecutionRole::Executor)
@@ -6789,7 +6791,7 @@ async fn published_executor_using_mock_and_hub(
         HostedIndex::empty("bank"),
         HostedIndex::empty("skill_bank"),
         tools,
-        Arc::new(crate::tool::ToolPolicyRegistry::empty()),
+        Arc::new(policies),
         SecurityContext {
             leak_detector: crate::security::LeakDetector::new(
                 crate::security::LeakPolicy::default(),

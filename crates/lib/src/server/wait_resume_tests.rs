@@ -176,6 +176,7 @@ struct Fixture {
     retain: Arc<std::sync::Mutex<Option<Arc<Mutex<Session>>>>>,
     keep: Arc<AtomicBool>,
     wait_deadlines: Option<WaitDeadlines>,
+    wait_policy: crate::tool::ToolPolicyOverride,
     _shutdown: watch::Sender<()>,
     _service: tokio::task::JoinHandle<eidetica::Result<()>>,
 }
@@ -245,6 +246,7 @@ impl Fixture {
             retain: Default::default(),
             keep: Default::default(),
             wait_deadlines: None,
+            wait_policy: Default::default(),
             _shutdown: shutdown,
             _service: service,
         }
@@ -295,6 +297,10 @@ impl Fixture {
             mock,
             hub,
             true,
+            ToolPolicyRegistry::new(HashMap::from([(
+                runtime::JOB_WAIT_TOOL.into(),
+                self.wait_policy.clone(),
+            )])),
         )
         .await;
         let slot = crate::instance::ServerSlot::default();
@@ -4032,6 +4038,11 @@ async fn in_process_wait_unloads_parent_and_orders_new_turns() {
     let fx = Fixture::new("unload-parent").await;
     let parent = waiting_parent(&fx, 240, false, true).await;
     await_unloaded(&parent).await;
+    assert_eq!(
+        parent.process.server.suspended_waits.lock().await[&parent.sid].deadline,
+        parent.checkpoint.deadline,
+        "the observation deadline wins over the ordinary policy budget"
+    );
     assert_parent_dropped(&fx);
     assert_eq!(
         parent.process.server.semaphore.available_permits(),
@@ -4134,6 +4145,53 @@ async fn in_process_wait_unloads_parent_and_orders_new_turns() {
         [finished_checkpoint(parent.checkpoint)]
     );
     parent.process.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shorter_policy_deadline_is_shared_by_suspension_and_restart() {
+    let mut fx = Fixture::new("wait-policy-deadline").await;
+    fx.wait_policy.timeout = Some(Some(5));
+    let parent = waiting_parent(&fx, 240, false, true).await;
+    await_unloaded(&parent).await;
+    assert_eq!(parent.checkpoint.policy_timeout_seconds, 5);
+    let expected_deadline = parent.checkpoint.checkpointed_at + chrono::Duration::seconds(5);
+    assert_eq!(
+        parent.process.server.suspended_waits.lock().await[&parent.sid].deadline,
+        expected_deadline,
+        "the shorter policy wins on in-process suspension"
+    );
+    assert_eq!(
+        parent.process.server.semaphore.available_permits(),
+        MAX_CONCURRENT_LLM_CALLS,
+        "suspension releases the permit while the child remains pending"
+    );
+    parent.process.server.shutdown().await;
+    drop(parent.process);
+
+    // Downtime consumes the original budget. On restart, even removing the
+    // current policy cannot make the still-pending wait run for 240 seconds.
+    fx.wait_policy.timeout = Some(None);
+    let remaining = (expected_deadline - Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+    let restarted = fx.start().await;
+    await_calls(&restarted.child_mock, 1).await;
+    await_no_processing(&restarted.server, &parent.sid).await;
+    let calls = restarted.child_mock.recorded_calls();
+    assert_eq!(calls.len(), 1, "only the continuation reaches the backend");
+    assert!(wait_result(&calls[0]).contains("Tool timed out after 5 seconds"));
+    assert_eq!(fx.effects.load(Ordering::SeqCst), 1, "no effect replay");
+    assert_eq!(
+        checkpoints(&parent.db).await,
+        [finished_checkpoint(parent.checkpoint)],
+        "the same checkpoint settles without moving either deadline"
+    );
+    assert_eq!(
+        restarted.server.semaphore.available_permits(),
+        MAX_CONCURRENT_LLM_CALLS,
+    );
+    restarted.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
