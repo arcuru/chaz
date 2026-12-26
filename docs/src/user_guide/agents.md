@@ -909,7 +909,7 @@ Each schedule has a **target**: `Pinned` (fire into a specific existing session)
 
 Whichever is hit first retires the schedule. The fire path writes `enabled = false` and `fire_count` to the Agent DB, so the count survives restarts and reloads do not revive a retired row. It reserves a `max_fires` slot before the turn starts; overlapping turns therefore cannot exceed the cap. A failed turn refunds its slot, so the count records successful fires rather than attempts. Retired schedules stay in the DB as disabled rows, and `schedule_list` shows their bounds and `[fired N×]` count.
 
-A schedule whose `Pinned` session is gone, or whose owning agent is no longer a member, self-skips at fire time (logged, not errored) — there is no detach/delete sweep.
+A recurring `Pinned` or `ScopedPinned` schedule skips a fire (logged, not errored) if its target session isn't registered on the daemon handling it. The skip leaves the shared schedule unchanged, even after that daemon closes the session. Another daemon may still have the session open. If you no longer want the rule, disable it with `schedule_modify` (`enabled: false`) or remove it with `/schedule remove`; closing the session does not clean up the rule. One-shot pinned schedules still disable themselves when the target isn't registered.
 
 Fire timing is sleep-until-next, capped at a 5-minute idle wake so a wall-clock jump can't strand a routine. The engine fires due rules within seconds of their scheduled time rather than waiting for a poll interval.
 
