@@ -173,9 +173,9 @@ pub fn service_reconnect_delay(attempt: u32) -> std::time::Duration {
         .min(SERVICE_RECONNECT_MAX)
 }
 
-/// A cheap authenticated read used by long-lived service clients to detect a
-/// dead socket. It does not mutate state and is deliberately separate from
-/// reconnect: callers must tear down their complete application runtime before
+/// A non-mutating metadata round trip checks responsiveness of this service
+/// connection, not login validity. It is deliberately separate from reconnect:
+/// callers must tear down their complete application runtime before
 /// constructing a replacement.
 pub async fn probe_service(instance: &Instance) -> Result<(), ConnectError> {
     let connection = instance.remote_connection().ok_or_else(|| {
