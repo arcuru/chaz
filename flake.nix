@@ -347,7 +347,7 @@
             default = chaz-doc;
           };
 
-          # Coverage group — nix build .#coverage.default produces lcov.info + tarpaulin-report.html in $out
+          # Coverage group — nix build .#coverage.default produces lcov.info in $out
           coverage = {
             default = chaz-coverage;
           };

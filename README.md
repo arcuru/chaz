@@ -35,6 +35,10 @@ just nix full      # full project gate
 
 For a focused test from the current source's compiled archive, see [filtered tests](docs/src/user_guide/getting_started.md#filtered-tests-from-a-compiled-archive).
 
+**Reading results.** In [CI](.github/workflows/ci.yml), a green check may reuse a cached result rather than run tests. Groups labeled “replaying stored derivation log” only repeat stored output; a fresh failure plus its replay is one failure. If the stored log is unavailable, infer no test result from that warning. To compare a first attempt and a retry, match the run/job, tested revision, and test rather than counting failure lines.
+
+`just coverage` produces LCOV and HTML locally; `nix build .#coverage.default` produces only `lcov.info`. In the [weekly coverage workflow](.github/workflows/coverage.yml), building coverage, extracting LCOV, and uploading it are separate steps. A failed build can skip extraction and upload, and an uploader error can leave the job green. Count coverage only when Codecov shows a processed report for the exact tested commit SHA, not on extraction, upload status, or job color alone.
+
 ## Community
 
 - [Matrix room: #chaz:jackson.dev](https://matrix.to/#/#chaz:jackson.dev)
