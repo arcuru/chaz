@@ -11,7 +11,7 @@ pub(super) struct TabLive {
     /// Inspection-only Worker: no composer, steering, settings or runtime registration.
     pub(super) worker_observer: bool,
     pub(super) workers: workers::View,
-    pub(super) jump_call: Option<tool_activity::CallKey>,
+    pub(super) jump_worker_call: Option<chaz_core::session::worker_links::WorkerCallSite>,
     pub(super) jump_reply: Option<String>,
     pub(super) fork_origin: Option<chaz_core::session::forks::Origin>,
     pub(super) covered: Option<eidetica::Snapshot>,

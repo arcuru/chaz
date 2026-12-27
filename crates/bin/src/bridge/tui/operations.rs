@@ -508,14 +508,9 @@ pub(super) fn apply(app: &mut App, completion: Completion) {
                     if tab.scroll_offset == u16::MAX {
                         app.tabs[i].scroll_offset = u16::MAX;
                     }
-                    if let Some(call) = tab.live.jump_call.take() {
-                        workers::focus(&mut app.tabs[i], call);
-                    }
+                    app.tabs[i].live.jump_worker_call = tab.live.jump_worker_call.take();
                     app.set_active_tab(i);
                 } else {
-                    if let Some(call) = tab.live.jump_call.take() {
-                        workers::focus(&mut tab, call);
-                    }
                     app.push_tab(*tab);
                 }
                 app.mode = TuiMode::Chat;

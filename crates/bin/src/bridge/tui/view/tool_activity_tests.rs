@@ -4,7 +4,7 @@ use super::*;
 use crate::bridge::tui::{input, refresh, tool_activity::ToolRow};
 use chaz_core::runtime::{ToolCallRequest, ToolResultOutcome};
 use chaz_core::session::{
-    Session, TurnAttempt, TurnCallIdentity, TurnRequestId, TurnTranscriptMessage,
+    Session, SessionEntry, TurnAttempt, TurnCallIdentity, TurnRequestId, TurnTranscriptMessage,
     TurnTranscriptRecord,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -1589,7 +1589,7 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
     ));
     for expand_all in [false, true] {
         app.active_mut().expand_all = expand_all;
-        super::super::workers::focus(app.active_mut(), key.clone());
+        app.active_mut().live.jump_worker_call = Some(spawn.call.clone());
         draw(&mut app, 120, 35);
         assert!(
             text(&app).contains("Open child · failed"),
@@ -1618,4 +1618,231 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
             assert!(child.width() <= width as usize);
         }
     }
+}
+
+#[tokio::test]
+async fn worker_parent_jump_uses_the_rendered_destination() {
+    use crate::bridge::tui::{operations, presentation, workers};
+    use chaz_core::session::worker_links::{WorkerCallSite, WorkerOrigin, WorkerSpawn};
+
+    let (_instance, server, backend, mut app) = super::list_tests::fixture().await;
+    let parent_id = app.active().session_db_id.clone();
+    let parent_db = app.active().session_db.clone();
+    let mut parent = Session::new(
+        chaz_core::types::ConversationId(parent_id.clone()),
+        parent_db.clone(),
+    )
+    .await;
+    let attempt = parent
+        .start_turn_attempt(TurnRequestId::parse("worker-parent-jump"))
+        .await
+        .unwrap();
+    append(
+        &parent,
+        record(
+            &attempt,
+            0,
+            TurnTranscriptMessage::ModelResponse {
+                model_sequence: 1,
+                content: None,
+                tool_calls: ["NEIGHBOR-ROW", "EXACT-SPAWN-ROW"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, task)| ToolCallRequest {
+                        id: format!("spawn-{i}"),
+                        name: "spawn_worker".into(),
+                        arguments: format!(r#"{{"name":"helper","task":"{task}"}}"#),
+                    })
+                    .collect(),
+                provider_extra: Default::default(),
+                metadata: None,
+                terminal: false,
+            },
+        ),
+    )
+    .await;
+    for _ in 0..12 {
+        parent
+            .add_entry(entry("chaz", "PARENT-TAIL", EntryType::Message))
+            .await
+            .unwrap();
+    }
+    let (child_id, child_db) = server
+        .registry()
+        .create_child_session(&parent_id, Some("spawn:parent-jump"))
+        .await
+        .unwrap();
+    let directive_id = Session::new(child_id.clone(), child_db.clone())
+        .await
+        .add_entry(entry("chaz", "child directive", EntryType::Directive))
+        .await
+        .unwrap();
+    let spawn = WorkerSpawn {
+        version: 1,
+        spawn_id: "parent-jump".into(),
+        child_session_id: child_id.0.clone(),
+        directive_id,
+        call: WorkerCallSite {
+            request_id: attempt.request_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            execution_id: None,
+            agent: "chaz".into(),
+            model_sequence: 1,
+            call_index: 1,
+            call_id: "spawn-1".into(),
+        },
+    };
+    let txn = child_db.new_transaction().await.unwrap();
+    txn.get_store::<Table<WorkerOrigin>>("worker_origin_v1")
+        .await
+        .unwrap()
+        .set(
+            "origin",
+            WorkerOrigin {
+                version: 1,
+                parent_session_id: parent_id.clone(),
+                spawn_id: spawn.spawn_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let txn = parent_db.new_transaction().await.unwrap();
+    txn.get_store::<Table<WorkerSpawn>>("worker_spawns_v1")
+        .await
+        .unwrap()
+        .set(&spawn.spawn_id, spawn.clone())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    reload(&mut app).await;
+    let row = app
+        .active()
+        .entries
+        .iter()
+        .position(|e| e.entry_type == EntryType::ToolCall && e.content.contains("EXACT-SPAWN-ROW"))
+        .unwrap();
+    let exact = app.active().live.entry_ids[row].clone().unwrap();
+    let exact_entry = app.active().entries[row].clone();
+    let (notify, _wake) = presentation::channel();
+    let child = workers::open_tab(&server, &backend, &child_id.0, notify.clone())
+        .await
+        .unwrap();
+    let mut warm = app.tabs.pop();
+    let mut app = App::new(Default::default(), child);
+    let mut observed = Vec::new();
+    for (label, warm_open, hide_anchor, should_jump) in [
+        ("cold match", false, false, true),
+        ("warm match", true, false, true),
+        ("warm missing painted row", true, true, false),
+        ("warm match despite cold miss", true, false, true),
+        ("cold miss with neighbor", false, false, false),
+        ("warm miss despite cold match", true, false, false),
+    ] {
+        if label == "warm match despite cold miss" {
+            // Keep the native call and link verifiable even when the new
+            // observer cannot project it: only its presentation row is absent.
+            let txn = parent_db.new_transaction().await.unwrap();
+            txn.get_store::<Table<SessionEntry>>("entries")
+                .await
+                .unwrap()
+                .delete(&exact)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+        let warm_incarnation = if warm_open {
+            let mut tab = warm.take().unwrap();
+            tab.scroll_offset = 0;
+            tab.live.entry_ids[row] = (!hide_anchor).then(|| exact.clone());
+            tab.touch_transcript();
+            app.push_tab(tab);
+            app.input = "warm parent draft".into();
+            app.cursor = app.input.len();
+            let incarnation = app.active().live.incarnation;
+            if label == "warm miss despite cold match" {
+                reload(&mut app).await;
+                let txn = parent_db.new_transaction().await.unwrap();
+                txn.get_store::<Table<SessionEntry>>("entries")
+                    .await
+                    .unwrap()
+                    .set(&exact, exact_entry.clone())
+                    .await
+                    .unwrap();
+                txn.commit().await.unwrap();
+            }
+            app.set_active_tab(0);
+            Some(incarnation)
+        } else {
+            None
+        };
+        workers::navigate(
+            &mut app,
+            &server,
+            &backend,
+            &notify,
+            workers::Destination::Parent(spawn.clone()),
+        );
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), app.operations.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        operations::apply(&mut app, done);
+        assert_eq!(app.active().session_db_id, parent_id);
+        assert_eq!(app.active().live.worker_observer, !warm_open);
+        assert_eq!(app.tabs.len(), 2);
+        let terminal = draw(&mut app, 110, 18);
+        if let Some(incarnation) = warm_incarnation {
+            assert_eq!(app.active().live.incarnation, incarnation);
+            assert_eq!(app.cursor, "warm parent draft".len());
+            assert!(find_fragment(&terminal, "warm parent draft").is_some());
+        } else {
+            assert!(find_fragment(&terminal, "Worker transcript").is_some());
+        }
+        let screen = rows(&terminal, 0, 18);
+        println!(
+            "{label} (offset {}):\n{}",
+            app.active().scroll_offset,
+            screen.join("\n")
+        );
+        let first_transcript_row = if warm_open { 2 } else { 4 };
+        let jump = screen[first_transcript_row].contains("[e0.1→?]")
+            && screen[first_transcript_row + 1].contains("EXACT-SPAWN-ROW");
+        let notice = find_fragment(&terminal, "exact spawning item unavailable").is_some();
+        let stayed_at_tail =
+            app.active().scroll_offset == 0 && find_fragment(&terminal, "PARENT-TAIL").is_some();
+        observed.push((label, jump, notice, stayed_at_tail, should_jump));
+        app.set_active_tab(0);
+        let finished = app.tabs.pop().unwrap();
+        if warm_open {
+            warm = Some(finished);
+        }
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, jump, notice, tail, expected)| jump == expected
+                && notice != expected
+                && tail != expected),
+        "rendered (case, exact jump, missing-anchor notice, stayed at tail, expect jump): {observed:?}"
+    );
+    workers::navigate(
+        &mut app,
+        &server,
+        &backend,
+        &notify,
+        workers::Destination::Parent(spawn),
+    );
+    app.mode = TuiMode::SessionPicker;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(10), app.operations.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    operations::apply(&mut app, done);
+    assert_eq!(app.mode, TuiMode::SessionPicker);
+    assert_eq!(app.active().session_db_id, child_id.0);
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!server.is_watching_session(&parent_id).await);
+    assert!(server.runtime_owner_of(&parent_id).is_none());
+    assert!(server.runtime_owner_of(&child_id.0).is_none());
 }
