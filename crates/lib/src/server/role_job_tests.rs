@@ -1,4 +1,4 @@
-//! Direct jobs pin their target's Role instructions, not its individual configuration.
+//! Durable jobs pin their target's Role instructions, not its individual configuration.
 
 use super::{MAX_CONCURRENT_LLM_CALLS, Server};
 use crate::agent::AgentRegistry;
@@ -31,6 +31,7 @@ const SAME_NAME_ROLE: &str = "different-role-with-the-same-name";
 const LEGACY_ROLE: &str = "legacy-session-role-metadata";
 const LIVE_SKILL: &str = "alpha-live-skill-catalog-marker";
 const HISTORICAL_TASK: &str = "Run the already accepted unbound review";
+const LOST_ACK_TASK: &str = "Reconcile the pre-restart Role job";
 const INVALID_PIN_TASK: &str = "Review after the accepted pin becomes invalid";
 const DONE: &str = "fixture job finished";
 
@@ -227,6 +228,235 @@ async fn assert_dispatch(
 }
 
 #[tokio::test]
+async fn explicit_role_jobs_pin_order_and_recheck_on_adoption() -> anyhow::Result<()> {
+    use crate::session::execution::ordered_starts;
+    use crate::session::jobs::{PinnedTargetKind, read_job_rejection};
+
+    const PARENT: &str = "dispatcher";
+    let dir = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("route.db").display()
+    );
+    let (instance, mut user) = Box::pin(Instance::create_backend(
+        Box::new(Sqlite::connect(&url).await?),
+        NewAccount::with_password("explicit-role-jobs", PASSWORD),
+    ))
+    .await?;
+    for (name, addendum) in [(A, ADDENDUM_A), (B, ADDENDUM_B), (PARENT, "")] {
+        Box::pin(create_agent_db(
+            &mut user,
+            name,
+            &AgentDbConfig {
+                system_prompt: addendum.into(),
+                model: Some("test-model".into()),
+                tools: Some(Vec::new()),
+                max_spawn_depth: Some(2),
+                ..Default::default()
+            },
+            &AgentMeta::default(),
+        ))
+        .await?;
+    }
+    // The Role name intentionally collides with the direct target below.
+    let (role, key) = Box::pin(RoleDb::create(&mut user, B, R1)).await?;
+    let revision = role.read(None).await?.revision;
+    let role_id = role.id().to_string();
+    let (server, mock) = Box::pin(boot(instance, user)).await?;
+    let a = server.agent_index().find_by_name(A).unwrap().db_id;
+    let b = server.agent_index().find_by_name(B).unwrap().db_id;
+    server
+        .role_routes
+        .set(std::collections::HashMap::from([
+            (role_id.clone(), vec![a.to_string(), b.to_string()]),
+            (a.to_string(), vec![a.to_string(), a.to_string()]),
+            (b.to_string(), vec![a.to_string(), "beta".into()]),
+        ]))
+        .unwrap();
+    for agent in [&a, &b] {
+        Box::pin(server.bind_role(agent, role.id(), &revision, &key)).await?;
+        Box::pin(server.set_role_routing(agent, true)).await?;
+    }
+    let parent_id = parent(&server, PARENT).await;
+    let initial = server.registry().list_sessions().await?.len();
+    for (address, reason) in [
+        (&parent_id, "missing Role preference"),
+        (&a.to_string(), "duplicate Agent"),
+        (&b.to_string(), "invalid Agent DB ID"),
+    ] {
+        let error = Box::pin(server.submit_role_job(&parent_id, address, "invalid order"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    // A is unknown, then known but denied admission. Neither case can
+    // fall through to B even though it could handle this job.
+    server.mark_hosted_indices_complete();
+    let alpha = server.agent_index().find_by_id(&a).unwrap();
+    server.agent_index().unregister(&a);
+    let unknown = Box::pin(server.submit_role_job(&parent_id, &role_id, "unknown"))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.to_string(), "Role candidate not hosted");
+    server.agent_index().register(alpha);
+    for depth in [0, 2] {
+        Box::pin(server.update_agent_config(&a, false, false, |cfg| {
+            cfg.max_spawn_depth = Some(depth);
+            Ok(())
+        }))
+        .await?;
+        if depth == 0 {
+            let denied = Box::pin(server.submit_role_job(&parent_id, &role_id, "denied"))
+                .await
+                .unwrap_err();
+            assert_eq!(denied.to_string(), "spawn depth exceeds Agent ceiling");
+        }
+    }
+    assert_eq!(server.registry().list_sessions().await?.len(), initial);
+
+    // Exercise the actual tool on a persisted parent turn, including the
+    // individual alias when an Agent and a Role have the same name.
+    use crate::tool::Tool;
+    let (sid, db) = server.registry().open_session(&parent_id).await?;
+    let mut session = Session::new(sid, db).await;
+    let turn = session
+        .add_entry(crate::session::SessionEntry {
+            sender: PARENT.into(),
+            content: "dispatch".into(),
+            timestamp: chrono::Utc::now(),
+            entry_type: crate::session::EntryType::Ack,
+            metadata: None,
+            routing: None,
+        })
+        .await?;
+    let mut ctx = crate::test_support::tool_context(
+        Arc::new(tokio::sync::Mutex::new(session)),
+        server.tools.clone(),
+    );
+    ctx.turn_request_id = Some(turn);
+    let tool = crate::tools::SpawnAgent {
+        server: Default::default(),
+    };
+    tool.server.set(server.clone());
+    for (kind, target, agent, addendum, task) in [
+        (PinnedTargetKind::Role, A, &a, ADDENDUM_A, "First eligible"),
+        (PinnedTargetKind::Direct, B, &b, ADDENDUM_B, "Direct beta"),
+        (
+            PinnedTargetKind::Role,
+            B,
+            &b,
+            ADDENDUM_B,
+            "Skip opted-out alpha",
+        ),
+    ] {
+        if kind == PinnedTargetKind::Role && target == B {
+            Box::pin(server.set_role_routing(&a, false)).await?;
+        }
+        let args = if kind == PinnedTargetKind::Role {
+            serde_json::json!({"role_ref": role_id, "task": task})
+        } else {
+            serde_json::json!({"agent": target, "task": task})
+        };
+        let response: serde_json::Value =
+            serde_json::from_str(&tool.execute(args, &ctx).await.unwrap())?;
+        assert_eq!(response["state"], "pending");
+        let id = response["session_db_id"].as_str().unwrap();
+        Box::pin(assert_dispatch(&server, &mock, id, task, &[addendum, R1])).await;
+        let (_, child) = server.registry().open_session(id).await?;
+        let accepted = read_accepted_job(&child).await?.expect("accepted job");
+        assert_eq!(accepted.parent_id, parent_id);
+        let pin = accepted.pin.expect("bound target pin");
+        assert_eq!(pin.target_kind, kind);
+        assert_eq!(pin.agent_id, agent.to_string());
+        assert_eq!(pin.role.role_id, role_id);
+        assert_eq!(pin.role.revision, revision);
+        assert_eq!(ordered_starts(&child).await?.len(), 1);
+    }
+
+    Box::pin(server.set_role_routing(&b, false)).await?;
+    let published = server.registry().list_sessions().await?.len();
+    assert_eq!(
+        Box::pin(server.submit_role_job(&parent_id, &role_id, "No eligible Agent"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "no eligible Role candidate"
+    );
+    assert_eq!(server.registry().list_sessions().await?.len(), published);
+
+    Box::pin(server.set_role_routing(&b, true)).await?;
+    let races = [
+        "Forged direct",
+        "New earlier match",
+        "Pending opt-out",
+        "Pending adoption",
+        "Pending retirement",
+    ];
+    let second = role.publish(&revision, R2).await?;
+    for task in races {
+        let prefer_a = task != "New earlier match";
+        Box::pin(server.set_role_routing(&a, prefer_a)).await?;
+        let id = Box::pin(server.submit_role_job(&parent_id, &role_id, task)).await?;
+        let (_, child) = server.registry().open_session(&id).await?;
+        let request = SessionRegistry::read_job_request(&child).await?;
+        let pin = request.pin.expect("pending Role pin");
+        assert_eq!(pin.target_kind, PinnedTargetKind::Role);
+        assert_eq!(pin.agent_id, if prefer_a { &a } else { &b }.to_string());
+        assert_eq!(server.job_status(&id).await?.state, JobState::Pending);
+
+        match task {
+            "Forged direct" => {
+                // Direct dispatch to A would be legal, but this was not one.
+                let txn = child.new_transaction().await?;
+                let store = txn.get_store::<DocStore>("job_request").await?;
+                let mut record = store
+                    .get_all()
+                    .await?
+                    .get("v2")
+                    .unwrap()
+                    .as_doc()
+                    .unwrap()
+                    .clone();
+                let mut forged = pin;
+                forged.target_kind = PinnedTargetKind::Direct;
+                record.set("pin", serde_json::to_string(&forged)?);
+                store.set_node("v2", record).await?;
+                txn.commit().await?;
+            }
+            "New earlier match" => {
+                Box::pin(server.set_role_routing(&a, true)).await?;
+            }
+            "Pending opt-out" => {
+                Box::pin(server.set_role_routing(&a, false)).await?;
+            }
+            "Pending adoption" => {
+                Box::pin(server.bind_role(&a, role.id(), &second, &key)).await?;
+            }
+            _ => role.retire(&second).await?,
+        }
+        for _ in 0..2 {
+            assert!(Box::pin(server.adopt_indexed_job(&id)).await?);
+        }
+        assert!(read_job_rejection(&child).await?.is_some(), "{task}");
+        assert!(read_accepted_job(&child).await?.is_none(), "{task}");
+        assert!(
+            crate::session::try_read_meta_from_db(&child)
+                .await?
+                .agents
+                .is_empty()
+        );
+        assert!(ordered_starts(&child).await?.is_empty(), "{task}");
+    }
+    server.shutdown().await;
+    assert_eq!(mock.recorded_calls().len(), 3);
+    assert_eq!(
+        server.registry().list_sessions().await?.len(),
+        published + races.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_bound_direct_job_refreshes_individual_config_after_capacity() -> anyhow::Result<()>
 {
     const OLD_MODEL: &str = "alpha-original-model";
@@ -406,7 +636,7 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
             // before constructing any of the new executor's resources.
             let root = role.id().clone();
             let owner = instance.clone();
-            let (old_id, old_acceptance, historical_id, invalid_id, parent_a, parent_b, reader) =
+            let (old_id, old_acceptance, historical_id, invalid_id, routed_id, parents, reader) =
                 tokio::spawn(async move {
                     let (server, mock) = Box::pin(boot(owner, user)).await?;
                     let a = server.agent_index().find_by_name(A).unwrap().db_id;
@@ -472,6 +702,41 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
                         server.job_status(&invalid_id).await?.state,
                         JobState::Queued
                     );
+                    // Lose the response *after* the catalog commit. Reconcile
+                    // just the returned handle, without a second submission.
+                    server
+                        .role_routes
+                        .set(std::collections::HashMap::from([(
+                            role.id().to_string(),
+                            vec![a.to_string(), b.to_string()],
+                        )]))
+                        .unwrap();
+                    for id in [&a, &b] {
+                        server.set_role_routing(id, true).await?;
+                    }
+                    let before = server.registry().list_sessions().await?;
+                    server
+                        .lose_publication_ack
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let error = Box::pin(server.submit_role_job(
+                        &parent_b,
+                        &role.id().to_string(),
+                        LOST_ACK_TASK,
+                    ))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                    let mut after = server.registry().list_sessions().await?;
+                    after.retain(|row| {
+                        !before
+                            .iter()
+                            .any(|old| old.session_db_id == row.session_db_id)
+                    });
+                    assert_eq!(after.len(), 1);
+                    let routed_id = after.pop().unwrap().session_db_id;
+                    assert!(error.contains("outcome uncertain") && error.contains(&routed_id));
+                    assert!(server.adopt_indexed_job(&routed_id).await?);
+                    assert_eq!(server.job_status(&routed_id).await?.state, JobState::Queued);
                     let second = role.publish(&first, R2).await?;
                     server.bind_role(&a, role.id(), &second, &reader).await?;
                     role.retire(&second).await?;
@@ -505,13 +770,14 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
                         accepted,
                         historical_id,
                         invalid_id,
-                        parent_a,
-                        parent_b,
+                        routed_id,
+                        (parent_a, parent_b),
                         reader,
                     ))
                 })
                 .await??;
 
+            let (parent_a, parent_b) = parents;
             // Restart Chaz, not the storage owner. No Server, index, registry,
             // AccountSession or model mock is reused on the second boot.
             let user = instance.login_account("role-jobs", PASSWORD).await?;
@@ -593,6 +859,33 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
             let (_, child) = server.registry().open_session(&old_id).await?;
             assert_eq!(read_accepted_job(&child).await?, Some(old_acceptance));
 
+            // No routes on the restarted Server. A is now unbound and the
+            // Role retired; neither condition rewrites the accepted choice.
+            let count = server.registry().list_sessions().await?.len();
+            assert_dispatch(
+                &server,
+                &mock,
+                &routed_id,
+                LOST_ACK_TASK,
+                &[ADDENDUM_A, R1, LIVE_SKILL],
+            )
+            .await;
+            let (_, routed) = server.registry().open_session(&routed_id).await?;
+            let pin = read_accepted_job(&routed).await?.unwrap().pin.unwrap();
+            assert_eq!(
+                pin.target_kind,
+                crate::session::jobs::PinnedTargetKind::Role
+            );
+            assert_eq!(pin.agent_id, a.to_string());
+            assert!(server.adopt_indexed_job(&routed_id).await?);
+            assert_eq!(
+                crate::session::execution::ordered_starts(&routed)
+                    .await?
+                    .len(),
+                1
+            );
+            assert_eq!(server.registry().list_sessions().await?.len(), count);
+
             let task = "Review after alpha unbound the Role";
             let id = server.submit_agent_job(&parent_b, A, task).await?;
             assert_dispatch(&server, &mock, &id, task, &[ADDENDUM_A, LIVE_SKILL]).await;
@@ -612,6 +905,7 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
             txn.get_settings()?.revoke_auth_key(&reader).await?;
             txn.commit().await?;
             assert!(server.validate_accepted_job(&child).await.is_err());
+            assert!(server.validate_accepted_job(&routed).await.is_err());
             let denied = server
                 .submit_agent_job(&parent_a, B, "reader revoked")
                 .await?;

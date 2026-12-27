@@ -338,6 +338,14 @@ Walkthrough: a request queued behind a compacting turn.
 
 ### spawn_agent
 
+Supply `task` and exactly one of these selectors. `context` is optional.
+
+| Selector    | Target                                                                 |
+| ----------- | ---------------------------------------------------------------------- |
+| `agent_ref` | A locally hosted Agent by display name or DB ID.                       |
+| `agent`     | Legacy alias for `agent_ref`.                                          |
+| `role_ref`  | Full Role DB ID, resolved using the configured order and Agent opt-in. |
+
 For both spawn tools, optional `output_schema` requests a single JSON object submitted through [`finish`](#finish), not an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for the walkthrough.
 
 | Field or result  | Meaning                                                                                                                          |
@@ -359,6 +367,18 @@ Creates one child session DB with its Directive, publishes its ID to the watched
   "context": "Optional background"
 }
 ```
+
+#### Walkthrough: submit a job by Role
+
+1. On upgraded submitter and executor processes, configure the same [`role_routes`](configuration.md#role_routes) order for an active Reviewer Role: Alpha first, then Beta. Bind both Agents to the Role. Leave Alpha opted out and opt Beta in with `Server::set_role_routing`.
+2. Call `spawn_agent` with `{"role_ref":"<full Reviewer Role DB ID>","task":"Check the examples"}`. Alpha is skipped because it is opted out, and Beta is selected. The tool returns `{"session_db_id":"<child DB ID>","state":"pending"}`. Keep the handle and use `job_status` or `job_wait` to see whether the executor accepts the job and how it ends.
+3. After that job is accepted, opt Beta out and submit a **new** request with the same Role. With both Agents opted out, the tool returns:
+
+   ```text
+   Job submission failed: no eligible Role candidate
+   ```
+
+4. To recover from that explicit refusal, opt Beta back in and submit the new request again. The first accepted job is unaffected. If acceptance rejects a pending job, inspect its status to learn why. If you cannot tell whether a job was accepted, inspect the original handle instead of submitting again; if no handle was returned, check the session catalog first.
 
 ### finish
 

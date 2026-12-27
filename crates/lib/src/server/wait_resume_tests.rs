@@ -2032,7 +2032,7 @@ async fn crash_job_parent(
             .bind_role(&fx.agent.db_id, role.id(), &revision, &key)
             .await
             .unwrap();
-        Some(crate::session::jobs::DirectPin::new(
+        Some(crate::session::jobs::JobPin::direct(
             fx.agent.db_id.to_string(),
             crate::role_db::RolePin {
                 role_id: role.id().to_string(),

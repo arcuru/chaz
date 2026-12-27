@@ -525,7 +525,7 @@ Session protected policy is not stored in this catalog.
 
 A Role stores common instructions. It cannot run, receive messages, grant access or register an Agent. Its identity is the database root, even when two Roles share a display name. Keep the root and the selected native public key together. The display name appears in database metadata; keep instructions out of it.
 
-The operator interface is the `chaz_core::role_db::RoleDb` library API with an authenticated Eidetica account. There is no model tool, automatic creation on lookup, or connection to the legacy `/role` session command. Existing Agents and jobs need no migration. Older readers that skip unknown entity kinds do not discover Roles as Agents.
+The operator interface is the `chaz_core::role_db::RoleDb` library API with an authenticated Eidetica account. No model tool manages Role definitions, and lookups do not create them. Existing Agents and jobs need no migration. Older readers that skip unknown entity kinds do not discover Roles as Agents.
 
 | Operation                                       | Effect                                                                                                                    |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -567,7 +567,7 @@ These are operator methods on `Server`, not model tools. Use DB roots, not displ
 | Operation                                            | Effect                                                                                                                                     |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `bind_role(agent_id, role_id, revision, reader_key)` | Bind or explicitly adopt with Agent Write and active Role Read. Select an account-held public key. A new Role starts opted out.            |
-| `set_role_routing(agent_id, enabled)`                | With Agent Write, record consent only. There is no Role-addressed dispatch.                                                                |
+| `set_role_routing(agent_id, enabled)`                | With Agent Write, opt the bound Agent in or out of Role-addressed jobs. Does not change direct submissions or grant access.                |
 | `unbind_role(agent_id)`                              | With Agent Write, remove the common layer for future work. Does not require Role access.                                                   |
 | `agent_db.read_config().await?.role_binding`         | Inspect the adopted pin and routing consent. Compare `binding.pin().revision` with `role.read(None).await?.current` to find newer content. |
 
@@ -580,6 +580,16 @@ Publishing does not update Agents. A direct job records the Agent DB ID and exac
 3. Retire the Role. Trying to adopt `r2` on Beta now returns `Role retired`. Direct jobs to Beta still use its existing revision. To stop using it for new work, call `server.unbind_role(&beta).await?`. Keep the reader key available for accepted work.
 
 **Upgrade readers first.** Before binding, upgrade all config readers, writers, job submitters, executors and observers together. Exclude older peers and offline writers that could reconnect: they cannot safely process bound config or jobs. To roll back, stop submissions, drain outstanding assignments on upgraded executors, unbind every Agent and verify the synchronized configs. Keep an upgraded reader for retained bound history and keep those sessions away from older writers. Downgrading binaries does not convert persisted records.
+
+## Sending a job to a Role
+
+A Role address selects one local Agent, not a new participant or a pool of executors. Set the order in [`role_routes`](configuration.md#role_routes), bind each intended Agent to the Role, and opt it in with `Server::set_role_routing`. For native submission, use `Server::submit_role_job(parent_id, role_ref, task)` with the full Role DB ID. In a tool call, use [`spawn_agent` with `role_ref`](tools.md#spawn_agent).
+
+Selection requires an active, readable Role. Chaz checks candidates in order, skipping only Agents known not to be bound to that Role or known to be opted out. A missing or empty order, a duplicate Agent ID, an unavailable check, or an admission failure stops the request rather than falling through to another Agent.
+
+At acceptance the executor checks again that the Role is active and readable and that the pinned Agent is still the first eligible candidate. If the selection or pin no longer matches, it rejects the original job; it does not substitute another Agent. Once accepted, the same pin rules as for direct jobs apply: the job keeps its Agent and exact Role revision, even if the route changes or the Role is retired. Lost access or unreadable pinned instructions still stop execution. If the outcome is uncertain, inspect the original job handle rather than resubmitting.
+
+See [the Role job walkthrough](tools.md#walkthrough-submit-a-job-by-role) for selection, failure, and recovery.
 
 ## Provider identity and setup intent
 
@@ -860,7 +870,7 @@ WARNING: revoked key was the home peer for 2 session(s): s_001, s_002. Their nex
 
 ### Agent-job placement
 
-`spawn_agent` submits only to an Agent hosted on the local executor with the same Agent/home identity. It does not delegate to another peer or provide automatic failover. Same-login local clients with session DB access can submit and observe a job by its handle; client-role Chaz cannot admit or run one.
+Whether addressed directly or [by Role](#sending-a-job-to-a-role), `spawn_agent` submits only to an Agent hosted on the local executor with the same Agent/home identity. It does not delegate to another peer or provide automatic failover. Same-login local clients with session DB access can submit and observe a job by its handle; client-role Chaz cannot admit or run one.
 
 ### Migrating pre-existing co-owned setups
 
@@ -1141,7 +1151,7 @@ A child cannot widen its parent's tool authority. Agent jobs exclude `spawn_work
 Worker scoping replaces the previous cross-Agent `can_spawn` permission system:
 
 - A Worker is invocable iff it's declared under the calling Agent's `workers:` list. There is no global Worker registry.
-- A peer Agent is invocable via `spawn_agent` iff it's hosted on the local peer's agent index. There is no `allowed_callers` gate any more.
+- `spawn_agent` targets locally hosted Agents. Role addresses also require a configured order, a matching binding, and explicit opt-in. There is no `allowed_callers` gate.
 
 Spawn depth is bounded by the call-depth cap (a hard recursion limit), set by `max_spawn_depth` (default 10): an Agent's value is the depth ceiling for its sessions, and a Worker's resolved `max_spawn_depth` (template → preset → inline override) is the ceiling for that Worker's child session. `spawn_agent` targets are further limited by the lower of the caller's and target's ceilings. None of these values limit how many tool calls a turn makes; see [How a turn ends](#how-a-turn-ends).
 
@@ -1176,7 +1186,7 @@ Presets are available to Worker templates; spawn depth, tools, `model` and `role
 
 ## Agent jobs: submit and observe
 
-`spawn_agent` creates a child session DB with one Directive, then returns its ID after catalog publication. The executor validates and accepts that same DB later. It accepts a locally hosted `agent_ref` (display name or DB ID), `task`, and optional `context`; the legacy `agent` name is also accepted. It does not accept `async`, preset, model, workspace, narrow, or private options. Broad local scope is required; this is not an OS sandbox. Same-login clients are trusted, not isolated from one another.
+`spawn_agent` creates a child session DB with one Directive, then returns its ID after catalog publication. The executor validates and accepts that same DB later. Supply `task` and exactly one [target selector](tools.md#spawn_agent): `agent_ref`, legacy `agent`, or `role_ref`. It does not accept `async`, preset, model, workspace, narrow, or private options. Broad local scope is required; this is not an OS sandbox. Same-login clients are trusted, not isolated from one another.
 
 ```json
 {

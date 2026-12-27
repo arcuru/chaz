@@ -1,6 +1,7 @@
 use crate::output_contract;
 use crate::tool::{ApprovalRequirement, RiskLevel, Tool, ToolContext, ToolDescriptor, ToolPolicy};
-use serde_json::Value;
+use eidetica::entry::ID;
+use serde_json::{Map, Value};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -10,11 +11,39 @@ pub struct SpawnAgent {
     pub server: crate::instance::ServerSlot,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SpawnTarget<'a> {
+    Agent(&'a str),
+    Role(&'a str),
+}
+
+fn parse_target(args: &Map<String, Value>) -> Result<SpawnTarget<'_>, String> {
+    match (
+        args.get("agent_ref"),
+        args.get("agent"),
+        args.get("role_ref"),
+    ) {
+        (Some(value), None, None) | (None, Some(value), None) => value
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(SpawnTarget::Agent)
+            .ok_or_else(|| "Missing 'agent_ref' argument".to_string()),
+        (None, None, Some(value)) => value
+            .as_str()
+            .filter(|value| {
+                ID::parse(value).is_ok_and(|id| !id.is_empty() && id.to_string() == *value)
+            })
+            .map(SpawnTarget::Role)
+            .ok_or_else(|| "'role_ref' must be a full canonical nonempty Role DB ID".to_string()),
+        _ => Err("Provide exactly one of 'agent_ref', 'agent', or 'role_ref'".to_string()),
+    }
+}
+
 impl Tool for SpawnAgent {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "spawn_agent".to_string(),
-            description: "Submit a durable local Agent job and return its session DB handle immediately. Use job_status or job_wait to observe completion. No worktree/private scope or per-call model overrides in this version.".to_string(),
+            description: "Submit a durable local job and return its session DB handle immediately. Provide exactly one of agent_ref, its legacy alias agent, or role_ref. Use job_status or job_wait to observe completion. No worktree/private scope or per-call model overrides in this version.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -23,16 +52,24 @@ impl Tool for SpawnAgent {
                         "type": "string",
                         "description": "Target Agent display name or DB ID hosted on this executor."
                     },
+                    "agent": {
+                        "type": "string",
+                        "description": "Legacy alias for agent_ref; use only if neither agent_ref nor role_ref is set."
+                    },
+                    "role_ref": {
+                        "type": "string",
+                        "description": "Full canonical Role DB ID, not a display name."
+                    },
                     "task": {
                         "type": "string",
-                        "description": "Work to submit to the target Agent."
+                        "description": "Work to submit to the selected Agent or Role."
                     },
                     "context": {
                         "type": "string",
                         "description": "Optional background appended to the task."
                     }
                 },
-                "required": ["agent_ref", "task"],
+                "required": ["task"],
                 "additionalProperties": false
             }),
         }
@@ -70,7 +107,7 @@ impl Tool for SpawnAgent {
             if let Some(unknown) = args.keys().find(|key| {
                 !matches!(
                     key.as_str(),
-                    "agent_ref" | "agent" | "task" | "context" | "output_schema"
+                    "agent_ref" | "agent" | "role_ref" | "task" | "context" | "output_schema"
                 )
             }) {
                 return Err(format!(
@@ -78,12 +115,7 @@ impl Tool for SpawnAgent {
                 )
                 .into());
             }
-            let agent_ref = args
-                .get("agent_ref")
-                .or_else(|| args.get("agent"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| "Missing 'agent_ref' argument".to_string())?;
+            let target = parse_target(args)?;
             let task = args
                 .get("task")
                 .and_then(Value::as_str)
@@ -109,15 +141,29 @@ impl Tool for SpawnAgent {
                     .ok_or_else(|| "parent turn is not persisted".to_string())?;
                 session.database().root_id().to_string()
             };
-            let session_db_id = server
-                .submit_agent_job_with_contract(
-                    &parent_id,
-                    agent_ref,
-                    &directive,
-                    contract.as_ref(),
-                )
-                .await
-                .map_err(|error| format!("Job submission failed: {error}"))?;
+            let session_db_id = match target {
+                SpawnTarget::Agent(agent_ref) => {
+                    server
+                        .submit_agent_job_with_contract(
+                            &parent_id,
+                            agent_ref,
+                            &directive,
+                            contract.as_ref(),
+                        )
+                        .await
+                }
+                SpawnTarget::Role(role_ref) => {
+                    server
+                        .submit_role_job_with_contract(
+                            &parent_id,
+                            role_ref,
+                            &directive,
+                            contract.as_ref(),
+                        )
+                        .await
+                }
+            }
+            .map_err(|error| format!("Job submission failed: {error}"))?;
             Ok(serde_json::json!({
                 "session_db_id": session_db_id,
                 "state": "pending"
@@ -132,7 +178,10 @@ mod tests {
     use super::*;
     use crate::test_support::{fresh_session, tool_context};
     use crate::tool::ToolRegistry;
+    use serde_json::json;
     use std::sync::Arc;
+
+    const FULL_DB_ID: &str = "bafyreibog4r3zw5d53sv5u72tms2vz5ye5eudvmqc7tfpn2bjfyebqtqzm";
 
     #[tokio::test]
     async fn descriptor_advertises_immediate_job_submission() {
@@ -141,11 +190,72 @@ mod tests {
         };
         let descriptor = tool.descriptor();
         assert_eq!(descriptor.name, "spawn_agent");
-        assert_eq!(
-            descriptor.parameters["required"],
-            serde_json::json!(["agent_ref", "task"])
-        );
+        assert_eq!(descriptor.parameters["required"], json!(["task"]));
         assert_eq!(descriptor.parameters["additionalProperties"], false);
+        assert!(descriptor.parameters.get("oneOf").is_none());
+        for selector in ["agent_ref", "agent", "role_ref"] {
+            assert_eq!(
+                descriptor.parameters["properties"][selector]["type"],
+                "string"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_each_selector_on_its_own() {
+        for (args, expected) in [
+            (
+                json!({"agent_ref": "researcher"}),
+                SpawnTarget::Agent("researcher"),
+            ),
+            (
+                json!({"agent": "researcher"}),
+                SpawnTarget::Agent("researcher"),
+            ),
+            (
+                json!({"agent_ref": FULL_DB_ID}),
+                SpawnTarget::Agent(FULL_DB_ID),
+            ),
+            (
+                json!({"role_ref": FULL_DB_ID}),
+                SpawnTarget::Role(FULL_DB_ID),
+            ),
+        ] {
+            assert_eq!(parse_target(args.as_object().unwrap()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_mixed_selectors_even_when_null() {
+        for args in [
+            json!({}),
+            json!({"agent_ref": "researcher", "agent": "researcher"}),
+            json!({"agent_ref": "researcher", "agent": null}),
+            json!({"agent_ref": null, "role_ref": FULL_DB_ID}),
+            json!({"agent": "researcher", "role_ref": null}),
+            json!({"agent_ref": null, "agent": null, "role_ref": null}),
+        ] {
+            let error = parse_target(args.as_object().unwrap()).unwrap_err();
+            assert!(error.contains("exactly one"), "{args}: {error}");
+        }
+    }
+
+    #[test]
+    fn role_selector_requires_a_full_canonical_db_id() {
+        for role_ref in [
+            Value::Null,
+            json!(123),
+            json!(""),
+            json!("researcher"),
+            json!(&FULL_DB_ID[..12]),
+            json!(FULL_DB_ID.to_uppercase()),
+            json!(format!(" {FULL_DB_ID}")),
+            json!(ID::default().to_string()),
+        ] {
+            let args = json!({"role_ref": role_ref});
+            let error = parse_target(args.as_object().unwrap()).unwrap_err();
+            assert!(error.contains("Role DB ID"), "{args}: {error}");
+        }
     }
 
     #[tokio::test]
