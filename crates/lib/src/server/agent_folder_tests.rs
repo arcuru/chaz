@@ -758,7 +758,7 @@ async fn folder_failures_preserve_active_state_and_committed_projection_is_repai
     server.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn folder_two_peer_sync_reconstructs_sources_without_feedback() {
     use eidetica::auth::Permission;
     use eidetica::auth::types::AuthKey;
@@ -841,7 +841,12 @@ async fn folder_two_peer_sync_reconstructs_sources_without_feedback() {
         ..entry.clone()
     });
     peer_server.set_agent_config_root(remote.path().join("agents"));
-    peer_server.initialize_agent_folders().await;
+    // Project the bootstrap state without leaving startup work in the watch queue.
+    let initial = peer_server
+        .project_agent_config(&entry.db_id, false)
+        .await
+        .unwrap();
+    assert!(!initial.changed && initial.projection_error.is_none());
     let peer_db = peer_registry
         .open_agent_db(&entry.db_id, None)
         .await
@@ -893,17 +898,40 @@ async fn folder_two_peer_sync_reconstructs_sources_without_feedback() {
         .files
         .insert(cfg.system_prompt_files[0].clone(), "SYNCED\n".into());
     let peer_folders = peer_server.agent_folders().unwrap();
-    let foreign_projection = peer_folders.lock(&entry.db_id.to_string()).unwrap();
+    let id = entry.db_id.to_string();
+    let projection = peer_server.agent_config_locks.lock().await[&id].clone();
+    let foreign_projection = peer_folders.lock(&id).unwrap();
+    peer_server.watch_agent_config(&entry.db_id).await.unwrap();
     db.write_config(&changed).await.unwrap(); // Goes through the actual DB notification, not the operator helper.
     peer_sync
         .sync_with_peer(&address, Some(&entry.db_id))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(75)).await;
-    drop(foreign_projection);
-    await_file(&target, "SYNCED\n").await;
     assert_eq!(peer_db.read_config().await.unwrap(), changed);
     let synced_tip = peer_db.database().snapshot().await.unwrap();
+    // No manual projection is running. On this single-threaded runtime the
+    // watcher can hold the per-agent mutex across polls only if it parks on
+    // the held file lock; a one-shot lock failure drops the mutex in one poll.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while projection.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("synced config watcher never waited on the held folder lock");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "REMOTE DRAFT");
+    drop(foreign_projection);
+    await_file(&target, "SYNCED\n").await;
+    drop(
+        tokio::time::timeout(Duration::from_secs(10), projection.lock())
+            .await
+            .expect("automatic projection did not release the config lock"),
+    );
+    assert_eq!(
+        peer_db.database().snapshot().await.unwrap(),
+        synced_tip,
+        "automatic projection must not write back to synchronized config"
+    );
     peer_server
         .project_agent_config(&entry.db_id, false)
         .await
