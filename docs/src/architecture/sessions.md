@@ -980,11 +980,20 @@ to the latest input publication. One request is published per commit. The latest
 attempt generation plus recent activity is required; an old heartbeat cannot
 authorize input for a superseded attempt. Jobs additionally require their
 accepted Directive's attempt and retain their terminal view-only restriction.
-Idle Chat alone creates an ordinary Message. A delayed busy publication keeps
-its observed attempt target and is never silently converted to idle work.
 
-At a whole-response/full-native-batch boundary the executor selects all pending
-input and records acceptance, with its intended model sequence in
+For a send captured in idle Chat with no attempt target, the ordered TUI
+action checks persisted attempt state when it runs. No eligible attempt means
+an ordinary `Message`; one eligible attempt means a `JobInputRequest` targeting
+that attempt instead; multiple eligible attempts refuse publication. A send
+captured while busy keeps its observed attempt target. If that attempt is no
+longer eligible, a new publication is refused rather than retargeted or
+converted to a `Message`. An uncertain steering retry reuses the original ID
+and attempt; a matching publication already on disk resolves that retry
+without publishing again, even if the attempt has since ended.
+
+A queued receipt records publication only, not executor acceptance or model
+consumption. At a whole-response/full-native-batch boundary the executor
+selects all pending input and records acceptance, with its intended model sequence in
 `job_input_calls`. Selection does not imply dispatch. After required projection
 and request-budget/native-replay validation, `RuntimeRecorder::input_dispatch` verifies that
 the actual message vector retains the selected input in order. It atomically
