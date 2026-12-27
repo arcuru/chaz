@@ -1013,7 +1013,10 @@ async fn transport_retry_resends_the_accepted_request_without_reprojecting() {
         message: "transient".into(),
     });
     fx.mock.push_text("after retry");
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
     let (result, _) = fx.run(prompt(), ModelCallScope::default()).await;
+    assert!(start.elapsed() >= std::time::Duration::from_secs(1));
     assert_eq!(result.unwrap().body, "after retry");
     let calls = fx.calls();
     assert_eq!(calls.len(), 2, "one failed transport attempt, one retry");

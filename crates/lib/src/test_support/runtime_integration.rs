@@ -474,6 +474,10 @@ async fn opted_in_tool_failure_never_retries_without_tools() {
     }
     mock.push_text("unsafe no-tools reply");
     let backend = BackendManager::with_mock(mock.clone(), secrets);
+
+    // Let the real retry sleeps advance virtual time after session setup.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
     let result = runtime::execute(
         Some("mock-model"),
         vec![RuntimeMessage::User("hi".into())],
@@ -485,6 +489,7 @@ async fn opted_in_tool_failure_never_retries_without_tools() {
         None,
     )
     .await;
+    assert!(start.elapsed() >= std::time::Duration::from_secs(1 + 2 + 4));
     assert!(
         result
             .as_ref()
@@ -501,6 +506,7 @@ async fn opted_in_tool_failure_never_retries_without_tools() {
             .iter()
             .all(|c| c.tools.iter().any(|t| t.name == "no_reply"))
     );
+    assert!(calls.iter().all(|call| call.tools == calls[0].tools));
     assert_eq!(mock.pending(), 1);
 }
 
@@ -1502,6 +1508,8 @@ async fn provider_failure_with_tools_is_an_error_not_a_no_tools_retry() {
         max_retries
     );
 
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
     let result = runtime::execute(
         Some("mock-model"),
         vec![RuntimeMessage::User("hi".into())],
@@ -1514,6 +1522,7 @@ async fn provider_failure_with_tools_is_an_error_not_a_no_tools_retry() {
     )
     .await;
 
+    assert!(start.elapsed() >= std::time::Duration::from_secs(1 + 2 + 4));
     let err = match result {
         Ok(outcome) => panic!("provider failure should surface, got {:?}", outcome.body),
         Err(e) => e,
@@ -1521,10 +1530,12 @@ async fn provider_failure_with_tools_is_an_error_not_a_no_tools_retry() {
     assert!(err.contains("provider down"), "error propagates: {err}");
     let calls = mock.recorded_calls();
     assert_eq!(calls.len(), (max_retries + 1) as usize);
+    assert!(calls[0].tools.iter().any(|tool| tool.name == "echo"));
     assert!(
-        calls.iter().all(|call| !call.tools.is_empty()),
+        calls.iter().all(|call| call.tools == calls[0].tools),
         "every attempt keeps the tool definitions"
     );
+    assert_eq!(mock.pending(), 1, "never consume the no-tools fallback");
 }
 
 #[tokio::test]
