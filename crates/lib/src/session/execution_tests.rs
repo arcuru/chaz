@@ -459,6 +459,7 @@ async fn activation_requires_coordination_and_rejects_mixed_and_unknown_writers(
 
 async fn accept_job(db: &Database, directive: &TurnRequestId) {
     let accepted = super::super::jobs::AcceptedAgentJob {
+        pin: None,
         parent_id: "parent".into(),
         definition: super::super::jobs::StagedAgentDefinition {
             target: "default".into(),

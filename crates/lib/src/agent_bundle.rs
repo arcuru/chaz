@@ -233,6 +233,9 @@ pub fn assemble(inline: &str, paths: &[String], sources: &PromptSources) -> anyh
 }
 
 pub fn validate(cfg: &AgentDbConfig) -> anyhow::Result<()> {
+    if let Some(binding) = &cfg.role_binding {
+        binding.pin().identity()?;
+    }
     let Some(sources) = &cfg.prompt_sources else {
         return Ok(());
     };

@@ -407,6 +407,30 @@ async fn folder_reload_drives_parent_and_worker_recorded_model_prompts() {
         "accepted update overwrites pending draft"
     );
 
+    let (role, key) =
+        crate::role_db::RoleDb::create(&mut *registry.user_lock().await, "Shared", "COMMON")
+            .await
+            .unwrap();
+    let revision = role.read(None).await.unwrap().revision;
+    server
+        .bind_role(&entry.db_id, role.id(), &revision, &key)
+        .await
+        .unwrap();
+    let binding = db.read_config().await.unwrap().role_binding.unwrap();
+    assert!(matches!(
+        binding,
+        crate::role_db::RoleBinding::V1 { routing: false, .. }
+    ));
+    let yaml = std::fs::read_to_string(folder.join("agent.yaml")).unwrap();
+    assert!(!yaml.contains("COMMON") && !yaml.contains(&revision));
+    // A draft prepared before adoption cannot replace common instructions.
+    std::fs::write(
+        folder.join("agent.yaml"),
+        format!("{yaml}\nrole_binding: null\n"),
+    )
+    .unwrap();
+    assert!(server.reload_agent_folder(&entry.db_id).await.is_err());
+    std::fs::write(folder.join("agent.yaml"), yaml).unwrap();
     // Content-only edits, with no path change, become active only on reload.
     std::fs::write(&parent_file, "NEW PARENT\n").unwrap();
     std::fs::write(&worker_file, "NEW WORKER\n").unwrap();
@@ -417,6 +441,7 @@ async fn folder_reload_drives_parent_and_worker_recorded_model_prompts() {
     let reload = server.reload_agent_folder(&entry.db_id).await.unwrap();
     assert!(reload.changed && reload.projection_error.is_none());
     let cfg = db.read_config().await.unwrap();
+    assert_eq!(cfg.role_binding, Some(binding));
     assert_eq!(cfg.system_prompt_files, accepted.system_prompt_files);
     assert_eq!(
         cfg.workers[0].system_prompt_files,
@@ -432,7 +457,7 @@ async fn folder_reload_drives_parent_and_worker_recorded_model_prompts() {
         &server,
         &registry,
         &entry,
-        "NEW PARENT\n\nSECOND\n\nINLINE",
+        "# Common Role instructions\nCOMMON\n\n# Individual Agent addendum\nNEW PARENT\n\nSECOND\n\nINLINE",
         Some("NEW WORKER\n\nWORKER INLINE"),
     )
     .await;

@@ -558,7 +558,28 @@ async fn example(account: &mut eidetica::AccountSession) -> anyhow::Result<()> {
 
 Version 1 hashes exact UTF-8 instruction bytes with BLAKE3. Blank or previously published text is rejected. Each operation checks the verified native history back to creation, so the cost grows with history. This avoids a mutable revision index. Serialize edits across peers: local edits are serialized in process, but native commits are not distributed compare-and-swap. A concurrent branch can persist even if publication reports a conflict. Forks, merges, unsupported records and invalid references stop reads and writes; inspect the history rather than automatically retrying or creating a replacement.
 
-**Planned adoption, not active here:** an operator with Agent Write and Role Read will explicitly adopt a revision. Publication will not update Agents. Retirement will block new bindings, adoptions and Role-addressed work, not direct requests to a bound individual. Accepted assignments will retain their pin across changes and restarts. A failed pinned read must not substitute current text. Skills and access checks remain independent.
+## Adopting common instructions
+
+An Agent can adopt one exact Role revision. Ordinary turns use the binding in the accepted Agent config. They read the common instructions first, then the individual Agent prompt under `# Individual Agent addendum`. The managed folder edits only that addendum and the usual individual settings. `/agent reload` cannot publish common text or change the binding. Workers still use their own templates, and `/role` still refers to session metadata.
+
+These are operator methods on `Server`, not model tools. Use DB roots, not display names.
+
+| Operation                                            | Effect                                                                                                                                     |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bind_role(agent_id, role_id, revision, reader_key)` | Bind or explicitly adopt with Agent Write and active Role Read. Select an account-held public key. A new Role starts opted out.            |
+| `set_role_routing(agent_id, enabled)`                | With Agent Write, record consent only. There is no Role-addressed dispatch.                                                                |
+| `unbind_role(agent_id)`                              | With Agent Write, remove the common layer for future work. Does not require Role access.                                                   |
+| `agent_db.read_config().await?.role_binding`         | Inspect the adopted pin and routing consent. Compare `binding.pin().revision` with `role.read(None).await?.current` to find newer content. |
+
+Publishing does not update Agents. A direct job records the Agent DB ID and exact Role reference at submission. If the binding changes before acceptance, the executor rejects the stale request. Once accepted, the job uses its original revision through retries, continuations and restarts, even after unbinding. An already accepted unbound job stays unbound. Model selection, tools, grants, individual prompts and live skill lookup remain subject to their own controls. Instructions cannot grant access. The executor needs the exact selected key and readable history; a missing revision, invalid record or lost access stops execution instead of substituting the latest text or omitting the Role.
+
+### Adopt a revision on just one Agent
+
+1. With the active Role from the example above, before retirement, call `server.bind_role(&alpha, role.id(), &r1, &key).await?` and repeat for `beta`. Submit a direct job to Alpha and wait for acceptance.
+2. Publish `r2` and call `server.bind_role(&alpha, role.id(), &r2, &key).await?`. New direct jobs to Alpha get `Check examples and links.` Beta and Alpha's earlier job still get `Check examples.`
+3. Retire the Role. Trying to adopt `r2` on Beta now returns `Role retired`. Direct jobs to Beta still use its existing revision. To stop using it for new work, call `server.unbind_role(&beta).await?`. Keep the reader key available for accepted work.
+
+**Upgrade readers first.** Before binding, upgrade all config readers, writers, job submitters, executors and observers together. Exclude older peers and offline writers that could reconnect: they cannot safely process bound config or jobs. To roll back, stop submissions, drain outstanding assignments on upgraded executors, unbind every Agent and verify the synchronized configs. Keep an upgraded reader for retained bound history and keep those sessions away from older writers. Downgrading binaries does not convert persisted records.
 
 ## Provider identity and setup intent
 

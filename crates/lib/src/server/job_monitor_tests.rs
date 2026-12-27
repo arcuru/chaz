@@ -1029,6 +1029,7 @@ async fn service_job_monitor_discovers_non_default_hosted_agent() {
     assert!(directives.next().is_none());
     let txn = child_db.new_transaction().await.unwrap();
     let accepted = AcceptedAgentJob {
+        pin: None,
         parent_id: parent.0.clone(),
         definition: StagedAgentDefinition {
             target: "other".into(),

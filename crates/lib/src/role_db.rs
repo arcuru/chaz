@@ -15,6 +15,93 @@ const VALUE: &str = "value";
 
 pub struct RoleDb(Database);
 
+/// Exact native reader selection, never a grant or a copy of the instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RolePin {
+    pub role_id: String,
+    pub revision: String,
+    pub reader_key: String,
+}
+
+impl<'de> Deserialize<'de> for RolePin {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            role_id: String,
+            revision: String,
+            reader_key: String,
+        }
+        struct Named;
+        impl<'de> serde::de::Visitor<'de> for Named {
+            type Value = RolePin;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a named Role pin")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<RolePin, M::Error> {
+                let fields =
+                    Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let pin = RolePin {
+                    role_id: fields.role_id,
+                    revision: fields.revision,
+                    reader_key: fields.reader_key,
+                };
+                pin.identity().map_err(serde::de::Error::custom)?;
+                Ok(pin)
+            }
+        }
+        d.deserialize_map(Named)
+    }
+}
+
+impl RolePin {
+    pub(crate) fn identity(&self) -> Result<(ID, PublicKey)> {
+        let root = ID::parse(&self.role_id)?;
+        let key = PublicKey::from_prefixed_string(&self.reader_key)?;
+        ensure!(
+            !root.is_empty()
+                && root.to_string() == self.role_id
+                && key.to_string() == self.reader_key,
+            "invalid Role identity"
+        );
+        ensure!(
+            self.revision.len() == 64
+                && self
+                    .revision
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid Role revision"
+        );
+        Ok((root, key))
+    }
+}
+
+/// One adopted revision. Routing consent is independent of direct dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "version", deny_unknown_fields)]
+pub enum RoleBinding {
+    #[serde(rename = "v1")]
+    V1 {
+        pin: RolePin,
+        #[serde(default)]
+        routing: bool,
+    },
+}
+
+impl RoleBinding {
+    pub fn pin(&self) -> &RolePin {
+        let Self::V1 { pin, .. } = self;
+        pin
+    }
+}
+
+pub(crate) fn present_binding<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RoleBinding>, D::Error> {
+    // Absence is the only unbound representation; explicit null is corruption.
+    RoleBinding::deserialize(d).map(Some)
+}
+
 /// Explicit disclosure to an authorized reader. Deliberately not Debug.
 pub struct RoleRevision {
     pub display_name: String,

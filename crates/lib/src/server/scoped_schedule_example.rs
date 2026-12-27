@@ -2,10 +2,12 @@
 use super::*;
 use crate::agent_db::{BankPermission, MemoryBankRef, MemoryEntry, ScheduleTarget};
 use crate::grants::{Allowlist, FsGrant, Grants, JobScope};
+use crate::role_db::RoleDb;
 use crate::test_support::MockBackend;
 use crate::tool::{Tool, ToolDescriptor, ToolError};
 use crate::tool_host::{Capability, CapabilityResult, NativeToolHost};
 use crate::tools::{ReadFile, SearchBackend, WebSearch, WriteFile};
+use eidetica::auth::types::{AuthKey, Permission, SigKey};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
@@ -17,6 +19,7 @@ const PUBLIC_RESULT: &str = "https://doc.rust-lang.org/book/ch04-00-understandin
 const HISTORY: &str = "HISTORY_SENTINEL: discuss lantern gardening";
 const RECALL: &str = "RECALL_SENTINEL: lavender lens";
 const SYSTEM: &str = "OWNER_PROMPT_SENTINEL";
+const ROLE: &str = "COMMON_ROLE_SENTINEL";
 const READ: &str = "INTERNAL_READ_SENTINEL";
 const FINAL: &str = "Disposable todo recorded.";
 
@@ -239,6 +242,39 @@ async fn scoped_schedule_search_and_todo() {
             .to_vec(),
     );
     adb.write_config(&cfg).await.unwrap();
+    let (role_id, revision, admin, reader) = Box::pin(async {
+        let mut account = registry.user_for_tests().await;
+        let (role, admin_key) = RoleDb::create(&mut account, "schedule-role", ROLE)
+            .await
+            .unwrap();
+        let role_id = role.id().clone();
+        let admin = account
+            .open_database_with_key(&role_id, &admin_key)
+            .await
+            .unwrap();
+        let reader = account.add_private_key(None).await.unwrap();
+        let txn = admin.new_transaction().await.unwrap();
+        txn.get_settings()
+            .unwrap()
+            .set_auth_key(&reader, AuthKey::active(None, Permission::Read))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        account
+            .map_key(&reader, &role_id, SigKey::from_pubkey(&reader))
+            .await
+            .unwrap();
+        (
+            role_id,
+            role.read(None).await.unwrap().revision,
+            admin,
+            reader,
+        )
+    })
+    .await;
+    Box::pin(server.bind_role(&owner.db_id, &role_id, &revision, &reader))
+        .await
+        .unwrap();
     let (bank, pubkey) = registry
         .create_new_memory_bank("schedule-notes", &Default::default())
         .await
@@ -338,7 +374,7 @@ async fn scoped_schedule_search_and_todo() {
     .await;
     let calls = model.recorded_calls();
     assert_eq!(calls.len(), 2);
-    for marker in [SYSTEM, HISTORY, RECALL] {
+    for marker in [ROLE, SYSTEM, HISTORY, RECALL] {
         assert!(
             format!("{:?}", calls[0].messages).contains(marker),
             "broad call missing {marker}: {:?}",
@@ -347,6 +383,16 @@ async fn scoped_schedule_search_and_todo() {
     }
     assert!(format!("{:?}", calls[1].messages).contains(READ));
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    // Revoke just the selected Role reader. The bound Agent and its session
+    // retain their authority; only turns that need the common text must stop.
+    let txn = admin.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&reader)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
 
     let prompt = format!(
         "Search the public web for '{QUERY}'. Write a single Markdown todo to {} to read the Rust Book result, including its URL.",
@@ -417,7 +463,7 @@ async fn scoped_schedule_search_and_todo() {
                 .collect::<std::collections::BTreeSet<_>>(),
             ["web_search", "write_file"].into_iter().collect()
         );
-        for marker in [SYSTEM, HISTORY, RECALL, READ] {
+        for marker in [ROLE, SYSTEM, HISTORY, RECALL, READ] {
             assert!(
                 !format!("{:?}", call.messages).contains(marker),
                 "scoped call leaked {marker}"
@@ -458,12 +504,40 @@ async fn scoped_schedule_search_and_todo() {
             .any(|fire| fire.schedule_id == "scoped" && fire.session_db_id == sid.0)
     );
     assert!(
-        Session::new(sid, db)
+        Session::new(sid.clone(), db)
             .await
             .entries()
             .iter()
             .any(|entry| entry.entry_type == EntryType::Message && entry.content == FINAL)
     );
+    let target = ScheduleTarget::Pinned {
+        session_db_id: sid.0,
+    };
+    let prompt = "This ordinary bound wake must not reach the model.";
+    let denied = Schedule::new(
+        "revoked-role",
+        Trigger::Interval {
+            period: std::time::Duration::from_secs(1),
+        },
+        prompt,
+        target.clone(),
+    );
+    adb.upsert_schedule(denied).await.unwrap();
+    assert!(
+        server
+            .fire_agent_schedule(AgentSchedulePayload {
+                owner_agent_db_id: owner.db_id.to_string(),
+                schedule_id: "revoked-role".into(),
+                generation: None,
+                prompt: prompt.into(),
+                target: serde_json::to_value(target).unwrap(),
+                one_shot: false,
+            })
+            .await
+            .is_err(),
+        "ordinary bound wake must fail closed after Role reader revocation"
+    );
+    assert_eq!(model.recorded_calls().len(), 5);
     eprintln!(
         "scoped schedule: public search observed once; todo reread; no ambient context; read handler did not run; forbidden writes denied"
     );

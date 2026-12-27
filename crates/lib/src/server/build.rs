@@ -1296,10 +1296,10 @@ async fn register_exposed_session_from_local(
             };
         }
     };
-    if session::jobs::is_job_session(&sdb).await {
+    if let Err(error) = registry.require_non_job(&sdb).await {
         warn!(
             session_db_id,
-            "Exposed session is a job session; it needs executor admission, not bridge adoption"
+            %error, "Cannot establish non-job session for bridge adoption"
         );
         return LocalOutcome::Denied;
     }

@@ -1,10 +1,12 @@
 //! Operator-only configuration transactions and portable folder lifecycle.
 
+use super::SpawnContext;
 use super::{ProcessingCommand, Server};
 use crate::agent::Agent;
 use crate::agent_db::{AgentDb, AgentDbConfig};
 use crate::agent_folder::AgentFolders;
 use crate::hosted_index::DbEntry;
+use crate::role_db::{RoleBinding, RoleDb, RolePin, RoleRevision};
 use anyhow::{Context, ensure};
 use eidetica::entry::ID;
 use futures::FutureExt;
@@ -32,9 +34,62 @@ enum ProjectionMode {
     Changed,
     Force,
     Import,
+    BindingChange,
+}
+
+enum BindingChange {
+    Adopt(RolePin),
+    Routing(bool),
+    Unbind,
 }
 
 impl Server {
+    /// Bind or explicitly adopt an exact revision. Switching Roles resets consent.
+    pub async fn bind_role(
+        &self,
+        agent_id: &ID,
+        role_id: &ID,
+        revision: &str,
+        reader_key: &eidetica::PublicKey,
+    ) -> anyhow::Result<AgentConfigOutcome> {
+        let pin = RolePin {
+            role_id: role_id.to_string(),
+            revision: revision.into(),
+            reader_key: reader_key.to_string(),
+        };
+        self.edit_config(
+            agent_id,
+            false,
+            false,
+            Some(BindingChange::Adopt(pin)),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// Record consent only; direct dispatch never routes by Role.
+    pub async fn set_role_routing(
+        &self,
+        agent_id: &ID,
+        enabled: bool,
+    ) -> anyhow::Result<AgentConfigOutcome> {
+        self.edit_config(
+            agent_id,
+            false,
+            false,
+            Some(BindingChange::Routing(enabled)),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    pub async fn unbind_role(&self, agent_id: &ID) -> anyhow::Result<AgentConfigOutcome> {
+        self.edit_config(agent_id, false, false, Some(BindingChange::Unbind), |_| {
+            Ok(())
+        })
+        .await
+    }
+
     pub fn set_agent_config_root(&self, root: PathBuf) {
         *self.agent_config_root.write().expect("agent root lock") = Some(root.clone());
         *self.agent_folders.write().expect("agent folders lock") =
@@ -113,38 +168,92 @@ impl Server {
     }
 
     /// A configured folder peer must not run a guessed legacy prompt when
-    /// migration reported missing saved content. Legacy library callers with
-    /// no folder root retain their existing hydration behavior.
+    /// migration reported missing saved content. Without folders, a hosted
+    /// definition still has to be readable: it might contain a Role binding.
     pub(super) async fn agent_for_execution(&self, agent: Agent) -> anyhow::Result<Agent> {
         let Some((entry, db, mut cfg)) = self.execution_config(&agent.name).await? else {
-            return Ok(self.hydrate_agent_from_db(agent).await);
+            return Ok(agent);
         };
-        if cfg.prompt_sources.is_none() {
+        if cfg.prompt_sources.is_none() && self.agent_folders().is_some() {
             cfg = self.migrate_for_execution(&entry, &db).await?;
         }
-        Ok(self.install_execution_agent(&agent.name, &cfg))
+        self.execution_agent(&entry, &cfg, None).await
     }
 
     async fn execution_config(
         &self,
         agent_name: &str,
     ) -> anyhow::Result<Option<(DbEntry, AgentDb, AgentDbConfig)>> {
-        if self.agent_folders().is_none() {
+        let Some(entry) = self.agent_index.find_by_name(agent_name) else {
+            ensure!(
+                self.agent_folders().is_none(),
+                "no hosted agent with that name"
+            );
             return Ok(None);
-        }
-        let entry = self
-            .agent_index
-            .find_by_name(agent_name)
-            .context("no hosted agent with that name")?;
+        };
         let db = self.config_db(&entry).await?;
         let cfg = db.read_config().await?;
         Ok(Some((entry, db, cfg)))
     }
 
-    fn install_execution_agent(&self, name: &str, cfg: &AgentDbConfig) -> Agent {
-        let rebuilt = self.agents.build_from_db_config(name, cfg);
-        self.agents.upsert(rebuilt.clone());
-        rebuilt
+    pub(super) async fn read_role(&self, pin: &RolePin) -> anyhow::Result<RoleRevision> {
+        let (root, key) = pin.identity()?;
+        let role = {
+            let account = self.registry.user_lock().await;
+            Box::pin(RoleDb::open(&account, &root, &key)).await?
+        };
+        Box::pin(role.read(Some(&pin.revision))).await
+    }
+
+    pub(super) async fn execution_agent(
+        &self,
+        entry: &DbEntry,
+        cfg: &AgentDbConfig,
+        spawn: Option<&SpawnContext>,
+    ) -> anyhow::Result<Agent> {
+        let mut rebuilt = self.agents.build_from_db_config(&entry.display_name, cfg);
+        rebuilt.system_prompt = self.resolve_db_prompt(cfg).await;
+        let pin = match spawn {
+            Some(SpawnContext {
+                job_authority: Some(job),
+                worker_prompt,
+                worker_role_suffix,
+                ..
+            }) => {
+                ensure!(
+                    worker_prompt.is_none()
+                        && worker_role_suffix.is_none()
+                        && job.definition.target == entry.display_name
+                        && job.definition.executor_pubkey == entry.pubkey.to_string()
+                        && job
+                            .pin
+                            .as_ref()
+                            .is_none_or(|pin| pin.agent_id == entry.db_id.to_string()),
+                    "accepted job identity differs"
+                );
+                // Historical v1 jobs were accepted without a Role, even if the
+                // Agent has since adopted one.
+                job.pin.as_ref().map(|p| &p.role)
+            }
+            Some(s) if s.worker_prompt.is_some() => None,
+            _ => cfg.role_binding.as_ref().map(RoleBinding::pin),
+        };
+        // Never install assignment-specific content in the global registry.
+        if self
+            .agent_index
+            .find_by_name(&entry.display_name)
+            .is_some_and(|routed| routed.db_id == entry.db_id)
+        {
+            self.agents.upsert(rebuilt.clone());
+        }
+        if let Some(pin) = pin {
+            let role = self.read_role(pin).await?;
+            rebuilt.system_prompt = format!(
+                "# Common Role instructions\n{}\n\n# Individual Agent addendum\n{}",
+                role.instructions, rebuilt.system_prompt
+            );
+        }
+        Ok(rebuilt)
     }
 
     /// The shared wake loop cannot wait on this agent's legacy folder. Keep
@@ -154,12 +263,21 @@ impl Server {
         self: &Arc<Self>,
         agent: Agent,
         sid: &str,
+        spawn: &SpawnContext,
+        suspended: bool,
     ) -> anyhow::Result<Option<Agent>> {
-        let Some((entry, db, cfg)) = self.execution_config(&agent.name).await? else {
-            return Ok(Some(self.hydrate_agent_from_db(agent).await));
+        let Some((entry, db, mut cfg)) = self.execution_config(&agent.name).await? else {
+            ensure!(spawn.job_authority.is_none(), "job Agent unavailable");
+            return Ok(Some(agent));
         };
-        if cfg.prompt_sources.is_some() {
-            return Ok(Some(self.install_execution_agent(&agent.name, &cfg)));
+        if suspended && cfg.prompt_sources.is_none() && self.agent_folders().is_some() {
+            cfg = self.migrate_for_execution(&entry, &db).await?;
+        }
+        if cfg.prompt_sources.is_some() || self.agent_folders().is_none() {
+            return self
+                .execution_agent(&entry, &cfg, Some(spawn))
+                .await
+                .map(Some);
         }
         let mut pending = self.agent_migration_sessions.lock().await;
         let sessions = pending.entry(entry.db_id.clone()).or_default();
@@ -316,7 +434,12 @@ impl Server {
         }
         let changed = cfg != old;
         if changed {
-            db.write_config(cfg).await?;
+            if mode == ProjectionMode::BindingChange {
+                db.write_config_with_expected_binding(cfg, old.role_binding.as_ref())
+                    .await?;
+            } else {
+                db.write_config(cfg).await?;
+            }
         }
         let mut runtime = self.agents.build_from_db_config(name, cfg);
         runtime.system_prompt = self.resolve_db_prompt(cfg).await;
@@ -359,6 +482,17 @@ impl Server {
     where
         F: FnOnce(&mut AgentDbConfig) -> anyhow::Result<()>,
     {
+        Box::pin(self.edit_config(db_id, import_parent_files, prompt_edit, None, edit)).await
+    }
+
+    async fn edit_config(
+        &self,
+        db_id: &ID,
+        import_parent_files: bool,
+        prompt_edit: bool,
+        change: Option<BindingChange>,
+        edit: impl FnOnce(&mut AgentDbConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentConfigOutcome> {
         let entry = self.config_entry(db_id)?;
         let db = self.config_db(&entry).await?;
         let id = db_id.to_string();
@@ -377,6 +511,34 @@ impl Server {
             (old.clone(), false)
         };
         edit(&mut cfg)?;
+        ensure!(
+            cfg.role_binding == old.role_binding,
+            "use the Role binding operations"
+        );
+        let mode = if let Some(change) = change {
+            ensure!(
+                db.database().current_permission().await?.can_write(),
+                "Agent Write required"
+            );
+            match change {
+                BindingChange::Adopt(pin) => {
+                    ensure!(!self.read_role(&pin).await?.retired, "Role retired");
+                    let routing = matches!(&cfg.role_binding, Some(RoleBinding::V1 {pin: prior, routing: true}) if prior.role_id == pin.role_id);
+                    cfg.role_binding = Some(RoleBinding::V1 { pin, routing });
+                }
+                BindingChange::Routing(enabled) => {
+                    let RoleBinding::V1 { routing, .. } = cfg
+                        .role_binding
+                        .as_mut()
+                        .context("Agent has no adopted Role")?;
+                    *routing = enabled;
+                }
+                BindingChange::Unbind => cfg.role_binding = None,
+            }
+            ProjectionMode::BindingChange
+        } else {
+            ProjectionMode::Changed
+        };
         if cfg.prompt_sources.is_some() {
             if import_parent_files {
                 crate::agent_bundle::import_parent_sources(
@@ -390,16 +552,8 @@ impl Server {
         } else if prompt_edit {
             self.refresh_prompt_ref(&mut cfg).await?;
         }
-        self.commit_and_project(
-            &entry,
-            &db,
-            &old,
-            &cfg,
-            folders.as_deref(),
-            flattened,
-            ProjectionMode::Changed,
-        )
-        .await
+        self.commit_and_project(&entry, &db, &old, &cfg, folders.as_deref(), flattened, mode)
+            .await
     }
 
     pub async fn reload_agent_folder(&self, db_id: &ID) -> anyhow::Result<AgentConfigOutcome> {
@@ -572,5 +726,66 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::{seed_agent, server_fixture_backend};
+
+    #[tokio::test]
+    async fn operator_role_transitions_and_binding_preserving_edits_still_work() {
+        let (_instance, server, registry) = Box::pin(server_fixture_backend(
+            Arc::new(crate::tool_host::NativeToolHost::new()),
+            Arc::new(crate::test_support::context_hub().await),
+            None,
+        ))
+        .await;
+        let (entry, db) = Box::pin(seed_agent(&server, &registry, "alpha")).await;
+        let (role, key) = {
+            let mut user = registry.user_for_tests().await;
+            Box::pin(RoleDb::create(&mut user, "reviewer", "Review changes."))
+                .await
+                .unwrap()
+        };
+        let revision = role.read(None).await.unwrap().revision;
+        let id = &entry.db_id;
+        Box::pin(server.bind_role(id, role.id(), &revision, &key))
+            .await
+            .unwrap();
+        server.set_role_routing(id, true).await.unwrap();
+        let before = db.read_config().await.unwrap();
+        assert!(matches!(
+            &before.role_binding,
+            Some(RoleBinding::V1 { pin, routing: true }) if pin.revision == revision
+        ));
+        assert!(!server.set_role_routing(id, true).await.unwrap().changed);
+
+        assert!(
+            server
+                .update_agent_config(id, false, false, |cfg| {
+                    cfg.role_binding = None;
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(db.read_config().await.unwrap(), before);
+        server
+            .update_agent_config(id, false, false, |cfg| {
+                cfg.model = Some("new-model".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let edited = db.read_config().await.unwrap();
+        assert_eq!(edited.model.as_deref(), Some("new-model"));
+        assert_eq!(edited.role_binding, before.role_binding);
+
+        server.unbind_role(id).await.unwrap();
+        assert!(db.read_config().await.unwrap().role_binding.is_none());
+        assert!(db.write_config(&edited).await.is_err());
+        server.shutdown().await;
     }
 }

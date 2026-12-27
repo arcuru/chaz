@@ -3,13 +3,82 @@
 pub(crate) mod input;
 use super::SessionRegistry;
 use crate::grants::Grants;
+use crate::role_db::RolePin;
+use eidetica::Transaction;
 use eidetica::crdt::{Doc, doc::Value};
+use eidetica::entry::ID;
 use eidetica::store::DocStore;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PinnedTargetKind {
+    Direct,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectPin {
+    pub agent_id: String,
+    #[serde(deserialize_with = "deserialize_object")]
+    pub role: RolePin,
+    pub target_kind: PinnedTargetKind,
+}
+
+impl DirectPin {
+    pub(crate) fn new(agent_id: String, role: RolePin) -> Self {
+        Self {
+            agent_id,
+            role,
+            target_kind: PinnedTargetKind::Direct,
+        }
+    }
+
+    pub(super) fn validate_target(&self, target: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !target.trim().is_empty() && ID::parse(target.trim()).is_err(),
+            "a direct pin requires a named Agent target"
+        );
+        anyhow::ensure!(
+            ID::parse(&self.agent_id)
+                .is_ok_and(|id| !id.is_empty() && id.to_string() == self.agent_id),
+            "invalid pinned Agent ID"
+        );
+        Ok(())
+    }
+}
+
+// Struct derives also accept positional arrays; persisted job records are objects.
+pub(super) fn decode_object<T: DeserializeOwned>(json: &str) -> anyhow::Result<T> {
+    anyhow::ensure!(json.trim_start().starts_with('{'), "expected a JSON object");
+    // Don't echo parser diagnostics: untrusted field names can contain arbitrary text.
+    serde_json::from_str(json).map_err(|_| anyhow::anyhow!("malformed JSON job record"))
+}
+
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    decode_object(raw.get()).map_err(serde::de::Error::custom)
+}
+
+pub(super) fn deserialize_present_pin<'de, D>(
+    deserializer: D,
+) -> Result<Option<DirectPin>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_object(deserializer).map(Some)
+}
 
 /// Trusted-local broad-scope only. Workspace and private jobs are not admitted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StagedAgentDefinition {
     pub target: String,
     pub task: String,
@@ -25,13 +94,51 @@ pub struct StagedAgentDefinition {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AcceptedAgentJob {
     pub parent_id: String,
+    #[serde(deserialize_with = "deserialize_object")]
     pub definition: StagedAgentDefinition,
     pub directive_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_pin"
+    )]
+    pub pin: Option<DirectPin>,
 }
 
 impl AcceptedAgentJob {
+    /// Stage acceptance in the caller's transaction; do not commit it here.
+    pub(crate) async fn write(&self, txn: &Transaction) -> anyhow::Result<()> {
+        let version = if self.pin.is_some() { "v2" } else { "v1" };
+        let json = serde_json::to_string(self)?;
+        // Validate the bound record even when a caller constructed the pin directly.
+        if self.pin.is_some() {
+            Self::decode(&json, true)?;
+        }
+        let store = txn.get_store::<DocStore>(ACCEPTANCE).await?;
+        let doc = store.get_all().await?;
+        anyhow::ensure!(
+            doc.is_empty() || (doc.len() == 1 && doc.get(version).is_some()),
+            "cannot change job acceptance wire version"
+        );
+        store.set_string(version, json).await?;
+        Ok(())
+    }
+
+    fn decode(json: &str, bound: bool) -> anyhow::Result<Self> {
+        let job: Self = decode_object(json)?;
+        anyhow::ensure!(
+            job.pin.is_some() == bound,
+            "job acceptance pin/version mismatch"
+        );
+        if let Some(pin) = &job.pin {
+            pin.validate_target(&job.definition.target)?;
+        }
+        Ok(job)
+    }
+
     /// True when the child's pinned tool ceiling includes `job_reply`,
     /// reflecting the direct parent's tool scope without adding grants.
     pub(crate) fn parent_can_reply(&self) -> bool {
@@ -42,16 +149,18 @@ impl AcceptedAgentJob {
 const ACCEPTANCE: &str = "job_acceptance";
 
 pub(crate) async fn read_accepted_job_in_txn(
-    txn: &eidetica::transaction::Transaction,
+    txn: &Transaction,
 ) -> anyhow::Result<Option<AcceptedAgentJob>> {
     let store = txn.get_store::<DocStore>(ACCEPTANCE).await?;
     let doc = store.get_all().await?;
-    match doc.get("v1") {
-        Some(value) => {
-            let json: String = value.try_into()?;
-            Ok(Some(serde_json::from_str(&json)?))
-        }
-        None => Ok(None),
+    if doc.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(doc.len() == 1, "expected exactly one job acceptance record");
+    match (doc.get("v1"), doc.get("v2")) {
+        (Some(Value::Text(json)), None) => Ok(Some(AcceptedAgentJob::decode(json, false)?)),
+        (None, Some(Value::Text(json))) => Ok(Some(AcceptedAgentJob::decode(json, true)?)),
+        _ => anyhow::bail!("unsupported job acceptance record"),
     }
 }
 
@@ -633,6 +742,190 @@ mod tests {
     use super::*;
     use eidetica::{Instance, NewAccount, backend::database::Sqlite};
 
+    fn direct_pin(db: &eidetica::Database, reader_key: String) -> DirectPin {
+        DirectPin::new(
+            db.root_id().to_string(),
+            RolePin {
+                role_id: db.root_id().to_string(),
+                revision: "a".repeat(64),
+                reader_key,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn bound_request_uses_only_v2_and_requires_a_named_target_and_pin() {
+        let (_instance, registry) = crate::test_support::fresh_session_registry().await;
+        let (parent_id, parent) = registry.create_session(Some("cli")).await.unwrap();
+        let key = registry.user.lock().await.get_default_key().unwrap();
+        let pin = direct_pin(&parent, key.to_string());
+        assert!(
+            registry
+                .prepare_agent_job_with_options(
+                    &parent_id.0,
+                    &pin.agent_id,
+                    "task",
+                    Some(pin.clone()),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        let child = registry
+            .prepare_agent_job_with_options(
+                &parent_id.0,
+                "default",
+                "a.b\n雪",
+                Some(pin.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        let request = SessionRegistry::read_job_request(&child.db).await.unwrap();
+        assert_eq!(request.pin.as_ref(), Some(&pin));
+        assert_eq!(request.target, "default");
+        assert_eq!(request.task, "a.b\n雪");
+
+        let txn = child.db.new_transaction().await.unwrap();
+        let store = txn.get_store::<DocStore>("job_request").await.unwrap();
+        let doc = store.get_all().await.unwrap();
+        assert_eq!(doc.len(), 1);
+        let record = doc.get("v2").unwrap().as_doc().unwrap();
+        assert!(record.is_atomic());
+        let wire_pin = record.get("pin").unwrap().as_text().unwrap();
+        let pin_json: serde_json::Value = serde_json::from_str(wire_pin).unwrap();
+        assert_eq!(pin_json["target_kind"], "direct");
+        let mut bad_agent = pin_json.clone();
+        bad_agent["agent_id"] = "invalid-id".into();
+        for bad_pin in [
+            Value::Null,
+            Value::Text("null".into()),
+            Value::Text(bad_agent.to_string()),
+            Value::Text(wire_pin.replace("\"direct\"", "\"group\"")),
+        ] {
+            let txn = child.db.new_transaction().await.unwrap();
+            let mut bad = record.clone();
+            bad.set("pin", bad_pin);
+            txn.get_store::<DocStore>("job_request")
+                .await
+                .unwrap()
+                .set_node("v2", bad)
+                .await
+                .unwrap();
+            assert!(
+                SessionRegistry::read_job_request_in_txn(&txn)
+                    .await
+                    .is_err()
+            );
+        }
+
+        let legacy_txn = parent.new_transaction().await.unwrap();
+        let legacy_store = legacy_txn
+            .get_store::<DocStore>("job_request")
+            .await
+            .unwrap();
+        legacy_store.set_node("v3", record.clone()).await.unwrap();
+        assert!(
+            SessionRegistry::read_job_request_in_txn(&legacy_txn)
+                .await
+                .is_err()
+        );
+        let legacy_txn = parent.new_transaction().await.unwrap();
+        let legacy_store = legacy_txn
+            .get_store::<DocStore>("job_request")
+            .await
+            .unwrap();
+        legacy_store.set_node("v1", record.clone()).await.unwrap();
+        assert!(
+            SessionRegistry::read_job_request_in_txn(&legacy_txn)
+                .await
+                .is_err()
+        );
+        legacy_store
+            .set_string("v1", serde_json::to_string(&request).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            SessionRegistry::read_job_request_in_txn(&legacy_txn)
+                .await
+                .is_err()
+        );
+        store.set_node("v1", record.clone()).await.unwrap();
+        assert!(
+            SessionRegistry::read_job_request_in_txn(&txn)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn acceptance_preserves_v1_and_fails_closed_on_invalid_v2() {
+        const V1: &str = concat!(
+            r#"{"parent_id":"parent","definition":{"target":"default","task":"task","executor_pubkey":"peer","#,
+            r#""call_depth":1,"max_call_depth":1,"allowed_tools":[],"tool_ceilings":{},"capability_ceiling":{}},"#,
+            r#""directive_id":"directive"}"#,
+        );
+        let (_instance, user, db) = crate::session::test_helpers::test_session_db().await;
+        assert_eq!(read_accepted_job(&db).await.unwrap(), None);
+        let txn = db.new_transaction().await.unwrap();
+        let store = txn.get_store::<DocStore>(ACCEPTANCE).await.unwrap();
+        // Literal historical JSON: both read it and check the no-pin writer byte for byte.
+        store.set_string("v1", V1).await.unwrap();
+        let legacy = read_accepted_job_in_txn(&txn).await.unwrap().unwrap();
+        assert_eq!(legacy.pin, None);
+        legacy.write(&txn).await.unwrap();
+        assert_eq!(store.get_string("v1").await.unwrap(), V1);
+
+        let pin = direct_pin(&db, user.get_default_key().unwrap().to_string());
+        let bound = AcceptedAgentJob {
+            pin: Some(pin),
+            ..legacy.clone()
+        };
+        assert!(bound.write(&txn).await.is_err());
+        let txn = db.new_transaction().await.unwrap();
+        let store = txn.get_store::<DocStore>(ACCEPTANCE).await.unwrap();
+        bound.write(&txn).await.unwrap();
+        assert_eq!(store.get_all().await.unwrap().len(), 1);
+        let wire = store.get_string("v2").await.unwrap();
+        assert_eq!(read_accepted_job_in_txn(&txn).await.unwrap(), Some(bound));
+        assert!(legacy.write(&txn).await.is_err());
+
+        let pinless: serde_json::Value = serde_json::from_str(V1).unwrap();
+        let valid: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let mut null_pin = valid.clone();
+        null_pin["pin"] = serde_json::Value::Null;
+        let mut bad_role = valid.clone();
+        bad_role["pin"]["role"]["revision"] = "not-a-revision".into();
+        let mut unknown_field = valid.clone();
+        unknown_field["pin"]["extra"] = true.into();
+        let mut bad_target = valid.clone();
+        bad_target["definition"]["target"] = db.root_id().to_string().into();
+        for (key, json) in [
+            ("v2", pinless),
+            ("v2", null_pin.clone()),
+            ("v2", bad_role),
+            ("v2", unknown_field),
+            ("v2", bad_target),
+            ("v1", null_pin),
+            ("v1", valid.clone()),
+            ("v3", valid),
+        ] {
+            let txn = db.new_transaction().await.unwrap();
+            txn.get_store::<DocStore>(ACCEPTANCE)
+                .await
+                .unwrap()
+                .set_string(key, json.to_string())
+                .await
+                .unwrap();
+            assert!(
+                read_accepted_job_in_txn(&txn).await.is_err(),
+                "accepted {key}: {json}"
+            );
+        }
+        store.set_string("v1", V1).await.unwrap();
+        assert!(read_accepted_job_in_txn(&txn).await.is_err());
+    }
+
     #[tokio::test]
     async fn job_result_writer_stages_whole_native_records() {
         let (_instance, _user, db) = crate::session::test_helpers::test_session_db().await;
@@ -747,6 +1040,7 @@ mod tests {
         let native = user.open_database(&native_id).await.unwrap();
         let old_request = SessionRegistry::read_job_request(&legacy).await.unwrap();
         assert_eq!(old_request.task, "a.b\n雪");
+        assert_eq!(old_request.pin, None);
         assert_eq!(
             SessionRegistry::read_job_request(&native).await.unwrap(),
             old_request
