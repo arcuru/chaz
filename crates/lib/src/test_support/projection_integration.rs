@@ -1602,8 +1602,8 @@ async fn projection_rejects_empty_tool_call_messages() {
 
 #[tokio::test]
 async fn projection_cannot_preserve_revoked_tool_execution() {
-    // Revocation in the same batch must affect the next actual execution,
-    // regardless of a projected declaration (or no projection at all).
+    // The same owned tool must run before revocation and be unavailable after
+    // it in one batch, even when projection hides its declaration.
     for with_projection in [false, true] {
         let p = probe("revocable", |_, mut request| {
             request.tools.clear();
@@ -1628,20 +1628,46 @@ async fn projection_cannot_preserve_revoked_tool_execution() {
             extension: "revocable",
         });
         fx.mock.push_tool_calls(vec![
-            ("c1".into(), "deactivate".into(), "{}".into()),
+            ("c1".into(), "echo".into(), "{}".into()),
+            ("revoke".into(), "deactivate".into(), "{}".into()),
             ("c2".into(), "echo".into(), "{}".into()),
         ]);
         fx.mock.push_text("done");
         let (result, records) = fx.run(prompt(), ModelCallScope::default()).await;
-        result.unwrap();
+        assert_eq!(result.unwrap().body, "done");
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 2);
+        if with_projection {
+            assert!(calls[0].tools.is_empty());
+        } else {
+            assert!(calls[0].tools.iter().any(|tool| tool.name == "echo"));
+        }
+        let echo_results = records
+            .iter()
+            .filter_map(|r| match r {
+                RuntimeRecord::ToolResult {
+                    call_id,
+                    name,
+                    outcome,
+                    output,
+                    ..
+                } if name == "echo" => Some((call_id.as_str(), outcome, output.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            echo_calls.load(Ordering::SeqCst),
-            0,
-            "revoked tool executed"
+            echo_results,
+            [
+                ("c1", &ToolResultOutcome::Success, "original tool output"),
+                (
+                    "c2",
+                    &ToolResultOutcome::Unavailable,
+                    "Tool unavailable: extension 'revocable' is inactive",
+                ),
+            ],
+            "with_projection={with_projection}"
         );
-        assert!(records.iter().any(|r| matches!(r,
-            RuntimeRecord::ToolResult { name, outcome: ToolResultOutcome::Unavailable, .. } if name == "echo"
-        )));
+        assert_eq!(echo_calls.load(Ordering::SeqCst), 1);
     }
 }
 
