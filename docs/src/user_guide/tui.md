@@ -2040,21 +2040,27 @@ Reconnect reopens job tabs as observers, never as ordinary executing sessions.
 
 ### Steering an active turn
 
-Chat and Jobs use the same next-call input path. The lifecycle differs:
-idle Chat starts a new turn; a finished Job stays view-only and cannot change
-the result already delivered to its parent. A Job tab is still an observer,
-not another executor or a way to change its tools, grants or limits.
+Chat and Jobs use the same next-call input path. A finished Job stays
+view-only and cannot change the result already delivered to its parent.
+A Job tab is still an observer, not another executor or a way to change its
+tools, grants or limits.
 
-| Control / display             | Meaning                                                                     |
-| ----------------------------- | --------------------------------------------------------------------------- |
-| `Enter` while busy            | Publish steering for the observed active attempt                            |
-| `Enter` in idle Chat          | Start an ordinary turn                                                      |
-| `Alt+Enter`                   | Insert a newline; do not submit                                             |
-| `> next-call input`           | The composer is targeting a started turn                                    |
-| Gray input body below history | Published or selected, but not yet incorporated                             |
-| Normal user text in history   | Incorporated in a model request after its projection and budget checks      |
-| `F2`                          | Inspect request/attempt IDs and receipts, including inputs already promoted |
-| Finished Job composer         | View-only; sending cannot reopen the job                                    |
+| Control / display             | Meaning                                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------- |
+| `Enter` while busy            | Publish steering for the observed active attempt                                |
+| `Enter` in idle Chat          | Start an ordinary turn if still idle; otherwise steer the sole eligible attempt |
+| `Alt+Enter`                   | Insert a newline; do not submit                                                 |
+| `> next-call input`           | The composer is targeting a started turn                                        |
+| Gray input body below history | Published or selected, but not yet incorporated                                 |
+| Normal user text in history   | Incorporated in a model request after its projection and budget checks          |
+| `F2`                          | Inspect request/attempt IDs and receipts, including inputs already promoted     |
+| Finished Job composer         | View-only; sending cannot reopen the job                                        |
+
+When an idle Chat submission reaches the front of the action queue, the TUI
+checks the session again. If it is still idle, the text starts an ordinary
+turn. If exactly one eligible attempt has started, the text goes to that
+attempt as steering, not as a follow-up turn. If more than one attempt is
+eligible, the TUI refuses the send rather than choosing between them.
 
 The executor finishes the current model response and **every tool in its native
 batch** before taking steering. It takes **all pending inputs together**, in
@@ -2082,12 +2088,14 @@ unincorporated text gray and reports `Not applied` when the attempt ends.
 
 Closing a tab does not discard published input. A lost publication
 acknowledgement retains the request ID for the client lifetime, including tab
-close/reopen and reconnect. Resending the same text retries that ID; different
-text is refused until the publication is resolved. A definite pre-publication
-refusal recovers the text without retaining an uncertain ID. If the observed
-attempt closes or is retried before publication, the input is refused, not
-converted into an idle follow-up turn. Inspect the outcome, then explicitly
-resubmit if you still want it. A completed Job cannot accept that resubmission.
+close/reopen and reconnect. Resending the same text retries that ID against
+its original attempt; different text is refused until the publication is
+resolved. A definite pre-publication refusal recovers the text without
+retaining an uncertain ID. A send captured while busy keeps the observed
+attempt as its target: if that attempt closes or is retried before a new
+publication, the input is refused, not redirected or turned into an idle
+follow-up. Inspect the outcome, then explicitly resubmit if you still want
+it. A completed Job cannot accept that resubmission.
 
 Completed supported attempts preserve steering in later Chat context within
 the normal history budget. Chat Completions and Responses use the same steering
@@ -2133,14 +2141,23 @@ inclusion unconfirmed`. A returned response changes the receipt to
    and continued answer still appear once, in that order. Idle Chat can now
    accept an ordinary new turn.
 
-4. If the attempt finishes before your queued publication runs, the action
-   fails with `Input refused before publication` and recovers your text. It
+4. If you press `Enter` in idle Chat while an earlier action is still
+   pending, another turn can start before your send runs. With one eligible
+   attempt, look for your text in gray with the receipt
+   `Queued · published, awaiting acceptance`. This confirms publication for
+   that turn, not that the executor or model has consumed the text.
+   If multiple attempts are eligible, the TUI reports
+   `No unambiguous recent started attempt; input not published, no automatic replay`.
+   Recover your text and check which turn is active before resubmitting.
+
+5. If the attempt you saw while busy finishes before your queued publication
+   runs, the action fails with `Input refused before publication` and recovers your text. It
    has not scheduled another turn. Read the final answer before pressing
    `Enter` again in idle Chat. If instead acknowledgement was lost, inspect
    persisted receipts and resend the **same** text to resolve the existing ID,
    rather than creating duplicate input.
 
-5. If a required context projector refuses the continuation or its input
+6. If a required context projector refuses the continuation or its input
    exceeds the budget, the body stays gray with `Not applied`. A backend
    dispatch failure instead can leave normal-colored text with `Uncertain` in
    `F2` details. Neither outcome is confirmation of remote delivery or a reason
