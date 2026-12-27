@@ -614,14 +614,17 @@ or a provider violating its declared contract cannot be made into a billing
 guarantee by a client-side cap.
 
 The model is asked to call `matrix__send` once, then emit a distinguishable
-terminal final. Both allowed turns must complete durably. Provider response
-IDs must match the disposable `turn_transcript`; tool-call IDs must match
-successful durable tool results. The room must contain exactly the two explicit
-sends, **not** the later local finals. Between those turns the stranger asks
-for a forbidden send; the completed second turn is the barrier, and any extra
-model response, durable attempt, or room message fails the check. This covers
-explicit-send final suppression, not ordinary-final auto-delivery, encryption,
-scheduling, restart behavior, or production model reliability.
+terminal final. For each allowed turn, the smoke requires a completed durable
+attempt with one send response, its matching successful tool result, and the
+final paired with that send's body marker. The provider responses must match
+the attempt's `turn_transcript`, including IDs, content, and tool arguments.
+The room sample must contain exactly the two explicit agent sends, **not** the
+later local finals. Between those turns the stranger asks for a forbidden send.
+The barrier samples must show no extra model responses, durable attempts, or
+agent room messages. That observation does not establish why the stranger's
+request produced no visible activity or rule out activity after sampling.
+This covers explicit-send final suppression, not ordinary-final auto-delivery,
+encryption, scheduling, restart behavior, or production model reliability.
 
 `result.json` contains these correlations, token usage, actual reported model
 spend and worst-case reserved spend. `model.jsonl` is retained even on failure;
@@ -634,6 +637,7 @@ Offline checks never contact a model:
 
 ```bash
 uv run --no-project --with cbor2 dev/matrix-e2e/test_real_model.py -v
+uv run --no-project --with cbor2 python -O dev/matrix-e2e/test_real_model.py -v
 ```
 
 A timeout or a model that ignores the requested send/final sequence is a failed
