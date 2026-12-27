@@ -22,15 +22,11 @@ jobs:
       - name: Setup Nix
         uses: ./.github/actions/setup-nix
 
-      - name: Build coverage
+      - name: Build and extract coverage data
         run: |
-          nix-fast-build --no-nom --no-link \
-            -f '.#legacyPackages.x86_64-linux.coverage.default'
-
-      - name: Extract coverage data
-        run: |
+          coverage_out=$(nix build -L --no-link --print-out-paths '.#legacyPackages.x86_64-linux.coverage.default')
           mkdir -p coverage
-          cp "$(nix build --no-link --print-out-paths '.#legacyPackages.x86_64-linux.coverage.default')/lcov.info" coverage/lcov.info
+          cp "$coverage_out/lcov.info" coverage/lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
