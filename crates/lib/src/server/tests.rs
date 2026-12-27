@@ -5375,13 +5375,37 @@ async fn crash_after_completed_relation_does_not_reexecute() {
     );
 }
 
+async fn start_test_service(
+    owner: Instance,
+    socket: &std::path::Path,
+) -> (
+    tokio::sync::watch::Sender<()>,
+    tokio::task::JoinHandle<eidetica::Result<()>>,
+) {
+    let service = eidetica::service::ServiceServer::bind(owner, socket)
+        .await
+        .unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(service.run(receiver));
+    (shutdown, task)
+}
+
+fn test_service_login(socket: &std::path::Path, username: &str) -> crate::config::EideticaConfig {
+    crate::config::EideticaConfig {
+        connection: format!("unix://{}", socket.display()),
+        login: crate::config::EideticaLoginConfig {
+            username: username.into(),
+            password: Some("test-password".into()),
+        },
+        sync: None,
+    }
+}
+
 #[tokio::test]
 async fn shared_service_clients_observe_durable_attempt_completion() {
     use eidetica::NewAccount;
     use eidetica::backend::database::InMemory;
     use eidetica::crdt::Doc;
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("eidetica.sock");
@@ -5398,23 +5422,12 @@ async fn shared_service_clients_observe_durable_attempt_completion() {
         .await
         .unwrap();
     let root = db.root_id().clone();
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let task = tokio::spawn(service.run(receiver));
-    let url = format!("unix://{}", socket.display());
-    let settings = || crate::config::EideticaConfig {
-        connection: url.clone(),
-        login: crate::config::EideticaLoginConfig {
-            username: "shared".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
-    let executor =
-        crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Executor)
-            .await
-            .unwrap();
-    let client = crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Client)
+    let (shutdown, task) = start_test_service(owner, &socket).await;
+    let settings = test_service_login(&socket, "shared");
+    let executor = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Executor)
+        .await
+        .unwrap();
+    let client = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
         .await
         .unwrap();
     assert!(client.capabilities.executor().is_err());
@@ -5573,8 +5586,6 @@ async fn shared_service_clients_observe_durable_attempt_completion() {
 async fn populated_service_targeted_indices_resume_and_create_without_history_opens() {
     use eidetica::NewAccount;
     use eidetica::backend::database::InMemory;
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("eidetica-targeted.sock");
@@ -5632,17 +5643,8 @@ async fn populated_service_targeted_indices_resume_and_create_without_history_op
             .unwrap();
     }
 
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let task = tokio::spawn(service.run(receiver));
-    let config = crate::config::EideticaConfig {
-        connection: format!("unix://{}", socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "targeted".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, task) = start_test_service(owner, &socket).await;
+    let config = test_service_login(&socket, "targeted");
     let connected = crate::instance::connect_with(&config, crate::config::ExecutionRole::Client)
         .await
         .unwrap();
@@ -5729,8 +5731,6 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     use crate::agent_db::AgentDb;
     use eidetica::NewAccount;
     use eidetica::backend::database::InMemory;
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("resident-executor.sock");
@@ -5757,17 +5757,8 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
         display_name: "default".into(),
         pubkey: agent_pubkey,
     };
-    let service = ServiceServer::bind(owner.clone(), &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let task = tokio::spawn(service.run(receiver));
-    let settings = crate::config::EideticaConfig {
-        connection: format!("unix://{}", socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "resident".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, task) = start_test_service(owner.clone(), &socket).await;
+    let settings = test_service_login(&socket, "resident");
 
     let agents = Arc::new(AgentRegistry::with_default_agent());
     let mock = Arc::new(crate::test_support::MockBackend::new());
@@ -5976,8 +5967,6 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
 async fn service_restart_reopens_and_reconciles_persisted_work() {
     use eidetica::NewAccount;
     use eidetica::backend::database::InMemory;
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("eidetica-restart.sock");
@@ -5988,21 +5977,8 @@ async fn service_restart_reopens_and_reconciles_persisted_work() {
     .await
     .unwrap();
     crate::test_support::provision_roots(&mut owner_user).await;
-    let start_service = |instance: Instance| async {
-        let service = ServiceServer::bind(instance, &socket).await.unwrap();
-        let (shutdown, receiver) = watch::channel(());
-        let task = tokio::spawn(service.run(receiver));
-        (shutdown, task)
-    };
-    let (shutdown, task) = start_service(owner.clone()).await;
-    let settings = crate::config::EideticaConfig {
-        connection: format!("unix://{}", socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "restart".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, task) = start_test_service(owner.clone(), &socket).await;
+    let settings = test_service_login(&socket, "restart");
     let connected =
         crate::instance::connect_with(&settings, crate::config::ExecutionRole::Executor)
             .await
@@ -6050,7 +6026,7 @@ async fn service_restart_reopens_and_reconciles_persisted_work() {
     drop(shutdown);
     task.await.unwrap().unwrap();
 
-    let (shutdown2, task2) = start_service(owner).await;
+    let (shutdown2, task2) = start_test_service(owner, &socket).await;
     let reconnected =
         crate::instance::connect_with(&settings, crate::config::ExecutionRole::Executor)
             .await
@@ -6491,8 +6467,6 @@ async fn shared_login_transport_and_observer_frontends_keep_independent_progress
     use eidetica::NewAccount;
     use eidetica::backend::database::InMemory;
     use eidetica::crdt::Doc;
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("eidetica.sock");
@@ -6509,25 +6483,14 @@ async fn shared_login_transport_and_observer_frontends_keep_independent_progress
         .await
         .unwrap();
     let root = db.root_id().clone();
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let task = tokio::spawn(service.run(receiver));
-    let url = format!("unix://{}", socket.display());
-    let settings = || crate::config::EideticaConfig {
-        connection: url.clone(),
-        login: crate::config::EideticaLoginConfig {
-            username: "shared".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, task) = start_test_service(owner, &socket).await;
+    let settings = test_service_login(&socket, "shared");
     let agents = || Arc::new(AgentRegistry::with_default_agent());
 
     // The executor.
-    let executor =
-        crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Executor)
-            .await
-            .unwrap();
+    let executor = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Executor)
+        .await
+        .unwrap();
     let executor_db = executor.user.open_database(&root).await.unwrap();
     let registry = Arc::new(
         crate::session::SessionRegistry::new(executor.instance.clone(), executor.user, agents())
@@ -6550,10 +6513,9 @@ async fn shared_login_transport_and_observer_frontends_keep_independent_progress
 
     // The transport frontend: a client that delivers agent replies to a
     // recording "room" with durable progress in the shared peer DB.
-    let transport =
-        crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Client)
-            .await
-            .unwrap();
+    let transport = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
+        .await
+        .unwrap();
     assert!(transport.capabilities.executor().is_err());
     let transport_db = transport.user.open_database(&root).await.unwrap();
     let transport_registry =
@@ -6593,7 +6555,7 @@ async fn shared_login_transport_and_observer_frontends_keep_independent_progress
     let reconciler = attach_transport(transport_db.clone(), binding.clone(), room.clone()).await;
 
     // The second bridge has the same service login but its own delivery cursor.
-    let discord = crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Client)
+    let discord = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
         .await
         .unwrap();
     assert!(discord.capabilities.executor().is_err());
@@ -6602,7 +6564,7 @@ async fn shared_login_transport_and_observer_frontends_keep_independent_progress
     let discord_room = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
 
     // The observer frontend: a second client that only watches.
-    let observer = crate::instance::connect_with(&settings(), crate::config::ExecutionRole::Client)
+    let observer = crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
         .await
         .unwrap();
     assert!(observer.capabilities.executor().is_err());
@@ -6883,11 +6845,10 @@ async fn published_executor_using_mock_and_hub(
 // A valid pre-attachment snapshot must not be compared with a later snapshot.
 #[tokio::test]
 async fn published_job_admission_uses_one_scope_snapshot_during_attachment() {
-    use eidetica::service::ServiceServer;
     use eidetica::service::protocol::{DatabaseOp, ServiceRequest, read_frame, write_frame};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::net::{UnixListener, UnixStream};
-    use tokio::sync::{Notify, oneshot, watch};
+    use tokio::sync::{Notify, oneshot};
 
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -6909,9 +6870,7 @@ async fn published_job_admission_uses_one_scope_snapshot_during_attachment() {
                 .unwrap();
             let id = prepared.db.root_id().to_string();
             let child = prepared.db.clone();
-            let service = ServiceServer::bind(owner, &socket).await.unwrap();
-            let (shutdown, receiver) = watch::channel(());
-            let service_task = tokio::spawn(service.run(receiver));
+            let (shutdown, service_task) = start_test_service(owner, &socket).await;
             let listener = UnixListener::bind(&proxy_socket).unwrap();
             let armed = Arc::new(AtomicBool::new(false));
             let release = Arc::new(Notify::new());
@@ -6955,14 +6914,7 @@ async fn published_job_admission_uses_one_scope_snapshot_during_attachment() {
                     tokio::join!(requests, responses)
                 }
             });
-            let settings = crate::config::EideticaConfig {
-                connection: format!("unix://{}", proxy_socket.display()),
-                login: crate::config::EideticaLoginConfig {
-                    username: "test".into(),
-                    password: Some("test-password".into()),
-                },
-                sync: None,
-            };
+            let settings = test_service_login(&proxy_socket, "test");
             let agents = local_server.agents_arc();
             let (executor, mock) =
                 published_executor_with_mock(&settings, agents.clone(), agent.clone()).await;
@@ -7013,10 +6965,7 @@ async fn published_job_admission_uses_one_scope_snapshot_during_attachment() {
                 executor.is_watching_session(&id).await,
                 "the original published child must be watched"
             );
-            let settings = crate::config::EideticaConfig {
-                connection: format!("unix://{}", socket.display()),
-                ..settings
-            };
+            let settings = test_service_login(&socket, "test");
             let restarted = published_executor(&settings, agents, agent).await;
             while !restarted.is_watching_session(&id).await {
                 tokio::task::yield_now().await;
@@ -7174,8 +7123,6 @@ async fn published_job_admission_refuses_catalog_corruption_and_routing_mismatch
 // The published DB ID is the handle; neither watcher creates a replacement.
 #[tokio::test]
 async fn published_job_is_adopted_without_creating_another_child() {
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
     Box::pin(async {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("published.sock");
@@ -7212,17 +7159,8 @@ async fn published_job_is_adopted_without_creating_another_child() {
             display_name: "default".into(),
             pubkey,
         };
-        let service = ServiceServer::bind(owner, &socket).await.unwrap();
-        let (shutdown, receiver) = watch::channel(());
-        let task = tokio::spawn(service.run(receiver));
-        let settings = crate::config::EideticaConfig {
-            connection: format!("unix://{}", socket.display()),
-            login: crate::config::EideticaLoginConfig {
-                username: "job-test".into(),
-                password: Some("test-password".into()),
-            },
-            sync: None,
-        };
+        let (shutdown, task) = start_test_service(owner, &socket).await;
+        let settings = test_service_login(&socket, "job-test");
         let agents = Arc::new(AgentRegistry::with_default_agent());
         let mut configured = agents.get("default").unwrap();
         configured.max_spawn_depth = 2;
@@ -7883,8 +7821,6 @@ async fn job_participation_refusal_preserves_processing_reservation() {
 async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
     use crate::commands::{Command, CommandContext, CommandOutcome, dispatch};
     use crate::session::jobs::{JobState, read_accepted_job};
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     Box::pin(async {
@@ -7919,17 +7855,8 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
                 pubkey,
             });
         }
-        let service = ServiceServer::bind(owner, &socket).await.unwrap();
-        let (shutdown, receiver) = watch::channel(());
-        let task = tokio::spawn(service.run(receiver));
-        let settings = crate::config::EideticaConfig {
-            connection: format!("unix://{}", socket.display()),
-            login: crate::config::EideticaLoginConfig {
-                username: "job-depth".into(),
-                password: Some("test-password".into()),
-            },
-            sync: None,
-        };
+        let (shutdown, task) = start_test_service(owner, &socket).await;
+        let settings = test_service_login(&socket, "job-depth");
         let (executor, mock) = published_executor_with_mock(
             &settings,
             Arc::new(seed_registry(&config)),
@@ -8085,9 +8012,6 @@ async fn accepted_job_restart_uses_agent_db_depth_not_yaml() {
 
 #[tokio::test]
 async fn client_submission_publishes_one_child_then_executor_runs_it() {
-    use eidetica::service::ServiceServer;
-    use tokio::sync::watch;
-
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("client-submit.sock");
     // Keep setup, publication and execution in separate poll frames for the default debug stack.
@@ -8131,17 +8055,8 @@ async fn client_submission_publishes_one_child_then_executor_runs_it() {
     .await;
     let (client, registry, parent_id, settings, agents, shutdown, task, id, child) =
         Box::pin(async {
-            let service = ServiceServer::bind(owner, &socket).await.unwrap();
-            let (shutdown, receiver) = watch::channel(());
-            let task = tokio::spawn(service.run(receiver));
-            let settings = crate::config::EideticaConfig {
-                connection: format!("unix://{}", socket.display()),
-                login: crate::config::EideticaLoginConfig {
-                    username: "submitter".into(),
-                    password: Some("test-password".into()),
-                },
-                sync: None,
-            };
+            let (shutdown, task) = start_test_service(owner, &socket).await;
+            let settings = test_service_login(&socket, "submitter");
             let agents = Arc::new(AgentRegistry::with_default_agent());
             let client =
                 crate::instance::connect_with(&settings, crate::config::ExecutionRole::Client)
@@ -9252,9 +9167,7 @@ impl crate::tool::Tool for PermitProbe {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sole_job_settles_after_former_claim_ttl_without_ownership_writes() {
     use crate::session::jobs::JobState;
-    use eidetica::service::ServiceServer;
     use std::time::Duration;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("delayed-settlement.sock");
@@ -9280,9 +9193,7 @@ async fn sole_job_settles_after_former_claim_ttl_without_ownership_writes() {
         display_name: "default".into(),
         pubkey,
     };
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let service_task = tokio::spawn(service.run(receiver));
+    let (shutdown, service_task) = start_test_service(owner, &socket).await;
     // Delay an actual client-signed receipt transaction before the native
     // service persists it. All other frames remain real Eidetica operations;
     // no completion, authorization or storage result is fabricated.
@@ -9338,14 +9249,7 @@ async fn sole_job_settles_after_former_claim_ttl_without_ownership_writes() {
             }
         }
     }));
-    let settings = crate::config::EideticaConfig {
-        connection: format!("unix://{}", proxy_socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "delayed-settlement".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let settings = test_service_login(&proxy_socket, "delayed-settlement");
     let (executor, child_mock) = published_executor_with_mock(
         &settings,
         Arc::new(AgentRegistry::with_default_agent()),
@@ -9480,9 +9384,7 @@ async fn sole_job_settles_after_former_claim_ttl_without_ownership_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_job_branch_gets_one_parallel_notice_and_still_delivers() {
     use crate::session::jobs::JobState;
-    use eidetica::service::ServiceServer;
     use std::time::Duration;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("parallel-notice.sock");
@@ -9508,17 +9410,8 @@ async fn running_job_branch_gets_one_parallel_notice_and_still_delivers() {
         display_name: "default".into(),
         pubkey,
     };
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let service_task = tokio::spawn(service.run(receiver));
-    let settings = crate::config::EideticaConfig {
-        connection: format!("unix://{}", socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "parallel-notice".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, service_task) = start_test_service(owner, &socket).await;
+    let settings = test_service_login(&socket, "parallel-notice");
     // The child makes one tool call, so its second model request is a safe
     // non-closing boundary after the rival branch appears.
     let child_mock = Arc::new(crate::test_support::MockBackend::new());
@@ -9678,9 +9571,7 @@ async fn running_job_branch_gets_one_parallel_notice_and_still_delivers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_job_wait_parents_yield_capacity_and_reacquire_before_continuing() {
     use crate::session::jobs::JobState;
-    use eidetica::service::ServiceServer;
     use std::time::Duration;
-    use tokio::sync::watch;
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("wait-capacity.sock");
@@ -9706,17 +9597,8 @@ async fn ten_job_wait_parents_yield_capacity_and_reacquire_before_continuing() {
         display_name: "default".into(),
         pubkey,
     };
-    let service = ServiceServer::bind(owner, &socket).await.unwrap();
-    let (shutdown, receiver) = watch::channel(());
-    let service_task = tokio::spawn(service.run(receiver));
-    let settings = crate::config::EideticaConfig {
-        connection: format!("unix://{}", socket.display()),
-        login: crate::config::EideticaLoginConfig {
-            username: "wait-capacity".into(),
-            password: Some("test-password".into()),
-        },
-        sync: None,
-    };
+    let (shutdown, service_task) = start_test_service(owner, &socket).await;
+    let settings = test_service_login(&socket, "wait-capacity");
     let (executor, child_mock) = published_executor_with_mock(
         &settings,
         Arc::new(AgentRegistry::with_default_agent()),
