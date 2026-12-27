@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 
 /// Durable per-binding outbound delivery for transport bridges.
 pub mod delivery;
+pub mod matrix_image;
 /// Shared outbound helpers for transport bridge implementations and user interaction.
 pub mod outbound;
 /// Shared startup for standalone bridge executables.

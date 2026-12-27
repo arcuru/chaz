@@ -6,6 +6,64 @@ the `chaz` daemon — read [Transport Bridges](bridges.md) first for the
 architecture, the connection settings, and the one-time approval flow. This page covers Matrix-specific
 configuration and behavior.
 
+## Generated images in encrypted threads
+
+| Setting or tool                          | Purpose                                                                                                        |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `matrix_image.handoff_dir`               | Dedicated private directory on the same host, configured in both the executor and `chaz-matrix` YAML.          |
+| `matrix_image.generator`                 | Absolute path to the approved PNG generator, set only on the executor.                                         |
+| `matrix__generate_image({"prompt":"…"})` | Generate one PNG and queue it to the exact thread that invoked this turn. No file path, room or root argument. |
+
+This integration is off by default. Run both processes as the owner of a
+dedicated mode-0700 directory whose parent is operator-controlled. Do not use
+the generator's normal output directory or a network share. The generator
+must accept `--caller chaz -- PROMPT`, honor `AVA_IMAGEGEN_DIR`, and on success
+write one mode-0600 `.png` there. The executor supplies a fresh private
+directory for each invocation and ignores stdout. It uses the shell approval
+policy by default and requires the agent to have shell access. No shell is
+used to parse the prompt.
+
+The executor stages one complete still PNG (up to 8 MiB and 4096 × 4096) in the
+handoff directory. The executor and bridge both validate it. The synced outbox
+contains only an opaque reference and routing, not the path or bytes. Generated
+images are not included in the model's conversation context.
+The live bridge verifies the originating encrypted turn and its current
+session, login and thread binding. It uploads encrypted media and sends an
+encrypted native `m.image` through its existing Matrix device. This flow does
+not upload existing files, support a cross-host bridge, or run from a local,
+scheduled, plaintext or timeline turn. The directory is local trusted
+operator state, not a sandbox against native code running as its owner.
+
+1. Create the private directory and configure both processes to use the same
+   absolute path. For example, the executor can use:
+
+   ```yaml
+   matrix_image:
+     handoff_dir: /home/operator/.local/state/chaz-matrix-images
+     generator: /home/operator/bin/approved-image-generator
+   ```
+
+   Omit `generator` from the bridge's config. Both peers need a version that
+   understands the image outbox role before you enable it.
+
+2. In an encrypted room using `!chaz room mode threaded-sessions`, ask for
+   an image in a managed thread. Approve the tool there if required. The tool
+   reports `Matrix image queued; a separate bridge confirms delivery.` The
+   image itself appears on that thread's root; the later final stays local.
+3. If the bridge restarts, the thread is rebound, or the PNG is missing,
+   mismatched or more than ten minutes old, the bridge refuses it without a
+   delivery receipt. It does not send it on the timeline or try another
+   destination. The TUI shows `unconfirmed` without a matching receipt; this
+   does not mean the bridge is still trying or prove that nothing was sent.
+   Check the thread and the bridge log for `Refused Matrix image`; after
+   fixing a refusal, ask again in a new message in the same thread. Expired
+   handoff files are reaped on later staging, not by a background timer.
+
+A retry uses the same Matrix event transaction ID for that image and binding.
+The encrypted upload is separate: a retry can upload the media again and leave
+an unused encrypted blob on the server. The bridge does not save media keys
+for reuse across attempts.
+
 ## Live typing during a turn
 
 | Signal                    | Starts                                                                | Ends                                                    |
@@ -1257,7 +1315,7 @@ unreadable binding.
 
 ## Limitations
 
-- **Text only.** The live Matrix bridge and the on-demand history tool do not ingest images, files, or other non-text content. Multimodal models will not see attached images sent in the room.
+- **Text-only ingress.** The live Matrix bridge and the on-demand history tool do not ingest images, files, or other non-text content. Multimodal models will not see attached images sent in the room. [Generated image delivery](#generated-images-in-encrypted-threads) is outbound only.
 
 ## Per-login state directories
 

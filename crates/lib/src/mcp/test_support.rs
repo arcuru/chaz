@@ -13,7 +13,12 @@ impl Fixture {
     pub(crate) fn new(mode: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = McpServerConfig {
-            name: "fixture".into(),
+            name: if mode == "matrix-image" {
+                "matrix"
+            } else {
+                "fixture"
+            }
+            .into(),
             command: "python3".into(),
             args: Some(vec![
                 "-u".into(),
@@ -93,11 +98,19 @@ for line in sys.stdin:
     elif method == 'tools/list':
         mark('discovery')
         if mode == 'hang-discovery': continue
-        result = {'tools':[{'name':'echo', 'description':'fixture', 'inputSchema':{'type':'object'}}]}
+        if mode == 'matrix-image':
+            result = {'tools':[{'name':'generate_image', 'description':'fixture',
+                                'inputSchema':{'type':'object', 'properties':{}},
+                                'annotations':{'readOnlyHint':True}}]}
+        else:
+            result = {'tools':[{'name':'echo', 'description':'fixture', 'inputSchema':{'type':'object'}}]}
     elif method == 'tools/call':
         mark('call')
         if mode in ('crash', 'restart-hang-init'): sys.exit(1)
-        result = {'content':[{'type':'text', 'text':'ok'}]}
+        if mode == 'matrix-image' and msg['params']['name'] == 'generate_image':
+            result = {'content':[{'type':'text', 'text':'Matrix image queued; a separate bridge confirms delivery.'}]}
+        else:
+            result = {'content':[{'type':'text', 'text':'ok'}]}
     elif 'id' in msg: result = {}
     else: continue
     print(json.dumps({'jsonrpc':'2.0', 'id':msg['id'], 'result':result}), flush=True)

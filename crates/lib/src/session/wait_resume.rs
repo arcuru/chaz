@@ -421,6 +421,7 @@ pub(super) fn plan_exact_wait(
             ) {
                 rate_limited_calls.push((name.clone(), result.timestamp));
             }
+            // Image enqueue is checked against the live outbox, not replayed tool results.
             matrix_send_queued |= name == "matrix__send" && outcome.is_success();
             message_sequences.push(*sequence);
             messages.push(RuntimeMessage::ToolResult {

@@ -19,6 +19,7 @@ pub enum BridgeEventRole {
     Outbound,
     Receipt,
     MatrixRenameProposal,
+    MatrixImage,
 }
 
 impl BridgeEventRole {
@@ -28,6 +29,7 @@ impl BridgeEventRole {
             Self::Outbound => "outbound",
             Self::Receipt => "receipt",
             Self::MatrixRenameProposal => "matrix_rename_proposal",
+            Self::MatrixImage => "matrix_image",
         }
     }
 }
@@ -64,8 +66,20 @@ impl BridgeEvent {
             "outbound" => Some(BridgeEventRole::Outbound),
             "receipt" => Some(BridgeEventRole::Receipt),
             "matrix_rename_proposal" => Some(BridgeEventRole::MatrixRenameProposal),
+            "matrix_image" => Some(BridgeEventRole::MatrixImage),
             _ => None,
         }
+    }
+}
+
+impl super::Session {
+    /// The optional image tool's name and output can also come from MCP.
+    /// Only the persisted outbox row survives as evidence across a wait.
+    pub(crate) fn queued_matrix_image(&self, request: &super::TurnRequestId) -> bool {
+        self.entries().iter().rev().any(|entry| {
+            entry.routing.as_ref().and_then(|r| r.reply_to.as_deref()) == Some(request.as_str())
+                && entry.bridge_role() == Some(BridgeEventRole::MatrixImage)
+        })
     }
 }
 
