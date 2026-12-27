@@ -1,6 +1,6 @@
 //! Worker transcript discovery is not execution or an authorization grant.
 use super::{ConversationId, SessionRegistry};
-use eidetica::{Database, store::DocStore};
+use eidetica::Database;
 
 pub fn is_worker_source(source: Option<&str>) -> bool {
     source.is_some_and(|source| source.starts_with("spawn:"))
@@ -8,14 +8,11 @@ pub fn is_worker_source(source: Option<&str>) -> bool {
 
 /// Creation kind only. Legacy Workers have no exact display ancestry.
 pub async fn is_worker_session(db: &Database) -> anyhow::Result<bool> {
-    let txn = db.new_transaction().await?;
-    let meta = txn.get_store::<DocStore>("meta").await?.get_all().await?;
-    let kind: Option<String> = meta.get("kind").map(TryInto::try_into).transpose()?;
-    let name: Option<String> = meta
-        .get("display_name")
-        .map(TryInto::try_into)
-        .transpose()?;
-    Ok(kind.as_deref() == Some(crate::db_kind::KIND_SESSION) && is_worker_source(name.as_deref()))
+    Ok(crate::db_kind::try_read_marker(db)
+        .await?
+        .is_some_and(|(kind, name)| {
+            kind == crate::db_kind::KIND_SESSION && is_worker_source(Some(&name))
+        }))
 }
 
 impl SessionRegistry {
@@ -142,6 +139,7 @@ mod tests {
         auth::types::{AuthKey, Permission, SigKey},
         backend::database::InMemory,
         service::ServiceServer,
+        store::DocStore,
     };
     use std::sync::Arc;
 

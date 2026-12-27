@@ -1,4 +1,4 @@
-# Inspecting Worker Sessions
+# Inspecting and Continuing Worker Sessions
 
 A Worker is a template in the calling Agent's configuration. Invoking it creates
 one child session with its own Directive and turn attempt. The child uses the
@@ -31,8 +31,8 @@ Consider a recorded parent turn that calls `spawn_worker` with
 5. **Return the reply.** The child commits its completion and a reference to its
    final entry in the same transaction. The channel carries a notification,
    not the answer. The tool looks up the outcome for the submitted Directive
-   and returns the referenced reply text, not the latest message in the child.
-   A failed outcome is not a reply. The parent reacquires capacity before
+   and returns the referenced reply text or structured outcome, not the latest
+   message in the child. A failed outcome is not a reply. The parent reacquires capacity before
    result hooks or further execution, records its own correlated tool result,
    and can continue its model conversation in the same attempt. The child entry
    holds the Worker's reply; the parent transcript holds what the parent loop
@@ -50,6 +50,7 @@ See [Joining background Workers](../user_guide/agents.md#joining-background-work
 | Record               | Owner  | What it identifies                                                                           |
 | -------------------- | ------ | -------------------------------------------------------------------------------------------- |
 | `worker_spawns_v1`   | Parent | Spawn ID → call site, child DB ID and Directive row ID                                       |
+| `worker_sends_v1`    | Parent | Spawn ID and sequence → follow-up call site, child DB ID and new Directive row ID            |
 | `worker_origin_v1`   | Child  | Parent DB ID and spawn ID                                                                    |
 | `worker_outcomes_v1` | Child  | Directive, attempt, optional execution branch, terminal kind and optional final entry row ID |
 
@@ -70,6 +71,14 @@ not an acknowledged cancellation. Even a completed attempt with a missing
 result reference cannot supply a result preview. Conversely, a parent tool
 timeout does not prove the child stopped: its eventual reply can still appear
 in the child. Inspect the existing records before considering another spawn.
+
+## Following up without restoring authority
+
+`worker_send` belongs to `core` but is not in the default tool scope. The parent Agent must name it in its `tools:` allowlist. Child scopes can retain or remove that permission, not introduce it. Existing one-shot calls and historical records are unchanged. See [Following up with a Worker](../user_guide/agents.md#following-up-with-a-worker) for setup.
+
+`worker_send` serializes submission against the live child runtime. It checks the parent session and Agent, current participation and writer, reciprocal spawn and native call, and the previous Directive's terminal outcome. The parent records the new call and Directive ID before the child transaction commits and wakes execution. A partial write can leave a reference without a Directive. On `Worker submission uncertain; inspect both transcripts, do not replay`, inspect the parent and child without resubmitting. Each answer uses the existing per-Directive outcome protocol. A follow-up's optional object schema is stored on its own Directive and uses the same `finish` action and structured outcome as a spawn. Waits select the newest request for each requested child in the caller's invocation, not an arbitrary later message.
+
+The runtime captures concrete tool names and effective grant ceilings at spawn. A follow-up intersects those ceilings with the current parent invocation's tool and grant restrictions. Only the same executor can continue a Worker, and it retains only the last 128 completed Worker requests for follow-ups. Neither the stored references nor a new template lookup can recreate this runtime.
 
 ## Reopening is not resuming
 
@@ -94,12 +103,13 @@ Opening uses a locally indexed Worker session and requires existing Write
 (or Admin) authority. A client with a stale account snapshot can bind its
 observer handle to the same login's existing direct key without overwriting a
 key mapping or replacing a bound delegated identity. A reader on an independent
-peer may sync the parent link without having the child DB or its keys. The link
-remains visible; it does not fetch the child or grant access.
+peer may sync the parent link without having the child DB or its keys. Parent
+links and child entries follow the existing [sharing and sync policy](../user_guide/session_sharing.md#sharing-a-session).
+The link remains visible; it does not fetch the child, grant access or transfer execution authority.
 
 After an executor restart the committed transcripts, links and outcomes remain.
 The narrowed Worker runtime and completion channel do not. Resident adoption
-skips `spawn:` children, and neither an inline spawn wait nor `worker_wait`
-writes a `job_wait` checkpoint. A parent interrupted at either call cannot
+skips `spawn:` children. Neither an inline spawn or follow-up wait nor
+`worker_wait` writes a `job_wait` checkpoint. A parent interrupted at one of these calls cannot
 automatically pick up the result and continue. Compare [Checkpointed Job
 Waits](checkpointed_waits.md) for the distinct `job_wait` protocol.

@@ -143,6 +143,7 @@ pub struct ContextBuilder<'a> {
     session_signing_key: Option<eidetica::auth::crypto::PrivateKey>,
     active: Option<&'a HashSet<String>>,
     request_id: Option<&'a str>,
+    worker_directives: bool,
 }
 
 impl<'a> ContextBuilder<'a> {
@@ -211,7 +212,13 @@ impl<'a> ContextBuilder<'a> {
             session_signing_key: None,
             active: None,
             request_id: None,
+            worker_directives: false,
         }
+    }
+
+    pub(crate) fn with_worker_directives(mut self) -> Self {
+        self.worker_directives = true;
+        self
     }
 
     /// Supply the session DB for per-session extension provider resolution.
@@ -604,7 +611,10 @@ impl<'a> ContextBuilder<'a> {
                 };
                 let entry = &group.entry;
                 let text = render_entry(entry, self.attachment, &context.sent);
+                // The parent and Worker share an Agent identity, but the
+                // parent's assignment is input, not the Worker's own reply.
                 let message = if entry.sender == self.agent_name
+                    && !(self.worker_directives && entry.entry_type == EntryType::Directive)
                     && entry.bridge_role() != Some(crate::session::BridgeEventRole::Observation)
                 {
                     match entry

@@ -19,7 +19,7 @@ Reject mixed and duplicate `finish` batches before tool admission. Record skippe
 Observation still reports `empty_reply`, `too_large`, `invalid_json` or `schema_mismatch` for invalid stored replies, never a partial artifact or the offending reply. Execution errors and cancellation remain distinct from contract violations.
 
 - Agent submission still returns a handle. `job_status` and `job_wait` return `Succeeded` with null text and a top-level `artifact`, or `Failed` with a diagnostic and top-level `contract_error`. Ordering corrections wrap this object as before.
-- Synchronous `spawn_worker` and a completed `worker_wait` return `{"state":"completed","artifact":...}` or `{"state":"failed","contract_error":"..."}`. Async submission still returns the handle. Require a recorded Worker invocation for structured calls; never guess from the latest chat entry.
+- Synchronous `spawn_worker`, synchronous `worker_send` and a completed `worker_wait` return `{"state":"completed","artifact":...}` or `{"state":"failed","contract_error":"..."}`. Async submission still returns the handle. Require a recorded Worker invocation for structured calls; never guess from the latest chat entry.
 - Omit the schema to retain all existing text and no-reply behavior.
 
 ## Durable evidence, derived result

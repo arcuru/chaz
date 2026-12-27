@@ -37,7 +37,7 @@ pub(super) fn command_catalog() -> Vec<(&'static str, &'static str)> {
             "view a settled reply in this Session (path format)",
         ),
         ("/jobs", "open Jobs ancestry and wait monitor"),
-        ("/workers", "inspect this session's linked Workers"),
+        ("/workers", "inspect this session's linked Worker turns"),
         ("/parent", "open the parent reply or spawning call (Alt+P)"),
         ("/fork", "new chat from quoted dialogue through a reply"),
         ("/new", "create a new session [agent group] (Ctrl+N)"),

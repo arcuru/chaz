@@ -19,9 +19,11 @@ async fn heartbeat_pass_reads_meta_once_and_next_callback_observes_late_stop() {
             // No adoption or model calls: install a durable running attempt and
             // its real cancellation signal, as spawn_agent_task does.
             let (sid, db) = local_registry
-                .create_session(Some("spawn:meta-test"))
+                .create_session(Some("meta-test"))
                 .await
                 .unwrap();
+            // Suppress resident adoption without impersonating a Worker.
+            local_registry.mark_session_closed(&sid.0).await.unwrap();
             let mut session = Session::new(sid.clone(), db.clone()).await;
             for i in 0..50 {
                 session
@@ -243,7 +245,7 @@ async fn process_session_acknowledges_ambient_once_per_matching_generation() {
     let (_owner, server, registry) = server_fixture().await;
     server.shutdown().await;
     let (sid, db) = registry
-        .create_session(Some("spawn:ambient-meta-test"))
+        .create_session(Some("ambient-meta-test"))
         .await
         .unwrap();
     bind_transport(&db, "matrix", "@bot:example", "!room:example")

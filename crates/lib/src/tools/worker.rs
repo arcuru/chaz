@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::time::Duration;
 use tracing::info;
 
-/// Spawn a Worker — a configured one-shot LLM call declared per-Agent.
+/// Spawn a Worker — a configured child session declared per-Agent.
 ///
 /// Resolves `name` against the calling Agent's Worker registry (no
 /// global lookup, no cross-Agent fallback). The Worker has no identity
@@ -38,7 +38,7 @@ impl Tool for SpawnWorker {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "spawn_worker".to_string(),
-            description: "Invoke a Worker template declared under the calling Agent. Workers are configured one-shot LLM calls — no identity, no keys; entries are signed by the parent Agent. The child session DB persists for audit and inspection. Use this for delegated work that doesn't need persistent identity. For delegating to a named peer Agent (e.g. Chaz) with its own keys, use spawn_agent.".to_string(),
+            description: "Invoke a Worker template declared under the calling Agent. Use async for a handle to wait or follow up if worker_wait or worker_send is available. Workers are child sessions — no identity, no keys; entries are signed by the parent Agent. The child session DB persists for audit and inspection. Use this for delegated work that doesn't need persistent identity. For delegating to a named peer Agent (e.g. Chaz) with its own keys, use spawn_agent.".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -274,6 +274,7 @@ impl Tool for SpawnWorker {
                     resolved_max_spawn_depth as usize,
                     child_tools,
                     worker.system_prompt.clone(),
+                    ctx,
                     resolved_model,
                     role_suffix,
                 )
@@ -309,14 +310,7 @@ impl Tool for SpawnWorker {
                     )
                     .into());
                 };
-                if let Some(structured) = result.structured {
-                    return Ok(structured_response(structured));
-                }
-                return match (result.outcome.terminal, result.entry) {
-                    (WorkerTerminal::Reply, Some(entry)) => Ok(entry.content.into()),
-                    (_, Some(entry)) => Err(entry.content.into()),
-                    _ => Err("Worker completed without a reply".into()),
-                };
+                return inline_result(result);
             }
             // Direct helpers outside a persisted runtime retain unknown origin.
             let session = Session::new(conversation_id, session_db).await;
@@ -329,6 +323,113 @@ impl Tool for SpawnWorker {
     }
 }
 
+fn inline_result(result: worker_links::WorkerResult) -> Result<ToolOutput, ToolError> {
+    if let Some(structured) = result.structured {
+        return Ok(structured_response(structured));
+    }
+    match (result.outcome.terminal, result.entry) {
+        (WorkerTerminal::Reply, Some(entry)) => Ok(entry.content.into()),
+        (_, Some(entry)) => Err(entry.content.into()),
+        _ => Err("Worker completed without a reply".into()),
+    }
+}
+
+pub struct WorkerSend {
+    pub server: crate::instance::ServerSlot,
+}
+
+impl Tool for WorkerSend {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "worker_send".into(),
+            description: "Continue a finished Worker from this Agent and parent session on the same executor. Keeps context, model and tool ceilings. Waits inline unless async; if available, worker_wait observes the newest request in this invocation.".into(),
+            parameters: json!({"type":"object","properties":{
+                "session_db_id":{"type":"string","minLength":1},
+                "message":{"type":"string","minLength":1},
+                "async":{"type":"boolean"},
+                "output_schema":output_contract::parameter()
+            },"required":["session_db_id","message"],"additionalProperties":false}),
+        }
+    }
+
+    fn default_policy(&self) -> ToolPolicy {
+        ToolPolicy {
+            risk: RiskLevel::Medium,
+            approval: ApprovalRequirement::UnlessAutoApproved,
+            timeout: Some(300),
+            ..ToolPolicy::default()
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_with_output(arguments, ctx, None)
+                .await
+                .map(|r| r.text)
+        })
+    }
+
+    fn execute_with_output<'a>(
+        &'a self,
+        arguments: Value,
+        ctx: &'a ToolContext,
+        _compact: Option<&'a dyn crate::session::CompactToolScope>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                session_db_id: String,
+                message: String,
+                #[serde(default)]
+                r#async: bool,
+                #[serde(rename = "output_schema")]
+                _schema: Option<Value>,
+            }
+            let contract = output_contract::parse(arguments.get("output_schema"))?;
+            let args: Args =
+                serde_json::from_value(arguments).map_err(|_| "Invalid worker_send arguments")?;
+            let id = args.session_db_id;
+            let mut content = args.message;
+            if id.is_empty() || content.trim().is_empty() {
+                return Err("Expected session_db_id and message".into());
+            }
+            if let Some(contract) = &contract {
+                contract.instruct(&mut content);
+            }
+            let server = self.server.get().ok_or("Server not initialized")?;
+            let send = server
+                .send_worker(ctx, &id, content, contract.as_ref())
+                .await
+                .map_err(|error| {
+                    tracing::debug!(%error, "Worker follow-up unavailable");
+                    error
+                        .downcast_ref::<crate::server::worker_send::SendFailure>()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            "Worker unavailable: check ownership, executor and prior completion"
+                                .into()
+                        })
+                })?;
+            if args.r#async {
+                return Ok(
+                    format!("Worker follow-up submitted asynchronously in session {id}").into(),
+                );
+            }
+            // Only the runtime policy limits an inline call, just as for spawn.
+            let mut results =
+                observe_workers(&server, ctx, &[&id], false, Observation::Inline(&send))
+                    .await
+                    .map_err(|_| "Worker result unavailable")?;
+            inline_result(results.pop().flatten().ok_or("Worker result unavailable")?)
+        })
+    }
+}
+
 pub struct WorkerWait {
     pub server: crate::instance::ServerSlot,
 }
@@ -337,7 +438,7 @@ impl Tool for WorkerWait {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: "worker_wait".into(),
-            description: "Observe Workers spawned by this invocation. Pass one session_db_id or join session_db_ids in input order. Pending Workers are not cancelled. Not for spawn_agent jobs.".into(),
+            description: "Observe the latest request for each Worker spawned or continued by this invocation. Pass one session_db_id or join session_db_ids in input order. Pending Workers are not cancelled. Not for spawn_agent jobs.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -430,12 +531,18 @@ impl Tool for WorkerWait {
                 .filter(|secs| (1..=240).contains(secs))
                 .ok_or("timeout_seconds must be 1..240")?;
             let server = self.server.get().ok_or("Server not initialized")?;
-            let results = observe_workers(&server, ctx, &ids, any, Duration::from_secs(seconds))
-                .await
-                .map_err(|error| {
-                    tracing::debug!(%error, "Exact Worker observation unavailable");
-                    "Worker result unavailable for this invocation"
-                })?;
+            let results = observe_workers(
+                &server,
+                ctx,
+                &ids,
+                any,
+                Observation::Wait(Duration::from_secs(seconds)),
+            )
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "Exact Worker observation unavailable");
+                "Worker result unavailable for this invocation"
+            })?;
             let mut results = results.into_iter();
             if multi.is_none() {
                 let mut result = results.next().expect("one single-handle result");
@@ -502,12 +609,17 @@ fn structured_response_value(result: Result<Value, &'static str>) -> Value {
     }
 }
 
+enum Observation<'a> {
+    Wait(Duration),
+    Inline(&'a worker_links::WorkerSpawn),
+}
+
 async fn observe_workers(
     server: &crate::server::Server,
     ctx: &ToolContext,
     ids: &[&str],
     any: bool,
-    bound: Duration,
+    observation: Observation<'_>,
 ) -> anyhow::Result<Vec<Option<worker_links::WorkerResult>>> {
     let caller = ctx
         .tool_call_site
@@ -527,6 +639,12 @@ async fn observe_workers(
         )
         .await?;
         let spawns = worker_links::joinable_worker_spawns(&parent, ids, caller).await?;
+        if let Observation::Inline(expected) = observation {
+            anyhow::ensure!(
+                spawns.as_slice() == std::slice::from_ref(expected),
+                "Worker submission changed"
+            );
+        }
         Ok::<_, anyhow::Error>((parent, spawns))
     };
     // Validate the whole request before yielding or observing any outcome.
@@ -553,8 +671,17 @@ async fn observe_workers(
             ))
         })
         .collect();
-    let deadline = tokio::time::Instant::now() + bound;
-    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, waits.next()).await {
+    let deadline = match observation {
+        Observation::Wait(bound) => Some(tokio::time::Instant::now() + bound),
+        Observation::Inline(_) => None,
+    };
+    while let Some(result) = match deadline {
+        Some(at) => tokio::time::timeout_at(at, waits.next())
+            .await
+            .ok()
+            .flatten(),
+        None => waits.next().await,
+    } {
         let (index, outcome) = result?;
         observed[index] = Some(outcome);
         if any {

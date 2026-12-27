@@ -101,7 +101,7 @@ pub(crate) fn parse(schema: Option<&Value>) -> Result<Option<Contract>, String> 
 }
 
 pub(crate) fn is_spawn_tool(name: &str) -> bool {
-    matches!(name, "spawn_agent" | "spawn_worker")
+    matches!(name, "spawn_agent" | "spawn_worker" | "worker_send")
 }
 
 /// Detect both literal opt-in (even if `Value` drops it) and effective opt-in

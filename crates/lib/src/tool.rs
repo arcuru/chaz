@@ -512,7 +512,7 @@ impl ToolContext {
         self.tools
             .permitted_names()
             .into_iter()
-            .filter(|name| name != "spawn_worker")
+            .filter(|name| !matches!(name.as_str(), "spawn_worker" | "worker_send"))
             .filter_map(|name| {
                 let tool = self.tools.get(&name)?;
                 let policy = policies.resolve(tool.as_ref());
@@ -1016,6 +1016,7 @@ fn is_allowed_by(allowed: &[String], tool_name: &str) -> bool {
 ///
 /// Carries an Arc to the full registry plus an optional allowlist.
 /// Allowlist entries can be exact names or glob patterns (`"filesystem__*"`).
+/// With no allowlist, `worker_send` is still excluded.
 /// Narrowing via `narrow()` produces a new ScopedTools with a tighter allowlist,
 /// enabling transitive tool restriction down the agent spawn tree.
 ///
@@ -1099,7 +1100,12 @@ impl ScopedTools {
     pub fn narrow(&self, child_allowed: Option<&[String]>) -> Self {
         let narrowed = match (&self.allowed, child_allowed) {
             (None, None) => None,
-            (None, Some(c)) => Some(c.to_vec()),
+            (None, Some(c)) => Some(
+                c.iter()
+                    .filter(|name| self.permits_name(name))
+                    .cloned()
+                    .collect(),
+            ),
             (Some(p), None) => Some(p.clone()),
             (Some(parent), Some(child)) => {
                 // Keep child entries that are covered by at least one parent pattern.
@@ -1156,6 +1162,13 @@ impl ScopedTools {
         names
     }
 
+    fn permits_name(&self, name: &str) -> bool {
+        match &self.allowed {
+            None => name != "worker_send",
+            Some(allowed) => is_allowed_by(allowed, name),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.permits_matrix_history()
             && self
@@ -1164,10 +1177,7 @@ impl ScopedTools {
                 .read()
                 .expect("ToolRegistry lock poisoned")
                 .iter()
-                .filter(|e| match &self.allowed {
-                    None => true,
-                    Some(allowed) => is_allowed_by(allowed, &e.tool.descriptor().name),
-                })
+                .filter(|e| self.permits_name(&e.tool.descriptor().name))
                 .all(|e| !self.passes_extension_filter(e.owner))
     }
 
@@ -1177,12 +1187,9 @@ impl ScopedTools {
             .read()
             .expect("ToolRegistry lock poisoned")
             .iter()
-            .filter(|e| match &self.allowed {
-                None => true,
-                Some(allowed) => is_allowed_by(allowed, &e.tool.descriptor().name),
-            })
             .filter(|e| self.passes_extension_filter(e.owner))
             .map(|e| (e.tool.descriptor(), e.tool.strict_schema()))
+            .filter(|(desc, _)| self.permits_name(&desc.name))
             .filter(|(desc, _)| {
                 !self.permits_matrix_history()
                     || desc.name != crate::session::fixed_call::MATRIX_HISTORY_TOOL
@@ -1208,9 +1215,7 @@ impl ScopedTools {
         {
             return Some(Arc::new(crate::tools::MatrixHistory));
         }
-        if let Some(allowed) = &self.allowed
-            && !is_allowed_by(allowed, name)
-        {
+        if !self.permits_name(name) {
             return None;
         }
         if !self.passes_extension_filter(self.registry.owner_of(name)) {
@@ -1241,6 +1246,56 @@ impl ScopedTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_send_requires_opt_in_and_cannot_be_added_by_narrowing() {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_arc_owned(
+            Arc::new(crate::tools::WorkerSend {
+                server: crate::instance::ServerSlot::default(),
+            }),
+            Some("core"),
+        );
+        let send = ["worker_send".to_string()];
+        let omitted = ScopedTools::new(registry.clone(), None);
+        let opted_in = ScopedTools::new(registry, Some(send.to_vec()));
+
+        for hidden in [
+            omitted.clone(),
+            omitted.narrow(None),
+            omitted.narrow(Some(&send)),
+            opted_in.narrow(Some(&[])),
+            opted_in
+                .clone()
+                .with_active_extensions(Some(Default::default())),
+        ] {
+            assert!(hidden.get("worker_send").is_none());
+            assert!(hidden.permitted_names().is_empty());
+            assert!(hidden.is_empty());
+        }
+
+        omitted.registry.register(crate::tools::GetTime);
+        assert!(omitted.get("get_time").is_some());
+        assert_eq!(omitted.permitted_names(), ["get_time"]);
+        let inherited = omitted.narrow(Some(&[
+            "filesystem__*".into(),
+            "get_time".into(),
+            "worker_send".into(),
+        ]));
+        assert!(inherited.permits_name("filesystem__read"));
+        assert!(inherited.permits_name("get_time"));
+        assert!(!inherited.permits_name("worker_send"));
+
+        for visible in [
+            opted_in.narrow(None),
+            opted_in.narrow(Some(&send)),
+            opted_in,
+        ] {
+            assert!(visible.get("worker_send").is_some());
+            assert_eq!(visible.permitted_names(), send);
+            assert!(!visible.is_empty());
+        }
+    }
 
     #[test]
     fn matrix_history_opt_in_does_not_hide_same_named_registry_tool() {

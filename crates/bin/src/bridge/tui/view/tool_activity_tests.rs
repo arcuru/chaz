@@ -1486,8 +1486,314 @@ async fn nested_tool_wrapped_scrolled_header_hits_exclude_provenance_and_bodies(
 }
 
 #[tokio::test]
-async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions() {
-    use chaz_core::session::worker_links::{WorkerCallSite, WorkerEvidence, WorkerSpawn};
+async fn open_workers_picker_refreshes_on_parent_only_write_in_transcript_order() {
+    use crate::bridge::tui::{components, workers};
+    use chaz_core::session::worker_links::{WorkerCallSite, WorkerSpawn};
+
+    let (_instance, server, backend, mut app) = super::list_tests::fixture().await;
+    let db = app.active().session_db.clone();
+    let session = Session::new(
+        chaz_core::types::ConversationId(db.root_id().to_string()),
+        db.clone(),
+    )
+    .await;
+    let mut links = Vec::new();
+    let start = Utc::now();
+    for (offset, (request, batches)) in [
+        (
+            "request-z",
+            &[&[("z", 0)][..], &[("z", 1)], &[("a", 0)]][..],
+        ),
+        (
+            "request-a",
+            &[&[("a", 1), ("z", 2)][..], &[("z", 3), ("a", 2)]][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let attempt = session
+            .start_turn_attempt(TurnRequestId::parse(request))
+            .await
+            .unwrap();
+        for (sequence, batch) in batches.iter().enumerate() {
+            let model_sequence = sequence as u64 + 1;
+            let mut response = model(model_sequence, batch.len(), "Parent prose");
+            let TurnTranscriptMessage::ModelResponse { tool_calls, .. } = &mut response else {
+                unreachable!();
+            };
+            for (call_index, (spawn, send_sequence)) in batch.iter().copied().enumerate() {
+                let is_spawn = send_sequence == 0;
+                let child_session_id = format!("unavailable-{spawn}");
+                let tool = &mut tool_calls[call_index];
+                tool.name = if is_spawn {
+                    "spawn_worker"
+                } else {
+                    "worker_send"
+                }
+                .into();
+                let turn = WorkerSpawn {
+                    version: 1,
+                    spawn_id: spawn.into(),
+                    child_session_id,
+                    directive_id: TurnRequestId::parse(format!("{spawn}-{send_sequence}")),
+                    call: WorkerCallSite {
+                        request_id: attempt.request_id.clone(),
+                        attempt_id: attempt.attempt_id.clone(),
+                        execution_id: None,
+                        agent: "chaz".into(),
+                        model_sequence,
+                        call_index,
+                        call_id: tool.id.clone(),
+                    },
+                };
+                let (store, key) = if is_spawn {
+                    ("worker_spawns_v1", spawn.into())
+                } else {
+                    ("worker_sends_v1", format!("{spawn}:{send_sequence:020}"))
+                };
+                links.push((store, key, turn));
+            }
+            let mut row = record(&attempt, sequence as u64, response);
+            // Equal timestamps within an attempt leave sequence and call index
+            // to determine order, just as in the parent transcript.
+            row.timestamp = start + chrono::Duration::seconds(offset as i64);
+            append(&session, row).await;
+        }
+    }
+    let write_links = async |table| {
+        let txn = db.new_transaction().await.unwrap();
+        // Deliberately write links out of transcript order.
+        for (store, key, turn) in links.iter().rev().filter(|(store, ..)| *store == table) {
+            txn.get_store::<Table<WorkerSpawn>>(*store)
+                .await
+                .unwrap()
+                .set(key.clone(), turn.clone())
+                .await
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+    };
+    write_links("worker_spawns_v1").await;
+    let group = server.registry().chaz_group();
+    let unchanged = group.snapshot().await.unwrap();
+    workers::open_picker(&mut app);
+    let mut watches = components::Watches::new();
+    watches.sync_picker(&mut app, &server);
+    let timeout = std::time::Duration::from_secs(5);
+    let initial = tokio::time::timeout(timeout, watches.next()).await.unwrap();
+    assert!(initial.is_catalog());
+    watches.apply(&mut app, &server, &backend, initial);
+    assert_eq!(
+        app.session_list.len(),
+        2,
+        "unavailable children still get rows"
+    );
+    app.picker_index = 2;
+    assert_eq!(
+        workers::picker_turn(&app).unwrap().directive_id.as_str(),
+        "a-0"
+    );
+
+    write_links("worker_sends_v1").await;
+    assert_eq!(group.snapshot().await.unwrap(), unchanged);
+    // The same view and watch are still active: no reopening, re-sync or
+    // group write can manufacture the refresh.
+    tokio::time::timeout(timeout, async {
+        while app.session_list.len() != 7 {
+            let update = watches.next().await;
+            assert!(update.is_catalog());
+            watches.apply(&mut app, &server, &backend, update);
+        }
+    })
+    .await
+    .expect("the parent-only follow-ups must refresh the open picker");
+    assert_eq!(app.picker_index, 3, "selection tracks the exact turn");
+    assert_eq!(
+        workers::picker_turn(&app).unwrap().directive_id.as_str(),
+        "a-0"
+    );
+    let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+    terminal.draw(|f| ui_picker(f, &mut app)).unwrap();
+    let shown: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(shown.contains("referenced transcript unavailable locally"));
+    assert!(!shown.contains("child evidence not loaded"));
+    let actual: Vec<_> = (1..=app.session_list.len())
+        .map(|i| {
+            app.picker_index = i;
+            workers::picker_turn(&app)
+                .unwrap()
+                .directive_id
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(actual, ["z-0", "z-1", "a-0", "a-1", "z-2", "z-3", "a-2"]);
+    watches.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_navigation_focuses_the_selected_followup_in_new_and_existing_tabs() {
+    use crate::bridge::tui::{operations, presentation, workers};
+    use chaz_core::session::worker_links::{WorkerCallSite, WorkerOrigin, WorkerSpawn};
+
+    let (_instance, server, backend, mut app) = super::list_tests::fixture().await;
+    let parent = app.active().session_db.clone();
+    let parent_id = parent.root_id().to_string();
+    let (child_id, child) = server
+        .registry()
+        .create_child_session(&parent_id, Some("spawn:fixture"))
+        .await
+        .unwrap();
+    let mut child_session = Session::new(child_id, child.clone()).await;
+    let parent_session = Session::new(
+        chaz_core::types::ConversationId(parent_id.clone()),
+        parent.clone(),
+    )
+    .await;
+    let attempt = parent_session
+        .start_turn_attempt(TurnRequestId::parse("parent"))
+        .await
+        .unwrap();
+    let txn = child.new_transaction().await.unwrap();
+    txn.get_store::<Table<WorkerOrigin>>("worker_origin_v1")
+        .await
+        .unwrap()
+        .set(
+            "origin",
+            WorkerOrigin {
+                version: 1,
+                parent_session_id: parent_id,
+                spawn_id: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let mut turns = Vec::new();
+    for (i, assignment) in [
+        "Initial assignment",
+        "First selected follow-up",
+        "Second selected follow-up",
+        "Missing assignment",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = i as u64;
+        let mut response = model(sequence, 1, "Parent prose");
+        let TurnTranscriptMessage::ModelResponse { tool_calls, .. } = &mut response else {
+            unreachable!()
+        };
+        tool_calls[0].name = if i == 0 {
+            "spawn_worker"
+        } else {
+            "worker_send"
+        }
+        .into();
+        let call = WorkerCallSite {
+            request_id: attempt.request_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            execution_id: None,
+            agent: "chaz".into(),
+            model_sequence: sequence,
+            call_index: 0,
+            call_id: tool_calls[0].id.clone(),
+        };
+        append(&parent_session, record(&attempt, sequence, response)).await;
+        let directive_id = if i < 3 {
+            let mut directive = entry("chaz", assignment, EntryType::Directive);
+            directive.timestamp = attempt.started_at + chrono::Duration::seconds(sequence as i64);
+            let id = child_session.add_entry(directive).await.unwrap();
+            let mut padding = entry(
+                "chaz",
+                &"Transcript padding\n".repeat(40),
+                EntryType::Message,
+            );
+            padding.timestamp =
+                attempt.started_at + chrono::Duration::milliseconds(sequence as i64 * 1_000 + 500);
+            child_session.add_entry(padding).await.unwrap();
+            id
+        } else {
+            TurnRequestId::parse("uncommitted")
+        };
+        let turn = WorkerSpawn {
+            version: 1,
+            spawn_id: "fixture".into(),
+            child_session_id: child.root_id().to_string(),
+            directive_id,
+            call,
+        };
+        let txn = parent.new_transaction().await.unwrap();
+        let (table, key) = if i == 0 {
+            ("worker_spawns_v1", "fixture".into())
+        } else {
+            ("worker_sends_v1", format!("fixture:{i:020}"))
+        };
+        txn.get_store::<Table<WorkerSpawn>>(table)
+            .await
+            .unwrap()
+            .set(key, turn.clone())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        turns.push(turn);
+    }
+    let (notify, _) = presentation::channel();
+    for (i, text) in [
+        (1, "First selected follow-up"),
+        (2, "Second selected follow-up"),
+        (3, "Missing assignment"),
+    ] {
+        app.set_active_tab(0);
+        workers::navigate(
+            &mut app,
+            &server,
+            &backend,
+            &notify,
+            workers::Destination::Child(turns[i].clone()),
+        );
+        let completion =
+            tokio::time::timeout(std::time::Duration::from_secs(5), app.operations.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        operations::apply(&mut app, completion);
+        if i == 3 {
+            assert_eq!(
+                app.active_tab, 0,
+                "an uncommitted Directive must not navigate"
+            );
+            assert!(
+                !app.operations.indicator().is_empty(),
+                "keep the missing reference diagnostic"
+            );
+            break;
+        }
+        assert_eq!(app.tabs.len(), 2, "reuse the existing Worker tab");
+        assert!(app.active().live.worker_observer);
+        let terminal = draw(&mut app, 85, 16);
+        assert!(
+            find_fragment(&terminal, text).is_some(),
+            "{text} is outside the rendered viewport"
+        );
+        assert!(find_fragment(&terminal, "Initial assignment").is_none());
+    }
+}
+
+#[tokio::test]
+async fn worker_followups_keep_chronology_and_directive_scoped_evidence() {
+    use crate::bridge::tui::workers;
+    use chaz_core::session::{
+        BridgeKind, SessionIndex, SessionStatus,
+        worker_links::{WorkerCallSite, WorkerEvidence, WorkerSpawn},
+    };
     let (_instance, mut app) = app_with(vec![]).await;
     let db = app.active().session_db.clone();
     let session = Session::new(
@@ -1514,6 +1820,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         terminal: false,
     };
     append(&session, record(&attempt, 0, message)).await;
+    let followup_calls = TurnTranscriptMessage::ModelResponse {
+        model_sequence: 2,
+        content: None,
+        tool_calls: (0..2)
+            .map(|i| ToolCallRequest {
+                id: format!("worker-{i}"), // provider IDs can repeat across responses
+                name: "worker_send".into(),
+                arguments: serde_json::json!({
+                    "session_db_id": "unavailable-target",
+                    "message": format!("follow-up {i}"),
+                    "async": true,
+                    "output_schema": {"type": "integer"},
+                })
+                .to_string(),
+            })
+            .collect(),
+        provider_extra: Default::default(),
+        metadata: None,
+        terminal: false,
+    };
+    append(&session, record(&attempt, 1, followup_calls)).await;
     let spawn = WorkerSpawn {
         version: 1,
         spawn_id: "one".into(),
@@ -1540,6 +1867,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
     reload(&mut app).await;
     assert!(app.active().live.tool_activity.items[0].worker.is_some());
     assert!(app.active().live.tool_activity.items[1].worker.is_none());
+    // Supply the projected library values without depending on follow-up table layout.
+    let followup = |i| WorkerSpawn {
+        directive_id: TurnRequestId::parse(format!("follow-{i}")),
+        call: WorkerCallSite {
+            model_sequence: 2,
+            call_index: i,
+            call_id: format!("worker-{i}"),
+            ..spawn.call.clone()
+        },
+        ..spawn.clone()
+    };
+    let first = followup(0);
+    let second = followup(1);
+    app.active_mut().live.tool_activity.link_worker_turns(&[
+        second.clone(),
+        spawn.clone(),
+        first.clone(),
+    ]);
+    let items = &app.active().live.tool_activity.items;
+    assert_eq!(items[2].worker.as_ref(), Some(&first));
+    assert_eq!(items[3].worker.as_ref(), Some(&second));
     let key = app.active().live.tool_activity.items[0].key.clone();
     let mut bad = spawn.call.clone();
     bad.model_sequence += 1;
@@ -1548,16 +1896,24 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
     bad.execution_id = Some("other".into());
     assert!(!key.matches_worker(&bad));
     app.active_mut().live.workers.data.evidence.insert(
-        "one".into(),
+        workers::evidence_key(&spawn),
         Ok(WorkerEvidence {
             state: "failed",
             result: Some(entry("system", "CHILD-FAILURE", EntryType::Error)),
             activity_at: None,
         }),
     );
+    app.active_mut().live.workers.data.evidence.insert(
+        workers::evidence_key(&first),
+        Ok(WorkerEvidence {
+            state: "completed",
+            result: Some(entry("helper", "FOLLOWUP-REPLY", EntryType::Message)),
+            activity_at: None,
+        }),
+    );
     draw(&mut app, 120, 35);
     let compact = text(&app);
-    assert!(compact.contains("1 linked Workers · Open workers"));
+    assert!(compact.contains("3 linked Worker turns · Open workers"));
     assert!(compact.contains("Parent prose survives."));
     assert!(!compact.contains("CHILD-FAILURE"));
     app.active_mut().live.expanded_runs.insert(key.run.clone());
@@ -1569,7 +1925,27 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         "{expanded}"
     );
     assert!(expanded.contains("Open child · failed"));
-    assert!(expanded.contains("Child result: CHILD-FAILURE"));
+    let original_result = expanded.find("Child result: CHILD-FAILURE").unwrap();
+    let first_request = expanded
+        .find("Worker follow-up (async) · requested: follow-up 0")
+        .unwrap();
+    let first_result = expanded.find("Child result: FOLLOWUP-REPLY").unwrap();
+    let second_request = expanded
+        .find("Worker follow-up (async) · requested: follow-up 1")
+        .unwrap();
+    assert!(
+        original_result < first_request
+            && first_request < first_result
+            && first_result < second_request
+    );
+    assert!(expanded[second_request..].contains("Open child · child evidence not loaded"));
+    for index in [2, 3] {
+        assert!(
+            app.click_regions
+                .iter()
+                .any(|region| matches!(region.target, ClickTarget::OpenWorker(i) if i == index))
+        );
+    }
     assert!(expanded.contains("Parent prose survives."));
     assert!(!expanded.contains('\x1b'));
     let hit = app
@@ -1601,7 +1977,7 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
         .workers
         .data
         .evidence
-        .get_mut("one")
+        .get_mut(&workers::evidence_key(&spawn))
         .unwrap()
         .as_mut()
         .unwrap()
@@ -1618,4 +1994,56 @@ async fn worker_summaries_bind_full_call_keep_parent_prose_and_compact_actions()
             assert!(child.width() <= width as usize);
         }
     }
+
+    workers::open_picker(&mut app);
+    let catalog = |app: &mut App| {
+        workers::apply_linked_catalog(
+            app,
+            vec![SessionIndex {
+                session_db_id: spawn.child_session_id.clone(),
+                source: Some("spawn:fixture".into()),
+                bridge: BridgeKind::Spawn,
+                created_at: None,
+                status: SessionStatus::Active,
+                name: Some("same child".into()),
+            }],
+            workers::Groups {
+                turns: vec![spawn.clone(), first.clone(), second.clone()],
+                ..Default::default()
+            },
+        )
+    };
+    catalog(&mut app);
+    app.picker_index = 3;
+    catalog(&mut app);
+    assert_eq!(workers::picker_turn(&app), Some(&second));
+    assert_eq!(app.picker_selection(), spawn.child_session_id);
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal.draw(|f| ui_picker(f, &mut app)).unwrap();
+    let shown = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(shown.contains("Worker turn #1 · \"same child\""));
+    let first_line = shown
+        .find("completed · Worker follow-up (async) · requested: follow-up 0")
+        .unwrap();
+    let second_line = shown
+        .find("child evidence not loaded · Worker follow-up (async) · requested: follow-up 1")
+        .unwrap();
+    assert!(first_line < second_line);
+    app.tabs[0]
+        .live
+        .tool_activity
+        .link_worker_turns(&[first.clone(), second.clone(), first]);
+    let projection = &app.tabs[0].live.tool_activity;
+    assert!(projection.items[2].worker.is_none());
+    assert_eq!(projection.items[3].worker.as_ref(), Some(&second));
+    assert_eq!(
+        projection.worker_error.as_deref(),
+        Some("conflicting Worker references")
+    );
 }

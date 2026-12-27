@@ -18,7 +18,8 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
 | `job_reply`               | `core`     | Medium | UnlessAutoApproved | Answers a paused Agent job's question from its direct parent           |
 | `spawn_worker`            | `core`     | Medium | UnlessAutoApproved | Invokes a Worker template; yields its slot while waiting synchronously |
-| `worker_wait`             | `core`     | Low    | Never              | Observes one or more Workers spawned by the current invocation         |
+| `worker_send`             | `core`     | Medium | UnlessAutoApproved | Sends a follow-up to a finished Worker on this executor                |
+| `worker_wait`             | `core`     | Low    | Never              | Observes this invocation's latest request for each supplied Worker     |
 | `shell`                   | `core`     | High   | Always             | Executes a shell command                                               |
 | `read_file`               | `fs`       | Low    | Never              | Reads a text file from disk, one bounded page of lines at a time       |
 | `write_file`              | `fs`       | Medium | UnlessAutoApproved | Writes content to a file                                               |
@@ -338,7 +339,7 @@ Walkthrough: a request queued behind a compacting turn.
 
 ### spawn_agent
 
-For both spawn tools, optional `output_schema` requests a single JSON object submitted through [`finish`](#finish), not an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for the walkthrough.
+For both spawn tools and [`worker_send`](#worker_send), optional `output_schema` requests a single JSON object submitted through [`finish`](#finish), not an ordinary reply. See [Structured spawn results](agents.md#structured-spawn-results) for the walkthrough.
 
 | Field or result  | Meaning                                                                                                                          |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -348,7 +349,7 @@ For both spawn tools, optional `output_schema` requests a single JSON object sub
 
 Schema nodes require `type`: `object`, `array`, `string`, `integer`, `number`, or `boolean`. The root must be an object. Objects support `properties`, `required` (unique names declared in `properties`) and `additionalProperties` (boolean, default true). Arrays require `items`. Other keywords are rejected before submission. An `integer` can use decimal or exponent notation (such as `2.0` or `2e1`), but its value must be integral and preserved exactly in the artifact. `number` checks JSON numeric type, not exact decimal precision: fractional and exponent forms can round or underflow when parsed. Use strings if exact decimal digits are required.
 
-For raw model calls that supply `output_schema`, Chaz rejects duplicate decoded member names and the reserved member name `$serde_json::private::RawValue` anywhere in the spawn arguments before submission. This check also rejects a reserved marker that would otherwise introduce a schema during parsing. It does not apply to calls supplied programmatically as already-parsed values. The same member-name rule applies to every object in the final reply, even in unconstrained properties; violations there return `invalid_json`.
+For raw model calls that supply `output_schema`, Chaz rejects duplicate decoded member names and the reserved member name `$serde_json::private::RawValue` anywhere in the arguments before submission. This check also rejects a reserved marker that would otherwise introduce a schema during parsing. It does not apply to calls supplied programmatically as already-parsed values. The same member-name rule applies to every object in the final reply, even in unconstrained properties; violations there return `invalid_json`.
 
 Creates one child session DB with its Directive, publishes its ID to the watched catalog, and returns that handle before the executor accepts or runs it; use `job_status` or `job_wait` to observe completion. See [Agents](agents.md).
 
@@ -362,7 +363,7 @@ Creates one child session DB with its Directive, publishes its ID to the watched
 
 ### finish
 
-`finish` is a runtime terminal action, like `no_reply`, not a registered tool. Only a spawned Agent or Worker turn with a stored `output_schema` gets it. The child needs a tool-capable model; no tool grant or allowlist entry is needed, even when ordinary tools are disabled.
+`finish` is a runtime terminal action, like `no_reply`, not a registered tool. Only a spawned Agent or Worker turn with a stored `output_schema` gets it, including a Worker follow-up that supplies its own schema. The child needs a tool-capable model; no tool grant or allowlist entry is needed, even when ordinary tools are disabled.
 
 Pass the object directly: `finish({"approved":true})`, not `finish({"artifact":{"approved":true}})`. It must be the sole call. If the model includes other calls, none run. Accompanying prose stays in the transcript. A valid submission ends the turn unless pending steering supersedes it, in which case the child reviews the new input and submits again.
 
@@ -401,7 +402,7 @@ The direct parent's pinned tool scope must include `job_reply`; this protocol do
 
 ### spawn_worker
 
-Invokes a Worker template declared under the calling Agent. Workers are configured one-shot LLM calls — they have no identity, no keys, and no persistent state of their own; entries written to the child session are signed by the parent Agent's key. Use a Worker for focused, delegated work that doesn't need its own continuity; use `spawn_agent` when you want a named peer Agent (e.g. Chaz) with its own keys and persistent memory.
+Invokes a Worker template declared under the calling Agent. Workers are child sessions with no separate identity or keys; entries written to the child session are signed by the parent Agent's key. Use a Worker for focused, delegated work that doesn't need its own continuity; use `spawn_agent` when you want a named peer Agent (e.g. Chaz) with its own keys and persistent memory.
 
 Worker templates are per-Agent (Chaz's `researcher` is distinct from Scout's `researcher`); resolution is scoped to the calling Agent only.
 
@@ -418,6 +419,14 @@ Worker templates are per-Agent (Chaz's `researcher` is distinct from Scout's `re
 
 By default, `spawn_worker` waits for the answer. It keeps the Agent's execution slot while registering the child and writing its Directive, then yields the slot during observation so the Worker can run even when all ten slots were occupied by parents. The runtime reacquires capacity and rechecks the parent job's execution branch before result hooks, another tool, or another model request. The default tool timeout remains 300 seconds; reacquiring capacity is outside that timeout. `async: true` returns after submission without yielding. A timeout or cancellation does not resubmit the Worker or guarantee that the child stopped; inspect its session before deciding whether another invocation is safe. See [Waiting without holding a slot](agents.md#waiting-without-holding-a-slot).
 
+### worker_send
+
+Off by default, even when the Agent's `tools:` list is omitted. Include `worker_send` by name in the parent Agent's list and keep `core` active. An explicit list replaces the default scope, so include any other tools the parent needs, such as `spawn_worker` and `worker_wait`.
+
+Retained history queries use the current tool scope. Without `worker_send`, they omit earlier `worker_send` calls. A folded message that mixes those calls with other tools is unavailable as a whole. This does not delete the transcript.
+
+Pass the exact `session_db_id` from an asynchronous spawn and a nonempty `message`. The default is to return the reply inline; `async: true` returns after submission so `worker_wait` can observe this request in the same invocation. Optional [`output_schema`](#spawn_agent) uses the same object schema, [`finish`](#finish) action, and `artifact` or `contract_error` result as `spawn_worker`. It applies only to the new Directive; omitting it does not inherit the previous schema. Model, preset, tools and grants cannot be overridden. See [Following up with a Worker](agents.md#following-up-with-a-worker) for retention and uncertain submission.
+
 ### worker_wait
 
 | Argument          | Meaning                                                                                                                                    |
@@ -427,7 +436,7 @@ By default, `spawn_worker` waits for the answer. It keeps the Agent's execution 
 | `mode`            | Array only: `all` (default) waits for every outcome; `any` stops waiting as soon as it observes one terminal outcome, including a failure. |
 | `timeout_seconds` | Shared observation deadline, an integer from 1 to 240 (default 30).                                                                        |
 
-An outcome has `state`: `completed`, `failed`, `cancelled`, `no_reply`, or `pending`. A committed reply or error may include `result`; structured observations use `artifact` or `contract_error` as in a single wait. `pending` means no outcome was observed for that handle before the wait returned, not that the Worker is still running. Missing, unrelated, ambiguous, or inaccessible evidence makes the request unavailable. A batch result larger than 100 KiB fails rather than returning partial JSON. `worker_wait` is not `job_wait`, does not resume across restarts, and must itself be allowed by any explicit tool list. See [Joining several Workers with one deadline](agents.md#joining-several-workers-with-one-deadline).
+For each handle, the wait observes this invocation's latest `spawn_worker` or `worker_send` request, not the latest reply in the transcript. An outcome has `state`: `completed`, `failed`, `cancelled`, `no_reply`, or `pending`. A committed reply or error may include `result`; structured observations use `artifact` or `contract_error` as in a single wait. `pending` means no outcome was observed for that handle before the wait returned, not that the Worker is still running. Missing, unrelated, ambiguous, or inaccessible evidence makes the request unavailable. A batch result larger than 100 KiB fails rather than returning partial JSON. `worker_wait` is not `job_wait`, does not resume across restarts, and must itself be allowed by any explicit tool list. See [Joining several Workers with one deadline](agents.md#joining-several-workers-with-one-deadline).
 
 ### skill_list / skill_search / skill_show
 
@@ -751,7 +760,7 @@ For example, in one session:
 
 ### Output safety
 
-Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`). Angle-bracket escaping keeps the payload from closing the wrapper. Only validated artifact results delivered unchanged by `job_status`, `job_wait`, `spawn_worker`, or `worker_wait` use JSON angle escapes to preserve keys and values. Other results use legacy XML entity escaping. The payload remains untrusted.
+Tool results fed back to the LLM are wrapped in XML delimiters (`<tool_output tool="name">...</tool_output>`). Angle-bracket escaping keeps the payload from closing the wrapper. Only validated artifact results delivered unchanged by `job_status`, `job_wait`, `spawn_worker`, `worker_send`, or `worker_wait` use JSON angle escapes to preserve keys and values. Other results use legacy XML entity escaping. The payload remains untrusted.
 
 ### Timeouts and rate limits
 

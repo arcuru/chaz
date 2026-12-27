@@ -144,7 +144,7 @@ impl Server {
             .with_active_extensions(Some(parent_active));
         let mut tool_ceilings = BTreeMap::new();
         for name in parent_tools.permitted_names() {
-            if name == "spawn_worker"
+            if matches!(name.as_str(), "spawn_worker" | "worker_send")
                 || inherited
                     .as_ref()
                     .is_some_and(|authority| !authority.tool_ceilings.contains_key(&name))

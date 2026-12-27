@@ -13,6 +13,7 @@ pub(super) struct TabLive {
     pub(super) workers: workers::View,
     pub(super) jump_call: Option<tool_activity::CallKey>,
     pub(super) jump_reply: Option<String>,
+    pub(super) jump_worker_directive: Option<String>,
     pub(super) fork_origin: Option<chaz_core::session::forks::Origin>,
     pub(super) covered: Option<eidetica::Snapshot>,
     pub(super) entry_ids: Vec<Option<String>>,

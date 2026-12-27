@@ -716,38 +716,38 @@ Root config no longer defines agents. A non-empty `agents:` block stops every en
 
 These settings live in each agent's Agent DB. Scalar fields can be given to `/agent new <name> key=value` and changed with `/agent set`; edit the rest in the managed `agent.yaml` and `/agent reload`.
 
-| Field                  | Type                   | Notes                                                                                                                                             |
-| ---------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                 | string                 | The `/agent new` name. Display name; also the lookup key for `default_agents`, `/agent add`, schedules.                                           |
-| `system_prompt`        | string                 | Inline system prompt. Appended after `system_prompt_files` content when both are set.                                                             |
-| `system_prompt_files`  | list of paths          | Seed/import sources copied into the Agent DB; ordered before inline text. External paths support `~`; managed-folder references must be relative. |
-| `model`                | string                 | Default model (e.g. `openrouter:anthropic/claude-sonnet-4`). Backend prefix required when ambiguous.                                              |
-| `tools`                | list of tool names     | Whitelist. `null` (omitted) means "all tools". Supports `namespace__*` globs for MCP tools.                                                       |
-| `workers`              | list of WorkerConfig   | Per-Agent Worker templates invocable via `spawn_worker`. See "Worker fields" below.                                                               |
-| `max_spawn_depth`      | int                    | Maximum nested spawn depth. Default 10. Does not cap tool calls; see [How a turn ends](agents.md#how-a-turn-ends).                                |
-| `autonomous`           | bool                   | Allow firing without an inbound human message (scheduler wakes). Default `false`.                                                                 |
-| `max_context_tokens`   | int                    | Per-agent override of `context.max_context_tokens`.                                                                                               |
-| `tool_profile`         | string                 | References a key in top-level `tool_profiles`.                                                                                                    |
-| `grants`               | map<tool, Grants>      | Per-tool grant overrides (shell allow/deny, network endpoints, fs paths). Merged per-kind over policy.                                            |
-| `default_memory_banks` | list of bank names     | Retained legacy data; startup no longer attaches banks. Grant with `/memory grant <bank> <agent> write`; stored attachments survive restarts.     |
-| `default_skill_banks`  | list of bank names     | Retained legacy data; not applied at startup.                                                                                                     |
-| `presets`              | map<name, AgentPreset> | Named Worker bundles; spawn depth and tools apply. Model/role suffix propagation is unsupported. Not a `spawn_agent` argument.                    |
+| Field                  | Type                   | Notes                                                                                                                                                                                                                       |
+| ---------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                 | string                 | The `/agent new` name. Display name; also the lookup key for `default_agents`, `/agent add`, schedules.                                                                                                                     |
+| `system_prompt`        | string                 | Inline system prompt. Appended after `system_prompt_files` content when both are set.                                                                                                                                       |
+| `system_prompt_files`  | list of paths          | Seed/import sources copied into the Agent DB; ordered before inline text. External paths support `~`; managed-folder references must be relative.                                                                           |
+| `model`                | string                 | Default model (e.g. `openrouter:anthropic/claude-sonnet-4`). Backend prefix required when ambiguous.                                                                                                                        |
+| `tools`                | list of tool names     | Allowlist with `namespace__*` globs for MCP tools. Omitted or reset to `null` uses the default scope, which excludes `worker_send`. To enable it, name it explicitly and keep `core` active. `[]` allows no ordinary tools. |
+| `workers`              | list of WorkerConfig   | Per-Agent Worker templates invocable via `spawn_worker`. See "Worker fields" below.                                                                                                                                         |
+| `max_spawn_depth`      | int                    | Maximum nested spawn depth. Default 10. Does not cap tool calls; see [How a turn ends](agents.md#how-a-turn-ends).                                                                                                          |
+| `autonomous`           | bool                   | Allow firing without an inbound human message (scheduler wakes). Default `false`.                                                                                                                                           |
+| `max_context_tokens`   | int                    | Per-agent override of `context.max_context_tokens`.                                                                                                                                                                         |
+| `tool_profile`         | string                 | References a key in top-level `tool_profiles`.                                                                                                                                                                              |
+| `grants`               | map<tool, Grants>      | Per-tool grant overrides (shell allow/deny, network endpoints, fs paths). Merged per-kind over policy.                                                                                                                      |
+| `default_memory_banks` | list of bank names     | Retained legacy data; startup no longer attaches banks. Grant with `/memory grant <bank> <agent> write`; stored attachments survive restarts.                                                                               |
+| `default_skill_banks`  | list of bank names     | Retained legacy data; not applied at startup.                                                                                                                                                                               |
+| `presets`              | map<name, AgentPreset> | Named Worker bundles; spawn depth and tools apply. Model/role suffix propagation is unsupported. Not a `spawn_agent` argument.                                                                                              |
 
 ### Worker fields
 
-A Worker is a configured one-shot LLM call declared under an Agent's
-`workers:` list. Workers have no identity, no keys, and no persistent
-state of their own — entries written during a Worker invocation are
-signed by the parent Agent's key. Lookup is per-Agent; Chaz's
-`researcher` is distinct from Scout's `researcher`.
+A Worker template is declared under an Agent's `workers:` list. Spawning it
+creates a child transcript, not a separate Agent identity or key. Entries are
+signed by the parent Agent's key. Lookup is per-Agent; Chaz's `researcher` is
+distinct from Scout's `researcher`. See [Following up with a Worker](agents.md#following-up-with-a-worker)
+for how the parent can send a new Directive to a retained child.
 
 | Field                 | Type                   | Notes                                                                                                                                       |
 | --------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`                | string                 | Required. Unique within the parent Agent's `workers:` list. Used as `spawn_worker(name=…)`.                                                 |
 | `system_prompt`       | string                 | Worker's inline system prompt; defaults to empty. With no prompt files or inline text, sends no system prompt; never inherits the parent's. |
 | `system_prompt_files` | list of paths          | Ordered Worker prompt sources, copied on seed/import. In managed `agent.yaml`, use relative paths within the folder.                        |
-| `model`               | string                 | Accepted but not yet propagated to the child runtime; the parent Agent's model is used.                                                     |
-| `tools`               | list of tool names     | Narrows the parent Agent's tool list. May include other Worker names; recursion bounded by depth.                                           |
+| `model`               | string                 | Child model. Defaults to the parent Agent's model; a selected preset or inline `model` can override it at spawn.                            |
+| `tools`               | list of tool names     | Omitted or `null` inherits the parent's effective tool scope. A list narrows it; `[]` allows no ordinary tools.                             |
 | `max_spawn_depth`     | int                    | Maximum nested spawn depth of this Worker's child session. Falls back to the parent Agent's value. Does not cap the Worker's tool calls.    |
 | `presets`             | map<name, AgentPreset> | Selectable via `spawn_worker`'s `preset` arg. Spawn depth, tools, `model` and `role_suffix` apply to the child session.                     |
 

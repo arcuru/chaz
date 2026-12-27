@@ -273,6 +273,61 @@ async fn worker_links_validate_exact_call_and_backlink_without_copying_payloads(
 }
 
 #[tokio::test]
+async fn worker_completion_floor_uses_exact_terminal_or_no_reply_completion() {
+    for has_reply in [true, false] {
+        let (_instance, parent, child, spawn) = fixture().await;
+        let mut session =
+            Session::new(ConversationId(child.root_id().to_string()), child.clone()).await;
+        let attempt = session
+            .start_turn_attempt(spawn.directive_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            worker_completion_floor(
+                &parent,
+                &child,
+                &child.new_transaction().await.unwrap(),
+                &spawn,
+                &spawn
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        let mut reply = entry(EntryType::Message, "actual terminal");
+        // A future terminal deterministically outranks wall-clock completion.
+        reply.timestamp = chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap();
+        let reply_at = reply.timestamp;
+        session
+            .complete_turn_attempt(&attempt, has_reply.then_some(reply))
+            .await
+            .unwrap();
+        let completed = session
+            .read_turn_attempt(&attempt.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if has_reply {
+            reply_at
+        } else {
+            completed.completed_at.unwrap()
+        };
+        assert_eq!(
+            worker_completion_floor(
+                &parent,
+                &child,
+                &child.new_transaction().await.unwrap(),
+                &spawn,
+                &spawn
+            )
+            .await
+            .unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
 async fn worker_completion_references_exact_final_and_rolls_back_duplicate_settlement() {
     let (_instance, _parent, child, spawn) = fixture().await;
     let mut session =
