@@ -4,23 +4,57 @@ Chaz uses the [tracing](https://docs.rs/tracing) crate for structured logging. D
 
 ## Where Logs Go
 
-The sink depends on the bridge mode, because the TUI and print modes need to keep stdout clean for their own output:
-
-| Mode               | Default destination                                      |
-| ------------------ | -------------------------------------------------------- |
-| TUI (default)      | `<state_dir>/chaz-tui.log` (daily-rotated, keeps 7 days) |
-| `-p` / `--print`   | `<state_dir>/chaz-cli.log` (daily-rotated, keeps 7 days) |
-| `cmd`              | `<state_dir>/chaz-cmd.log` (daily-rotated, keeps 7 days) |
-| `daemon`           | stdout (collected by systemd / docker / your supervisor) |
-| `chaz usage` (CLI) | stderr (stdout is the rollup output)                     |
-
-Every mode that reserves stdout for its own output — the TUI's screen, a
-`-p` reply, a `cmd` result — logs to the rotated file instead. `daemon`
-reserves nothing, so it logs to stdout.
+| Mode             | Trace destination                             | Stdout            |
+| ---------------- | --------------------------------------------- | ----------------- |
+| TUI (default)    | `<state_dir>/chaz-tui.YYYY-MM-DD.log`         | Terminal UI       |
+| `-p` / `--print` | `<state_dir>/chaz-cli.YYYY-MM-DD.log`         | Agent reply       |
+| `cmd`            | `<state_dir>/chaz-cmd.YYYY-MM-DD.log`         | Command result    |
+| `daemon`         | stdout (usually collected by your supervisor) | Traces            |
+| `usage`, `roots` | stderr                                        | Subcommand output |
 
 Transport bridges are separate processes and log on their own stderr.
 
-`state_dir` comes from `state_dir:` in the config or the platform XDG state dir (typically `~/.local/state/chaz`). The startup banner prints the exact log path for the TUI/print cases. Tail with `tail -f <state_dir>/chaz-tui.log`.
+The files rotate daily using the UTC date and Chaz keeps up to seven files
+per mode. In file-logging modes, the stderr banner (for example,
+`chaz logs: /path/to/state/chaz-tui.log (daily, keeps 7 days)`) gives the
+directory and log name **without the date**. It does not name a file to open.
+
+`state_dir:` in the config overrides the default log directory. On Linux that
+default is `$XDG_STATE_HOME/chaz` when `XDG_STATE_HOME` is an absolute path,
+otherwise `~/.local/state/chaz`. This is separate from the Eidetica connection
+target, even if your SQLite file happens to be in the same directory.
+
+## Find the log after a failed launch
+
+If you can reproduce the failure, start Chaz from a terminal with debug
+tracing enabled. Redirect only stderr so the TUI can still draw:
+
+```bash
+RUST_LOG=debug chaz --config config.yaml 2> chaz-startup.stderr
+```
+
+Check `chaz-startup.stderr` first. Errors before tracing starts, such as a
+missing config file, can appear there without a banner or a new log file.
+After tracing starts, stderr can still contain the banner and a reported
+error, but it does not capture the rolling traces.
+
+List the dated files in the resolved state directory. Pick the file for the
+launch's UTC date and check for its `Starting chaz` record to distinguish it
+from earlier starts in the same file:
+
+```bash
+# Set this to the directory in the banner or resolve state_dir as above.
+state_dir=/path/to/state
+ls -1 "$state_dir"/chaz-tui.*.log
+
+# Replace the example date with the date on the file you selected.
+log="$state_dir/chaz-tui.2026-12-27.log"
+tail -n 50 "$log"
+```
+
+For print or command mode, use `chaz-cli` or `chaz-cmd` in place of
+`chaz-tui`. If no file matches, recheck that you have the directory and mode
+for that invocation, then check stderr for an error before the log opened.
 
 ## Startup phase timings
 
@@ -187,19 +221,21 @@ RUST_LOG=info nohup chaz --config config.yaml daemon > chaz.log 2>&1 &
 tail -f chaz.log
 ```
 
-TUI, `-p` / `--print`, and `cmd` modes already log to a daily-rotated file in `state_dir` (see above) — no redirect needed. To follow live, tail that file in another terminal.
+TUI, `-p` / `--print`, and `cmd` traces are already written to disk. To follow
+them live in another terminal, [select the dated file](#find-the-log-after-a-failed-launch)
+and run `tail -f "$log"`. Switch to the new dated file after rotation at midnight UTC.
 
 ## Security Audit Trail
 
 For security auditing, `warn` level captures all enforcement actions. The exact pipeline depends on where the logs land for your bridge:
 
 ```bash
-# Daemon mode — logs are on stdout/stderr, filter live
+# Daemon mode — capture stdout traces and stderr diagnostics, then filter
 RUST_LOG=chaz_core::security=info,chaz_core::runtime=warn chaz --config config.yaml daemon 2>&1 | \
   grep -E "WARN|denied|blocked|SSRF|leak|Approval"
 
-# TUI / CLI mode — logs are in a rolling file, tail and filter
-tail -F ~/.local/state/chaz/chaz-tui.log | \
+# TUI / CLI mode — use the dated file selected above
+tail -f "$log" | \
   grep -E "WARN|denied|blocked|SSRF|leak|Approval"
 ```
 

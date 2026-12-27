@@ -159,7 +159,7 @@ chaz --config config.yaml --session demo -p "Remember that this is the demo sess
 | `--print PROMPT`                | Fresh, unnamed session per invocation | Prints the reply to stdout, or reports the agent error on stderr and exits non-zero. |
 | `--session NAME --print PROMPT` | Opens or creates a named session      | Waits for this prompt's result, not the latest reply in the session.                 |
 
-There is no interactive approval — tools requiring approval are auto-denied unless they're in the print-mode auto-approved list (default: `shell`, `write_file`; override with the `cli:` config block). Logs go to a rolling file in the state directory (`chaz-cli.log`); only the agent's reply goes to stdout so the output is pipe-friendly.
+There is no interactive approval — tools requiring approval are auto-denied unless they're in the print-mode auto-approved list (default: `shell`, `write_file`; override with the `cli:` config block). Traces go to a [dated log file](logging.md#where-logs-go); only the agent's reply goes to stdout so the output is pipe-friendly.
 
 ### How named print knows which reply to return
 
@@ -208,13 +208,19 @@ Walks accessible sessions in the configured Eidetica store and aggregates LLM to
 
 ## Troubleshooting
 
-If something isn't working, increase log verbosity:
+If Chaz fails to start, follow [Find the log after a failed launch](logging.md#find-the-log-after-a-failed-launch).
+For example, a wrong `eidetica.connection` path can leave the TUI on its startup
+screen. Press Ctrl+C to quit. The dated TUI log contains a warning like this
+(timestamp and log target omitted):
 
-```bash
-RUST_LOG=debug chaz --config config.yaml 2> chaz.log
+```text
+TUI startup failed: invalid Eidetica configuration: SQLite Eidetica store `/path/to/missing.db` does not exist; initialise it explicitly before starting Chaz
 ```
 
-See [Logging](logging.md) for details on log levels and filtering.
+Correct `eidetica.connection` to point at your existing store and relaunch. If
+this is a new installation and there is no store yet, follow
+[Provision a local store](#provision-a-local-store) first. Changing `state_dir:`
+to match the SQLite path will not fix the connection.
 
 ## Next Steps
 
