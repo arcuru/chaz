@@ -1,8 +1,11 @@
 //! Run the actual one-shot CLI against disposable local state, never a provider.
 use chaz_core::{
     agent::AgentRegistry,
+    agent_bundle::{PromptSources, VERSION},
     agent_db::{AgentDbConfig, AgentMeta},
+    agent_folder::{AgentFolders, DraftStatus},
     hosted_index::DbEntry,
+    inspection::{ModelSource, ReadFailure, inspect_agents},
     session::{EntryType, Session, SessionEntry, SessionRegistry, update_meta_on_db},
 };
 use eidetica::{
@@ -117,6 +120,10 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
     let agent_config = AgentDbConfig {
         model: Some("agent-default".into()),
         system_prompt: AUDIT_SENTINEL.into(),
+        prompt_sources: Some(PromptSources {
+            version: VERSION,
+            ..Default::default()
+        }),
         ..AgentDbConfig::default()
     };
     let (agent, pubkey) = registry
@@ -210,13 +217,83 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
         success(run(&local, &["cmd", "/sessions"]).await).contains(&format!("{sid}\tplanning\t"))
     );
 
+    // The metadata report must not need startup, a catalog repair, or a
+    // projection. Use a mapped but revoked comparison DB, not a bad ID.
+    let (other, _) = registry
+        .create_new_agent_db(AUDIT_SENTINEL, &agent_config, &AgentMeta::default())
+        .await
+        .unwrap();
+    let other_id = other.id().to_string();
+    let txn = other.database().new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    reader
+        .map_key(&key, &other.id(), SigKey::from_pubkey(&key))
+        .await
+        .unwrap();
+    let txn = other.database().new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&key)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let folders = AgentFolders::new(dir.path().join("drafts"));
+    {
+        let _lock = folders.lock(&aid).unwrap();
+        folders
+            .project_locked("scout", &aid, &agent_config, false)
+            .unwrap();
+    }
+    let draft = folders.folder("scout", &aid).join("agent.yaml");
+    std::fs::write(&draft, AUDIT_SENTINEL).unwrap();
+    let settings = serde_yaml::from_slice(&std::fs::read(&readonly).unwrap()).unwrap();
     let databases = [
+        other.database(),
         registry.chaz_group(),
         registry.chaz_peer(),
         agent.database(),
         &session,
     ];
     let before = frontier(&databases).await;
+    let count = reader.databases().await.unwrap().len();
+    let result = Box::pin(inspect_agents(
+        &reader,
+        &settings,
+        Some(&folders),
+        &aid,
+        Some(&other_id),
+        Some(&sid),
+    ))
+    .await;
+    let rendered = format!("{result:?}");
+    for private in [
+        AUDIT_SENTINEL,
+        &other_id,
+        "override-model",
+        "session-pin",
+        "agent-default",
+        "scout",
+        "agent.yaml",
+    ] {
+        assert!(!rendered.contains(private));
+    }
+    assert!(matches!(result.comparison, Some(Err(ReadFailure::Denied))));
+    let selected = result.primary.unwrap();
+    assert_eq!(selected.draft, DraftStatus::Changed);
+    assert_eq!(selected.default_model.source, ModelSource::AgentDb);
+    let saved = selected.session.unwrap().unwrap();
+    assert!(saved.assignment.is_none());
+    let effective = saved.settings.unwrap();
+    assert_eq!(effective.model.source, ModelSource::PerAgentOverride);
+    assert_eq!(effective.differs_from_default, Some(true));
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), AUDIT_SENTINEL);
+    assert_eq!(reader.databases().await.unwrap().len(), count);
+    assert_eq!(frontier(&databases).await, before);
     let out = success(report(&readonly, &aid, &sid).await);
     for line in [
         format!("Agent DB: {aid} (scout)"),
@@ -268,6 +345,23 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
             .contains("Effective session model: stub:base (backend default)")
     );
 
+    update_meta_on_db(&session, |meta| meta.agents[0].db_id = other_id.clone())
+        .await
+        .unwrap();
+    let stale = Box::pin(inspect_agents(
+        &reader,
+        &settings,
+        None,
+        &aid,
+        None,
+        Some(&sid),
+    ))
+    .await;
+    assert!(matches!(
+        stale.primary.unwrap().session,
+        Some(Err(ReadFailure::Stale))
+    ));
+
     // Retain the login's mapping: this is a real revoked read, not a missing
     // selector. The same Read-only account succeeded above on the same pair.
     let txn = session.new_transaction().await.unwrap();
@@ -287,7 +381,10 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
         .unwrap()
         .unwrap()
         .unwrap();
-    drop((registry, agent, session, reader, owner));
+    update_meta_on_db(&session, |meta| meta.agents[0].db_id = aid.clone())
+        .await
+        .unwrap();
+    drop((registry, agent, other, session, reader, owner));
     // Embedded reads have a separate permission check; run the actual CLI
     // again after releasing the owning service and all setup handles.
     assert!(

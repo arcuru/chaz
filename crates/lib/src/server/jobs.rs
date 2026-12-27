@@ -346,18 +346,17 @@ impl Server {
         Ok((definition, target))
     }
 
-    /// Prewritten requests are data, not execution authority. A malformed
-    /// published child is rejected; unavailable parent/Agent state retries.
-    async fn inspect_published_job(
-        &self,
+    /// Publication metadata alone is not admission. Keep the transcript and
+    /// executor-only checks out of local provenance reads.
+    pub(crate) async fn published_request(
+        group: &eidetica::Database,
         db: &eidetica::Database,
-    ) -> anyhow::Result<(JobRequest, String, Option<AcceptedAgentJob>)> {
+        child_txn: &eidetica::Transaction,
+    ) -> anyhow::Result<JobRequest> {
         let id = db.root_id().to_string();
-        let snapshot = db.snapshot().await?;
-        let child_txn = db.new_transaction_at(&snapshot).await?;
-        let request = crate::session::SessionRegistry::read_job_request_in_txn(&child_txn).await?;
+        let request = crate::session::SessionRegistry::read_job_request_in_txn(child_txn).await?;
         let label = JobRequest::source(&id, request.pin.as_ref())?;
-        let txn = self.registry.chaz_group().new_transaction().await?;
+        let txn = group.new_transaction().await?;
         let routing = txn
             .get_store::<DocStore>("sessions")
             .await?
@@ -418,6 +417,19 @@ impl Server {
                 && delegation.permission_bounds.min.is_none(),
             "invalid published job: parent delegation differs"
         );
+        Ok(request)
+    }
+
+    /// Prewritten requests are data, not execution authority. A malformed
+    /// published child is rejected; unavailable parent/Agent state retries.
+    async fn inspect_published_job(
+        &self,
+        db: &eidetica::Database,
+    ) -> anyhow::Result<(JobRequest, String, Option<AcceptedAgentJob>)> {
+        let id = db.root_id().to_string();
+        let snapshot = db.snapshot().await?;
+        let txn = db.new_transaction_at(&snapshot).await?;
+        let request = Self::published_request(self.registry.chaz_group(), db, &txn).await?;
         let child = Box::pin(Session::try_new_at(
             ConversationId(id),
             db.clone(),

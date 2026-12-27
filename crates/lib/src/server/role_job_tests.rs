@@ -740,6 +740,54 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
                     let second = role.publish(&first, R2).await?;
                     server.bind_role(&a, role.id(), &second, &reader).await?;
                     role.retire(&second).await?;
+                    // Read the queued records without running them. The mock assertions
+                    // after restart below check the corresponding actual requests.
+                    {
+                        use crate::inspection::{Target, inspect_agents};
+                        let user = server.registry().user_lock().await;
+                        for (id, target) in [(&old_id, Target::Direct), (&routed_id, Target::Role)]
+                        {
+                            let report = Box::pin(inspect_agents(
+                                &user,
+                                &Default::default(),
+                                None,
+                                &a.to_string(),
+                                Some(&b.to_string()),
+                                Some(id),
+                            ))
+                            .await;
+                            let rendered = format!("{report:?}");
+                            for private in [
+                                R1,
+                                R2,
+                                ADDENDUM_A,
+                                ADDENDUM_B,
+                                old_task,
+                                LOST_ACK_TASK,
+                                &reader.to_string(),
+                            ] {
+                                assert!(!rendered.contains(private));
+                            }
+                            let primary = report.primary.unwrap();
+                            let alternate = report.comparison.unwrap().unwrap();
+                            assert!(primary.individual.inline && alternate.individual.inline);
+                            assert!(alternate.session.is_none());
+                            let adopted = primary.common.unwrap().unwrap();
+                            let members = adopted.local.unwrap().members;
+                            assert!(members.contains(&a) && members.contains(&b));
+                            assert_eq!(adopted.role.selected, second);
+                            let other = alternate.common.unwrap().unwrap();
+                            assert_eq!(other.role.selected, first);
+                            assert_eq!(other.role.current, second);
+                            let assignment = primary.session.unwrap().unwrap().assignment.unwrap();
+                            assert_eq!(assignment.target, target);
+                            assert_eq!(assignment.acceptance.unwrap().tools, 0);
+                            let pin = assignment.pin.unwrap().unwrap();
+                            assert_eq!(pin.selected, first);
+                            assert_eq!(pin.current, second);
+                            assert!(pin.retired);
+                        }
+                    }
                     assert_eq!(
                         server
                             .bind_role(&b, role.id(), &second, &reader)
@@ -904,6 +952,35 @@ async fn direct_jobs_keep_accepted_role_across_restart_and_unbind() -> anyhow::R
             let txn = admin.new_transaction().await?;
             txn.get_settings()?.revoke_auth_key(&reader).await?;
             txn.commit().await?;
+            {
+                use crate::inspection::{ReadFailure, inspect_agents};
+                let user = server.registry().user_lock().await;
+                let report = Box::pin(inspect_agents(
+                    &user,
+                    &Default::default(),
+                    None,
+                    &a.to_string(),
+                    Some(&b.to_string()),
+                    Some(&routed_id),
+                ))
+                .await;
+                let rendered = format!("{report:?}");
+                assert!(!rendered.contains(&root.to_string()));
+                assert!(!rendered.contains(&pin.role.revision));
+                assert!(matches!(
+                    report.comparison.unwrap().unwrap().common,
+                    Some(Err(ReadFailure::Denied))
+                ));
+                let job = report
+                    .primary
+                    .unwrap()
+                    .session
+                    .unwrap()
+                    .unwrap()
+                    .assignment
+                    .unwrap();
+                assert!(matches!(job.pin, Some(Err(ReadFailure::Denied))));
+            }
             assert!(server.validate_accepted_job(&child).await.is_err());
             assert!(server.validate_accepted_job(&routed).await.is_err());
             let denied = server
