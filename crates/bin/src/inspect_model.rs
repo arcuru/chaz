@@ -24,18 +24,7 @@ pub(crate) struct Args {
 pub(crate) async fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
     let agent_id = db_id(&args.agent_db, "Agent")?;
     let session_id = db_id(&args.session_db, "Session")?;
-    let (settings, execution) = instance::required_settings(config)?;
-    // Use the configured account/connector but do not enable sync or start a
-    // Chaz runtime (including when the normal executor config enables them).
-    let mut settings = settings.clone();
-    settings.sync = None;
-    let connected = instance::connect_with(&settings, execution)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Local inspection unavailable: could not open the configured Eidetica login"
-            )
-        })?;
+    let connected = connect(config).await?;
 
     let (session, session_at) = open_local(&connected.user, &session_id)
         .await
@@ -91,8 +80,26 @@ pub(crate) async fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
         models.effective.render(qualify),
         models.effective.source.label()
     );
-    println!("Jobs: in the TUI, open /jobs (Ctrl+G) and look for these DB IDs where visible.");
+    println!("{JOBS_HINT}");
     Ok(())
+}
+
+pub(crate) const JOBS_HINT: &str =
+    "Jobs: in the TUI, open /jobs (Ctrl+G) and look for these DB IDs where visible.";
+
+pub(crate) async fn connect(config: &Config) -> anyhow::Result<instance::ConnectedInstance> {
+    let (settings, execution) = instance::required_settings(config)?;
+    // Use the configured account/connector but do not enable sync or start a
+    // Chaz runtime (including when the normal executor config enables them).
+    let mut settings = settings.clone();
+    settings.sync = None;
+    instance::connect_with(&settings, execution)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Local inspection unavailable: could not open the configured Eidetica login"
+            )
+        })
 }
 
 fn db_id(raw: &str, label: &str) -> anyhow::Result<ID> {
