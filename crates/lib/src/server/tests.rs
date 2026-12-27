@@ -7335,7 +7335,9 @@ async fn published_job_is_adopted_without_creating_another_child() {
             1,
             "duplicate Agent DB session references for one child"
         );
-        Box::pin(async {
+        // Poll these phases as siblings so the nested-job frame is off the
+        // debug test stack when the restarted executor builds its context hub.
+        let (nested_id, nested_db) = Box::pin(async {
             // The accepted child is itself a parent. Its durable per-tool and depth
             // limits are inherited even when its model turn has already completed.
             let first = crate::session::jobs::read_accepted_job(&child)
@@ -7522,6 +7524,10 @@ async fn published_job_is_adopted_without_creating_another_child() {
             for server in &executors {
                 server.shutdown().await;
             }
+            (nested_id, nested_db)
+        })
+        .await;
+        Box::pin(async {
             let restarted = published_executor(&settings, agents.clone(), agent.clone()).await;
             tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 while !restarted.is_watching_session(&id).await
