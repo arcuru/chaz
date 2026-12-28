@@ -488,9 +488,10 @@ mod tests {
                 _ => panic!("fixture MCP did not start"),
             };
             let pid = mcp.process_id().await.expect("fixture MCP child missing");
-            let tracked = tokio::spawn(std::future::pending::<()>());
-            let tracked_abort = tracked.abort_handle();
-            server.track_task(tracked);
+            let (tracked, hold_task) = oneshot::channel::<()>();
+            server.spawn_task(async move {
+                let _ = hold_task.await;
+            });
 
             let (admitted, admission) = oneshot::channel();
             let (release_outbound, hold_outbound) = oneshot::channel();
@@ -526,14 +527,14 @@ mod tests {
             release_transport.send(()).unwrap();
             exit.await.unwrap();
             assert!(futures::poll!(&mut failed).is_pending(), "returned before outbound drain");
-            assert!(!tracked_abort.is_finished());
+            assert!(!tracked.is_closed());
             assert_eq!(mcp.process_id().await, Some(pid));
 
             release_outbound.send(()).unwrap();
             let error = failed.await.unwrap_err();
             assert_eq!(error.to_string(), "bridge setup failed");
             assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().to_string(), "fixture cause");
-            assert!(tracked_abort.is_finished());
+            assert!(tracked.is_closed());
             assert!(mcp.process_id().await.is_none());
         })
         .await
