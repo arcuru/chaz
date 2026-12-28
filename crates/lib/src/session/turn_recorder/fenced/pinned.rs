@@ -4,12 +4,24 @@ use super::*;
 use crate::agent_db::AgentDb;
 use eidetica::entry::ID;
 
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+mod tui_fixture;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use tui_fixture::InferenceFixture;
+
 pub(super) struct PinnedTurn {
     pub(super) agent: AgentDb,
     /// Read once, at acceptance, from the exact pinned revision.
     instructions: String,
     pub(super) model: Option<Execution>,
     pub(super) selection: Option<crate::session::CallInput>,
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub(super) applied: Option<(
+        crate::session::conversation::settings::Settings,
+        Vec<crate::tool::ToolDefinition>,
+    )>,
+    #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+    pub(super) retry: Option<ID>,
     pub(super) tool: Option<(u64, usize, Execution)>,
     pub(super) terminal: Option<ID>,
 }
@@ -50,6 +62,9 @@ impl TurnRecorder {
         let db = session.database();
         let exec = Box::pin(Execution::current(db)).await?;
         let call = self.call_id(0);
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+        let staged = Box::pin(Staging::at_pinned(db, &exec.at, &exec.txn, &call.branch)).await?;
+        #[cfg(not(any(test, all(feature = "tui-inference-fixture", unix))))]
         let staged = Box::pin(Staging::at(db, &exec.at, &exec.txn, &call.branch)).await?;
         let mut fresh = crate::runtime::CallContext {
             messages: Vec::new(),
@@ -128,9 +143,81 @@ impl TurnRecorder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
+impl TurnRecorder {
+    // Only the still-running in-memory adapter can supply a positive refusal.
+    // Never reconstruct a permit from history or an ambiguous transport error.
+    pub(in crate::session::turn_recorder) async fn rejected_fixture(
+        &self,
+        authorize: bool,
+        refuse_commit: bool,
+    ) -> anyhow::Result<()> {
+        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+        let db = session.database();
+        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        ensure!(
+            state.next_model == 1 && state.terminal.is_none(),
+            "wrong rejection sequence"
+        );
+        let observed = state.pending.take().context("no pending transport")?;
+        let pin = state.pinned.as_mut().context("missing pin")?;
+        let exec = pin.model.take().context("missing execution")?;
+        let (used, tools) = pin.applied.take().context("missing controls")?;
+        ensure!(tools.is_empty(), "tool transport cannot retry");
+        let input = pin.selection.take().context("missing selection")?;
+        let call = self.call_id(0);
+        ensure!(
+            input.call == call && input.attempt == self.attempt.attempt_id,
+            "wrong rejected call"
+        );
+        let staged = Box::pin(self.staging(db, &exec.at, &exec.txn, &call.branch, true)).await?;
+        let retry = Box::pin(staged.stage_rejection(db, &used, input, observed)).await?;
+        ensure!(!refuse_commit, "injected rejection commit refusal");
+        let receipt = Box::pin(state.commit(&session, &self.attempt, exec.txn)).await?;
+        ensure!(!retry && authorize, "no further transport authorized");
+        state.pinned.as_mut().unwrap().retry = Some(receipt);
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+impl TurnRecorder {
+    /// Bind the adapter's actual controls to the retained execution before
+    /// releasing the serialized request to the in-memory recorder.
+    pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
+        &self,
+        resolved: &crate::inference::Resolved<'_>,
+        cache: &crate::cache::CacheOptions,
+        wire: &serde_json::Value,
+        tools: &[crate::tool::ToolDefinition],
+    ) -> anyhow::Result<()> {
+        let used = crate::session::conversation::settings::Settings::from_serialized(
+            resolved, cache, wire,
+        )
+        .context("serialized request controls")?;
+        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        let pin = state.pinned.as_mut().context("missing pin")?;
+        ensure!(
+            pin.model.is_some() && pin.applied.is_none() && pin.selection.is_none(),
+            "wrong or repeated fixture preparation"
+        );
+        ensure!(
+            tools.is_empty()
+                || (pin.retry.is_none()
+                    && used.api()? == crate::config::ModelApi::ChatCompletions
+                    && used.candidate_id == "o"
+                    && tools.len() == 1),
+            "unsupported fixture tools"
+        );
+        pin.applied = Some((used, tools.to_vec()));
+        Ok(())
+    }
+}
+
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
 impl Session {
     /// Create the fixture's pinned Session or join another Agent to it.
+    #[cfg(test)]
     pub(in crate::session) async fn fixture_join_agent(
         session: &Arc<Mutex<Self>>,
         agent: &AgentDb,
@@ -169,6 +256,7 @@ impl Session {
     /// history read resolves the Agent's unique pin, the exact config is read
     /// once, and the input commits with its Started attempt only if the Agent
     /// owes a response. Unavailable or ambiguous pins accept nothing.
+    #[cfg(test)]
     pub(in crate::session) async fn start_pinned_fixture(
         session: Arc<Mutex<Self>>,
         agent: AgentDb,
@@ -176,6 +264,28 @@ impl Session {
         display: String,
         cancel: TurnCancel,
     ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+        Box::pin(Self::submit_pinned_fixture(
+            session,
+            agent,
+            entry,
+            display,
+            cancel,
+            crate::session::conversation::intent::Submission::Ordinary,
+        ))
+        .await
+    }
+
+    pub(in crate::session) async fn submit_pinned_fixture(
+        session: Arc<Mutex<Self>>,
+        agent: AgentDb,
+        entry: SessionEntry,
+        display: String,
+        cancel: TurnCancel,
+        submission: crate::inference::Submission<
+            impl Into<crate::session::conversation::intent::Edit>,
+        >,
+    ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+        use crate::{inference::Submission, session::conversation::intent};
         ensure!(
             entry.sender != display,
             "an Agent's own reply is not input it owes a response to"
@@ -188,7 +298,7 @@ impl Session {
             "cannot accept input without live writer"
         );
         let exec = Execution::current(db).await?;
-        let staged = Staging::at(db, &exec.at, &exec.txn, "fixture").await?;
+        let staged = Box::pin(Staging::at_pinned(db, &exec.at, &exec.txn, "fixture")).await?;
         let (pin, reference) = staged.agent_pin(&agent.id())?;
         let config = agent.read_config_ref(&reference).await?;
         ensure!(
@@ -197,7 +307,50 @@ impl Session {
                 && config.system_prompt_files.is_empty(),
             "fixture only reads inline pinned instructions"
         );
-        let (_, accepted, attempt) = staged.accept_pinned_input(entry, &agent.id(), pin).await?;
+        // All reads and the optional edit share the input's parents. Never
+        // re-read the merged projection to obtain a just-staged default.
+        let (defaults, one_call) = match submission {
+            Submission::Edit {
+                observed,
+                edit,
+                one_call,
+            } => {
+                ensure!(config.inference.is_some(), "missing pinned profile");
+                let heads = Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin)).await?;
+                let defaults = Box::pin(intent::stage(
+                    db,
+                    &exec.txn,
+                    &agent.id(),
+                    heads,
+                    edit.into(),
+                ))
+                .await?;
+                (defaults, one_call)
+            }
+            Submission::OneCall { observed, request } => (
+                Box::pin(observed.validate(db, &exec.at, &agent.id(), &pin))
+                    .await?
+                    .agreed()?,
+                Some(request),
+            ),
+            Submission::Ordinary => (
+                Box::pin(intent::read_at(db, &exec.at, &agent.id()))
+                    .await?
+                    .agreed()?,
+                None,
+            ),
+        };
+        let one_call = one_call.map(intent::Request::from);
+        match &config.inference {
+            Some(profile) => defaults.validate_selection(profile, one_call.as_ref())?,
+            None => ensure!(
+                defaults == intent::Value::default() && one_call.is_none(),
+                "missing pinned profile"
+            ),
+        }
+        let (_, accepted, attempt) = staged
+            .accept_pinned_input(entry, &agent.id(), pin, one_call)
+            .await?;
         drop(staged);
         let entry = exec.txn.commit().await?;
         drop(guard);
@@ -218,6 +371,10 @@ impl Session {
                 instructions: config.system_prompt,
                 model: None,
                 selection: None,
+                #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+                applied: None,
+                #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+                retry: None,
                 tool: None,
                 terminal: None,
             }),
@@ -231,7 +388,9 @@ impl Session {
             tools: Vec::new(),
             exchanges: Default::default(),
             terminal: None,
+            #[cfg(test)]
             fail: None,
+            #[cfg(any(test, feature = "tui-path-fixture"))]
             path_permit: None,
         }));
         Ok((entry, attempt, recorder))

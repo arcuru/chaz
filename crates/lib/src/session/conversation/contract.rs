@@ -12,6 +12,7 @@ pub(super) const FENCED_COMPACTION: &str = "fenced-compaction-v1";
 pub(super) const FENCED_INPUT_APPENDS: &str = "fenced-input-appends-v1";
 pub(super) const PINNED_EXECUTIONS: &str = "pinned-executions-v1";
 pub(super) const FROZEN_PATHS: &str = "frozen-paths-v1";
+pub(super) const ALIAS_CALL_SETTINGS: &str = "alias-call-settings-v2";
 
 /// Context-owned legacy semantic stores covered by this reader increment.
 /// Job/input/auxiliary conversion and full write-door integration remain pending;
@@ -52,8 +53,25 @@ pub struct Descriptor {
     pub legacy: LegacyBoundary,
 }
 
+/// Only the uncached client projection admits v2 in production. Ordinary
+/// inspection is also used to authorize staging at the writer's parents.
+#[derive(Clone, Copy)]
+pub(super) enum Reader {
+    Ordinary,
+    PinnedClient,
+}
+
 impl Descriptor {
     pub fn require_supported(&self) -> Result<()> {
+        self.check(Reader::Ordinary)
+    }
+
+    fn check(&self, reader: Reader) -> Result<()> {
+        if matches!(reader, Reader::PinnedClient) && !self.alias_call_settings() {
+            return Err(ConversationError::Unsupported(
+                "expected pinned alias-call-settings-v2 descriptor".into(),
+            ));
+        }
         if self.version != 1
             || self.encoding != 1
             || self.context_semantics != 1
@@ -73,6 +91,11 @@ impl Descriptor {
                 supported.insert(FENCED_COMPACTION.into());
             } else if self.pinned_executions() {
                 supported.insert(PINNED_EXECUTIONS.into());
+                if (matches!(reader, Reader::PinnedClient) || cfg!(test))
+                    && self.alias_call_settings()
+                {
+                    supported.insert(ALIAS_CALL_SETTINGS.into());
+                }
             } else if self.fenced_input_appends() {
                 supported.insert(FENCED_INPUT_APPENDS.into());
             }
@@ -104,13 +127,188 @@ impl Descriptor {
         self.required_operations.contains(PINNED_EXECUTIONS)
     }
 
+    pub(super) fn alias_call_settings(&self) -> bool {
+        self.required_operations.contains(ALIAS_CALL_SETTINGS)
+    }
+
     pub(super) fn frozen_paths(&self) -> bool {
         self.required_operations.contains(FROZEN_PATHS)
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/session_descriptor.rs"]
+mod wire_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{
+        META_STORE, Session, conversation::staging, test_helpers::test_session_db,
+        try_read_meta_from_db, update_meta_on_db,
+    };
+
+    #[tokio::test]
+    async fn compatible_reader_accepts_the_same_alias_settings_descriptor() -> anyhow::Result<()> {
+        let (_instance, _account, db) = test_session_db().await;
+        let root = db.snapshot().await?;
+        let txn = db.new_transaction_at(&root).await?;
+        staging::stage_settings_descriptor(&txn, &db, &root).await?;
+        let cut = Snapshot::from([txn.commit().await?]);
+
+        let history = Session::history(&db).await?;
+        assert_eq!(history.snapshot(), &cut);
+        let inspection = history.inspect_conversation().await?.unwrap();
+        assert!(inspection.issues.is_empty(), "{:?}", inspection.issues);
+        assert_eq!(
+            inspection.descriptor.atoms,
+            [wire_fixture::pinned_descriptor(db.root_id(), true)].into()
+        );
+        assert!(history.context().await?.groups.is_empty());
+        assert!(history.agent_pin(db.root_id()).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_meta_preserves_legacy_fields_under_alias_settings() -> anyhow::Result<()> {
+        let (_instance, _account, db) = test_session_db().await;
+        let root = db.snapshot().await?;
+        let retained_map = r#"{ "agent": "override" }"#;
+        let retained_reasoning = r#"{ "[\"openrouter\",\"anthropic/o\"]": "none", "[\"openrouter\",\"anthropic/t\"]": null }"#;
+        let txn = db.new_transaction_at(&root).await?;
+        let store = txn.get_store::<DocStore>(META_STORE).await?;
+        store.set_string("model", "legacy").await?;
+        store.set_string("agent_models", retained_map).await?;
+        store
+            .set_string("reasoning_overrides", retained_reasoning)
+            .await?;
+        let seeded = Snapshot::from([txn.commit().await?]);
+        let txn = db.new_transaction_at(&seeded).await?;
+        staging::stage_settings_descriptor(&txn, &db, &root).await?;
+        let cut = Snapshot::from([txn.commit().await?]);
+
+        // Each field independently triggers the guard, even for clears.
+        for clear_map in [false, true] {
+            let error = update_meta_on_db(&db, |meta| {
+                meta.description = Some("must not commit either".into());
+                if clear_map {
+                    meta.agent_models.clear();
+                } else {
+                    meta.model = None;
+                }
+            })
+            .await
+            .expect_err("committed a mixed legacy edit under alias settings");
+            assert!(
+                error.to_string().contains("alias-call-settings-v2"),
+                "{error:#}"
+            );
+            assert_eq!(db.snapshot().await?, cut);
+            let meta = try_read_meta_from_db(&db).await?;
+            assert!(meta.description.is_none());
+            assert_eq!(meta.model.as_deref(), Some("legacy"));
+            assert_eq!(meta.agent_models["agent"], "override");
+        }
+
+        update_meta_on_db(&db, |meta| {
+            meta.description = Some("unrelated".into());
+            // Explicitly assigning the same semantic value isn't a change.
+            meta.agent_models = [("agent".into(), "override".into())].into();
+        })
+        .await?;
+        let after = db.snapshot().await?;
+        let [tip] = after.tips() else {
+            panic!("expected one edited tip");
+        };
+        let entry = db.get_entry(tip).await?;
+        assert_eq!(entry.parents()?, cut.tips());
+        let delta = atom::decode_doc(entry.data(META_STORE)?)?;
+        for key in ["model", "agent_models", "reasoning_overrides"] {
+            assert!(delta.get_literal(key).is_none() && !delta.is_tombstone_literal(key));
+        }
+        let txn = db.new_transaction_at(&after).await?;
+        let store = txn.get_store::<DocStore>(META_STORE).await?;
+        assert_eq!(store.get_string("description").await?, "unrelated");
+        assert_eq!(store.get_string("model").await?, "legacy");
+        assert_eq!(store.get_string("agent_models").await?, retained_map);
+        assert_eq!(
+            store.get_string("reasoning_overrides").await?,
+            retained_reasoning
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alias_call_settings_requires_exact_pinned_capabilities() {
+        let root = ID::from_bytes("session");
+        let descriptor = Descriptor {
+            version: 1,
+            encoding: 1,
+            required_operations: [
+                "append-v1",
+                "replace-v1",
+                FENCED_TURN,
+                PINNED_EXECUTIONS,
+                "alias-call-settings-v2",
+            ]
+            .map(str::to_owned)
+            .into(),
+            context_semantics: 1,
+            renderer: 1,
+            legacy: LegacyBoundary {
+                database: root.to_string(),
+                frontier: Snapshot::from([root]),
+                adapter_version: 1,
+            },
+        };
+        descriptor.require_supported().unwrap();
+        assert!(descriptor.alias_call_settings());
+
+        for extra in [
+            "unknown-v1",
+            FENCED_COMPACTION,
+            FENCED_INPUT_APPENDS,
+            FROZEN_PATHS,
+        ] {
+            let mut mixed = descriptor.clone();
+            mixed.required_operations.insert(extra.into());
+            assert!(
+                matches!(
+                    mixed.require_supported(),
+                    Err(ConversationError::Unsupported(_))
+                ),
+                "accepted extra capability {extra}"
+            );
+        }
+
+        let mut unpinned = descriptor;
+        unpinned.required_operations.remove(PINNED_EXECUTIONS);
+        assert!(matches!(
+            unpinned.require_supported(),
+            Err(ConversationError::Unsupported(_))
+        ));
+    }
+}
+
 pub(super) struct ContractStore(pub(super) DocStore);
 super::doc_store!(ContractStore, "chaz/conversation-contract:v1");
+
+/// Route an observer by original atoms, not the mutable projection or a
+/// failed ordinary read. Admission still validates the whole contract.
+pub(in crate::session) async fn has_alias_descriptor(
+    db: &Database,
+    frontier: &Snapshot,
+) -> Result<bool> {
+    let mut originals = Originals::default();
+    for entry in super::entries(db, STORE, frontier).await? {
+        if originals.delta(&entry, STORE)?.values().any(|text| {
+            atom::decode_v1::<Descriptor>(text).is_ok_and(|desc| desc.alias_call_settings())
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// A removal or overwrite cannot make an authored descriptor disappear.
 pub(super) async fn inspect_at(
@@ -118,6 +316,16 @@ pub(super) async fn inspect_at(
     frontier: &Snapshot,
     txn: &Transaction,
     ancestry: &Ancestry,
+) -> Result<(Option<Descriptor>, BTreeSet<ID>, Originals)> {
+    inspect_for(db, frontier, txn, ancestry, Reader::Ordinary).await
+}
+
+pub(super) async fn inspect_for(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+    ancestry: &Ancestry,
+    reader: Reader,
 ) -> Result<(Option<Descriptor>, BTreeSet<ID>, Originals)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = Originals::default();
@@ -127,7 +335,10 @@ pub(super) async fn inspect_at(
         for text in originals.delta(&entry, STORE)?.into_values() {
             let check = async {
                 let desc: Descriptor = atom::decode_v1(&text)?;
-                desc.require_supported()?;
+                match reader {
+                    Reader::Ordinary => desc.require_supported()?,
+                    Reader::PinnedClient => desc.check(reader)?,
+                }
                 let parents = ancestry.prefix(&Snapshot::from(entry.parents()?))?;
                 if desc.legacy.database != db.root_id().to_string()
                     || !desc
@@ -170,6 +381,39 @@ pub(super) async fn inspect_at(
     Ok((descriptor, locations, originals))
 }
 
+/// Check only the descriptor contract at the actual write parents. Unlike
+/// browsing or editing unrelated metadata, an inference edit must not fall
+/// back to legacy based on a missing or replaced projected marker.
+pub(in crate::session) async fn require_legacy_model_edit(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> Result<()> {
+    match probe_traces(db, frontier, txn).await? {
+        Some(false) => return Ok(()),
+        Some(true) => {}
+        None => {
+            return Err(ConversationError::InvalidScope(
+                "session frontier changed while checking legacy model edit".into(),
+            ));
+        }
+    }
+    let ancestry = Ancestry::load(db, frontier).await?;
+    let (descriptor, _, originals) = inspect_at(db, frontier, txn, &ancestry).await?;
+    if let Some(issue) = originals.issues.into_iter().next() {
+        return Err(issue);
+    }
+    let descriptor = descriptor.ok_or_else(|| {
+        ConversationError::Unsupported("v1 Store traces without a valid descriptor".into())
+    })?;
+    if descriptor.alias_call_settings() {
+        return Err(ConversationError::Unsupported(format!(
+            "legacy Session model metadata edits under {ALIAS_CALL_SETTINGS}"
+        )));
+    }
+    Ok(())
+}
+
 // Registry metadata is checked too: a declared but empty or mistyped Store
 // cannot fall back to the legacy format. The accounting reader is not enabled
 // in this slice, but its store name is reserved by the v1 contract.
@@ -178,6 +422,8 @@ const FORMAT_STORES: &[&str] = &[
     super::STORE,
     super::provenance::STORE,
     super::pins::STORE,
+    super::settings::STORE,
+    super::intent::STORE,
     "conversation_call_telemetry_v1",
 ];
 

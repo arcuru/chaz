@@ -158,6 +158,15 @@ impl<T> Latest<T> {
             .take()
     }
 
+    fn take_current(&self) -> Option<T> {
+        let mut state = self.state.lock().expect("projection lock poisoned");
+        if state.1.is_some() {
+            None
+        } else {
+            state.0.take()
+        }
+    }
+
     pub(super) fn started(&self) -> Option<tokio::time::Instant> {
         self.state.lock().expect("projection lock poisoned").1
     }
@@ -196,8 +205,13 @@ pub(super) type TabSnapshot = (
 );
 
 pub(super) struct Loaded {
-    pub(super) result: Result<Box<TabSnapshot>, String>,
+    pub(super) result: Result<Projection, String>,
     partial: Option<Partial>,
+}
+
+pub(super) enum Projection {
+    Ordinary(Box<TabSnapshot>),
+    Pinned(Box<inference::client::Projection>),
 }
 
 struct Partial {
@@ -209,21 +223,54 @@ pub(super) struct SessionWatch {
     _callback: WriteCallback,
     initial: oneshot::Receiver<()>,
     latest: Arc<Latest<Loaded>>,
+    pinned: bool,
+}
+
+#[derive(Clone)]
+enum Source {
+    Ordinary {
+        job: bool,
+    },
+    Pinned(
+        Arc<chaz_core::session::SessionRegistry>,
+        chaz_core::hosted_index::HostedIndex,
+    ),
 }
 
 impl SessionWatch {
     pub(super) async fn open(db: &Database, tx: Sender, job: bool) -> anyhow::Result<Self> {
+        Self::open_source(db, tx, Source::Ordinary { job }).await
+    }
+
+    pub(super) async fn open_pinned(
+        db: &Database,
+        tx: Sender,
+        server: &Server,
+    ) -> anyhow::Result<Self> {
+        Self::open_source(
+            db,
+            tx,
+            Source::Pinned(server.registry_arc(), server.agent_index().clone()),
+        )
+        .await
+    }
+
+    async fn open_source(db: &Database, tx: Sender, source: Source) -> anyhow::Result<Self> {
         let latest = Arc::new(Latest::new(tx.wake));
-        let source = db.clone();
+        let pinned = matches!(source, Source::Pinned(..));
+        let watched = db.clone();
         let (callback, initial) = subscribe(db, latest.clone(), move |tips| {
-            let db = source.clone();
+            let db = watched.clone();
+            let source = source.clone();
             let pool = tx.reads.clone();
             let bookmarks = tx.bookmarks.clone();
             async move {
                 // This read must finish even if its native callback is retired
                 // mid-verification: promotion can notify other registrations.
                 let result = pool
-                    .prepare(async move { load(&db, tips, job, bookmarks).await })
+                    .prepare(Box::pin(
+                        async move { load(&db, tips, source, bookmarks).await },
+                    ))
                     .await;
                 result.unwrap_or_else(|error| Loaded {
                     result: Err(error),
@@ -236,7 +283,12 @@ impl SessionWatch {
             _callback: callback,
             initial,
             latest,
+            pinned,
         })
+    }
+
+    pub(super) fn pinned(&self) -> bool {
+        self.pinned
     }
 
     pub(super) async fn initial(&mut self) -> Result<Loaded, String> {
@@ -257,24 +309,48 @@ impl SessionWatch {
             .0
             .as_ref()
             .and_then(|loaded| loaded.result.as_ref().ok())
-            .is_some_and(|loaded| loaded.0.tips == *tips)
+            .is_some_and(|loaded| match loaded {
+                Projection::Ordinary(loaded) => loaded.0.tips == *tips,
+                Projection::Pinned(loaded) => loaded.frontier() == tips,
+            })
     }
 
     pub(super) fn started(&self) -> Option<tokio::time::Instant> {
         self.latest.started()
     }
 
+    pub(super) fn has_unapplied(&self) -> bool {
+        let state = self.latest.state.lock().expect("projection lock poisoned");
+        state.0.is_some() || state.1.is_some()
+    }
+
     pub(super) fn take(&self) -> Option<Loaded> {
-        self.latest.take()
+        if self.pinned {
+            self.latest.take_current()
+        } else {
+            self.latest.take()
+        }
     }
 }
 
 async fn load(
     db: &Database,
     tips: Snapshot,
-    job: bool,
+    source: Source,
     bookmarks: branches::Bookmarks,
 ) -> Result<Loaded, String> {
+    let job = match source {
+        Source::Ordinary { job } => job,
+        Source::Pinned(registry, index) => {
+            return Ok(Loaded {
+                result: Box::pin(inference::client::read(db, tips, &registry, &index))
+                    .await
+                    .map(|snapshot| Projection::Pinned(Box::new(snapshot)))
+                    .map_err(|error| format!("{error:#}")),
+                partial: None,
+            });
+        }
+    };
     let result = if job {
         jobs::snapshot_at(db, tips.clone())
             .await
@@ -308,7 +384,7 @@ async fn load(
         None
     };
     Ok(Loaded {
-        result: result.map(Box::new),
+        result: result.map(|snapshot| Projection::Ordinary(Box::new(snapshot))),
         partial,
     })
 }
@@ -336,6 +412,9 @@ pub(super) fn mark_overdue(app: &mut App, now: tokio::time::Instant) {
 pub(super) fn apply_latest(app: &mut App, mut derive: impl FnMut(&mut App, usize)) -> bool {
     let mut changed = false;
     for idx in 0..app.tabs.len() {
+        if app.tabs[idx].live.unbound {
+            continue;
+        }
         let Some(loaded) = app.tabs[idx]
             .live
             .observation
@@ -345,7 +424,23 @@ pub(super) fn apply_latest(app: &mut App, mut derive: impl FnMut(&mut App, usize
             continue;
         };
         app.tabs[idx].live.snapshot_overdue = false;
-        if refresh::apply_watched(app, idx, loaded.result.map(|snapshot| *snapshot)) {
+        // Each stream is owned by one installed observation on one tab
+        // incarnation. The coalesced wake carries neither results nor a
+        // tab index; a retired registration can only wake this loop.
+        if app.tabs[idx].live.pinned_observer {
+            let result = loaded.result.and_then(|snapshot| match snapshot {
+                Projection::Pinned(snapshot) => Ok(*snapshot),
+                Projection::Ordinary(_) => Err("Pinned Session cannot use ordinary history".into()),
+            });
+            inference::client::apply(&mut app.tabs[idx], result);
+            changed = true;
+            continue;
+        }
+        let result = loaded.result.and_then(|snapshot| match snapshot {
+            Projection::Ordinary(snapshot) => Ok(*snapshot),
+            Projection::Pinned(_) => Err("Unexpected pinned Session projection".into()),
+        });
+        if refresh::apply_watched(app, idx, result) {
             derive(app, idx);
         }
         if let Some(partial) = loaded.partial

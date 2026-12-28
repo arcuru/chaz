@@ -90,7 +90,10 @@ fn catalog(app: &App) -> Vec<Item> {
     let chat = app.mode == TuiMode::Chat;
     let path = chat && app.current().is_some_and(|tab| tab.live.branch.is_some());
     let writable_view = app.current().is_some_and(|tab| {
-        !tab.live.worker_observer && tab.job.is_none() && tab.live.branch.is_none()
+        !tab.live.worker_observer
+            && !tab.live.pinned_observer
+            && tab.job.is_none()
+            && tab.live.branch.is_none()
     });
     if !matches!(app.mode, TuiMode::Settings(_)) {
         let sessions_label = if app.mode == TuiMode::SessionPicker {
@@ -110,7 +113,12 @@ fn catalog(app: &App) -> Vec<Item> {
                 "Add session agent",
             );
         }
-        if chat && !path && app.current().is_some_and(|tab| tab.job.is_none()) {
+        if chat
+            && !path
+            && app
+                .current()
+                .is_some_and(|tab| tab.job.is_none() && !tab.live.pinned_observer)
+        {
             add(Action::Workers, "Open workers", "Alt+W");
         }
         if app.mode != TuiMode::Jobs {

@@ -1,6 +1,10 @@
 //! Staging for the synthetic writer. The session host supplies and commits
 //! each transaction; the Store never executes a turn or an effect.
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 use super::contract;
 use super::{
     ConversationError, ConversationRead, ConversationStore, ReadAtoms, Result, STORE, atom, open,
@@ -18,7 +22,11 @@ use serde::Serialize;
 use super::record::{
     Fact, FactId, ObservedBinding, Operation, OperationKind, Representation, RepresentationId,
 };
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(in crate::session) use super::turn::AcceptedInput;
 pub(in crate::session) use super::{
     compaction::{Intent as CompactionIntent, Settlement as CompactionSettlement},
@@ -62,7 +70,20 @@ pub(in crate::session) async fn stage_pinned_descriptor(
     stage_contract(txn, db, at, contract::PINNED_EXECUTIONS).await
 }
 
-#[cfg(any(test, feature = "tui-path-fixture"))]
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+pub(in crate::session) async fn stage_settings_descriptor(
+    txn: &Transaction,
+    db: &Database,
+    at: &Snapshot,
+) -> Result<()> {
+    stage_contract(txn, db, at, contract::ALIAS_CALL_SETTINGS).await
+}
+
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(super) async fn stage_contract(
     txn: &Transaction,
     db: &Database,
@@ -75,6 +96,9 @@ pub(super) async fn stage_contract(
         contract::FENCED_TURN.into(),
     ]);
     required_operations.insert(capability.into());
+    if capability == contract::ALIAS_CALL_SETTINGS {
+        required_operations.insert(contract::PINNED_EXECUTIONS.into());
+    }
     atom_in(
         &txn.get_store::<contract::ContractStore>(contract::STORE)
             .await?,
@@ -144,6 +168,19 @@ impl<'a> Staging<'a> {
         Ok(Self::new(db, at, txn, branch, Some(&path.store), read))
     }
 
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub async fn at_pinned(
+        db: &Database,
+        at: &Snapshot,
+        txn: &'a Transaction,
+        branch: &'a str,
+    ) -> anyhow::Result<Self> {
+        let input = db.new_transaction_at(at).await?;
+        let read = Box::pin(super::open_fixture(db, at, &input)).await?;
+        read.effective()?;
+        Ok(Self::new(db, at, txn, branch, None, read))
+    }
+
     fn new(
         db: &Database,
         at: &Snapshot,
@@ -165,6 +202,15 @@ impl<'a> Staging<'a> {
     }
 
     pub async fn observe(&self, observation: Observation) -> Result<()> {
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+        if self.read.alias_call_settings
+            && (matches!(observation, Observation::ModelExecuted { .. })
+                || observation.call_key().is_some())
+        {
+            return Err(ConversationError::Unsupported(
+                "v1 model observation under v2 descriptor".into(),
+            ));
+        }
         Self::observe_in(self.txn, self.path, observation).await
     }
 
@@ -211,6 +257,7 @@ impl<'a> Staging<'a> {
             branch: self.branch.into(),
             attempt: op.op_id.clone(),
             pin: None,
+            one_call: None,
         };
         self.stage(&op).await?;
         self.observe(Observation::InputAccepted {
@@ -293,6 +340,45 @@ impl<'a> Staging<'a> {
         Ok(&view::fact(id, &self.read.operations)?.payload)
     }
 
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub fn requires_call_settings(&self) -> bool {
+        self.read.alias_call_settings
+    }
+
+    #[cfg(all(test, unix))]
+    pub async fn stage_rejection(
+        &self,
+        db: &Database,
+        used: &super::settings::Settings,
+        input: super::CallInput,
+        observed: crate::session::usage::CallObservation,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            input.observed == self.observed && input.call.branch == self.branch,
+            "wrong rejection cut"
+        );
+        super::settings::stage_rejection(self.txn, &self.read, db, used, input, observed).await
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn check_retry(
+        &self,
+        db: &Database,
+        call: &super::CallId,
+        attempt: &str,
+        receipt: &eidetica::entry::ID,
+    ) -> anyhow::Result<()> {
+        let key = db
+            .auth_identity()
+            .and_then(|id| id.hint().pubkey.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("missing executor"))?;
+        anyhow::ensure!(
+            self.read.retry_receipt(call, attempt, key)? == Some(receipt),
+            "missing validated safe rejection"
+        );
+        Ok(())
+    }
+
     pub fn validate_preparation(&self, input: &super::CallInput) -> Result<()> {
         provenance::validate_selection(
             &self.read.effective()?,
@@ -319,13 +405,58 @@ impl<'a> Staging<'a> {
 }
 
 impl Staging<'_> {
+    /// Only the host commits the retained transaction, after all three
+    /// pieces (sparse settings, native fact and receipt) stage successfully.
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub async fn stage_model_v2(
+        &self,
+        db: &Database,
+        used: &super::settings::Settings,
+        response: NativeResponse,
+        messages: Vec<super::CallMessageBinding>,
+        tools: Vec<FactId>,
+        accounting: Accounting,
+    ) -> anyhow::Result<Operation> {
+        anyhow::ensure!(
+            self.branch == response.call.branch
+                && self.observed.database == db.root_id().to_string(),
+            "wrong result scope"
+        );
+        let retry = super::settings::stage(
+            self.txn,
+            &self.read,
+            db,
+            used,
+            &response.call,
+            &response.attempt,
+        )
+        .await?;
+        let op = self
+            .append(vec![(
+                Payload::NativeModelResponse { response },
+                View::NativeExchange,
+            )])
+            .await?;
+        super::settings::stage_result(
+            self.txn,
+            op.fact_id(0),
+            messages,
+            tools,
+            accounting,
+            used,
+            retry,
+        )
+        .await?;
+        Ok(op)
+    }
+
     #[cfg(test)]
     pub async fn stage_fixture_op(&self, op: &Operation) -> Result<()> {
         self.stage(op).await
     }
 
     /// This Agent's unique pin at the observed tips.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub fn agent_pin(
         &self,
         agent: &eidetica::entry::ID,
@@ -341,12 +472,13 @@ impl Staging<'_> {
     /// while any input accepted under this Agent's pins has an unsettled
     /// attempt, the Agent owes nothing new. Its own reply, a repeated wake or
     /// a retry after a lost acknowledgement finds that attempt and stops.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub async fn accept_pinned_input(
         &self,
         entry: crate::session::SessionEntry,
         agent: &eidetica::entry::ID,
         pin: eidetica::entry::ID,
+        one_call: Option<super::intent::Request>,
     ) -> Result<(Operation, AcceptedInput, crate::session::TurnAttempt)> {
         use crate::session::{TURN_ATTEMPTS_STORE, TurnAttempt, TurnAttemptStatus};
         super::turn::require_local_input(&entry)?;
@@ -380,6 +512,7 @@ impl Staging<'_> {
             branch: op.branch_id.clone(),
             attempt: op.op_id.clone(),
             pin: Some(pin),
+            one_call,
         };
         let attempt = TurnAttempt {
             attempt_id: accepted.attempt.clone(),

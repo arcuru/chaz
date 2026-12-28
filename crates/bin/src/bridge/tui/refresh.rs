@@ -10,6 +10,9 @@ pub(super) struct TabLive {
     pub(super) branch: Option<branches::View>,
     /// Inspection-only Worker: no composer, steering, settings or runtime registration.
     pub(super) worker_observer: bool,
+    /// Sticky view intent, independent of whether the watch is bound or healthy.
+    pub(super) pinned_observer: bool,
+    pub(super) pinned_view: Option<inference::client::Projection>,
     pub(super) workers: workers::View,
     pub(super) jump_call: Option<tool_activity::CallKey>,
     pub(super) jump_reply: Option<String>,
@@ -407,7 +410,7 @@ pub(super) fn invalidate_branch(tab: &mut Tab) {
     }
 }
 
-fn record_error(tab: &mut Tab, kind: RefreshKind, error: Option<String>) {
+pub(super) fn record_error(tab: &mut Tab, kind: RefreshKind, error: Option<String>) {
     if let Some(e) = &error {
         tracing::warn!(session = %tab.session_db_id, ?kind, "Refresh failed: {e}");
     }
@@ -504,11 +507,12 @@ pub(super) fn derive_models(app: &mut App, server: &Server, backend: &BackendMan
 
 pub(super) fn derive_tab(app: &mut App, server: &Server, backend: &BackendManager, idx: usize) {
     let tab = &mut app.tabs[idx];
-    if tab.live.unbound {
+    if tab.live.unbound || tab.live.pinned_observer {
         return;
     }
     let (name, entry) = components::select_agent(server, &tab.live.meta, &tab.live.writer_keys);
     let agent_id = entry.as_ref().map(|entry| &entry.db_id);
+    app.inference.retain_target(tab.live.incarnation, agent_id);
     tab.live.agent_config_stale =
         agent_id.is_some_and(|id| app.agent_config_errors.contains_key(id));
     let Resolved {
@@ -541,7 +545,7 @@ pub(super) fn update_context_budget(app: &mut App, server: &Server) {
     let Some(tab) = app
         .tabs
         .get_mut(app.active_tab)
-        .filter(|tab| !tab.live.unbound)
+        .filter(|tab| !tab.live.unbound && !tab.live.pinned_observer)
     else {
         return;
     };

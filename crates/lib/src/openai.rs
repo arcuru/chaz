@@ -61,6 +61,17 @@ struct ChatRequest<'a> {
     max_tokens: Option<u32>,
 }
 
+impl ChatRequest<'_> {
+    fn set_output_limit(&mut self, dialect: ChatTokenLimit, max_output_tokens: Option<u32>) {
+        // Send only the configured dialect: some compatible servers ignore the
+        // modern field, while OpenAI reasoning models reject the legacy one.
+        match dialect {
+            ChatTokenLimit::MaxCompletionTokens => self.max_completion_tokens = max_output_tokens,
+            ChatTokenLimit::MaxTokens => self.max_tokens = max_output_tokens,
+        }
+    }
+}
+
 /// `reasoning: {"effort": …}` (OpenRouter's Chat object).
 #[derive(Debug, Clone, Copy, Serialize)]
 struct EffortObject {
@@ -452,13 +463,12 @@ impl OpenAI {
             .or_else(|| self.backend.api_key.clone())
     }
 
-    fn chat_request<'a>(
-        &'a self,
-        model: &'a str,
+    fn chat_request(
+        model: &str,
         messages: Vec<ChatMessage>,
         tools: Option<Vec<ChatTool>>,
         reasoning: Option<ReasoningControl>,
-    ) -> ChatRequest<'a> {
+    ) -> ChatRequest<'_> {
         let (reasoning, reasoning_effort) = match reasoning {
             Some(ReasoningControl::Object(effort)) => (Some(EffortObject { effort }), None),
             Some(ReasoningControl::TopLevel(effort)) => (None, Some(effort)),
@@ -476,9 +486,9 @@ impl OpenAI {
         }
     }
 
-    /// Pure construction shared with persisted-reload request parity tests.
+    /// Pure construction shared by the live adapter and recording fixture.
     fn build_chat_request<'a>(
-        &'a self,
+        backend: &Backend,
         messages: &[RuntimeMessage],
         tools: &[ToolDefinition],
         model: &'a str,
@@ -491,11 +501,11 @@ impl OpenAI {
             &mut openai_messages,
             &mut openai_tools,
             model,
-            &self.backend,
+            backend,
             cache,
         );
 
-        self.chat_request(
+        Self::chat_request(
             model,
             openai_messages,
             if openai_tools.is_empty() {
@@ -552,15 +562,9 @@ impl OpenAI {
             });
         }
 
-        let mut request = self.build_chat_request(messages, tools, model, cache, reasoning);
-        // Send only the configured dialect: some compatible servers ignore the
-        // modern field, while OpenAI reasoning models reject the legacy one.
-        match self.backend.chat_token_limit {
-            ChatTokenLimit::MaxCompletionTokens => {
-                request.max_completion_tokens = max_output_tokens
-            }
-            ChatTokenLimit::MaxTokens => request.max_tokens = max_output_tokens,
-        }
+        let mut request =
+            Self::build_chat_request(&self.backend, messages, tools, model, cache, reasoning);
+        request.set_output_limit(self.backend.chat_token_limit, max_output_tokens);
         let timeout = self.backend.request_timeout();
         let response: Value = tokio::time::timeout(
             timeout,
@@ -893,7 +897,7 @@ impl LLMBackend for OpenAI {
         );
 
         let reasoning = self.reasoning_control(&model)?;
-        let request = self.chat_request(&model, messages, None, reasoning);
+        let request = Self::chat_request(&model, messages, None, reasoning);
 
         let timeout = self.backend.request_timeout();
         let response: Value = tokio::time::timeout(
@@ -1156,6 +1160,137 @@ fn convert_chat_context(
     (model, messages)
 }
 
+/// Serialize the supported pinned test binding without constructing an HTTP client.
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+pub(crate) fn serialize_pinned_chat_fixture(
+    resolved: &crate::inference::Resolved<'_>,
+    base: &str,
+    messages: &[RuntimeMessage],
+    cache: &CacheOptions,
+    tools: &[ToolDefinition],
+) -> anyhow::Result<Value> {
+    use crate::{
+        config::{BackendType, ModelApi},
+        inference::Dialect,
+    };
+
+    let candidate = resolved.candidate;
+    let model = candidate.wire_model.as_str();
+    let first_tool_message = messages.iter().position(|message| {
+        matches!(
+            message,
+            RuntimeMessage::AssistantToolCalls { .. } | RuntimeMessage::ToolResult { .. }
+        )
+    });
+    let tool = match tools {
+        [] => None,
+        [tool] => {
+            anyhow::ensure!(
+                candidate.backend_id == "openrouter"
+                    && model == "anthropic/o"
+                    && candidate.api == ModelApi::ChatCompletions
+                    && candidate.reasoning_dialect == Dialect::Object
+                    && candidate.tools == Some(true)
+                    && tool.strict,
+                "invalid tool replay: unsupported binding or non-strict tool"
+            );
+            if let Some(start) = first_tool_message {
+                anyhow::ensure!(
+                    matches!(
+                        &messages[start..],
+                        [RuntimeMessage::AssistantToolCalls { tool_calls, .. }, RuntimeMessage::ToolResult { call_id, .. }]
+                            if matches!(tool_calls.as_slice(), [call]
+                                if call.name == tool.name && !call_id.is_empty() && &call.id == call_id)
+                    ),
+                    "invalid tool replay: expected one trailing call and matching result"
+                );
+            }
+            Some(tool)
+        }
+        _ => anyhow::bail!("invalid tool replay: expected exactly one tool"),
+    };
+    anyhow::ensure!(
+        candidate.api == ModelApi::ChatCompletions,
+        "unsupported pinned Chat fixture binding"
+    );
+    let (token_limit, anchors) = match (candidate.backend_id.as_str(), candidate.reasoning_dialect)
+    {
+        ("openrouter", Dialect::Object)
+            if model
+                .strip_prefix("anthropic/")
+                .is_some_and(|id| !id.is_empty()) =>
+        {
+            (ChatTokenLimit::MaxTokens, &[CacheAnchor::LatestUser][..])
+        }
+        ("openai-chat-fixture", Dialect::TopLevel)
+            if matches!(model, "synthetic-chat-o" | "synthetic-chat-t") =>
+        {
+            (ChatTokenLimit::MaxCompletionTokens, &[][..])
+        }
+        _ => anyhow::bail!("unsupported pinned Chat fixture binding"),
+    };
+    match resolved.reasoning {
+        None => {}
+        Some(ReasoningControl::Object(effort))
+            if candidate.reasoning_dialect == Dialect::Object
+                && candidate.supported_efforts.contains(&effort) => {}
+        Some(ReasoningControl::TopLevel(effort))
+            if candidate.reasoning_dialect == Dialect::TopLevel
+                && candidate.supported_efforts.contains(&effort) => {}
+        Some(_) => anyhow::bail!("unsupported pinned Chat fixture reasoning control"),
+    }
+    let max_tokens = u32::try_from(resolved.output_reserve)?;
+    anyhow::ensure!(
+        max_tokens > 0,
+        "pinned fixture requires a nonzero output limit"
+    );
+
+    cache.validate(messages)?;
+    anyhow::ensure!(
+        cache.anchors == anchors,
+        "wrong cache anchors for pinned Chat fixture binding"
+    );
+    anyhow::ensure!(
+        tool.is_some() || first_tool_message.is_none(),
+        "pinned fixture does not support tool messages"
+    );
+    let mut backend = Backend::new(BackendType::OpenAICompatible);
+    backend.name = Some(candidate.backend_id.clone());
+    backend.api_base = Some(base.into());
+    let mut request =
+        OpenAI::build_chat_request(&backend, messages, tools, model, cache, resolved.reasoning);
+    request.set_output_limit(token_limit, Some(max_tokens));
+
+    let wire = serde_json::to_value(request)?;
+    if let Some(tool) = tool {
+        anyhow::ensure!(
+            wire["tools"]
+                == serde_json::json!([{
+                    "type": "function",
+                    "function": {
+                        "strict": true,
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                }]),
+            "invalid tool replay: serialized tool does not match the strict definition"
+        );
+    }
+    if !anchors.is_empty() {
+        let latest_user = messages
+            .iter()
+            .rposition(|message| matches!(message, RuntimeMessage::User(_)))
+            .ok_or_else(|| anyhow::anyhow!("LatestUser cache anchor has no user message"))?;
+        anyhow::ensure!(
+            wire["messages"][latest_user]["content"][0]["cache_control"]
+                == serde_json::to_value(cache.control())?,
+            "pinned fixture did not apply the LatestUser cache control"
+        );
+    }
+    Ok(wire)
+}
+
 #[cfg(test)]
 pub(crate) async fn serialize_cache_fixture(
     messages: &[RuntimeMessage],
@@ -1177,8 +1312,10 @@ pub(crate) async fn serialize_cache_fixture(
     let secrets = crate::test_support::empty_secrets().await;
     let adapter = OpenAI::new(&backend, &secrets);
     let reasoning = adapter.reasoning_control(model).unwrap();
-    serde_json::to_value(adapter.build_chat_request(messages, tools, model, options, reasoning))
-        .unwrap()
+    serde_json::to_value(OpenAI::build_chat_request(
+        &backend, messages, tools, model, options, reasoning,
+    ))
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -1347,7 +1484,7 @@ mod tests {
     #[tokio::test]
     async fn configured_reasoning_is_serialized_in_outbound_request() {
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1360,7 +1497,7 @@ mod tests {
     #[tokio::test]
     async fn nonzero_reasoning_effort_is_serialized_verbatim() {
         let backend = openai_for(Some(ReasoningEffort::High)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1395,7 +1532,7 @@ mod tests {
         // Absent config must omit the field rather than null it, so the
         // provider default applies.
         let backend = openai_for(None).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "test-model",
             vec![msg("user", "hello")],
             None,
@@ -1412,7 +1549,7 @@ mod tests {
     async fn configured_reasoning_matches_backend_prefixed_model_id() {
         // Callers may pass `backend:model`; the configured default still applies.
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "proxy:test-model",
             vec![msg("user", "hi")],
             None,
@@ -1425,7 +1562,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_model_omits_reasoning_field() {
         let backend = openai_for(Some(ReasoningEffort::None)).await;
-        let request = backend.chat_request(
+        let request = OpenAI::chat_request(
             "other-model",
             vec![msg("user", "hi")],
             None,

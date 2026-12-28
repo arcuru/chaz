@@ -960,7 +960,8 @@ impl ReasoningFormat {
 }
 
 /// The reasoning control Chaz puts on the wire for one request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningControl {
     /// `reasoning: {"effort": …}` — Chat (OpenRouter format) and Responses.
     Object(ReasoningEffort),
@@ -1018,7 +1019,7 @@ pub enum BackendType {
 
 /// Request protocol, independent of the provider connection and model id.
 /// Unknown YAML values fail deserialization rather than falling back to chat.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelApi {
     ChatCompletions,

@@ -30,6 +30,7 @@ pub mod extension;
 pub mod extensions;
 pub mod grants;
 pub mod hosted_index;
+pub mod inference;
 pub mod instance;
 pub mod keyed_sync;
 pub mod mcp;

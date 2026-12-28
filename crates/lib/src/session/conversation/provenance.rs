@@ -2,7 +2,10 @@
 use super::{
     Ancestry, ConversationError as Error, Result, atom, compaction, record::*, turn, view,
 };
-use crate::session::usage::{CallEvidence, CallObservation};
+use crate::{
+    config::ModelApi,
+    session::usage::{CallEvidence, CallObservation},
+};
 use eidetica::{Database, Snapshot, Transaction, entry::Entry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -154,6 +157,7 @@ impl ModelExecution {
         self,
         entry: &eidetica::entry::Entry,
         read: &super::ConversationRead,
+        api: ModelApi,
     ) -> Result<[Observation; 2]> {
         let op = turn::operation_in(read, entry, &self.response.operation)?;
         let Some(Fact {
@@ -190,7 +194,7 @@ impl ModelExecution {
             renderer_version: 1,
             context_version: 1,
             requested_model: self.requested_model,
-            api: "chat-completions".into(),
+            api: api.as_str().into(),
             effective_nonsecret_settings: BTreeMap::from([("cache".into(), self.cache)]),
             sources: Vec::new(),
             accepted_additions,
@@ -229,9 +233,9 @@ pub(in crate::session) struct Accounting {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Record {
+pub(super) struct Record<O = Observation> {
     pub version: u32,
-    pub observation: Observation,
+    pub observation: O,
 }
 
 impl Observation {
@@ -251,6 +255,12 @@ impl Observation {
 
 #[derive(Default)]
 pub(super) struct Evidence {
+    pub settings: super::settings::Rows,
+    pub transports: super::settings::Transports,
+    // The response FactId, not a display sender or a partial call key,
+    // associates usage with the one responding transport.
+    #[cfg(test)]
+    pub response_usage: BTreeMap<FactId, usize>,
     pub inputs: BTreeMap<String, (eidetica::entry::ID, turn::AcceptedInput)>,
     pub calls: BTreeMap<(CallId, String), CallInput>,
     pub model_entries: BTreeMap<eidetica::entry::ID, (CallId, String)>,
@@ -259,6 +269,8 @@ pub(super) struct Evidence {
     pub applied_compactions: BTreeSet<String>,
     pub completed_at: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     pub reply_targets: BTreeMap<String, RepresentationId>,
+    /// Validated published representation → the native response it publishes.
+    pub published_responses: BTreeMap<RepresentationId, FactId>,
     /// Publication operation ID → the completing Agent's display sender.
     pub senders: BTreeMap<String, String>,
 }
@@ -274,6 +286,26 @@ pub(super) async fn read(
 ) -> Result<(super::Originals, Evidence)> {
     let entries = super::entries(db, STORE, frontier).await?;
     let mut originals = super::Originals::default();
+    if conversation.alias_call_settings {
+        let evidence = Box::pin(super::settings::read(
+            db,
+            txn,
+            conversation,
+            ancestry,
+            &entries,
+            &mut originals,
+        ))
+        .await
+        .unwrap_or_else(|error| {
+            originals.issues.push(error.into());
+            Evidence::default()
+        });
+        return Ok((originals, evidence));
+    } else if !ancestry.settings_entries.is_empty() {
+        originals
+            .issues
+            .push(Error::Unsupported("settings without v2 descriptor".into()));
+    }
     let mut authored = Vec::new();
     for entry in &entries {
         for (hash, text) in originals.delta(entry, STORE)? {
@@ -289,7 +321,15 @@ pub(super) async fn read(
     {
         originals.issues.push(error);
     }
-    let evidence = validate(db, conversation, ancestry, authored, &mut originals.issues).await?;
+    let evidence = validate(
+        db,
+        conversation,
+        ancestry,
+        authored,
+        None,
+        &mut originals.issues,
+    )
+    .await?;
     Ok((originals, evidence))
 }
 
@@ -298,6 +338,7 @@ pub(super) async fn validate(
     conversation: &super::ConversationRead,
     ancestry: &Ancestry,
     authored: Vec<LocatedRecord<'_>>,
+    settings: Option<&BTreeMap<eidetica::entry::ID, super::settings::Settings>>,
     issues: &mut Vec<Error>,
 ) -> Result<Evidence> {
     let mut records = BTreeMap::new();
@@ -308,7 +349,17 @@ pub(super) async fn validate(
     for (entry, hash, record) in authored {
         let observations = match record.observation {
             Observation::ModelExecuted { result } if conversation.pinned_executions => {
-                match result.read(entry, conversation) {
+                let api = if conversation.alias_call_settings && record.version == 2 {
+                    settings
+                        .and_then(|rows| rows.get(entry.id_ref()))
+                        .ok_or_else(|| {
+                            Error::Integrity("missing validated result settings".into())
+                        })?
+                        .api()?
+                } else {
+                    ModelApi::ChatCompletions
+                };
+                match result.read(entry, conversation, api) {
                     Ok(pair) => pair.into_iter().collect(),
                     Err(error) => {
                         issues.push(error);
@@ -519,6 +570,14 @@ pub(super) async fn validate(
                                 // The same atom can be imported by multiple branches.
                                 responses.extend(response.iter().cloned());
                                 if accounted.insert((call, attempt)) {
+                                    #[cfg(test)]
+                                    if conversation.alias_call_settings
+                                        && let Some(id) = response
+                                    {
+                                        evidence
+                                            .response_usage
+                                            .insert(id.clone(), evidence.accounting.len());
+                                    }
                                     evidence.accounting.push(CallEvidence {
                                         local_estimate: true,
                                         invocation: attempt.clone(),
@@ -606,6 +665,12 @@ pub(super) async fn validate(
                 evidence
                     .reply_targets
                     .insert(completion.publication.clone(), trigger);
+                if conversation.alias_call_settings {
+                    evidence.published_responses.insert(
+                        conversation.operations[&completion.publication].representation_id(0),
+                        completion.response.clone(),
+                    );
+                }
                 if let Some(sender) = &completion.sender {
                     evidence
                         .senders
@@ -642,7 +707,7 @@ pub(super) async fn validate(
     Ok(evidence)
 }
 
-fn validate_input(
+pub(super) fn validate_input(
     db: &Database,
     entry: &eidetica::entry::Entry,
     parents: &BTreeSet<eidetica::entry::ID>,
@@ -733,7 +798,12 @@ fn validate_input(
         ));
     }
     if fenced {
-        if input.api != "chat-completions" || !input.sources.is_empty() {
+        let supported_api = input.api == ModelApi::ChatCompletions.as_str()
+            || (conversation.alias_call_settings
+                && conversation.pinned_executions
+                && input.api == ModelApi::Responses.as_str()
+                && input.tools.is_empty());
+        if !supported_api || !input.sources.is_empty() {
             return Err(Error::Unsupported("fenced call input source or API".into()));
         }
         let slots = input
@@ -780,7 +850,7 @@ fn validate_input(
 
 /// A pinned call may replay only its own Agent's native model/tool rows.
 /// Another Agent's execution is visible to it as a publication only.
-fn own_exchanges(
+pub(super) fn own_exchanges(
     conversation: &super::ConversationRead,
     inputs: &BTreeMap<String, (&eidetica::entry::Entry, turn::AcceptedInput)>,
     input: &CallInput,

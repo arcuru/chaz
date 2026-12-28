@@ -45,7 +45,7 @@ mod file_diff;
 #[cfg(test)]
 mod hub_tests;
 #[cfg(test)]
-mod list_tests;
+pub(super) mod list_tests;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
@@ -858,6 +858,17 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     let ext_status_h: u16 = if ext_segments.is_empty() { 0 } else { 1 };
     let backend_status = backend_status(app);
     let backend_status_h = u16::from(backend_status.is_some());
+    let inference = super::inference::status(app);
+    // Leave room for chat, the core status and the editor before historical
+    // details. If short, keep the pending choice ahead of the other rows.
+    let inference_h = inference.as_ref().map_or(0, |rows| {
+        (rows.len() as u16).min(
+            f.area()
+                .height
+                .saturating_sub(7 + ext_status_h + backend_status_h),
+        )
+    });
+    let strips_h = ext_status_h + inference_h;
     // 1-line tab bar at the top. Always present even with one tab so the user
     // has a consistent affordance.
     let composer = composer::draft(
@@ -872,26 +883,28 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         .min(
             f.area()
                 .height
-                .saturating_sub(3 + ext_status_h + backend_status_h)
+                .saturating_sub(3 + strips_h + backend_status_h)
                 .max(3),
         );
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(ext_status_h),
+        Constraint::Length(strips_h),
         Constraint::Length(
-            if composer_h + 4 + ext_status_h + backend_status_h > f.area().height {
+            if composer_h + 4 + strips_h + backend_status_h > f.area().height {
                 1
             } else {
                 2
             },
         ),
         Constraint::Length(backend_status_h),
-        Constraint::Length(if app.active().live.worker_observer {
-            1
-        } else {
-            composer_h
-        }),
+        Constraint::Length(
+            if app.active().live.worker_observer || app.active().live.pinned_observer {
+                1
+            } else {
+                composer_h
+            },
+        ),
     ])
     .split(f.area());
 
@@ -1199,7 +1212,9 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     // Keep the host visible when the full roster won't fit beside context.
     let multi_agent = roster.len() > 1;
-    let agent_segment = if multi_agent {
+    let agent_segment = if inference_h > 0 {
+        format!("agent: {current_agent}")
+    } else if multi_agent {
         let list = roster
             .iter()
             .map(|r| {
@@ -1238,27 +1253,30 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     }
     primary.push_span(ctx_segment);
     let available = width.saturating_sub(primary.width() + 2) as u16;
-    let agent_segment = if multi_agent && agent_segment.width() > available as usize {
-        if let Some(host) = roster.iter().find(|r| r.is_host) {
-            let label = format!("{} agents · host {}", roster.len(), host.name);
-            let with_model = format!("{label}→{}", model_slug(&host.model));
-            if !host.model.is_empty() && with_model.width() <= usize::from(available) {
-                with_model
+    let agent_segment =
+        if inference_h == 0 && multi_agent && agent_segment.width() > available as usize {
+            if let Some(host) = roster.iter().find(|r| r.is_host) {
+                let label = format!("{} agents · host {}", roster.len(), host.name);
+                let with_model = format!("{label}→{}", model_slug(&host.model));
+                if !host.model.is_empty() && with_model.width() <= usize::from(available) {
+                    with_model
+                } else {
+                    label
+                }
             } else {
-                label
+                format!("{} agents", roster.len())
             }
         } else {
-            format!("{} agents", roster.len())
-        }
-    } else {
-        agent_segment
-    };
+            agent_segment
+        };
     primary.push_span(Span::styled(
         format!("  {}", content::clipped(&agent_segment, available)),
         theme::accent_bold(),
     ));
 
-    let observer = app.active().live.worker_observer || app.active().job.is_some();
+    let observer = app.active().live.worker_observer
+        || app.active().live.pinned_observer
+        || app.active().job.is_some();
     let feedback = if app.active().live.worker_observer && app.operations.notice.is_none() {
         &app.active().live.input_feedback[..]
     } else {
@@ -1309,7 +1327,7 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         vec![primary, secondary]
     };
     // Extension status strip — only drawn when an extension contributed a
-    // segment (otherwise `ext_status_h` is 0 and `chunks[2]` is empty).
+    // segment (otherwise `ext_status_h` is 0).
     // Segments are already ordered alphabetically by key (BTreeMap on the
     // hub side); join with a separator, width-truncate, and render dim on
     // the same dark background as the core status bar below it.
@@ -1317,12 +1335,36 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
         let joined = format!(" {}", ext_segments.join(" │ "));
         let ext_text = truncate_chars(&joined, chunks[2].width as usize);
         let ext_status = Paragraph::new(content::safe_line(ext_text)).style(theme::dim_on_bar());
-        f.render_widget(ext_status, chunks[2]);
+        let area = Rect {
+            height: ext_status_h.min(chunks[2].height),
+            ..chunks[2]
+        };
+        f.render_widget(ext_status, area);
+    }
+    if let Some(rows) = inference {
+        let area = Rect {
+            y: chunks[2].y + ext_status_h.min(chunks[2].height),
+            height: chunks[2].height.saturating_sub(ext_status_h),
+            ..chunks[2]
+        };
+        let lines = rows
+            .iter()
+            .take(area.height as usize)
+            .map(|row| Line::from(content::clipped(row, area.width)))
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(lines).style(theme::text_on_bar()), area);
     }
 
     let status = Paragraph::new(status_lines).style(theme::text_on_bar());
     f.render_widget(status, chunks[3]);
 
+    if app.active().live.pinned_observer {
+        f.render_widget(
+            Paragraph::new("Pinned Session · read-only · Esc sessions").style(theme::dim()),
+            chunks[5],
+        );
+        return;
+    }
     if app.active().live.worker_observer {
         f.render_widget(
             Paragraph::new(if app.input.starts_with('/') {
@@ -1772,6 +1814,35 @@ fn build_transcript(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut sources = Vec::new();
     let mut pending_clicks: Vec<(usize, ClickTarget)> = Vec::new();
+
+    if tab.live.pinned_observer {
+        if let Some(view) = &tab.live.pinned_view {
+            let answer_number = view.recorded_answer_number();
+            for (i, row) in view.rows().iter().enumerate() {
+                // Pinned rows have representation identities, not entry
+                // IDs, and only the validated receipt supplies a reply cue.
+                if let Some(reply) = &row.reply_to {
+                    lines.push(Line::styled(
+                        format!("↳ Reply to: {}", content::safe_line(reply)),
+                        theme::dim(),
+                    ));
+                }
+                let sender = content::safe_line(&row.sender);
+                let label = if answer_number == Some(i + 1) {
+                    format!("{sender} (answer #{}):", i + 1)
+                } else {
+                    format!("{sender}:")
+                };
+                lines.push(Line::styled(label, theme::accent_bold()));
+                for (line, body) in markdown(i, &row.content) {
+                    sources.push((lines.len(), 2, body));
+                    lines.push(line);
+                }
+                lines.push(Line::default());
+            }
+        }
+        return (lines, pending_clicks, sources);
+    }
 
     for (entry_idx, entry) in tab.entries.iter().enumerate() {
         use super::tool_activity::ToolRow;

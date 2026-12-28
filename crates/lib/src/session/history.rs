@@ -6,7 +6,10 @@ use super::{
     SessionEntry, TURN_ATTEMPTS_STORE, TURN_TRANSCRIPT_STORE, TurnRequestId, TurnRequestState,
     TurnTranscriptRecord, index_attempt_states, is_turn_request, read_turn_baseline_from,
 };
+use crate::config::ReasoningControl;
 use crate::extension::durable_context::{self, CommittedContribution};
+#[cfg(all(test, unix))]
+use anyhow::Context;
 use conversation::paths::{
     ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint, Paths,
 };
@@ -19,6 +22,8 @@ use std::{
 };
 use tokio::sync::OnceCell;
 use tracing::warn;
+
+mod preflight;
 
 /// A Session history read using the caller's database handle (and therefore
 /// its native read scope). Never hands out a transaction or installs a writer.
@@ -38,6 +43,53 @@ pub(crate) struct FoldedMessage {
 enum Format {
     Legacy,
     ConversationV1(Box<OnceCell<conversation::ConversationRead>>),
+}
+
+/// Defaults for the next ordinary answer, not an accepted input or a claim
+/// about executor availability.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PinnedDefaults {
+    pub binding: crate::inference::ComposerBinding,
+    pub frontier: Snapshot,
+    pub profile: crate::inference::AgentInference,
+    pub intent: DefaultIntent,
+}
+
+/// Display, next-answer defaults, and historical answering transport at the
+/// same verified Session cut. Rows retain native identity and reply cues.
+#[derive(Debug)]
+pub struct PinnedClientSnapshot {
+    pub rows: Vec<DisplayRow>,
+    pub defaults: PinnedDefaults,
+    /// Evidence for the last visible publication by the addressed Agent in
+    /// transcript order, not the last call or most recent provider response.
+    pub published_send: Option<PublishedSend>,
+}
+
+/// Signed observation of the transport that produced a displayed answer.
+/// `None` reasoning records wire omission, not the current default or zero
+/// provider reasoning. Provider-reported model is separate from the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedSend {
+    pub answer: RepresentationId,
+    pub agent: ID,
+    pub accepted_pin: ID,
+    pub call: CallId,
+    /// Sparse request from the signed input, only for its addressed call.
+    pub one_call: Option<crate::inference::AnswerRequest>,
+    pub attempt: String,
+    pub ordinal: u8,
+    pub candidate: String,
+    pub requested_model: String,
+    pub reasoning: Option<ReasoningControl>,
+    pub provider_model: Option<String>,
+}
+
+/// Divergent signed heads have no implicit winner.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DefaultIntent {
+    Agreed(conversation::intent::Value),
+    Divergent(std::collections::BTreeMap<ID, conversation::intent::Value>),
 }
 
 /// Origin of a context row. A virtual summary refers to the compact command
@@ -177,6 +229,7 @@ impl SessionContextView {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub struct DisplayRow {
     pub sender: String,
     pub content: String,
@@ -289,6 +342,20 @@ pub(super) async fn accepted_frontier(database: &Database) -> anyhow::Result<Sna
     }
 }
 
+// A remote diagnostics handle may return unverified tips from snapshot().
+async fn verified_remote_frontier(database: &Database) -> anyhow::Result<Snapshot> {
+    let verified = database
+        .transaction_context(&[], eidetica::service::protocol::ReadScope::Verified)
+        .await?;
+    Ok(Snapshot::from(
+        verified
+            .main_parents
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+    ))
+}
+
 // The backend reachability primitive is local-only. Walk the accepted prefix
 // with the per-database client identity, not the connection's login identity.
 async fn remote_reaches(
@@ -347,34 +414,21 @@ impl HistoryRead<'_> {
         }
     }
 
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+    pub(super) async fn fixture_read(&self) -> anyhow::Result<conversation::ConversationRead> {
+        Box::pin(conversation::open_fixture(
+            self.database,
+            &self.snapshot,
+            &self.txn,
+        ))
+        .await
+    }
+
     async fn paths(&self) -> anyhow::Result<Option<&Paths>> {
         if matches!(self.format, Format::Legacy) {
             return Ok(None);
         }
-        // The service checks current membership on each remote read. The
-        // local backend does not, and a cached frontier is not a read grant.
-        if self.database.backend()?.local_engine().is_some() {
-            self.database.current_permission().await?;
-        } else {
-            // A diagnostics handle may have selected an unverified snapshot.
-            // Check the verified frontier with this same per-DB identity.
-            let verified = self
-                .database
-                .transaction_context(&[], eidetica::service::protocol::ReadScope::Verified)
-                .await?;
-            let verified = Snapshot::from(
-                verified
-                    .main_parents
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect::<Vec<_>>(),
-            );
-            anyhow::ensure!(
-                self.snapshot == verified
-                    || remote_reaches(self.database, &verified, &self.snapshot).await?,
-                "path snapshot is not in the verified Session history"
-            );
-        }
+        self.require_verified_read().await?;
         Ok(self
             .paths
             .get_or_try_init(|| Paths::open(self.database, &self.snapshot, &self.txn))
@@ -382,10 +436,53 @@ impl HistoryRead<'_> {
             .as_ref())
     }
 
+    async fn require_verified_read(&self) -> anyhow::Result<()> {
+        // The service checks current membership on each remote read. The
+        // local backend does not, and a cached frontier is not a read grant.
+        if self.database.backend()?.local_engine().is_some() {
+            // As for AgentDb::read_config_bound, current_permission may
+            // verify pending writes. Check the selected cut first.
+            Session::require_accepted_history_frontier(self.database, &self.snapshot).await?;
+            self.database.current_permission().await?;
+        } else {
+            // A diagnostics handle may have selected an unverified snapshot.
+            // Check the verified frontier with this same per-DB identity.
+            let verified = verified_remote_frontier(self.database).await?;
+            anyhow::ensure!(
+                self.snapshot == verified
+                    || remote_reaches(self.database, &verified, &self.snapshot).await?,
+                "snapshot is not in the verified Session history"
+            );
+        }
+        Ok(())
+    }
+
     /// Check whether the verified read uses the opt-in path format. An invalid
     /// path Session is an error, not a legacy Session.
     pub async fn has_conversation_paths(&self) -> anyhow::Result<bool> {
         Ok(self.paths().await?.is_some())
+    }
+
+    /// Recognize a signed v2 descriptor for observation routing only. A
+    /// recognized but invalid v2 conversation must fail in the v2 reader.
+    pub async fn has_pinned_client_descriptor(&self) -> anyhow::Result<bool> {
+        if matches!(self.format, Format::Legacy)
+            || !conversation::contract::has_alias_descriptor(self.database, &self.snapshot).await?
+        {
+            return Ok(false);
+        }
+        self.require_verified_read().await?;
+        Ok(true)
+    }
+
+    async fn open_pinned_client(&self) -> anyhow::Result<conversation::PinnedRead> {
+        self.require_verified_read().await?;
+        Box::pin(conversation::pinned_at(
+            self.database,
+            &self.snapshot,
+            &self.txn,
+        ))
+        .await
     }
 
     /// Enumerate the opt-in Stores and their latest successful replies. A
@@ -427,8 +524,39 @@ impl HistoryRead<'_> {
             .await?)
     }
 
-    pub(super) fn require_legacy(&self) -> anyhow::Result<()> {
+    /// Refuse nonlegacy format traces at this read's selected frontier,
+    /// even if the conversation descriptor is missing or unsupported.
+    pub fn require_legacy(&self) -> anyhow::Result<()> {
         require_legacy_format(matches!(self.format, Format::ConversationV1(_)))
+    }
+
+    /// Load the migration inputs from the same view used to check the format.
+    /// Regular metadata readers don't consume the retained PR-only pins.
+    #[cfg(test)]
+    pub(crate) async fn legacy_import_metadata(
+        &self,
+    ) -> anyhow::Result<(
+        super::SessionMeta,
+        std::collections::BTreeMap<String, Option<crate::config::ReasoningEffort>>,
+    )> {
+        self.require_legacy()?;
+        let doc = self
+            .txn
+            .get_store::<DocStore>(META_STORE)
+            .await?
+            .get_all()
+            .await?;
+        // Inspect raw JSON before the ordinary reader can collapse duplicate keys.
+        for key in ["agents", "agent_models"] {
+            if let Some(raw) = super::meta_text(&doc, key)? {
+                let _: serde_json::Value = conversation::atom::decode(&raw)?;
+            }
+        }
+        let reasoning = super::meta_text(&doc, "reasoning_overrides")?
+            .map(|raw| conversation::atom::decode(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((super::try_read_meta_from_doc(&doc)?, reasoning))
     }
 
     /// Inspect original signed Store atoms, including invalid deltas. No
@@ -457,6 +585,141 @@ impl HistoryRead<'_> {
         })
     }
 
+    /// Project settings at this verified Session cut using the addressed
+    /// Agent handle. Only a legacy cut has no projection; a blocked pinned
+    /// read must not start a draft using legacy model fields.
+    pub async fn pinned_defaults(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+    ) -> anyhow::Result<Option<PinnedDefaults>> {
+        Ok(Box::pin(self.pinned_projection(agent, false))
+            .await?
+            .map(|snapshot| snapshot.defaults))
+    }
+
+    /// Read validated display rows and defaults for the addressed Agent. Only
+    /// legacy history returns `None`; an unsupported or invalid cut fails.
+    /// No ordinary history or execution path is enabled by this read.
+    pub async fn pinned_client_snapshot(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+    ) -> anyhow::Result<Option<PinnedClientSnapshot>> {
+        Box::pin(self.pinned_projection(agent, true)).await
+    }
+
+    /// Like `pinned_client_snapshot`, resolving the observed Agent root before
+    /// opening its database. An explicit host must have a signed pin at this
+    /// cut; without one only a sole pinned root is unambiguous. The opener is
+    /// responsible for returning a handle with that root and its own read key.
+    pub async fn pinned_client_snapshot_with<F>(
+        &self,
+        host: Option<&str>,
+        open: impl FnOnce(ID) -> F,
+    ) -> anyhow::Result<PinnedClientSnapshot>
+    where
+        F: Future<Output = anyhow::Result<crate::agent_db::AgentDb>>,
+    {
+        let read = Box::pin(self.open_pinned_client()).await?;
+        let target = read.target(host)?;
+        let agent = open(target.clone()).await?;
+        anyhow::ensure!(agent.id() == target, "Agent opener returned the wrong root");
+        let snapshot = Box::pin(self.project_pinned(&read, &agent, true)).await?;
+        // Resolving a separate database can take time; don't publish a cut
+        // that lost its verified read scope across that read.
+        self.require_verified_read().await?;
+        Ok(snapshot)
+    }
+
+    async fn pinned_projection(
+        &self,
+        agent: &crate::agent_db::AgentDb,
+        include_display: bool,
+    ) -> anyhow::Result<Option<PinnedClientSnapshot>> {
+        if matches!(self.format, Format::Legacy) {
+            self.require_verified_read().await?;
+            return Ok(None);
+        }
+        let read = Box::pin(self.open_pinned_client()).await?;
+        Ok(Some(
+            Box::pin(self.project_pinned(&read, agent, include_display)).await?,
+        ))
+    }
+
+    async fn project_pinned(
+        &self,
+        read: &conversation::PinnedRead,
+        agent: &crate::agent_db::AgentDb,
+        include_display: bool,
+    ) -> anyhow::Result<PinnedClientSnapshot> {
+        use anyhow::Context;
+        use conversation::ConversationError;
+
+        let root = agent.id();
+        let (pin, reference) = read.pin(&root)?;
+        let heads = read.heads(self.database, &self.snapshot, &root).await?;
+        let (rows, published_send) = if include_display {
+            read.display(&root)?
+        } else {
+            (Vec::new(), None)
+        };
+        let profile = agent
+            .read_config_ref(reference)
+            .await?
+            .inference
+            .context("missing pinned profile")?;
+        for value in heads.alternatives().values() {
+            value.validate_selection(&profile, None)?;
+        }
+        let binding = crate::inference::ComposerBinding {
+            session: self.database.root_id().clone(),
+            agent: root,
+            pin: pin.clone(),
+            intent_heads: heads.alternatives().keys().cloned().collect(),
+        };
+        let intent = match heads.agreed() {
+            Ok(value) => DefaultIntent::Agreed(value),
+            Err(ConversationError::IdentityConflict(_)) => {
+                DefaultIntent::Divergent(heads.into_alternatives())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(PinnedClientSnapshot {
+            rows,
+            published_send,
+            defaults: PinnedDefaults {
+                binding,
+                frontier: self.snapshot.clone(),
+                profile,
+                intent,
+            },
+        })
+    }
+
+    /// Core fixtures also inspect v1 and deliberately incompatible histories.
+    #[cfg(test)]
+    pub(super) async fn accepted_selection(
+        &self,
+        input: &ID,
+        agent: &crate::agent_db::AgentDb,
+        call: &CallId,
+    ) -> anyhow::Result<(
+        crate::agent_db::AgentDbConfig,
+        conversation::intent::Value,
+        Option<conversation::intent::Request>,
+    )> {
+        let read = Box::pin(self.fixture_read()).await?;
+        let choice = read.accepted_choice(input, call)?;
+        let at = Snapshot::from([input.clone()]);
+        let defaults = Box::pin(conversation::intent::read_at(
+            self.database,
+            &at,
+            &agent.id(),
+        ))
+        .await?
+        .agreed()?;
+        preflight::resolve(agent, choice, defaults, call).await
+    }
+
     /// Obtain an immutable preparation at this frontier. The Store validates
     /// its selection against the original observed snapshot, not this head.
     pub async fn recorded_call(
@@ -470,7 +733,44 @@ impl HistoryRead<'_> {
         })
     }
 
-    /// Read a completed pinned execution by its native result Entry ID.
+    #[cfg(all(test, unix))]
+    pub(super) async fn recorded_transport(
+        &self,
+        call: &CallId,
+        attempt: &str,
+        ordinal: u8,
+    ) -> anyhow::Result<Option<&CallInput>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .recorded_transport(call, attempt, ordinal)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn transport_observation(
+        &self,
+        call: &CallId,
+        attempt: &str,
+        ordinal: u8,
+    ) -> anyhow::Result<Option<&super::usage::CallObservation>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .transport_observation(call, attempt, ordinal)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn response_transport(
+        &self,
+        fact: &conversation::FactId,
+    ) -> anyhow::Result<Option<(&CallId, &str, u8)>> {
+        self.conversation()
+            .await?
+            .context("missing conversation")?
+            .response_transport(fact)
+    }
+
+    /// Read a pinned execution by its signed outcome Entry ID.
     pub async fn recorded_call_entry(&self, entry: &ID) -> anyhow::Result<Option<&CallInput>> {
         Ok(match self.conversation().await? {
             Some(read) => read.recorded_call_entry(entry)?,

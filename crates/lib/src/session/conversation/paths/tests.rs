@@ -67,6 +67,7 @@ impl<'a> Turn<'a> {
             branch: format!("conversation:{id}"),
             attempt: id,
             pin: None,
+            one_call: None,
         };
         let attempt = TurnAttempt {
             attempt_id: input.attempt.clone(),

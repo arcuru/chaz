@@ -1,7 +1,10 @@
 //! Run the actual one-shot CLI against disposable local state, never a provider.
+#[path = "../../lib/tests/support/session_descriptor.rs"]
+mod wire;
+
 use chaz_core::{
     agent::AgentRegistry,
-    agent_db::{AgentDbConfig, AgentMeta},
+    agent_db::{AgentDb, AgentDbConfig, AgentMeta},
     hosted_index::DbEntry,
     session::{EntryType, Session, SessionEntry, SessionRegistry, update_meta_on_db},
 };
@@ -16,6 +19,8 @@ use serde_json::json;
 use std::{path::Path, process::Output, sync::Arc, time::Duration};
 
 const AUDIT_SENTINEL: &str = "not-part-of-model-inspection";
+
+wire::wire_store!(DescriptorStore, "chaz/conversation-contract:v1");
 
 async fn run(config: &Path, args: &[&str]) -> Output {
     let binary = std::env::var_os("NEXTEST_BIN_EXE_chaz")
@@ -87,6 +92,68 @@ async fn frontier(databases: &[&Database]) -> Vec<eidetica::Snapshot> {
     snapshots
 }
 
+async fn assert_refuses_nonlegacy(config: &Path, agent: &AgentDb, session: &Database) {
+    let databases = [agent.database(), session];
+    let aid = agent.id().to_string();
+    let sid = session.root_id().to_string();
+    let legacy = agent.read_config().await.unwrap();
+    agent
+        .write_config(&AgentDbConfig {
+            inference: Some(
+                serde_json::from_value(json!({
+                    "version": 2,
+                    "default_alias": "main",
+                    "aliases": [{
+                        "id": "main", "display_name": "Main",
+                        "candidates": ["route"], "default_reasoning": "provider_default"
+                    }],
+                    "candidates": [{
+                        "id": "route", "backend_id": "stub", "wire_model": "profile-model",
+                        "api": "chat-completions", "reasoning_dialect": "unsupported",
+                        "supported_efforts": []
+                    }]
+                }))
+                .unwrap(),
+            ),
+            ..legacy.clone()
+        })
+        .await
+        .unwrap();
+    let before = frontier(&databases).await;
+    failure(
+        report(config, &aid, &sid).await,
+        "Agent has an inference profile",
+    );
+    assert_eq!(frontier(&databases).await, before);
+
+    // A signed descriptor without an activation pin is not a legacy Session.
+    let (key, body) = wire::pinned_descriptor(session.root_id(), true);
+    let txn = session.new_transaction().await.unwrap();
+    txn.get_store::<DescriptorStore>("conversation_contract_v1")
+        .await
+        .unwrap()
+        .0
+        .set(&key, body)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let before = frontier(&databases).await;
+    failure(
+        report(config, &aid, &sid).await,
+        "requires legacy session history",
+    );
+    assert_eq!(frontier(&databases).await, before);
+
+    // Replacing the Agent profile cannot turn nonlegacy Session history into legacy.
+    agent.write_config(&legacy).await.unwrap();
+    let before = frontier(&databases).await;
+    failure(
+        report(config, &aid, &sid).await,
+        "requires legacy session history",
+    );
+    assert_eq!(frontier(&databases).await, before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
     let dir = tempfile::tempdir().unwrap();
@@ -126,15 +193,13 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
     let (conv, session) = registry.create_session(Some("cli")).await.unwrap();
     let sid = session.root_id().to_string();
     let aid = agent.id().to_string();
+    let member = DbEntry {
+        db_id: agent.id(),
+        display_name: "scout".into(),
+        pubkey,
+    };
     registry
-        .attach_agent_to_session(
-            &sid,
-            &DbEntry {
-                db_id: agent.id(),
-                display_name: "scout".into(),
-                pubkey,
-            },
-        )
+        .attach_agent_to_session(&sid, &member)
         .await
         .unwrap();
     registry
@@ -281,13 +346,20 @@ async fn inspect_model_reports_saved_pair_without_writes_or_access_fallback() {
     failure(report(&readonly, &aid, &sid).await, "Session read denied");
     assert_eq!(frontier(&databases).await, before);
 
+    let (_, nonlegacy) = registry.create_session(Some("cli")).await.unwrap();
+    registry
+        .attach_agent_to_session(&nonlegacy.root_id().to_string(), &member)
+        .await
+        .unwrap();
+    assert_refuses_nonlegacy(&local, &agent, &nonlegacy).await;
+
     drop(shutdown);
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    drop((registry, agent, session, reader, owner));
+    drop((registry, agent, session, nonlegacy, reader, owner));
     // Embedded reads have a separate permission check; run the actual CLI
     // again after releasing the owning service and all setup handles.
     assert!(

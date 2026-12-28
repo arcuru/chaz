@@ -312,9 +312,9 @@ pub(super) fn handle_overlay_key(app: &mut App, key: KeyEvent) -> OverlayKey {
     let generation = app.navigation_generation;
     let chat_actions = app.mode == TuiMode::Chat
         && !app.has_pending_approval()
-        && app
-            .current()
-            .is_some_and(|tab| !tab.live.worker_observer && tab.job.is_none());
+        && app.current().is_some_and(|tab| {
+            !tab.live.worker_observer && !tab.live.pinned_observer && tab.job.is_none()
+        });
     let Some(overlay) = app.overlay.as_mut() else {
         return OverlayKey::NotConsumed;
     };
@@ -994,6 +994,20 @@ fn scroll_approval(app: &mut App, key: KeyEvent, composing: bool) -> bool {
 }
 
 pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction> {
+    if app.active().live.pinned_observer {
+        let delta = match key.code {
+            KeyCode::Up => 3,
+            KeyCode::Down => -3,
+            KeyCode::PageUp => 20,
+            KeyCode::PageDown => -20,
+            KeyCode::Esc => return Some(ChatAction::OpenPicker),
+            _ => return None,
+        };
+        let tab = app.active_mut();
+        tab.scroll_offset = tab.scroll_offset.saturating_add_signed(delta);
+        return None;
+    }
+    super::inference::reconcile(app);
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p') => return Some(ChatAction::OpenParent),
@@ -1082,7 +1096,7 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 || app.has_pending_approval())
         {
             return Some(ChatAction::Dispatch(chaz_core::commands::Command::Stop));
-        } else {
+        } else if !super::inference::cancel(app) {
             app.should_quit = app.operations.request_exit();
         }
         return None;
@@ -1208,6 +1222,11 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                     return None;
                 }
                 app.paste = Default::default();
+                if matches!(action, Some(ChatAction::SendMessage(_))) {
+                    // This path still submits legacy text only. Never carry an
+                    // unsubmitted inference choice over to the next draft.
+                    app.inference.clear_pending();
+                }
                 app.command_input = matches!(action, Some(ChatAction::Dispatch(_))).then_some(text);
                 return action;
             }
@@ -1230,6 +1249,10 @@ pub(super) fn handle_chat_key(app: &mut App, key: KeyEvent) -> Option<ChatAction
                 if n > 0 {
                     c.selected = (c.selected + n - 1) % n;
                 }
+            } else if !app.files.is_open()
+                && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            {
+                super::inference::cycle(app);
             }
         }
         KeyCode::Up if app.completion.is_none() || !app.has_pending_approval() => {
@@ -1301,7 +1324,11 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
         return;
     }
     match app.mode {
-        TuiMode::Chat if app.current().is_some_and(|tab| !tab.live.worker_observer) => {
+        TuiMode::Chat
+            if app
+                .current()
+                .is_some_and(|tab| !tab.live.worker_observer && !tab.live.pinned_observer) =>
+        {
             paste_draft(app, text);
         }
         TuiMode::NewSession => {
@@ -1371,6 +1398,7 @@ pub(super) fn paste_draft(app: &mut App, text: String) {
         app.completion_dismissed = false;
         recompute_completion(app);
         sync_files(app, true);
+        super::inference::reconcile(app);
     }
 }
 
@@ -1389,13 +1417,18 @@ pub(super) fn edit_draft(app: &mut App, key: KeyEvent) -> bool {
     }
     if edited {
         sync_files(app, changes_text);
+        if changes_text {
+            super::inference::reconcile(app);
+        }
     }
     edited
 }
 
 pub(super) fn files_eligible(app: &App) -> bool {
     app.mode == TuiMode::Chat
-        && app.current().is_some_and(|tab| !tab.live.worker_observer)
+        && app
+            .current()
+            .is_some_and(|tab| !tab.live.worker_observer && !tab.live.pinned_observer)
         && app.overlay.is_none()
         && !app.has_pending_approval()
         && app.completion.is_none()
@@ -1687,6 +1720,7 @@ pub(super) fn handle_settings_key(
     key: KeyEvent,
     scope: SettingsScope,
 ) -> SettingsKey {
+    super::inference::reconcile(app);
     if app.settings_too_small() {
         if key.code != KeyCode::Esc {
             return SettingsKey::None;
@@ -1736,6 +1770,7 @@ pub(super) fn handle_settings_key(
         return SettingsKey::None;
     }
     let cur = app.settings_index(scope);
+    let scoped_models = super::inference::scoped_models(app, scope, cur);
     let inner_list_len = settings_inner_list_len(app, scope, cur);
 
     // Per-category direct-action keys ([a]/[d] on the Session Agents
@@ -1920,6 +1955,9 @@ pub(super) fn handle_settings_key(
     }
 
     let focus = app.settings_focus;
+    if scoped_models && super::inference::models_key(app, key) {
+        return SettingsKey::None;
+    }
 
     match key.code {
         KeyCode::Esc => {
@@ -2011,7 +2049,8 @@ pub(super) fn handle_settings_key(
         KeyCode::Enter => {
             // Session→Models: Enter opens the picker regardless of focus —
             // it's the page's primary action.
-            if matches!(scope, SettingsScope::Session)
+            if !scoped_models
+                && matches!(scope, SettingsScope::Session)
                 && matches!(
                     super::SessionSettingsCategory::ALL.get(cur),
                     Some(super::SessionSettingsCategory::Models)
@@ -2290,6 +2329,11 @@ fn settings_inner_list_len(app: &App, scope: SettingsScope, category_idx: usize)
                 .session_settings_snapshot
                 .as_ref()
                 .map(|s| s.agents.len()),
+            SessionSettingsCategory::Models
+                if super::inference::scoped_models(app, scope, category_idx) =>
+            {
+                Some(super::inference::model_row_count(app))
+            }
             SessionSettingsCategory::Models => app
                 .session_settings_snapshot
                 .as_ref()

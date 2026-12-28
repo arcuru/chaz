@@ -272,6 +272,55 @@ tool result for the outcome.
 | `/debug` with an item expanded | Original argument/result spelling, still sanitized                                                |
 | Unpaired audit entry           | Identity unavailable; expandable independently, never paired by proximity                         |
 
+## Answer evidence in pinned inspection
+
+When the TUI opens a supported pinned session, it shows a read-only transcript.
+This inspection view does not create or upgrade pinned sessions or enable sending.
+
+| Status                    | What it tells you                                                         |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `Next default`            | The observed Agent's choice for a future answer, not a record of a send.  |
+| `Accepted request`        | The explicit one-call choice carried by the input for the labeled call.   |
+| `Actually sent`           | The labeled answer's requested model, candidate and wire reasoning.       |
+| `Provider-reported model` | A model reported with that response, if it can be established separately. |
+| `Fallback reason`         | For `prefer`, a reason only if observed directly for that send.           |
+
+`Actually sent` refers to the last visible answer by the observed Agent in
+transcript order. The `answer #N` tag identifies its row in this view, not a
+permanent answer number. With a retry, the status describes the transport that
+answered, not the rejected request. `reasoning omitted` means the request had no
+reasoning control; `reasoning.effort=none` means it explicitly sent `none`.
+Neither tells you what reasoning the provider performed.
+`Accepted request` reports intent, not what the executor sent. It follows the
+first logical call through a retry, not through later calls in a tool loop.
+`no one-call request` means no explicit choice applied to the labeled call;
+`reasoning inherit` means a choice was made but did not specify reasoning.
+A difference between intent and the actual send does not establish why the
+executor selected the route. Reopened history does not store a fallback reason.
+
+### Walkthrough: distinguish the last answer from the next default
+
+1. In a pinned inspection tab with a completed answer, find its tag next to the
+   sender, such as `assistant (answer #2):`. A reopened answer can show:
+
+   ```text
+   Next default: reasoning low · alias quick · agent assistant
+   Actually sent: answer #2 · reasoning.effort=low · example-model (route) · transport 0 · …
+   Provider-reported model: served-model
+   Accepted request (prefer): answer #2 · reasoning inherit · alias second
+   Fallback reason: answer #2 · unavailable
+   ```
+
+   `second` was requested for one call. The wire model and its effort are shown
+   separately; the current default is still `quick`.
+
+2. While the view is loading or its read is blocked, the status reads
+   `Actually sent: unavailable` and `Accepted request: unavailable`. Once a
+   verified observation is available again, the label and status refer to that
+   observation. If the provider model cannot be confirmed, the view says
+   `Provider-reported model: unavailable` rather than repeating the requested
+   model as if the provider had reported it.
+
 ## Tool runs follow evidence, not adjacency
 
 A tool run belongs to one request, attempt, execution branch and agent in this

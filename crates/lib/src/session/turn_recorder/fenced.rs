@@ -26,6 +26,8 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{Transaction, store::Table};
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use pinned::InferenceFixture;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +279,7 @@ pub(super) async fn accept_fixture_input(
         branch: branch.into(),
         attempt: uuid::Uuid::new_v4().to_string(),
         pin: None,
+        one_call: None,
     };
     let attempt = TurnAttempt {
         attempt_id: accepted.attempt.clone(),
@@ -302,20 +305,31 @@ async fn stage_attempt(txn: &Transaction, attempt: &TurnAttempt) -> anyhow::Resu
 }
 
 impl TurnRecorder {
+    #[cfg(all(test, unix))]
+    pub(in crate::session::turn_recorder) async fn refuse_fixture_response(&self) {
+        self.fenced.as_ref().unwrap().lock().await.fail = Some(FailCommit::Response);
+    }
+
     async fn staging<'a>(
         &'a self,
         db: &Database,
         at: &Snapshot,
         txn: &'a Transaction,
         branch: &'a str,
+        _pinned: bool,
     ) -> anyhow::Result<Staging<'a>> {
         match &self.path {
             Some(path) => Box::pin(Staging::on_path(db, at, txn, branch, &path.id)).await,
+            #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+            None if _pinned => Box::pin(Staging::at_pinned(db, at, txn, branch)).await,
             None => Ok(Box::pin(Staging::at(db, at, txn, branch)).await?),
         }
     }
 
-    pub(super) async fn begin_path_tool(&self, fenced: &Mutex<FencedTurn>) -> anyhow::Result<()> {
+    pub(super) async fn require_fenced_active(
+        &self,
+        fenced: &Mutex<FencedTurn>,
+    ) -> anyhow::Result<()> {
         let session = self.write_session().await.map_err(anyhow::Error::msg)?;
         fenced
             .lock()
@@ -324,7 +338,7 @@ impl TurnRecorder {
             .await
     }
 
-    fn call_id(&self, model_sequence: u64) -> CallId {
+    pub(super) fn call_id(&self, model_sequence: u64) -> CallId {
         CallId {
             request: self.attempt.request_id.as_str().into(),
             branch: self
@@ -345,13 +359,41 @@ impl TurnRecorder {
         let db = session.database();
         let mut state = fenced.lock().await;
         let sequence = call.observation.model_sequence;
+        use crate::config::ModelApi;
+
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+        let fixture_api = state
+            .pinned
+            .as_ref()
+            .and_then(|pin| pin.applied.as_ref())
+            .map(|(used, _)| used.api())
+            .transpose()?;
         let api = call
             .api
-            .filter(|api| *api == crate::config::ModelApi::ChatCompletions)
+            .filter(|api| {
+                #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+                if *api == ModelApi::Responses && fixture_api == Some(*api) {
+                    return true;
+                }
+                *api == ModelApi::ChatCompletions
+            })
             .context("fenced turn only accepts the Chat Completions serializer")?;
+        let expected = state.next_model;
+        #[cfg(all(test, unix))]
+        let retry = state.pinned.as_mut().and_then(|pin| pin.retry.take());
+        #[cfg(all(test, unix))]
+        let expected = if retry.is_some() {
+            ensure!(
+                expected == 1 && fixture_api == Some(ModelApi::ChatCompletions),
+                "invalid retry preparation"
+            );
+            0
+        } else {
+            expected
+        };
         ensure!(
             call.max_retries == 0
-                && sequence == state.next_model
+                && sequence == expected
                 && state.pending.is_none()
                 && state.terminal.is_none(),
             "fenced call cannot retry, overtake or extend a terminal response"
@@ -376,7 +418,32 @@ impl TurnRecorder {
             }
         };
         let txn = &exec.txn;
-        let staged = self.staging(db, &exec.at, txn, &id.branch).await?;
+        let staged = self
+            .staging(db, &exec.at, txn, &id.branch, state.pinned.is_some())
+            .await?;
+        #[cfg(all(test, unix))]
+        if let Some(receipt) = retry {
+            staged.check_retry(db, &id, &self.attempt.attempt_id, &receipt)?;
+        }
+        #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+        {
+            let applied = state.pinned.as_ref().and_then(|p| p.applied.as_ref());
+            ensure!(
+                staged.requires_call_settings() == applied.is_some(),
+                "wrong fixture settings descriptor"
+            );
+            if let Some((used, serialized_tools)) = applied {
+                ensure!(
+                    fixture_api == Some(api)
+                        && call.tools == serialized_tools.as_slice()
+                        && call.cache == &used.cache
+                        && call.observation.requested_model == used.requested_model
+                        && call.observation.request_budget_tokens
+                            == Some(used.context_ceiling - used.output_reserve),
+                    "fixture preparation differs from serialized request"
+                );
+            }
+        }
         // Check each slot against the rendering this Agent actually received.
         let groups = match &state.pinned {
             Some(pin) => staged.context_for(&pin.agent.id().to_string())?,
@@ -545,7 +612,7 @@ impl TurnRecorder {
             .await?;
             Box::pin(state.commit(&session, &self.attempt, intent)).await?;
         }
-        state.next_model += 1;
+        state.next_model = sequence + 1;
         state.pending = Some(call.observation);
         Ok(())
     }
@@ -625,7 +692,9 @@ impl TurnRecorder {
             .execution_id
             .as_deref()
             .context("missing fenced branch")?;
-        let staged = self.staging(db, &exec.at, &txn, branch).await?;
+        let staged = self
+            .staging(db, &exec.at, &txn, branch, state.pinned.is_some())
+            .await?;
         match message {
             RuntimeRecord::ModelResponse {
                 model_sequence,
@@ -661,13 +730,6 @@ impl TurnRecorder {
                     provider_extra: provider_extra.into_iter().collect(),
                     metadata,
                 };
-                let op = staged
-                    .append(vec![(
-                        Payload::NativeModelResponse { response: native },
-                        View::NativeExchange,
-                    )])
-                    .await?;
-                let response = op.fact_id(0);
                 let accounting = Box::new(Accounting {
                     agent: self.identity.agent.clone(),
                     timestamp: observed.timestamp,
@@ -678,34 +740,65 @@ impl TurnRecorder {
                         .context("missing output accounting")?,
                     prices: observed.prices,
                 });
-                let observation = if let Some(pinned) = &mut state.pinned {
-                    let mut input = pinned
-                        .selection
-                        .take()
-                        .context("missing model input selection")?;
-                    Observation::ModelExecuted {
-                        result: Box::new(ModelExecution {
-                            response: response.clone(),
-                            requested_model: input.requested_model,
-                            cache: input
-                                .effective_nonsecret_settings
-                                .remove("cache")
-                                .context("missing model cache options")?,
-                            messages: input.messages,
-                            tools: input.tools,
-                            accounting,
-                        }),
+                let op = match &mut state.pinned {
+                    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+                    Some(pin) if pin.applied.is_some() => {
+                        let (used, _) = pin.applied.take().unwrap();
+                        let input = pin.selection.take().context("missing prepared input")?;
+                        ensure!(
+                            input.call == call && observed.requested_model == used.requested_model,
+                            "returned call differs from prepared request"
+                        );
+                        Box::pin(staged.stage_model_v2(
+                            db,
+                            &used,
+                            native,
+                            input.messages,
+                            input.tools,
+                            *accounting,
+                        ))
+                        .await?
                     }
-                } else {
-                    Observation::Outcome {
-                        call,
-                        attempt: self.attempt.attempt_id.clone(),
-                        status: CallStatus::Responded,
-                        response: Some(response.clone()),
-                        accounting: Some(accounting),
+                    pinned => {
+                        let op = staged
+                            .append(vec![(
+                                Payload::NativeModelResponse { response: native },
+                                View::NativeExchange,
+                            )])
+                            .await?;
+                        let response = op.fact_id(0);
+                        let observation = if let Some(pinned) = pinned {
+                            let mut input = pinned
+                                .selection
+                                .take()
+                                .context("missing model input selection")?;
+                            Observation::ModelExecuted {
+                                result: Box::new(ModelExecution {
+                                    response: response.clone(),
+                                    requested_model: input.requested_model,
+                                    cache: input
+                                        .effective_nonsecret_settings
+                                        .remove("cache")
+                                        .context("missing model cache options")?,
+                                    messages: input.messages,
+                                    tools: input.tools,
+                                    accounting,
+                                }),
+                            }
+                        } else {
+                            Observation::Outcome {
+                                call,
+                                attempt: self.attempt.attempt_id.clone(),
+                                status: CallStatus::Responded,
+                                response: Some(response.clone()),
+                                accounting: Some(accounting),
+                            }
+                        };
+                        staged.observe(observation).await?;
+                        op
                     }
                 };
-                staged.observe(observation).await?;
+                let response = op.fact_id(0);
                 #[cfg(test)]
                 ensure!(
                     state.fail != Some(FailCommit::Response),
@@ -825,6 +918,7 @@ impl TurnRecorder {
                     .execution_id
                     .as_deref()
                     .context("missing fenced branch")?,
+                state.pinned.is_some(),
             )
             .await?;
         let publication = staged.publish(&response, &final_entry.content).await?;

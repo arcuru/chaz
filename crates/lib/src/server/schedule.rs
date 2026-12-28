@@ -271,6 +271,14 @@ impl Server {
                     );
                     return Ok(());
                 }
+                // Refuse non-legacy targets before reserving a fire, auditing
+                // an attempt, or removing a one-shot. The turn checks again
+                // on the current signer after it acquires the processing lock.
+                boxed_phase(|| async {
+                    let (_, db) = self.registry.open_session(session_db_id).await?;
+                    Session::require_legacy_history(&db).await
+                })
+                .await?;
                 if job_scope.is_some() {
                     anyhow::ensure!(
                         self.registry

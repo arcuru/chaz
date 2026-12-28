@@ -20,6 +20,9 @@ mod compaction_tests;
 #[path = "meta_tests.rs"]
 mod meta_tests;
 
+#[path = "legacy_compatibility_tests.rs"]
+mod legacy_compatibility_tests;
+
 use super::*;
 
 // These guards detect stalled fixtures, not runtime latency regressions. LLVM
@@ -1156,6 +1159,17 @@ pub(super) async fn server_fixture_backend_with_approvals(
     )
     .await
     .unwrap();
+    server_fixture_from_account(instance, user, host, hub, backend_override, auto_approved).await
+}
+
+async fn server_fixture_from_account(
+    instance: Instance,
+    user: eidetica::AccountSession,
+    host: Arc<dyn ToolHost>,
+    hub: Arc<crate::extension::ExtensionHub>,
+    backend_override: Option<BackendManager>,
+    auto_approved: &[&str],
+) -> (Instance, Arc<Server>, Arc<crate::session::SessionRegistry>) {
     let agents = Arc::new(AgentRegistry::with_default_agent());
     let registry = Arc::new(
         crate::session::SessionRegistry::new(instance.clone(), user, agents.clone())

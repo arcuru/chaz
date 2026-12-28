@@ -313,6 +313,7 @@ impl Paths {
             &selected.read,
             &self.ancestry,
             selected.evidence,
+            None,
             &mut issues,
         ))
         .await?;

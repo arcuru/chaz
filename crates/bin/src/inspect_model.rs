@@ -7,7 +7,7 @@ use chaz_core::{
     db_kind::{KIND_AGENT, KIND_SESSION, read_marker_at},
     instance,
     security::approval_display::quarantine,
-    session::{try_read_meta_at, workers::is_worker_source},
+    session::{Session, try_read_meta_at, workers::is_worker_source},
 };
 use eidetica::{AccountSession, Database, Snapshot, entry::ID};
 
@@ -78,6 +78,25 @@ pub(crate) async fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
         .read_config_bound(&agent_at)
         .await
         .map_err(|error| read_error("Agent", error))?;
+
+    // Neither a missing Agent profile nor missing activation records make a
+    // nonlegacy Session safe to interpret using its old model metadata.
+    Session::history_at(&session, &session_at)
+        .await
+        .map_err(|error| match error.downcast::<eidetica::Error>() {
+            Ok(native) => read_error("Session", native.into()),
+            Err(_) => {
+                anyhow::anyhow!("Comparison unavailable: could not verify Session history format")
+            }
+        })?
+        .require_legacy()
+        .map_err(|_| {
+            anyhow::anyhow!("Comparison unavailable: inspect-model requires legacy session history")
+        })?;
+    anyhow::ensure!(
+        accepted.inference.is_none(),
+        "Comparison unavailable: Agent has an inference profile"
+    );
 
     let backends = config.backends.as_deref().unwrap_or_default();
     let default = accepted.model.as_deref();

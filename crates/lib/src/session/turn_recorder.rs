@@ -16,10 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
 mod fenced;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use fenced::InferenceFixture;
 #[cfg(feature = "tui-path-fixture")]
 pub use fenced::PathFixture;
 #[cfg(test)]
 mod fenced_tests;
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+mod recording;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+pub use recording::FixtureSelection;
 
 /// The writer bound to one attempt and one execution branch.
 pub(crate) struct TurnRecorder {
@@ -403,7 +409,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
             if let Some(fenced) = &self.fenced {
                 if self.path.is_some() {
                     return self
-                        .begin_path_tool(fenced)
+                        .require_fenced_active(fenced)
                         .await
                         .map_err(|err| err.to_string());
                 }

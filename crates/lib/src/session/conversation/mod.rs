@@ -3,11 +3,13 @@
 pub(in crate::session) mod atom;
 mod compaction;
 pub(super) mod contract;
+pub(super) mod intent;
 mod legacy;
 pub(super) mod paths;
 pub(super) mod pins;
 mod provenance;
 mod record;
+pub(super) mod settings;
 mod turn;
 mod view;
 
@@ -19,7 +21,10 @@ pub(crate) use atom::canonical_json;
 pub use provenance::{CallInput, CallMessageBinding, Fidelity, RecordRef};
 pub use record::{CallId, FactId, ObservedBinding, RepresentationId};
 
-use crate::session::{SessionContextView, history::DisplayRow};
+use crate::session::{
+    SessionContextView,
+    history::{DisplayRow, PublishedSend},
+};
 use eidetica::{
     Database, Snapshot, Transaction,
     entry::{Entry, ID},
@@ -181,6 +186,7 @@ pub(super) struct ConversationRead {
     fenced_compaction: bool,
     fenced_input_appends: bool,
     pinned_executions: bool,
+    alias_call_settings: bool,
     frozen_paths: bool,
     pins: pins::Pins,
     legacy_frontier: Option<Snapshot>,
@@ -194,6 +200,23 @@ pub(super) struct ConversationRead {
 impl ConversationRead {
     pub(super) fn inspection(&self) -> &ConversationInspection {
         &self.inspection
+    }
+
+    pub(super) fn settings_activation(&self) -> anyhow::Result<&ID> {
+        if let Some(error) = self.inspection.issues.first() {
+            return Err(error.clone().into());
+        }
+        // The isolated client reader already requires v2 at descriptor inspection.
+        // Fixture execution can also arrive here through an ordinary v1 read.
+        anyhow::ensure!(
+            self.alias_call_settings,
+            "wrong fixture settings descriptor"
+        );
+        anyhow::ensure!(
+            self.descriptor_entries.len() == 1,
+            "ambiguous settings activation"
+        );
+        Ok(self.descriptor_entries.iter().next().unwrap())
     }
 
     fn effective(&self) -> Result<view::ConversationView> {
@@ -214,7 +237,7 @@ impl ConversationRead {
     }
 
     /// Attempt IDs of every input accepted under one of this Agent's pins.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
     pub(super) fn agent_attempts<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = &'a str> {
         self.provenance
             .inputs
@@ -297,6 +320,21 @@ impl ConversationRead {
         }
         // Even if later concurrent replacements make the current view
         // ambiguous, an independently validated call input is still evidence.
+        #[cfg(test)]
+        if self.alias_call_settings {
+            if self
+                .provenance
+                .transports
+                .contains_key(&(call.clone(), attempt.to_owned(), 1))
+            {
+                return Err(ConversationError::IdentityConflict(
+                    "transport ordinal required".into(),
+                ));
+            }
+            return self
+                .recorded_transport(call, attempt, 0)
+                .map_err(Into::into);
+        }
         Ok(self
             .provenance
             .calls
@@ -306,6 +344,10 @@ impl ConversationRead {
     pub(super) fn recorded_call_entry(&self, entry: &ID) -> Result<Option<&CallInput>> {
         if let Some(issue) = self.inspection.issues.first() {
             return Err(issue.clone());
+        }
+        #[cfg(test)]
+        if let Some(input) = self.rejected_entry(entry) {
+            return Ok(Some(input));
         }
         Ok(self
             .provenance
@@ -413,6 +455,8 @@ struct Ancestry {
     parents: BTreeMap<ID, Vec<ID>>,
     path_entries: BTreeMap<String, Vec<Entry>>,
     has_flat_stores: bool,
+    intent_entries: Vec<Entry>,
+    settings_entries: BTreeSet<ID>,
 }
 
 impl Ancestry {
@@ -428,7 +472,14 @@ impl Ancestry {
                 let parents = entry.parents()?;
                 pending.extend(parents.iter().cloned());
                 slot.insert(parents);
+                if entry.in_subtree(settings::STORE) {
+                    ancestry.settings_entries.insert(entry.id());
+                    ancestry.has_flat_stores = true;
+                }
                 for name in entry.subtrees() {
+                    if name == intent::STORE {
+                        ancestry.intent_entries.push(entry.clone());
+                    }
                     if paths::is_store(&name) {
                         ancestry
                             .path_entries
@@ -465,8 +516,118 @@ pub(super) async fn open(
     txn: &Transaction,
 ) -> Result<ConversationRead> {
     let ancestry = Ancestry::load(db, frontier).await?;
+    open_for(db, frontier, txn, &ancestry, contract::Reader::Ordinary).await
+}
+
+pub(super) struct PinnedRead {
+    read: ConversationRead,
+    ancestry: Ancestry,
+}
+
+impl PinnedRead {
+    pub(super) fn activation_pin(&self, agent: &ID) -> anyhow::Result<(&ID, &RecordRef)> {
+        use anyhow::Context;
+        let activation = self.read.settings_activation()?;
+        // Pins require the descriptor in their ancestry or in their own Entry.
+        // Only a pin in that same Entry can be present at activation.
+        let reference = self
+            .read
+            .pins
+            .config(activation)
+            .filter(|reference| reference.database == agent.to_string())
+            .context("missing Agent pin at fixture activation")?;
+        Ok((activation, reference))
+    }
+
+    pub(super) fn accepted_choice(
+        &self,
+        input: &ID,
+        call: &CallId,
+    ) -> Result<(&RecordRef, Option<&intent::Request>)> {
+        self.read.accepted_choice(input, call)
+    }
+
+    pub(super) fn target(&self, host: Option<&str>) -> anyhow::Result<ID> {
+        use anyhow::Context;
+        let roots: BTreeSet<_> = self.read.pins.roots().collect();
+        let root = match host {
+            Some(root) if roots.contains(root) => root,
+            Some(_) => anyhow::bail!("Session host has no pinned Agent configuration"),
+            None if roots.len() == 1 => *roots.first().unwrap(),
+            None => anyhow::bail!("Session has no unambiguous pinned Agent target"),
+        };
+        self.read.agent_pin(root)?.context("missing Agent pin")?;
+        Ok(ID::parse(root)?)
+    }
+
+    pub(super) fn pin(&self, agent: &ID) -> anyhow::Result<(&ID, &RecordRef)> {
+        use anyhow::Context;
+        self.read
+            .agent_pin(&agent.to_string())?
+            .context("missing Agent pin at this Session frontier")
+    }
+
+    pub(super) async fn heads(
+        &self,
+        db: &Database,
+        frontier: &Snapshot,
+        agent: &ID,
+    ) -> Result<intent::Heads> {
+        intent::heads(db, frontier, agent, &self.ancestry).await
+    }
+
+    pub(super) fn display(
+        &self,
+        agent: &ID,
+    ) -> anyhow::Result<(Vec<DisplayRow>, Option<PublishedSend>)> {
+        let rows = self.read.display_rows()?;
+        let sent = self.read.published_send(agent, &rows)?;
+        Ok((rows, sent))
+    }
+}
+
+/// Never return a v2-capable ConversationRead to production history caches or staging.
+pub(super) async fn pinned_at(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> anyhow::Result<PinnedRead> {
+    let ancestry = Ancestry::load(db, frontier).await?;
+    let read = Box::pin(open_for(
+        db,
+        frontier,
+        txn,
+        &ancestry,
+        contract::Reader::PinnedClient,
+    ))
+    .await?;
+    read.settings_activation()?;
+    Ok(PinnedRead { read, ancestry })
+}
+
+/// The disposable writer uses an uncached reader. The cross-crate fixture
+/// accepts only v2; core unit tests also exercise the older pinned format.
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+pub(super) async fn open_fixture(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+) -> anyhow::Result<ConversationRead> {
+    #[cfg(test)]
+    return Ok(Box::pin(open(db, frontier, txn)).await?);
+    #[cfg(not(test))]
+    Ok(Box::pin(pinned_at(db, frontier, txn)).await?.read)
+}
+
+async fn open_for(
+    db: &Database,
+    frontier: &Snapshot,
+    txn: &Transaction,
+    ancestry: &Ancestry,
+    reader: contract::Reader,
+) -> Result<ConversationRead> {
     let (descriptor, descriptor_entries, mut contract) =
-        contract::inspect_at(db, frontier, txn, &ancestry).await?;
+        contract::inspect_for(db, frontier, txn, ancestry, reader).await?;
     if descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::frozen_paths)
@@ -489,10 +650,13 @@ pub(super) async fn open(
     let pinned_executions = descriptor
         .as_ref()
         .is_some_and(contract::Descriptor::pinned_executions);
+    let alias_call_settings = contract.issues.is_empty()
+        && descriptor
+            .as_ref()
+            .is_some_and(contract::Descriptor::alias_call_settings);
     let legacy_frontier = descriptor.as_ref().map(|d| d.legacy.frontier.clone());
     let mut legacy = if let Some(descriptor) = descriptor.filter(|_| contract.issues.is_empty()) {
-        match contract::require_unchanged_legacy(db, frontier, &descriptor.legacy, &ancestry).await
-        {
+        match contract::require_unchanged_legacy(db, frontier, &descriptor.legacy, ancestry).await {
             Ok(()) => match Box::pin(legacy::at(db, &descriptor.legacy)).await {
                 Ok(legacy) => legacy,
                 Err(error) => {
@@ -525,12 +689,13 @@ pub(super) async fn open(
         fenced_compaction,
         fenced_input_appends,
         pinned_executions,
+        alias_call_settings,
         pins: Default::default(),
         legacy_frontier,
         descriptor_entries,
         ..Default::default()
     };
-    let (pins, pin_originals) = pins::read(db, frontier, txn, &ancestry, &read).await?;
+    let (pins, pin_originals) = pins::read(db, frontier, txn, ancestry, &read).await?;
     read.pins = pins;
     read.inspection.pins = pin_originals.data;
     read.inspection.issues.extend(pin_originals.issues);
@@ -563,15 +728,14 @@ pub(super) async fn open(
     read.inspection.issues.extend(originals.issues);
     if read.inspection.issues.is_empty() {
         for (entry, id) in occurrences {
-            if let Err(error) =
-                read.validate_operation(entry, &id, db, &ancestry, pinned_executions)
+            if let Err(error) = read.validate_operation(entry, &id, db, ancestry, pinned_executions)
             {
                 read.inspection.issues.push(error);
             }
         }
     }
     let (provenance, evidence) =
-        Box::pin(provenance::read(db, frontier, txn, &read, &ancestry)).await?;
+        Box::pin(provenance::read(db, frontier, txn, &read, ancestry)).await?;
     read.inspection.provenance = provenance.data;
     read.inspection.issues.extend(provenance.issues);
     read.provenance = evidence;

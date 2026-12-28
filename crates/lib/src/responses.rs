@@ -178,8 +178,27 @@ impl Responses {
         origin: &ReplayOrigin,
     ) -> Result<Request<'a>, LlmError> {
         let effort = self.reasoning_control(model)?.map(ReasoningControl::effort);
-        let summary = match self
-            .backend
+        Self::build_request(
+            &self.backend,
+            messages,
+            tools,
+            model,
+            prompt_cache_key,
+            Some(origin),
+            effort,
+        )
+    }
+
+    fn build_request<'a>(
+        backend: &Backend,
+        messages: &[RuntimeMessage],
+        tools: &[ToolDefinition],
+        model: &'a str,
+        prompt_cache_key: Option<&'a str>,
+        origin: Option<&ReplayOrigin>,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<Request<'a>, LlmError> {
+        let summary = match backend
             .models
             .iter()
             .flatten()
@@ -219,7 +238,7 @@ impl Responses {
                         let items = items.as_array().ok_or_else(|| LlmError::InvalidRequest {
                             message: "Invalid persisted Responses output items".into(),
                         })?;
-                        if origin.matches(provider_extra) {
+                        if origin.is_some_and(|origin| origin.matches(provider_extra)) {
                             input.extend(items.iter().cloned());
                         } else {
                             validate_portable_output(items, message, messages, index)?;
@@ -259,7 +278,7 @@ impl Responses {
                 .collect(),
             reasoning: (effort.is_some() || summary.is_some())
                 .then_some(ReasoningObject { effort, summary }),
-            max_output_tokens: self.backend.max_tokens,
+            max_output_tokens: backend.max_tokens,
             store: false,
             stream: false,
             include: ["reasoning.encrypted_content"],
@@ -439,6 +458,64 @@ impl Responses {
             }),
         }
     }
+}
+
+#[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
+pub(crate) fn pinned_responses_fixture(
+    resolved: &crate::inference::Resolved<'_>,
+    messages: &[RuntimeMessage],
+    cache: &crate::cache::CacheOptions,
+) -> anyhow::Result<Value> {
+    use crate::{config::BackendType, inference::Dialect};
+    use anyhow::{bail, ensure};
+
+    let candidate = resolved.candidate;
+    let model = candidate.wire_model.as_str();
+    ensure!(
+        candidate.api == ModelApi::Responses
+            && candidate.backend_id == "openai-responses-fixture"
+            && matches!(model, "synthetic-responses-o" | "synthetic-responses-t")
+            && candidate.reasoning_dialect == Dialect::Object,
+        "unsupported pinned Responses fixture binding"
+    );
+    let effort = match resolved.reasoning {
+        None => None,
+        Some(ReasoningControl::Object(effort)) if candidate.supported_efforts.contains(&effort) => {
+            Some(effort)
+        }
+        Some(_) => bail!("unsupported pinned Responses fixture reasoning control"),
+    };
+    let limit = u32::try_from(resolved.output_reserve)?;
+    ensure!(limit != 0, "pinned fixture requires a nonzero output limit");
+    ensure!(
+        cache == &crate::cache::CacheOptions::default(),
+        "unsupported Responses fixture cache"
+    );
+    ensure!(
+        !messages.iter().any(|message| matches!(
+            message,
+            RuntimeMessage::AssistantToolCalls { .. } | RuntimeMessage::ToolResult { .. }
+        )),
+        "pinned fixture does not support tool messages"
+    );
+    let backend = Backend::new(BackendType::OpenAICompatible);
+    // The synthetic fixture never has a connection/replay origin. Use only
+    // the visible projection of foreign output, not its opaque items.
+    let mut request = Responses::build_request(&backend, messages, &[], model, None, None, effort)?;
+    request.max_output_tokens = Some(limit);
+    Ok(serde_json::to_value(request)?)
+}
+
+#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+pub(crate) fn parse_fixture_response(
+    value: Value,
+    requested_model: &str,
+) -> anyhow::Result<LLMResponse> {
+    Ok(parse_response(
+        serde_json::from_value(value)?,
+        requested_model,
+        false,
+    )?)
 }
 
 fn append_visible_message(input: &mut Vec<Value>, message: &RuntimeMessage) {

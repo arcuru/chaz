@@ -37,6 +37,9 @@ mod context_compaction;
 mod conversation;
 pub mod execution;
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))] // Dormant until inference activation.
+pub(crate) mod executor_enrollment;
+#[cfg(unix)]
 pub mod fixed_call;
 pub mod forks;
 pub(crate) mod history;
@@ -59,6 +62,9 @@ pub(crate) mod turn_recorder;
 #[cfg(feature = "tui-path-fixture")]
 #[doc(hidden)]
 pub use turn_recorder::PathFixture;
+#[cfg(all(feature = "tui-inference-fixture", unix))]
+#[doc(hidden)]
+pub use turn_recorder::{FixtureSelection, InferenceFixture};
 pub mod usage;
 pub(crate) mod wait_resume;
 pub(crate) mod wire;
@@ -88,6 +94,9 @@ pub use context_compaction::{
     CompactToolScope, CompletedTurnActivity, ContextCompaction, ContextReplacement,
 };
 pub(crate) use conversation::canonical_json;
+#[cfg(test)]
+pub(crate) use conversation::intent::Settings as InferenceIntentSettings;
+pub use conversation::intent::Value as InferenceIntentValue;
 pub use conversation::paths::{
     ConversationPath, ConversationPathHistory, ConversationPathId, ConversationPoint,
 };
@@ -96,8 +105,8 @@ pub use conversation::{
     ConversationOriginals, FactId, Fidelity, ObservedBinding, RecordRef, RepresentationId,
 };
 pub use history::{
-    ContextGroup, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead, SessionContextView,
-    TranscriptRow,
+    ContextGroup, DefaultIntent, DisplayRow, HistoryGroup, HistoryOrigin, HistoryRead,
+    PinnedClientSnapshot, PinnedDefaults, PublishedSend, SessionContextView, TranscriptRow,
 };
 
 /// Type of session entry. Participants (users and agents alike) write entries
@@ -2387,16 +2396,22 @@ pub async fn try_read_meta_at(
     snapshot: &Snapshot,
 ) -> anyhow::Result<SessionMeta> {
     let txn = database.new_transaction_at(snapshot).await?;
-    let doc = txn
-        .get_store::<DocStore>(META_STORE)
-        .await?
-        .get_all()
-        .await?;
-    let text = |key: &str| -> anyhow::Result<Option<String>> {
-        doc.get(key)
-            .map(|v| v.try_into().map_err(Into::into))
-            .transpose()
-    };
+    let store = txn.get_store::<DocStore>(META_STORE).await?;
+    try_read_meta_from_store(&store).await
+}
+
+async fn try_read_meta_from_store(store: &DocStore) -> anyhow::Result<SessionMeta> {
+    try_read_meta_from_doc(&store.get_all().await?)
+}
+
+fn meta_text(doc: &eidetica::crdt::Doc, key: &str) -> anyhow::Result<Option<String>> {
+    doc.get(key)
+        .map(|v| v.try_into().map_err(Into::into))
+        .transpose()
+}
+
+fn try_read_meta_from_doc(doc: &eidetica::crdt::Doc) -> anyhow::Result<SessionMeta> {
+    let text = |key| meta_text(doc, key);
     fn json<T: serde::de::DeserializeOwned + Default>(value: Option<String>) -> anyhow::Result<T> {
         value
             .map(|v| serde_json::from_str(&v))
@@ -2435,17 +2450,24 @@ pub async fn try_read_meta_at(
 /// entire update, even when the requested edit targets another field. Only absent
 /// fields receive defaults; a failed read never authorizes overwriting with them.
 /// This applies to every caller, including commands, bridges and runtime/job
-/// metadata writers. Supported legacy metadata formats remain readable. No
-/// malformed-data repair or recovery policy is implemented by this helper.
+/// metadata writers. Leave unchanged legacy model values untouched, and allow
+/// changes only at transaction parents with a legacy or supported non-alias
+/// contract. This does not fence other writers or concurrent branches.
 pub async fn update_meta_on_db<F>(database: &Database, mutator: F) -> anyhow::Result<()>
 where
     F: FnOnce(&mut SessionMeta),
 {
-    let mut current = try_read_meta_from_db(database).await?;
-    mutator(&mut current);
-
-    let txn = database.new_transaction().await?;
+    let frontier = database.snapshot().await?;
+    let txn = database.new_transaction_at(&frontier).await?;
     let store = txn.get_store::<DocStore>(META_STORE).await?;
+    let mut current = try_read_meta_from_store(&store).await?;
+    let (model, agent_models) = (current.model.clone(), current.agent_models.clone());
+    mutator(&mut current);
+    let model_changed = current.model != model;
+    let agent_models_changed = current.agent_models != agent_models;
+    if model_changed || agent_models_changed {
+        conversation::contract::require_legacy_model_edit(database, &frontier, &txn).await?;
+    }
 
     write_field(&store, "name", current.name.as_deref()).await?;
     write_field(&store, "description", current.description.as_deref()).await?;
@@ -2462,12 +2484,14 @@ where
         current.host_agent_db_id.as_deref(),
     )
     .await?;
-    write_field(&store, "model", current.model.as_deref()).await?;
-    if current.agent_models.is_empty() {
-        let _ = store.delete("agent_models").await;
-    } else {
-        let json = serde_json::to_string(&current.agent_models)?;
-        store.set_string("agent_models", json).await?;
+    if model_changed {
+        write_field(&store, "model", current.model.as_deref()).await?;
+    }
+    if agent_models_changed {
+        let models = (!current.agent_models.is_empty())
+            .then(|| serde_json::to_string(&current.agent_models))
+            .transpose()?;
+        write_field(&store, "agent_models", models.as_deref()).await?;
     }
     let participation = current
         .ambient_participation

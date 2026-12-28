@@ -38,6 +38,7 @@ pub(super) enum ResultMessage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Session,
+    Pinned,
     Job,
     Inspection,
 }
@@ -47,6 +48,8 @@ impl Mode {
             Self::Job
         } else if tab.live.worker_observer {
             Self::Inspection
+        } else if tab.live.pinned_observer {
+            Self::Pinned
         } else {
             Self::Session
         }
@@ -82,18 +85,26 @@ async fn reopen(
             // like construction; a read deadline is not rollback authority.
             // Keep the large registration future off the worker's stack.
             let observation = supervised::work(Box::pin(async move {
-                if mode != Mode::Session
-                    || chaz_core::session::workers::is_worker_session(&observed)
-                        .await
-                        .map_err(|e| e.to_string())?
+                if matches!(mode, Mode::Job | Mode::Inspection)
+                    || (mode == Mode::Session
+                        && chaz_core::session::workers::is_worker_session(&observed)
+                            .await
+                            .map_err(|e| e.to_string())?)
                 {
                     jobs::observe(&observed, notify_tx, mode == Mode::Job)
                         .await
                         .map_err(|e| e.to_string())
                 } else {
-                    setup_session(&server, &observed, backend, approval_tx, notify_tx)
-                        .await
-                        .map_err(|e| e.to_string())
+                    setup_session(
+                        &server,
+                        &observed,
+                        backend,
+                        approval_tx,
+                        notify_tx,
+                        mode == Mode::Pinned,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
                 }
             }))
             .await;
@@ -220,6 +231,7 @@ pub(super) async fn rebuild(
 
 pub(super) fn disconnect(app: &mut App, reason: &str) {
     app.backend_available = false;
+    app.inference = Default::default();
     app.backend_notice = Some(format!("{reason} · cached data stale"));
     operations::cancel_unstarted(app);
     jobs::cancel(app);
@@ -256,11 +268,28 @@ fn apply_tab(app: &mut App, reopened: Reopened) -> Option<String> {
     let tab = &mut app.tabs[i];
     tab.live.cancel_reads();
     let error = match reopened.result {
+        Ok(ref state) if state.db.root_id() != tab.session_db.root_id() => {
+            Some("Reopened database is not this Session".into())
+        }
         Ok(ReopenedState { db, observation }) => {
             tab.session_db = db;
             tab.live.unbound = false;
             match observation {
+                Ok(ref observation) if tab.live.pinned_observer && !observation.watch.pinned() => {
+                    tab.live.observation = None;
+                    Some("Pinned Session cannot bind an ordinary observation".into())
+                }
                 Ok(observation) => {
+                    if observation.watch.pinned() && !tab.live.pinned_observer {
+                        tab.clear_view();
+                        tab.live.branch = None;
+                        tab.live.steering = None;
+                        tab.live.activity_evidence = None;
+                        tab.pending_approval = None;
+                        tab.active_turns = 0;
+                        tab.current_agent.clear();
+                    }
+                    tab.live.pinned_observer |= observation.watch.pinned();
                     tab.live.observation = Some(observation);
                     tab.live.rebind_needed = false;
                     None
@@ -310,7 +339,8 @@ pub(super) fn request_tabs(
         .iter_mut()
         .enumerate()
         .filter(|(_, tab)| {
-            (tab.live.rebind_needed || tab.live.error.is_some()) && !tab.live.pending()
+            (tab.live.rebind_needed || (!tab.live.pinned_observer && tab.live.error.is_some()))
+                && !tab.live.pending()
         })
         .min_by_key(|(i, tab)| (tab.live.rebind_ticket, *i != app.active_tab))
     else {
