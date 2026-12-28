@@ -460,7 +460,11 @@ The resident executor uses the local session catalog to discover roots on
 startup and after catalog changes. A local service client's prompt is a write
 to the **session**, not the catalog. The executor binds a native watch with the
 account's existing signing authority; a watch alone does not register a
-runtime, acquire a lease, or edit the transcript.
+runtime, acquire a lease, or edit the transcript. A process built for one named
+session (`--print --session NAME`) adopts nothing: it loads only that session's
+Agents, registers that session itself, and exits after its own reply. Another
+session's latest Agent reply would otherwise read as a queued human turn — its
+author is not in this process's roster — and run under the wrong Agent.
 
 The first watch delivery is the current snapshot, not a replay of writes made
 while the executor was stopped. On first upgrade, the executor checks

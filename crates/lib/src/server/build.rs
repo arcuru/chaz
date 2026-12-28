@@ -333,6 +333,136 @@ eidetica:
         }
         built.shutdown().await;
     }
+
+    /// `chaz --print --session NAME` targets one session and loads only its
+    /// Agents. A second named session whose latest entry is some other
+    /// Agent's reply is not queued work: adopting it ran a billed turn with
+    /// the default Agent, wrote a stranger's reply into it, and re-armed the
+    /// same misread for the next launch under the other Agent.
+    #[tokio::test]
+    async fn targeted_oneshot_does_not_adopt_other_local_sessions() {
+        use crate::session::{EntryType, Session, SessionEntry};
+        let (instance, mut user) = crate::test_support::fresh_eidetica().await;
+        for name in ["alice", "bob"] {
+            agent_db::ensure_agent_db(&mut user, name).await.unwrap();
+        }
+        let login = || async {
+            instance
+                .login_account("test", "test-password")
+                .await
+                .unwrap()
+        };
+        let options = |targeted_session: Option<&str>, run_agent_loop: bool| BuildOptions {
+            config_path: PathBuf::from("config.yaml"),
+            run_routine_engine: false,
+            run_agent_loop,
+            extra_auto_approved_tools: Vec::new(),
+            mcp_readiness: McpReadiness::Deferred,
+            targeted_session: targeted_session.map(str::to_owned),
+        };
+        let mut config: Config = serde_yaml::from_str(
+            r#"
+execution: executor
+default_agents: [bob]
+eidetica:
+  connection: sqlite:///tmp/unused-fixture.db
+  login: { username: test, password: test-password }
+"#,
+        )
+        .unwrap();
+
+        // A previous process left `target` with bob and `done` with alice's
+        // completed reply as its last entry.
+        let seed = build(&mut config, instance.clone(), user, options(None, false))
+            .await
+            .unwrap();
+        let (target, target_db) = seed.registry.create_session(Some("cli")).await.unwrap();
+        let bob = seed.server.agent_index().find_by_name("bob").unwrap();
+        seed.registry
+            .set_session_name(&target.0, "target".into())
+            .await
+            .unwrap();
+        seed.registry
+            .attach_agent_to_session(&target.0, &bob)
+            .await
+            .unwrap();
+        let (done, done_db) = seed.registry.create_session(Some("cli")).await.unwrap();
+        let alice = seed.server.agent_index().find_by_name("alice").unwrap();
+        seed.registry
+            .attach_agent_to_session(&done.0, &alice)
+            .await
+            .unwrap();
+        let mut done_session = Session::new(done.clone(), done_db.clone()).await;
+        done_session
+            .add_entry(SessionEntry {
+                sender: "alice".into(),
+                content: "alice's completed reply".into(),
+                timestamp: chrono::Utc::now(),
+                entry_type: EntryType::Message,
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        seed.shutdown().await;
+
+        // The targeted one-shot loads bob only, and must leave `done` alone.
+        let targeted = build(
+            &mut config,
+            instance.clone(),
+            login().await,
+            options(Some("target"), true),
+        )
+        .await
+        .unwrap();
+        assert!(targeted.server.agents().get("bob").is_some());
+        assert!(targeted.server.agents().get("alice").is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !targeted.server.recovery_ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("targeted startup never settled");
+        assert!(!targeted.server.is_watching_session(&done.0).await);
+        assert!(targeted.server.runtime_owner_of(&done.0).is_none());
+        let done_now = Session::new(done.clone(), done_db.clone()).await;
+        assert_eq!(done_now.entries().len(), 1);
+        assert_eq!(done_now.latest_entry().unwrap().sender, "alice");
+        targeted.shutdown().await;
+
+        // Control: the same state under an untargeted executor still adopts a
+        // session with a real queued prompt and still reads `done` as idle.
+        let mut target_session = Session::new(target.clone(), target_db.clone()).await;
+        target_session
+            .add_entry(SessionEntry {
+                sender: "user".into(),
+                content: "hello".into(),
+                timestamp: chrono::Utc::now(),
+                entry_type: EntryType::Message,
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        let full = build(
+            &mut config,
+            instance.clone(),
+            login().await,
+            options(None, true),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !full.server.is_watching_session(&target.0).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("untargeted executor must adopt the queued prompt");
+        assert!(!full.server.is_watching_session(&done.0).await);
+        full.shutdown().await;
+    }
 }
 
 /// When MCP tools have to exist, relative to the first turn.
@@ -956,7 +1086,12 @@ pub async fn build(
         let default_backend = default_backend.clone();
         let deferred_config = config.clone();
         let run_routine_engine = opts.run_routine_engine;
-        let run_agent_loop = opts.run_agent_loop;
+        // A targeted process (one-shot `--print --session NAME`) loads only the
+        // target's Agents and exits after its own reply. Adopting any other
+        // session would classify its last Agent reply as queued user work
+        // (the author is not in this process's roster), run it with an
+        // unrelated default Agent, and abandon the turn at exit.
+        let run_session_adoption = opts.run_agent_loop && opts.targeted_session.is_none();
         let mcp_readiness = opts.mcp_readiness;
         let mcp_registry = mcp_registry.clone();
         tasks.push(tokio::spawn(async move {
@@ -966,7 +1101,7 @@ pub async fn build(
                 deferred_config,
                 default_backend,
                 run_routine_engine,
-                run_agent_loop,
+                run_session_adoption,
                 mcp_readiness,
                 mcp_registry,
             )
@@ -1017,7 +1152,7 @@ pub(super) async fn run_deferred_startup(
     config: Config,
     default_backend: backends::BackendManager,
     run_routine_engine: bool,
-    run_agent_loop: bool,
+    run_session_adoption: bool,
     mcp_readiness: McpReadiness,
     mcp_registry: Arc<mcp::McpRegistry>,
 ) {
@@ -1114,13 +1249,17 @@ pub(super) async fn run_deferred_startup(
         }));
     }
 
-    // 4. Watch each hosted agent DB's session registry so the daemon runs the
-    //    agent on sessions a (dumb) bridge created and exposed. Only the
-    //    agent-running peer does this — a bridge sets `run_agent_loop:false`.
-    if run_agent_loop {
+    // 4. Adopt sessions this process did not open: local client sessions with
+    //    queued work, and sessions a (dumb) bridge created and exposed. Only the
+    //    agent-running peer does this — a bridge sets `run_agent_loop:false` —
+    //    and never a process targeting a single session, whose partial Agent
+    //    roster cannot classify or route anyone else's session.
+    if run_session_adoption {
         server.start_resident_session_watcher();
         watch_agent_session_registries(server.clone(), registry.clone(), default_backend.clone())
             .await;
+    } else if server.is_executor_authorized() {
+        server.release_initial_resident_attempt();
     }
 
     info!(

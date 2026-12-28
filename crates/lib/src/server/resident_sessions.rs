@@ -159,6 +159,12 @@ impl Server {
         }
     }
 
+    /// An executor that adopts no sessions has no initial adoption pass to
+    /// await; recovery is complete as soon as the startup gate opens.
+    pub(super) fn release_initial_resident_attempt(&self) {
+        self.initial_resident_attempts.store(0, Ordering::Release);
+    }
+
     async fn watch_resident_session(
         self: Arc<Self>,
         row: SessionIndex,
