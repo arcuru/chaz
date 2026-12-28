@@ -16,8 +16,8 @@
 //!   `tool_call` implements one trait and the others are absent
 //! * matches chaz's existing convention (one trait per hook kind)
 //!
-//! [`InstalledExtension`] holds an `Option<Box<dyn ...>>` per kind;
-//! `None` means "this extension doesn't handle this kind."
+//! The hub stores each hook's shared handle in its per-kind vector.
+//! Only routine dispatch looks up an [`InstalledExtension`] by name.
 
 use crate::extension::ToolCallDecision;
 use crate::runtime::RuntimeMessage;
@@ -103,22 +103,11 @@ impl RoutineHandler for Arc<dyn RoutineHandler> {
 // InstalledExtension
 // =========================================================================
 
-/// What the hub collects from an extension's instance endpoints.
-///
-/// Each hook-kind slot is `Option<Box<dyn HookHandler...>>`; `None`
-/// means the extension doesn't handle that kind. The `routine_handler`
-/// slot covers the routine engine's dispatch.
+/// The hub's per-extension record for routine dispatch.
 #[derive(Default)]
 pub struct InstalledExtension {
-    pub before_agent_start: Option<Box<dyn HookHandlerBeforeAgentStart>>,
-    pub tool_call: Option<Box<dyn HookHandlerToolCall>>,
-    pub tool_result: Option<Box<dyn HookHandlerToolResult>>,
-    pub agent_end: Option<Box<dyn HookHandlerAgentEnd>>,
-    pub session_start: Option<Box<dyn HookHandlerSessionStart>>,
-    pub session_shutdown: Option<Box<dyn HookHandlerSessionShutdown>>,
     pub routine_handler: Option<Box<dyn RoutineHandler>>,
-    /// Per-handler bookkeeping the hub uses for tracing / `/extensions
-    /// list -v`. Filled by the hub at install time, not by extensions.
+    /// Not populated by the hub; hook registrations are tracked separately.
     pub _handler_count: usize,
 }
 
@@ -130,26 +119,13 @@ impl InstalledExtension {
 
     /// `true` when no handlers were registered (the empty case).
     pub fn is_empty(&self) -> bool {
-        self.before_agent_start.is_none()
-            && self.tool_call.is_none()
-            && self.tool_result.is_none()
-            && self.agent_end.is_none()
-            && self.session_start.is_none()
-            && self.session_shutdown.is_none()
-            && self.routine_handler.is_none()
+        self.routine_handler.is_none()
     }
 }
 
 impl std::fmt::Debug for InstalledExtension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Redacted: bool per slot, never the boxed payload.
         f.debug_struct("InstalledExtension")
-            .field("before_agent_start", &self.before_agent_start.is_some())
-            .field("tool_call", &self.tool_call.is_some())
-            .field("tool_result", &self.tool_result.is_some())
-            .field("agent_end", &self.agent_end.is_some())
-            .field("session_start", &self.session_start.is_some())
-            .field("session_shutdown", &self.session_shutdown.is_some())
             .field("routine_handler", &self.routine_handler.is_some())
             .finish()
     }
@@ -163,8 +139,6 @@ mod tests {
     fn empty_installed_extension_has_no_handlers() {
         let i = InstalledExtension::empty();
         assert!(i.is_empty());
-        assert!(i.before_agent_start.is_none());
-        assert!(i.tool_call.is_none());
         assert!(i.routine_handler.is_none());
     }
 
@@ -179,11 +153,10 @@ mod tests {
     fn installed_extension_with_one_handler_flips_is_empty() {
         let mut i = InstalledExtension::empty();
         assert!(i.is_empty());
-        i.before_agent_start = Some(Box::new(StubBeforeStart));
+        i.routine_handler = Some(Box::new(StubRoutine));
         assert!(!i.is_empty());
         let dbg = format!("{i:?}");
-        assert!(dbg.contains("before_agent_start: true"), "{dbg}");
-        assert!(dbg.contains("tool_call: false"), "{dbg}");
+        assert!(dbg.contains("routine_handler: true"), "{dbg}");
     }
 
     #[tokio::test]
