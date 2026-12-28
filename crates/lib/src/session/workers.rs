@@ -71,27 +71,13 @@ impl SessionRegistry {
                 // Bind only this observer handle. map_key would overwrite a
                 // newer canonical mapping absent from this client's snapshot.
                 let key = user.get_default_key()?;
-                let signer = user.get_signing_key(&key)?;
-                let identity = eidetica::auth::SigKey::from_pubkey(&key);
-                let db = if let Some(connection) = self.instance.remote_connection() {
-                    // The normal keyed open proves possession to the service's
-                    // session keyset; open_remote then validates the same key
-                    // against the actual child, without an account-map write.
+                let signer = user.acting_as(&key, None)?;
+                if self.instance.remote_connection().is_some() {
+                    // Require group admission before opening the child on the service.
                     user.open_database_with_key(self.chaz_group.root_id(), &key)
                         .await?;
-                    Database::open_remote(
-                        &self.instance,
-                        connection.clone(),
-                        &root,
-                        identity.clone(),
-                    )
-                    .await?
-                } else {
-                    Database::open(&self.instance, &root).await?
-                };
-                db.with_key(eidetica::database::DatabaseKey::with_identity(
-                    signer, identity,
-                ))
+                }
+                signer.open_database(&self.instance, &root).await?
             }
         };
         super::jobs::require_observer_write(&db).await?;
@@ -173,6 +159,10 @@ mod tests {
         roots::open(&mut unrelated, RootSetup::Initialize)
             .await
             .unwrap();
+        let agents = Arc::new(AgentRegistry::with_default_agent());
+        let local = SessionRegistry::new(owner.clone(), admin, agents.clone())
+            .await
+            .unwrap();
         let service = ServiceServer::bind(owner, &socket).await.unwrap();
         let (shutdown, receiver) = tokio::sync::watch::channel(());
         let task = tokio::spawn(service.run(receiver));
@@ -184,7 +174,6 @@ mod tests {
             },
             sync: None,
         };
-        let agents = Arc::new(AgentRegistry::with_default_agent());
         let writer = crate::instance::connect_with(&settings, ExecutionRole::Client)
             .await
             .unwrap();
@@ -238,14 +227,18 @@ mod tests {
                 .unwrap();
             identity
         };
-        assert!(
-            observer.open_session(&id.0).await.is_err(),
-            "positive control: stale native hint"
-        );
-        let (_, observed) = observer.open_worker_session(&id.0).await.unwrap();
-        assert_eq!(observed.root_id(), child.root_id());
-        assert!(is_worker_session(&observed).await.unwrap());
-        assert!(observer.open_worker_session(&parent_id.0).await.is_err());
+        for client in [&local, &observer] {
+            assert!(
+                client.open_session(&id.0).await.is_err(),
+                "expected stale native hint"
+            );
+            let (_, observed) = client.open_worker_session(&id.0).await.unwrap();
+            assert_eq!(observed.root_id(), child.root_id());
+            assert!(is_worker_session(&observed).await.unwrap());
+            let mapping = client.user.lock().await.find_key(child.root_id()).unwrap();
+            assert!(mapping.is_none());
+            assert!(client.open_worker_session(&parent_id.0).await.is_err());
+        }
         // A fresh account read, not the writer's old cache, proves observation
         // did not replace the newer canonical delegation with a direct hint.
         let fresh = crate::instance::connect_with(&settings, ExecutionRole::Client)
