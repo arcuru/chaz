@@ -1220,6 +1220,110 @@ async fn tool_call_block_short_circuits_and_mutation_propagates() {
     ));
 }
 
+/// Wraps the incoming tool result in `label(...)`; asserts the tool
+/// name reaches the handler.
+struct WrappingToolResult(&'static str);
+impl handler::HookHandlerToolResult for WrappingToolResult {
+    fn on_tool_result<'a>(
+        &'a self,
+        name: &'a str,
+        result: String,
+    ) -> handler::HandlerFuture<'a, String> {
+        Box::pin(async move {
+            assert_eq!(name, "read_file");
+            format!("{}({result})", self.0)
+        })
+    }
+}
+
+struct PanickingToolResult;
+impl handler::HookHandlerToolResult for PanickingToolResult {
+    fn on_tool_result<'a>(&'a self, _: &'a str, _: String) -> handler::HandlerFuture<'a, String> {
+        Box::pin(async { panic!("intentional panic for catch_unwind test") })
+    }
+}
+
+#[tokio::test]
+async fn tool_result_chains_in_order_skips_inactive_and_keeps_prior_on_panic() {
+    let mut hub = test_hub().await;
+    hub.install_all(vec![
+        Arc::new(TestExt::new("a").tool_result(Arc::new(WrappingToolResult("a")))),
+        Arc::new(TestExt::new("inactive").tool_result(Arc::new(WrappingToolResult("inactive")))),
+        Arc::new(TestExt::new("boom").tool_result(Arc::new(PanickingToolResult))),
+        Arc::new(TestExt::new("b").tool_result(Arc::new(WrappingToolResult("b")))),
+    ])
+    .await
+    .unwrap();
+    let ctx = fixture_ctx_with_active(all_active(&["a", "boom", "b"])).await;
+
+    let out = hub.fire_tool_result(&ctx, "read_file", "raw".into()).await;
+
+    // Each active handler sees its predecessor's output, the inactive
+    // owner never runs, and the panicking handler leaves the chain's
+    // prior value intact for the handler after it.
+    assert_eq!(out, "b(a(raw))");
+}
+
+#[tokio::test]
+async fn lifecycle_hooks_fire_in_order_skip_inactive_and_isolate_panics() {
+    fn noting(log: &NotificationLog, name: &'static str) -> Arc<NotingHook> {
+        Arc::new(NotingHook {
+            log: log.clone(),
+            label: name,
+        })
+    }
+    let log: NotificationLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut hub = test_hub().await;
+    // Distinct names per kind: `install_all` dedupes by manifest name.
+    hub.install_all(vec![
+        Arc::new(TestExt::new("end-first").agent_end(noting(&log, "end-first"))),
+        Arc::new(TestExt::new("end-inactive").agent_end(noting(&log, "end-inactive"))),
+        Arc::new(TestExt::new("boom").agent_end(Arc::new(PanickingNotification))),
+        Arc::new(TestExt::new("end-second").agent_end(noting(&log, "end-second"))),
+        Arc::new(TestExt::new("start-first").session_start(noting(&log, "start-first"))),
+        Arc::new(TestExt::new("start-inactive").session_start(noting(&log, "start-inactive"))),
+        Arc::new(TestExt::new("start-boom").session_start(Arc::new(PanickingNotification))),
+        Arc::new(TestExt::new("start-second").session_start(noting(&log, "start-second"))),
+        Arc::new(TestExt::new("stop-first").session_shutdown(noting(&log, "stop-first"))),
+        Arc::new(TestExt::new("stop-inactive").session_shutdown(noting(&log, "stop-inactive"))),
+        Arc::new(TestExt::new("stop-boom").session_shutdown(Arc::new(PanickingNotification))),
+        Arc::new(TestExt::new("stop-second").session_shutdown(noting(&log, "stop-second"))),
+    ])
+    .await
+    .unwrap();
+    let ctx = fixture_ctx_with_active(all_active(&[
+        "end-first",
+        "boom",
+        "end-second",
+        "start-first",
+        "start-boom",
+        "start-second",
+        "stop-first",
+        "stop-boom",
+        "stop-second",
+    ]))
+    .await;
+
+    hub.fire_agent_end(&ctx).await;
+    hub.fire_session_start(&ctx).await;
+    hub.fire_session_shutdown(&ctx).await;
+
+    // One `(first, second)` pair per kind: registration order holds,
+    // the inactive owners are skipped, and a panicking owner neither
+    // logs nor stops the handler registered after it.
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "end-first",
+            "end-second",
+            "start-first",
+            "start-second",
+            "stop-first",
+            "stop-second",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn command_collision_with_builtin_is_rejected() {
     let mut hub = test_hub().await;

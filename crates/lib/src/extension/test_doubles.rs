@@ -33,6 +33,9 @@ pub(super) struct TestParts {
     pub(super) turn_complete: Option<Arc<dyn turn::TurnComplete>>,
     pub(super) before_agent_start: Option<Arc<dyn handler::HookHandlerBeforeAgentStart>>,
     pub(super) tool_result: Option<Arc<dyn handler::HookHandlerToolResult>>,
+    pub(super) agent_end: Option<Arc<dyn handler::HookHandlerAgentEnd>>,
+    pub(super) session_start: Option<Arc<dyn handler::HookHandlerSessionStart>>,
+    pub(super) session_shutdown: Option<Arc<dyn handler::HookHandlerSessionShutdown>>,
     pub(super) routine_handler: Option<Arc<dyn handler::RoutineHandler>>,
     pub(super) prompt_augmentation: Option<Arc<dyn caps::PromptAugmentation>>,
     pub(super) context_tail: Option<Arc<dyn caps::ContextTail>>,
@@ -159,6 +162,24 @@ impl TestExt {
         self.parts.before_agent_start = Some(h);
         self
     }
+    pub(super) fn agent_end(mut self, h: Arc<dyn handler::HookHandlerAgentEnd>) -> Self {
+        self.supported.push(HookKind::AgentEnd);
+        self.parts.agent_end = Some(h);
+        self
+    }
+    pub(super) fn session_start(mut self, h: Arc<dyn handler::HookHandlerSessionStart>) -> Self {
+        self.supported.push(HookKind::SessionStart);
+        self.parts.session_start = Some(h);
+        self
+    }
+    pub(super) fn session_shutdown(
+        mut self,
+        h: Arc<dyn handler::HookHandlerSessionShutdown>,
+    ) -> Self {
+        self.supported.push(HookKind::SessionShutdown);
+        self.parts.session_shutdown = Some(h);
+        self
+    }
     pub(super) fn routine_handler(mut self, h: Arc<dyn handler::RoutineHandler>) -> Self {
         self.parts.routine_handler = Some(h);
         self
@@ -251,6 +272,15 @@ impl instance::ExtensionInstance for TestInstance {
     }
     fn before_agent_start_hook(&self) -> Option<Arc<dyn handler::HookHandlerBeforeAgentStart>> {
         self.parts.before_agent_start.clone()
+    }
+    fn agent_end_hook(&self) -> Option<Arc<dyn handler::HookHandlerAgentEnd>> {
+        self.parts.agent_end.clone()
+    }
+    fn session_start_hook(&self) -> Option<Arc<dyn handler::HookHandlerSessionStart>> {
+        self.parts.session_start.clone()
+    }
+    fn session_shutdown_hook(&self) -> Option<Arc<dyn handler::HookHandlerSessionShutdown>> {
+        self.parts.session_shutdown.clone()
     }
     fn routine_handler(&self) -> Option<Arc<dyn handler::RoutineHandler>> {
         self.parts.routine_handler.clone()
@@ -421,6 +451,66 @@ impl handler::HookHandlerBeforeAgentStart for PanickingBeforeAgentStartHook {
     fn on_before_agent_start<'a>(&'a self) -> handler::HandlerFuture<'a, Vec<RuntimeMessage>> {
         Box::pin(async move { panic!("intentional panic for catch_unwind test") })
     }
+}
+
+/// Notification hook that appends its label to a shared log when
+/// polled, so a test can assert which lifecycle endpoints fired, in
+/// what order, and for which owners.
+pub(super) type NotificationLog = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+pub(super) struct NotingHook {
+    pub(super) log: NotificationLog,
+    pub(super) label: &'static str,
+}
+
+impl handler::HookHandlerAgentEnd for NotingHook {
+    fn on_agent_end<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        self.note()
+    }
+}
+impl handler::HookHandlerSessionStart for NotingHook {
+    fn on_session_start<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        self.note()
+    }
+}
+impl handler::HookHandlerSessionShutdown for NotingHook {
+    fn on_session_shutdown<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        self.note()
+    }
+}
+
+impl NotingHook {
+    fn note<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        let log = self.log.clone();
+        let label = self.label;
+        Box::pin(async move {
+            log.lock().unwrap().push(label);
+        })
+    }
+}
+
+/// Notification hook that panics while polled, on every lifecycle
+/// endpoint it is published under.
+pub(super) struct PanickingNotification;
+
+impl handler::HookHandlerAgentEnd for PanickingNotification {
+    fn on_agent_end<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        panic_while_polled()
+    }
+}
+impl handler::HookHandlerSessionStart for PanickingNotification {
+    fn on_session_start<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        panic_while_polled()
+    }
+}
+impl handler::HookHandlerSessionShutdown for PanickingNotification {
+    fn on_session_shutdown<'a>(&'a self) -> handler::HandlerFuture<'a, ()> {
+        panic_while_polled()
+    }
+}
+
+fn panic_while_polled<'a>() -> handler::HandlerFuture<'a, ()> {
+    Box::pin(async { panic!("intentional panic for catch_unwind test") })
 }
 
 pub(super) struct DummyCmd;

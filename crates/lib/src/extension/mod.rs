@@ -23,8 +23,6 @@ pub mod context_strategy;
 pub mod durable_context;
 pub mod handler;
 pub mod history;
-pub(crate) mod hook_bridge;
-pub mod hooks;
 pub mod instance;
 pub mod manifest;
 pub mod projection;
@@ -269,11 +267,6 @@ pub async fn write_extension_outputs(
     }
     Ok(())
 }
-
-pub use hooks::{
-    HookAgentEnd, HookBeforeAgentStart, HookSessionShutdown, HookSessionStart, HookToolCall,
-    HookToolResult,
-};
 
 /// Persistent identifier for an extension instance.
 ///
@@ -696,12 +689,13 @@ pub trait Extension: Send + Sync {
 /// Internal wrapper that tags a hook handler with the extension that
 /// registered it. Owner attribution is the foundation for per-session
 /// enforcement, inspection, and (eventually) sandboxing.
+///
+/// `Arc` (not `Box`) because instances publish handlers as
+/// `Arc<dyn handler::HookHandler*>`; the hub stores that handle as-is
+/// and the fire paths call the handler trait directly.
 struct RegisteredHook<T: ?Sized> {
-    // Read by the per-session filter that lands in the next step; the
-    // attribution is laid down here so the wrapper shape is stable.
-    #[allow(dead_code)]
     owner: &'static str,
-    hook: Box<T>,
+    hook: Arc<T>,
 }
 
 /// Internal wrapper that tags an extension slash command with its owner.
@@ -749,12 +743,12 @@ pub struct ExtensionInstallFailure {
 pub struct ExtensionHub {
     extensions: Vec<Arc<dyn Extension>>,
     setting_fields: HashMap<&'static str, Option<RegisteredSettingFields>>,
-    before_agent_start: Vec<RegisteredHook<dyn HookBeforeAgentStart>>,
-    tool_call: Vec<RegisteredHook<dyn HookToolCall>>,
-    tool_result: Vec<RegisteredHook<dyn HookToolResult>>,
-    agent_end: Vec<RegisteredHook<dyn HookAgentEnd>>,
-    session_start: Vec<RegisteredHook<dyn HookSessionStart>>,
-    session_shutdown: Vec<RegisteredHook<dyn HookSessionShutdown>>,
+    before_agent_start: Vec<RegisteredHook<dyn handler::HookHandlerBeforeAgentStart>>,
+    tool_call: Vec<RegisteredHook<dyn handler::HookHandlerToolCall>>,
+    tool_result: Vec<RegisteredHook<dyn handler::HookHandlerToolResult>>,
+    agent_end: Vec<RegisteredHook<dyn handler::HookHandlerAgentEnd>>,
+    session_start: Vec<RegisteredHook<dyn handler::HookHandlerSessionStart>>,
+    session_shutdown: Vec<RegisteredHook<dyn handler::HookHandlerSessionShutdown>>,
     commands: HashMap<String, RegisteredCommand>,
     /// Tools registered by extensions, indexed by descriptor name.
     tools: HashMap<String, RegisteredTool>,
@@ -1580,7 +1574,7 @@ impl ExtensionHub {
             if !ctx.active_extensions.contains(reg.owner) {
                 continue;
             }
-            let fut = AssertUnwindSafe(reg.hook.on_before_agent_start(ctx));
+            let fut = AssertUnwindSafe(reg.hook.on_before_agent_start());
             match fut.catch_unwind().await {
                 Ok(msgs) => out.extend(msgs),
                 Err(_) => log_hook_panic(reg.owner, "before_agent_start"),
@@ -1603,7 +1597,7 @@ impl ExtensionHub {
             }
             // Construct inside the caught future so synchronous handler
             // failures have the same blocked outcome as polling failures.
-            let fut = AssertUnwindSafe(async { reg.hook.on_tool_call(ctx, tool_name, args).await });
+            let fut = AssertUnwindSafe(async { reg.hook.on_tool_call(tool_name, args).await });
             match fut.catch_unwind().await {
                 Ok(ToolCallDecision::Continue) => {}
                 Ok(ToolCallDecision::Block { reason }) => {
@@ -1640,7 +1634,7 @@ impl ExtensionHub {
             // Clone for the call so a panic leaves the prior `acc`
             // intact (the input was moved into the future).
             let prev = acc.clone();
-            let fut = AssertUnwindSafe(reg.hook.on_tool_result(ctx, tool_name, acc));
+            let fut = AssertUnwindSafe(reg.hook.on_tool_result(tool_name, acc));
             acc = match fut.catch_unwind().await {
                 Ok(s) => s,
                 Err(_) => {
@@ -1889,7 +1883,7 @@ impl ExtensionHub {
             if !ctx.active_extensions.contains(reg.owner) {
                 continue;
             }
-            let fut = AssertUnwindSafe(reg.hook.on_agent_end(ctx));
+            let fut = AssertUnwindSafe(reg.hook.on_agent_end());
             if fut.catch_unwind().await.is_err() {
                 log_hook_panic(reg.owner, "agent_end");
             }
@@ -1903,7 +1897,7 @@ impl ExtensionHub {
             if !ctx.active_extensions.contains(reg.owner) {
                 continue;
             }
-            let fut = AssertUnwindSafe(reg.hook.on_session_start(ctx));
+            let fut = AssertUnwindSafe(reg.hook.on_session_start());
             if fut.catch_unwind().await.is_err() {
                 log_hook_panic(reg.owner, "session_start");
             }
@@ -1921,7 +1915,7 @@ impl ExtensionHub {
             if !ctx.active_extensions.contains(reg.owner) {
                 continue;
             }
-            let fut = AssertUnwindSafe(reg.hook.on_session_shutdown(ctx));
+            let fut = AssertUnwindSafe(reg.hook.on_session_shutdown());
             if fut.catch_unwind().await.is_err() {
                 log_hook_panic(reg.owner, "session_shutdown");
             }
@@ -2101,13 +2095,14 @@ impl ExtensionHub {
     }
 
     /// Drain one Global instance's tools / commands / hook handlers
-    /// into the legacy registries, so the existing `fire_*` paths and
-    /// the [`crate::tool::ToolRegistry`] keep working unchanged.
+    /// into the hub's owner-tagged registries, where the `fire_*` paths
+    /// and the [`crate::tool::ToolRegistry`] pick them up.
     ///
     /// Called from [`Self::install_all`] right after a Global instance
-    /// is built. Migrated extensions return real values here; legacy
-    /// extensions (default `LegacyInstance`) return everything empty
-    /// and the drain is a no-op for them.
+    /// is built. Each published `Arc<dyn handler::HookHandler*>` is
+    /// stored as-is beside its owner name. Migrated extensions return
+    /// real values here; legacy extensions (default `LegacyInstance`)
+    /// return everything empty and the drain is a no-op for them.
     fn drain_global_instance(&mut self, owner: &str, inst: &Arc<dyn instance::ExtensionInstance>) {
         for tool in inst.tools() {
             self.register_tool_attributed(owner, tool);
@@ -2125,63 +2120,45 @@ impl ExtensionHub {
             self.note_hook(owner_static, HookKind::TurnComplete);
         }
         if let Some(h) = inst.before_agent_start_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::BeforeAgentStart);
+            self.note_hook(owner_static, HookKind::BeforeAgentStart);
             self.before_agent_start.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::BeforeAgentStartAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.tool_call_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::ToolCall);
+            self.note_hook(owner_static, HookKind::ToolCall);
             self.tool_call.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::ToolCallAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.tool_result_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::ToolResult);
+            self.note_hook(owner_static, HookKind::ToolResult);
             self.tool_result.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::ToolResultAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.agent_end_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::AgentEnd);
+            self.note_hook(owner_static, HookKind::AgentEnd);
             self.agent_end.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::AgentEndAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.session_start_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::SessionStart);
+            self.note_hook(owner_static, HookKind::SessionStart);
             self.session_start.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::SessionStartAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.session_shutdown_hook() {
-            self.hooks_by_extension
-                .entry(owner_static)
-                .or_default()
-                .insert(HookKind::SessionShutdown);
+            self.note_hook(owner_static, HookKind::SessionShutdown);
             self.session_shutdown.push(RegisteredHook {
                 owner: owner_static,
-                hook: Box::new(hook_bridge::SessionShutdownAdapter::new(Box::new(h))),
+                hook: h,
             });
         }
         if let Some(h) = inst.routine_handler() {
@@ -2339,8 +2316,8 @@ impl ExtensionHub {
 
 impl ExtensionHub {
     /// Intern a `String` extension name into a `&'static str`. Required
-    /// for the legacy `RegisteredHook<...>::owner: &'static str` field
-    /// the existing fire paths consult. Box-leaks once per unique name;
+    /// for the `RegisteredHook<...>::owner: &'static str` field the
+    /// fire paths consult. Box-leaks once per unique name;
     /// safe under the chaz invariant that the hub lives for the whole
     /// process and extension names are bounded (<< 100).
     fn intern_name(&mut self, name: &str) -> &'static str {

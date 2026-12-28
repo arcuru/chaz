@@ -234,15 +234,14 @@ pub trait ExtensionInstance: Send + Sync + 'static {
 
     // ── Hook endpoints ─────────────────────────────────────────────
     //
-    // Each endpoint mirrors a slot on the legacy
-    // [`crate::extension::handler::InstalledExtension`] — same trait
-    // shape, `Arc` instead of `Box` so the instance can keep
-    // ownership and the host clones the handle into its fire path.
+    // Each endpoint publishes the per-kind handler trait from
+    // [`crate::extension::handler`] as an `Arc` so the instance can
+    // keep ownership and the host clones the handle into its fire
+    // path.
     //
     // For Global instances the hub drains the returned handles at
-    // install_all and pushes them through the legacy fire path. Once
-    // dispatch consults instances directly (task #28 / #30), this
-    // drain becomes the source of truth.
+    // install_all into its owner-tagged, per-kind vectors, which the
+    // `fire_*` paths iterate directly.
 
     fn before_agent_start_hook(&self) -> Option<Arc<dyn HookHandlerBeforeAgentStart>> {
         None
