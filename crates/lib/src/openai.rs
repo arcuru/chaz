@@ -9,6 +9,8 @@ use async_openai::{Client, config::OpenAIConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod stream;
+
 use crate::{
     backends::{ChatCallOptions, ChatContext, LLMBackend, SendPolicy},
     cache::{CacheAnchor, CacheControl, CacheOptions},
@@ -534,7 +536,9 @@ impl OpenAI {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
-        ChatCallOptions { send_policy, .. }: ChatCallOptions,
+        ChatCallOptions {
+            send_policy, draft, ..
+        }: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         cache
             .validate(messages)
@@ -562,16 +566,30 @@ impl OpenAI {
             ChatTokenLimit::MaxTokens => request.max_tokens = max_output_tokens,
         }
         let timeout = self.backend.request_timeout();
-        let response: Value = tokio::time::timeout(
-            timeout,
-            client.chat().create_byot::<ChatRequest, Value>(request),
-        )
+        let response: Value = tokio::time::timeout(timeout, async {
+            if let Some(sender) = draft
+                && self.backend.stream_drafts
+                && send_policy == SendPolicy::Ordinary
+                && max_output_tokens.is_none()
+            {
+                let mut guard = None;
+                return stream::complete(&client, request, |prose| {
+                    guard = crate::backends::LiveStatus::draft(&sender, prose);
+                })
+                .await;
+            }
+            client
+                .chat()
+                .create_byot::<ChatRequest, Value>(request)
+                .await
+                .map_err(LlmError::from_openai_error)
+        })
         .await
         .map_err(|_| {
             tracing::warn!(timeout_secs = timeout.as_secs(), "LLM request timed out");
             LlmError::Timeout
         })?
-        .map_err(|e| self.annotate(reasoning, model, LlmError::from_openai_error(e)))?;
+        .map_err(|e| self.annotate(reasoning, model, e))?;
         let response = self.decode(reasoning, model, response)?;
 
         let ChatResponse {
