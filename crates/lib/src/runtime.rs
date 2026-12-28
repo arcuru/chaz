@@ -324,6 +324,10 @@ impl ToolResultOutcome {
     pub fn is_success(&self) -> bool {
         matches!(self, Self::Success | Self::StructuredSuccess)
     }
+
+    pub(crate) fn queued_matrix_send(&self, name: &str) -> bool {
+        name == "matrix__send" && self.is_success()
+    }
 }
 
 const MAX_FINISH_REJECTIONS: usize = 4;
@@ -2381,7 +2385,10 @@ async fn run_prepared_turn(
                     )
                     .await?
                 }
-                None => Some(format!("Unknown tool: {}", call.name).into()),
+                None => Some(ToolExecution::unavailable(format!(
+                    "Unknown tool: {}",
+                    call.name
+                ))),
             };
             let Some(result) = result else {
                 record_tool_result(
@@ -3170,16 +3177,15 @@ async fn run_prepared_turn(
                                     source = %source,
                                     "Tool requested before its source finished loading"
                                 );
-                                format!(
+                                ToolExecution::unavailable(format!(
                                     "Tool {} is not available yet: MCP server '{}' is still \
                                      starting. Retry this call, or continue without it.",
                                     call.name, source
-                                )
-                                .into()
+                                ))
                             }
                             None => {
                                 warn!(tool = %call.name, "Unknown tool requested by LLM");
-                                format!("Unknown tool: {}", call.name).into()
+                                ToolExecution::unavailable(format!("Unknown tool: {}", call.name))
                             }
                         },
                     };
@@ -3231,6 +3237,34 @@ const SHELL_REPORT_GRACE: Duration = Duration::from_secs(1);
 const STRUCTURED_OUTPUT_ERROR: &str =
     "Tool error: structured tool output could not be delivered intact";
 
+struct ToolExecution {
+    text: String,
+    outcome: ToolResultOutcome,
+}
+
+impl ToolExecution {
+    fn unavailable(text: String) -> Self {
+        Self {
+            text,
+            outcome: ToolResultOutcome::Unavailable,
+        }
+    }
+
+    // Plain tools (notably shell) can report errors in a successful return.
+    fn plain(text: String) -> Self {
+        let outcome = if text.starts_with("Tool error:") {
+            ToolResultOutcome::Error
+        } else if text.starts_with("Tool timed out") {
+            ToolResultOutcome::TimedOut
+        } else if text.starts_with("Unknown tool:") || text.contains(" is not available yet:") {
+            ToolResultOutcome::Unavailable
+        } else {
+            ToolResultOutcome::Success
+        };
+        Self { text, outcome }
+    }
+}
+
 /// Run one admitted call and turn its outcome into the model-visible result.
 /// `job_wait` yields for its whole call; submission tools yield only after
 /// committing the child. Regain capacity outside the tool timeout, before
@@ -3250,7 +3284,7 @@ async fn invoke_tool(
     hub: Option<&ExtensionHub>,
     hook_ctx: Option<&HookContext>,
     checkpoint: Option<(&dyn RuntimeRecorder, u64, usize)>,
-) -> Result<Option<ToolOutput>, String> {
+) -> Result<Option<ToolExecution>, String> {
     let mut call_ctx = call_ctx.clone();
     call_ctx.observation_yield = capacity
         .as_ref()
@@ -3320,7 +3354,10 @@ async fn invoke_tool(
                 .unwrap_or_else(|error| format!("Tool output blocked: {error}")),
             _ => TOOL_CANCELLED_OUTPUT.to_string(),
         };
-        return Ok(Some(output.into()));
+        return Ok(Some(ToolExecution {
+            text: output,
+            outcome: ToolResultOutcome::Cancelled,
+        }));
     }
 
     // Observation is safe to repeat; result hooks need not be. Retire the
@@ -3362,20 +3399,39 @@ async fn invoke_tool(
             // Keep provenance through both safeguards: changing validated bytes
             // must fail the result, not downgrade it to ordinary text.
             match (structured, security.leak_detector.scan(&text)) {
-                (true, Ok(scanned)) if !hook_changed && scanned == text => {
-                    ToolOutput::artifact(scanned)
-                }
-                (true, _) => STRUCTURED_OUTPUT_ERROR.to_owned().into(),
-                (false, Ok(scanned)) => scanned.into(),
-                (false, Err(e)) => {
-                    warn!(tool = %name, "Tool output blocked by leak detector");
-                    format!("Tool output blocked: {e}").into()
+                (true, Ok(scanned)) if !hook_changed && scanned == text => ToolExecution {
+                    text: scanned,
+                    outcome: ToolResultOutcome::StructuredSuccess,
+                },
+                (true, _) => ToolExecution {
+                    text: STRUCTURED_OUTPUT_ERROR.to_owned(),
+                    outcome: ToolResultOutcome::Error,
+                },
+                (false, scanned) => {
+                    let text = scanned.unwrap_or_else(|e| {
+                        warn!(tool = %name, "Tool output blocked by leak detector");
+                        format!("Tool output blocked: {e}")
+                    });
+                    // MatrixSend returns Ok only after committing its outbox row.
+                    // Persist that fact for live and resumed turns even if a hook
+                    // rewrites the acknowledgement to look like an error.
+                    if name == "matrix__send" {
+                        ToolExecution {
+                            text,
+                            outcome: ToolResultOutcome::Success,
+                        }
+                    } else {
+                        ToolExecution::plain(text)
+                    }
                 }
             }
         }
         Ok(Err(e)) => {
             warn!(tool = %name, "Tool execution error: {e}");
-            format!("Tool error: {e}").into()
+            ToolExecution {
+                text: format!("Tool error: {e}"),
+                outcome: ToolResultOutcome::Error,
+            }
         }
         Err(_) => {
             warn!(
@@ -3383,43 +3439,33 @@ async fn invoke_tool(
                 timeout_secs = timeout_label_secs,
                 "Tool execution timed out"
             );
-            format!("Tool timed out after {timeout_label_secs} seconds").into()
+            ToolExecution {
+                text: format!("Tool timed out after {timeout_label_secs} seconds"),
+                outcome: ToolResultOutcome::TimedOut,
+            }
         }
     }))
 }
 
-/// Classify, bound, persist and append one executed call's result.
+/// Bound, persist and append one executed call's result.
 async fn settle_tool_result(
     recorder: &Option<Arc<dyn RuntimeRecorder>>,
     messages: &mut Vec<RuntimeMessage>,
     model_sequence: u64,
     call_index: usize,
     call: &ToolCallRequest,
-    result: ToolOutput,
+    result: ToolExecution,
     matrix_send_queued: &mut bool,
 ) -> Result<(), String> {
     // A shared session syncs full results to its authorized peers.
     // Bound native/custom tools just as MCP tools are bounded.
     let mut bounded = bound_tool_output(&result.text);
-    let outcome = if result.structured {
-        if bounded == result.text {
-            ToolResultOutcome::StructuredSuccess
-        } else {
-            bounded = STRUCTURED_OUTPUT_ERROR.to_owned();
-            ToolResultOutcome::Error
-        }
-    } else if result.text.starts_with("Tool error:") {
-        ToolResultOutcome::Error
-    } else if result.text.starts_with("Tool timed out") {
-        ToolResultOutcome::TimedOut
-    } else if result.text.starts_with("Unknown tool:")
-        || result.text.contains(" is not available yet:")
-    {
-        ToolResultOutcome::Unavailable
-    } else {
-        ToolResultOutcome::Success
-    };
-    let queued_this_call = call.name == "matrix__send" && outcome.is_success();
+    let mut outcome = result.outcome;
+    if outcome == ToolResultOutcome::StructuredSuccess && bounded != result.text {
+        bounded = STRUCTURED_OUTPUT_ERROR.to_owned();
+        outcome = ToolResultOutcome::Error;
+    }
+    let queued_this_call = outcome.queued_matrix_send(&call.name);
     let wrapped = wrap_tool_result(&call.name, &bounded, &outcome);
     record_tool_result(
         recorder,
@@ -3902,7 +3948,7 @@ mod tool_output_bound_tests {
                 0,
                 index,
                 &call,
-                raw.to_owned().into(),
+                ToolExecution::plain(raw.to_owned()),
                 &mut false,
             )
             .await
