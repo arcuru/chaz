@@ -479,6 +479,9 @@ fn host_write_result(
             crate::tool_host::CapabilityResult::FileRead(data) => serde_json::json!({
                 "ok": true, "content": String::from_utf8_lossy(&data)
             }),
+            crate::tool_host::CapabilityResult::FileSearch(content) => {
+                serde_json::json!({"ok": true, "content": content})
+            }
             crate::tool_host::CapabilityResult::FileWrite => serde_json::json!({"ok": true}),
             crate::tool_host::CapabilityResult::HttpResponse(r) => serde_json::json!({
                 "ok": true, "status": r.status,

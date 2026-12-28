@@ -284,6 +284,10 @@ security:
 
 Paths are normalized lexically before the check — `.`/`..` are resolved and the match is on path boundaries, so `/work` permits `/work/sub/x` but **not** `/workother/x` or `/work/../etc/passwd`.
 
+Filesystem read limits also narrow `read_file`. Relative roots such as `project/../src` and `src/lib` can overlap when every `..` cancels a preceding directory in the same root. Different roots that cannot be compared safely (for example, a relative and an absolute root, or a root starting with `..`) contribute no common path. Use absolute roots without `..` to avoid ambiguity.
+
+If `glob` or `grep` has no explicit `fs.allow_read` list, it inherits the `read_file` read restriction at that tier (configured tool policy or Agent per-tool grants). Only the read restriction carries over. Agent and session capability ceilings still apply. See [Find files and matching lines without shell](tools.md#find-files-and-matching-lines-without-shell).
+
 > This is **advisory** confinement: symlinks are not followed, so a symlink under an allowed root can still point outside it. True confinement (a process that physically cannot see other paths) is the job of a sandboxed host — bubblewrap mounts or WASI preopens — which is planned. Until then, treat fs grants as a guardrail against accidental writes, not a boundary against a hostile tool.
 
 ### Agent and session ceilings

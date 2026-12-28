@@ -26,6 +26,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "tool_host/fs_search.rs"]
+mod fs_search;
+
 // ── Capability types ────────────────────────────────────────────
 
 /// A capability that a tool can request from the execution host.
@@ -48,6 +52,8 @@ pub enum Capability {
     },
     /// Read a file's contents as UTF-8 text.
     FileRead { path: String },
+    /// Search regular files using the filesystem read grant (never shell).
+    FileSearch(FileSearch),
     /// Write UTF-8 content to a file (creates or overwrites).
     FileWrite { path: String, content: String },
     /// Make an HTTP request.
@@ -57,6 +63,26 @@ pub enum Capability {
         headers: HashMap<String, String>,
         body: Option<String>,
     },
+}
+
+/// A read-only filesystem search. Offsets count paths or matching lines, not context.
+#[derive(Clone, Debug)]
+pub struct FileSearch {
+    pub path: String,
+    pub glob: Option<String>,
+    pub grep: Option<GrepQuery>,
+    pub offset: usize,
+    pub limit: usize,
+    pub deadline: Option<tokio::time::Instant>,
+    pub cancel: Option<crate::runtime::TurnCancel>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GrepQuery {
+    pub pattern: String,
+    pub literal: bool,
+    pub ignore_case: bool,
+    pub context: usize,
 }
 
 /// Output from a shell command executed by the host.
@@ -90,6 +116,8 @@ pub struct HttpResponse {
 pub enum CapabilityResult {
     Shell(ShellOutput),
     FileRead(Vec<u8>),
+    /// A bounded page with any search status notices already included.
+    FileSearch(String),
     FileWrite,
     HttpResponse(HttpResponse),
 }
@@ -266,6 +294,21 @@ impl ToolHost for NativeToolHost {
                     .await
                 }
                 Capability::FileRead { path } => exec_file_read(path, grants).await,
+                Capability::FileSearch(query) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        fs_search::request(query.clone(), grants.fs.as_ref().map(|f| &f.allow_read))
+                            .await
+                            .map(CapabilityResult::FileSearch)
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    {
+                        let _ = query;
+                        Err(ToolError::Execution(
+                            "File search is not supported on this platform".into(),
+                        ))
+                    }
+                }
                 Capability::FileWrite { path, content } => {
                     exec_file_write(path, content, grants).await
                 }

@@ -224,13 +224,34 @@ impl ShellGrant {
 impl FsGrant {
     fn attenuate(base: &FsGrant, narrower: &FsGrant) -> FsGrant {
         FsGrant {
-            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, intersect_paths),
-            allow_write: attenuate_allow(&base.allow_write, &narrower.allow_write, intersect_paths),
+            allow_read: attenuate_allow(&base.allow_read, &narrower.allow_read, |a, b| {
+                intersect_paths(a, b, true)
+            }),
+            allow_write: attenuate_allow(&base.allow_write, &narrower.allow_write, |a, b| {
+                intersect_paths(a, b, false)
+            }),
         }
     }
 }
 
-fn intersect_paths(base: &[String], narrower: &[String]) -> Vec<String> {
+/// A parent may cancel only a normal component, never the root or another
+/// parent. Checking the original spelling matters: lexical normalization can
+/// hide underflow (e.g. `../../src` becomes `src`).
+fn has_path_underflow(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut depth = 0;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth == 0 => return true,
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn intersect_paths(base: &[String], narrower: &[String], read: bool) -> Vec<String> {
     use crate::tool_host::normalize_lexical;
     use std::path::Path;
 
@@ -239,6 +260,20 @@ fn intersect_paths(base: &[String], narrower: &[String]) -> Vec<String> {
         let a_path = normalize_lexical(Path::new(a));
         for b in narrower {
             let b_path = normalize_lexical(Path::new(b));
+            // Read ceilings are also composed before a tool is selected (e.g.
+            // for scoped jobs). Keep those ceilings independent of the peer's
+            // cwd. Search anchors paths at cwd, whereas read_file compares their
+            // lexical spelling. Retain only prefixes safe in both coordinates.
+            if read
+                && a != b
+                && (a.is_empty()
+                    || b.is_empty()
+                    || a_path.is_absolute() != b_path.is_absolute()
+                    || has_path_underflow(Path::new(a))
+                    || has_path_underflow(Path::new(b)))
+            {
+                continue;
+            }
             // Use the host's lexical, component-wise comparison. Keep the
             // original spelling of the more restrictive root.
             let root = if b_path.starts_with(&a_path) {
@@ -829,6 +864,34 @@ mod tests {
         let merged = base.attenuate(Some(&narrower)).fs.unwrap();
         // /work/sub is within /work; /etc reaches outside the ceiling → dropped.
         assert_eq!(merged.allow_write, only(&["/work/sub"]));
+    }
+
+    #[test]
+    fn fs_read_intersection_retains_relative_roots_without_parent_underflow() {
+        let intersect = |a: &str, b: &str| {
+            FsGrant::attenuate(
+                &FsGrant {
+                    allow_read: only(&[a]),
+                    ..Default::default()
+                },
+                &FsGrant {
+                    allow_read: only(&[b]),
+                    ..Default::default()
+                },
+            )
+            .allow_read
+        };
+        for root in ["project/../src", "project/child/../../src"] {
+            assert_eq!(intersect(root, "src/lib"), only(&["src/lib"]));
+            assert_eq!(intersect("src/lib", root), only(&["src/lib"]));
+            assert_eq!(intersect(root, "src-other/lib"), only(&[]));
+        }
+        for root in ["../src", "../../src", "project/../../../src", "/src", ""] {
+            assert_eq!(intersect(root, "src/lib"), only(&[]), "{root:?}");
+            assert_eq!(intersect("src/lib", root), only(&[]), "{root:?}");
+        }
+        assert_eq!(intersect("../../src", "../../src"), only(&["../../src"]));
+        assert_eq!(intersect("/../../src", "/src/lib"), only(&[]));
     }
 
     #[test]

@@ -21,7 +21,7 @@ declares — `Tool` and `Command` are registrations; the other hook kinds run at
 | `baseline_context`  | _(context strategy)_         | Required default history/layout selection; see [One required context strategy](#one-required-context-strategy).                                      |
 | `core`              | Tool                         | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`. Core execution and orchestration tools.                                 |
 | `system`            | Tool                         | `get_time`, `calculate`, `describe_tool`. Small dependency-free helpers.                                                                             |
-| `fs`                | Tool                         | `read_file`, `write_file`, `edit_file`.                                                                                                              |
+| `fs`                | Tool                         | `read_file`, `write_file`, `edit_file`, `glob`, `grep`.                                                                                              |
 | `web`               | Tool                         | `web_fetch`, `web_search`.                                                                                                                           |
 | `context`           | Command                      | `/context`: context-window usage, shared with the agent's next turn. See [Usage](usage.md#context-window-snapshots-context).                         |
 | `memory`            | Command, Tool                | `/memory` + `remember` / `recall` / `list_memory_banks`. See [Memory](memory.md).                                                                    |
