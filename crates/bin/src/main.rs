@@ -363,12 +363,13 @@ async fn main() -> anyhow::Result<()> {
         "eidetica opened"
     );
 
-    if let Some(command) = cmd_args
-        .as_ref()
-        .and_then(|args| match commands::parse(&args.command) {
-            Parsed::Command(command) if commands::is_session_independent(&command) => Some(command),
-            _ => None,
-        })
+    let parsed_command = cmd_args.as_ref().map(|args| commands::parse(&args.command));
+    let command_needs_session = matches!(
+        &parsed_command, Some(Parsed::Command(command))
+            if !commands::can_dispatch_without_session(command)
+    );
+    if let Some(Parsed::Command(command)) = parsed_command
+        && commands::is_session_independent(&command)
     {
         // Session listing reads only the catalog; it needs no runtime agents.
         let agents = std::sync::Arc::new(agent::AgentRegistry::default());
@@ -411,6 +412,7 @@ async fn main() -> anyhow::Result<()> {
             .clone()
             .or_else(|| cmd_args.as_ref().and_then(|args| args.session.clone()))
             .or(options.targeted_session);
+        options.strict_targeted_session_name = args.print || command_needs_session;
         options
     } else {
         server::BuildOptions::local(

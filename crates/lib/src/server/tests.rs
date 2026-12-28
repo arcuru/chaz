@@ -989,6 +989,7 @@ fn schedules_use_agent_storage_across_reload_and_restart() {
                     extra_auto_approved_tools: vec![],
                     mcp_readiness: McpReadiness::Deferred,
                     targeted_session: None,
+                    strict_targeted_session_name: false,
                 },
             )
             .await

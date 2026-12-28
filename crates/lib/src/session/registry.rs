@@ -1196,6 +1196,25 @@ impl SessionRegistry {
         Ok(store.get_string(name).await.ok())
     }
 
+    /// Resolve an alias without treating an unreadable index as a miss.
+    pub async fn find_by_name_strict(&self, name: &str) -> anyhow::Result<Option<String>> {
+        let txn = self.chaz_group.new_transaction().await?;
+        let store = txn.get_store::<DocStore>(STORE_SESSION_NAMES).await?;
+        Self::read_name_target(&store, name).await
+    }
+
+    async fn read_name_target(store: &DocStore, name: &str) -> anyhow::Result<Option<String>> {
+        match store
+            .try_get(name)
+            .await
+            .with_context(|| format!("Failed to read session name '{name}'"))?
+        {
+            None => Ok(None),
+            Some(Value::Text(id)) => Ok(Some(id)),
+            Some(_) => anyhow::bail!("Session name '{name}' is not a string in the name index"),
+        }
+    }
+
     /// Associate a human-friendly name with a session. Fails if the name is taken
     /// by a different session.
     pub async fn set_session_name(&self, session_db_id: &str, name: String) -> anyhow::Result<()> {
@@ -1294,7 +1313,7 @@ impl SessionRegistry {
         {
             let txn = self.chaz_group.new_transaction().await?;
             let store = txn.get_store::<DocStore>(STORE_SESSION_NAMES).await?;
-            if let Ok(existing) = store.get_string(&name).await
+            if let Some(existing) = Self::read_name_target(&store, &name).await?
                 && existing != session_db_id
             {
                 anyhow::bail!("Name '{name}' is already used by another session");
