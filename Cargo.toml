@@ -52,7 +52,6 @@ nucleo-matcher = "0.3"
 ignore = "0.4"
 tokio-stream = "0.1"
 tiktoken-rs = "0.11"
-wasmtime = "50"
 blake3 = "1"
 sha2 = "0.10"
 base64 = "0.22"
@@ -62,5 +61,4 @@ unicode-width = "0.2"
 futures = "0.3"
 
 # Dev-deps shared.
-wat = "1"
 tempfile = "3"

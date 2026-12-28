@@ -50,7 +50,6 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
 uuid.workspace = true
-wasmtime.workspace = true
 
 [dev-dependencies]
 # `testing` lets the history test exercise an unverified entry.
@@ -58,7 +57,6 @@ eidetica = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
-wat.workspace = true
 wiremock = "0.6"
 
 [target.'cfg(unix)'.dependencies]
