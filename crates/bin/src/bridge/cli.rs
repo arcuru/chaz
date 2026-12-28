@@ -19,6 +19,7 @@ use chaz_core::server::Server;
 use chaz_core::session::{EntryType, Session, SessionEntry};
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -138,6 +139,13 @@ impl Bridge for CliBridge {
                 routing: None,
             })
             .await?;
+
+        if agent_names.is_empty() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Warning: Prompt saved, but this invocation cannot match a reply. Check the session before resubmitting."
+            );
+        }
 
         // Wait for an agent reply (Message from a sender in agent_names) or an Error.
         while notify_rx.recv().await.is_some() {

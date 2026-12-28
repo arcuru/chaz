@@ -111,10 +111,11 @@ async fn print_normal_and_bridge_error_exits_explicitly_close_mcp_before_return(
             "explicit awaited cleanup did not finish on fail={fail}: {log}"
         );
         assert_eq!(output.status.success(), !fail, "{stderr}");
+        assert!(!stderr.contains("Prompt saved"), "{stderr}");
         if fail {
             assert!(stderr.contains("fixture model error"), "{stderr}");
         } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("fixture reply"));
+            assert_eq!(output.stdout, b"fixture reply\n");
         }
         assert!(
             dir.path().join("eof").exists(),
