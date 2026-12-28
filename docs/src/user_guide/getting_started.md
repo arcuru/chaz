@@ -153,6 +153,14 @@ for the full rule and an unshare example.
 
 ## Single-shot print mode
 
+`--session` chooses the conversation. The `execution` setting decides who runs
+the prompt. With `execution: executor`, the second command below can run an earlier
+queued prompt in `demo` first. It leaves pending work in `inbox` alone. If the
+Agent in `demo` uses `spawn_agent` to delegate a task, the print process can
+run that job too, subject to the usual checks. Omitting `--session` starts a
+fresh conversation, not a scan for other work.
+See [Who runs a print request?](../architecture/sessions.md#who-runs-a-print-request).
+
 For scripted use or scheduling, run a single prompt and exit with `-p` / `--print`:
 
 ```bash
@@ -161,14 +169,6 @@ chaz --config config.yaml --session demo -p "Remember that this is the demo sess
 ```
 
 The second command opens or creates a named session. After it exits, `chaz --config config.yaml cmd --session demo '/info'` checks that session without sending another prompt.
-
-`--session` chooses the conversation. The `execution` setting decides who runs
-the prompt. With `execution: executor`, the second command can run an earlier
-queued prompt in `demo` first. It leaves pending work in `inbox` alone. If the
-Agent in `demo` uses `spawn_agent` to delegate a task, the print process can
-run that job too, subject to the usual checks. Omitting `--session` starts a
-fresh conversation, not a scan for other work.
-See [Who runs a print request?](../architecture/sessions.md#who-runs-a-print-request).
 
 There is no interactive approval — tools requiring approval are auto-denied unless they're in the print-mode auto-approved list (default: `shell`, `write_file`; override with the `cli:` config block). Pass `--session NAME` to reuse a named session across invocations instead of creating a fresh ephemeral one each time. Logs go to a rolling file in the state directory (`chaz-cli.log`); only the agent's reply goes to stdout so the output is pipe-friendly.
 
