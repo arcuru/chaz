@@ -45,6 +45,11 @@ impl ConversationRead {
         Ok(messages)
     }
 
+    #[cfg(any(
+        test,
+        feature = "tui-path-fixture",
+        all(feature = "tui-inference-fixture", unix)
+    ))]
     pub(super) fn cite_automatic_summary(
         &self,
         intent: &Intent,

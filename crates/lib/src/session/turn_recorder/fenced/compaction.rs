@@ -17,16 +17,11 @@ pub(super) struct State {
     replacements: Vec<ContextReplacement>,
 }
 
-impl TurnRecorder {
+impl FixtureRecorder {
     async fn compaction_state(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, FencedTurn>> {
-        let state = self
-            .fenced
-            .as_ref()
-            .context("no scoped context writer")?
-            .lock()
-            .await;
+        let state = self.state.lock().await;
         ensure!(
-            self.fenced_compaction && self.fenced_admitted.load(Ordering::Acquire),
+            self.compaction && self.admitted.load(Ordering::Acquire),
             "context edit outside a running attempt"
         );
         Ok(state)
@@ -80,7 +75,7 @@ impl TurnRecorder {
     }
 }
 
-impl ContextCompaction for TurnRecorder {
+impl ContextCompaction for FixtureRecorder {
     fn tool_scope(&self) -> &dyn CompactToolScope {
         self
     }
@@ -90,7 +85,7 @@ impl ContextCompaction for TurnRecorder {
         model_id: Option<&'a str>,
     ) -> CapFuture<'a, (Vec<RepresentationId>, CompletedTurnActivity)> {
         Box::pin(async move {
-            let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+            let session = self.write_session().await?;
             let state = self.compaction_state().await?;
             let db = session.database();
             let txn = db
@@ -134,7 +129,7 @@ impl ContextCompaction for TurnRecorder {
 
     fn reserve(&self, members: Vec<(RuntimeMessage, RepresentationId)>) -> CapFuture<'_, String> {
         Box::pin(async move {
-            let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+            let session = self.write_session().await?;
             let db = session.database();
             let mut state = self.compaction_state().await?;
             Box::pin(self.check_compaction_attempt(db)).await?;
@@ -197,7 +192,7 @@ impl ContextCompaction for TurnRecorder {
 
     fn settle(&self, id: String, summary: Option<String>) -> CapFuture<'_, ()> {
         Box::pin(async move {
-            let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+            let session = self.write_session().await?;
             let db = session.database();
             let mut state = self.compaction_state().await?;
             Box::pin(self.check_compaction_attempt(db)).await?;
@@ -262,10 +257,10 @@ impl ContextCompaction for TurnRecorder {
     }
 }
 
-impl CompactToolScope for TurnRecorder {
+impl CompactToolScope for FixtureRecorder {
     fn targets<'a>(&'a self, site: &'a WorkerCallSite) -> CapFuture<'a, Vec<RepresentationId>> {
         Box::pin(async move {
-            let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+            let session = self.write_session().await?;
             let db = session.database();
             let state = self.compaction_state().await?;
             let (prepared, _) = self.compact_tool(&state, site)?;
@@ -293,7 +288,7 @@ impl CompactToolScope for TurnRecorder {
         summary: String,
     ) -> CapFuture<'a, ()> {
         Box::pin(async move {
-            let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+            let session = self.write_session().await?;
             let db = session.database();
             let mut state = self.compaction_state().await?;
             Box::pin(self.check_compaction_attempt(db)).await?;

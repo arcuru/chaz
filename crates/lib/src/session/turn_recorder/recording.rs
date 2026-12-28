@@ -1,6 +1,6 @@
 //! One synthetic transport. Only the unit scenarios inject faults, tool
 //! exchanges or retries. The TUI can run one text-only round.
-use super::*;
+use super::{fenced::FixtureRecorder, *};
 use crate::{
     agent_db::{AgentDb, AgentDbConfig},
     cache::{CacheAnchor, CacheOptions},
@@ -177,7 +177,7 @@ pub(super) struct Executor<'a> {
     agent: &'a AgentDb,
     local: &'a Installation,
     input: &'a ID,
-    recorder: &'a TurnRecorder,
+    recorder: &'a FixtureRecorder,
     db: Database,
 }
 
@@ -256,7 +256,7 @@ impl<'a> Executor<'a> {
         agent: &'a AgentDb,
         local: &'a Installation,
         input: &'a ID,
-        recorder: &'a TurnRecorder,
+        recorder: &'a FixtureRecorder,
     ) -> anyhow::Result<Self> {
         recorder.begin_turn(false).map_err(anyhow::Error::msg)?;
         let db = recorder.session.lock().await.database().clone();
@@ -450,8 +450,7 @@ impl<'a> Executor<'a> {
         Box::pin(before_send()).await?;
         // Custody may have suspended since preparation. Check the live attempt
         // last; the guard does not lease authority across dispatch.
-        let fenced = recorder.fenced.as_ref().context("not fenced")?;
-        Box::pin(recorder.require_fenced_active(fenced)).await?;
+        Box::pin(recorder.require_fenced_active()).await?;
         let reply = Box::pin(send(api, wire)).await?;
         Box::pin(check())
             .await

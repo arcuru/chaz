@@ -1,14 +1,9 @@
 //! Staging for the synthetic writer. The session host supplies and commits
 //! each transaction; the Store never executes a turn or an effect.
-#[cfg(any(
-    test,
-    feature = "tui-path-fixture",
-    all(feature = "tui-inference-fixture", unix)
-))]
 use super::contract;
 use super::{
-    ConversationError, ConversationRead, ConversationStore, ReadAtoms, Result, STORE, atom, open,
-    provenance, view,
+    ConversationError, ConversationRead, ConversationStore, Result, STORE, atom, open, provenance,
+    view,
 };
 use crate::{
     runtime::RuntimeMessage,
@@ -17,16 +12,10 @@ use crate::{
     },
 };
 use eidetica::{Database, Snapshot, Transaction};
-use serde::Serialize;
 
 use super::record::{
     Fact, FactId, ObservedBinding, Operation, OperationKind, Representation, RepresentationId,
 };
-#[cfg(any(
-    test,
-    feature = "tui-path-fixture",
-    all(feature = "tui-inference-fixture", unix)
-))]
 pub(in crate::session) use super::turn::AcceptedInput;
 pub(in crate::session) use super::{
     compaction::{Intent as CompactionIntent, Settlement as CompactionSettlement},
@@ -34,12 +23,6 @@ pub(in crate::session) use super::{
     record::{MessageRole, NativeResponse, Payload, ToolCallId, ToolExecutionId, View},
     turn::{AcceptedValue, Completion},
 };
-
-pub(super) async fn atom_in(store: &impl ReadAtoms, value: &impl Serialize) -> Result<()> {
-    let text = atom::encode(value)?;
-    store.doc().set(atom::key(&text), text).await?;
-    Ok(())
-}
 
 #[cfg(test)]
 pub(in crate::session) async fn stage_descriptor(
@@ -79,11 +62,6 @@ pub(in crate::session) async fn stage_settings_descriptor(
     stage_contract(txn, db, at, contract::ALIAS_CALL_SETTINGS).await
 }
 
-#[cfg(any(
-    test,
-    feature = "tui-path-fixture",
-    all(feature = "tui-inference-fixture", unix)
-))]
 pub(super) async fn stage_contract(
     txn: &Transaction,
     db: &Database,
@@ -99,7 +77,7 @@ pub(super) async fn stage_contract(
     if capability == contract::ALIAS_CALL_SETTINGS {
         required_operations.insert(contract::PINNED_EXECUTIONS.into());
     }
-    atom_in(
+    atom::stage(
         &txn.get_store::<contract::ContractStore>(contract::STORE)
             .await?,
         &contract::Descriptor {
@@ -122,7 +100,7 @@ pub(in crate::session) async fn stage_observation(
     txn: &Transaction,
     observation: Observation,
 ) -> Result<()> {
-    atom_in(
+    atom::stage(
         &txn.get_store::<provenance::ProvenanceStore>(provenance::STORE)
             .await?,
         &provenance::Record {
@@ -399,7 +377,7 @@ impl<'a> Staging<'a> {
         view::validate_at_observed(op, &self.read.operations, &self.read.legacy)?;
         match self.path {
             Some(store) => super::paths::stage_operation(self.txn, store, op.clone()).await,
-            None => atom_in(&self.txn.get_store::<ConversationStore>(STORE).await?, op).await,
+            None => atom::stage(&self.txn.get_store::<ConversationStore>(STORE).await?, op).await,
         }
     }
 }
@@ -660,7 +638,7 @@ impl Staging<'_> {
             decoder_version: 1,
         });
         view::validate_at_observed(&op, &self.read.operations, &self.read.legacy)?;
-        atom_in(&write.get_store::<ConversationStore>(STORE).await?, &op).await?;
+        atom::stage(&write.get_store::<ConversationStore>(STORE).await?, &op).await?;
         Ok(Some(ContextReplacement {
             targets: intent.targets.clone(),
             summary: op.representation_id(0),

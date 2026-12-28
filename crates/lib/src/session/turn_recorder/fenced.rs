@@ -1,6 +1,5 @@
-//! The v1 persistence branch of the attempt-bound recorder. Admission exists
-//! only in tests: no config, descriptor, reopened database or retry command
-//! can grant one. All commits are owned here, outside the Store.
+//! Attempt-bound writer for synthetic turns only. No config, descriptor,
+//! reopened database or retry command can grant admission.
 use super::*;
 mod compaction;
 #[cfg(any(test, feature = "tui-path-fixture"))]
@@ -26,6 +25,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use eidetica::{Transaction, store::Table};
+use futures::{TryFutureExt, future::BoxFuture};
 #[cfg(all(feature = "tui-inference-fixture", unix))]
 pub use pinned::InferenceFixture;
 use std::collections::{BTreeMap, HashMap};
@@ -43,7 +43,36 @@ struct FixedLineage {
     require_current: bool,
 }
 
-pub(super) struct FencedTurn {
+pub(in crate::session) struct FixtureRecorder {
+    pub(super) session: Arc<Mutex<Session>>,
+    pub(super) attempt: TurnAttempt,
+    pub(super) identity: TurnCallIdentity,
+    state: Mutex<FencedTurn>,
+    admitted: AtomicBool,
+    compaction: bool,
+    pub(super) path: Option<PathExecution>,
+}
+
+impl FixtureRecorder {
+    fn new(
+        session: Arc<Mutex<Session>>,
+        attempt: TurnAttempt,
+        identity: TurnCallIdentity,
+        state: FencedTurn,
+    ) -> Self {
+        Self {
+            session,
+            attempt,
+            identity,
+            admitted: AtomicBool::new(false),
+            compaction: state.compaction.is_some(),
+            state: Mutex::new(state),
+            path: None,
+        }
+    }
+}
+
+struct FencedTurn {
     legacy: Option<FixedLineage>,
     pinned: Option<pinned::PinnedTurn>,
     compaction: Option<Box<compaction::State>>,
@@ -73,7 +102,7 @@ impl Session {
         entry: SessionEntry,
         cancel: TurnCancel,
         fail: Option<FailCommit>,
-    ) -> anyhow::Result<TurnRecorder> {
+    ) -> anyhow::Result<FixtureRecorder> {
         Self::fenced_fixture(session, branch, agent, entry, Some(cancel), fail, false).await
     }
 
@@ -82,7 +111,7 @@ impl Session {
         branch: String,
         agent: String,
         entry: SessionEntry,
-    ) -> anyhow::Result<TurnRecorder> {
+    ) -> anyhow::Result<FixtureRecorder> {
         Self::fenced_fixture(session, branch, agent, entry, None, None, true).await
     }
 
@@ -94,7 +123,7 @@ impl Session {
         cancel: Option<TurnCancel>,
         fail: Option<FailCommit>,
         compaction: bool,
-    ) -> anyhow::Result<TurnRecorder> {
+    ) -> anyhow::Result<FixtureRecorder> {
         let mut session_guard = session.lock().await;
         session_guard.refresh_writer().await?;
         let db = session_guard.database();
@@ -138,12 +167,7 @@ impl Session {
             compaction,
             cancel,
         );
-        recorder
-            .fenced
-            .as_mut()
-            .expect("fenced recorder")
-            .get_mut()
-            .fail = fail;
+        recorder.state.get_mut().fail = fail;
         Ok(recorder)
     }
 
@@ -156,7 +180,7 @@ impl Session {
         agent: String,
         entry: SessionEntry,
         at: Snapshot,
-    ) -> anyhow::Result<(TurnRecorder, Snapshot)> {
+    ) -> anyhow::Result<(FixtureRecorder, Snapshot)> {
         let mut session_guard = session.lock().await;
         session_guard.refresh_writer().await?;
         let db = session_guard.database();
@@ -207,16 +231,14 @@ impl Session {
         agent: String,
         compaction: bool,
         cancel: Option<TurnCancel>,
-    ) -> TurnRecorder {
+    ) -> FixtureRecorder {
         let (frontier, input, attempt) = accepted;
         let identity = TurnCallIdentity {
             agent,
             requested_model: String::new(),
             execution_id: Some(branch),
         };
-        let mut recorder = Self::turn_recorder(session, &attempt, identity, Default::default());
-        recorder.fenced_compaction = compaction;
-        recorder.fenced = Some(Mutex::new(FencedTurn {
+        let state = FencedTurn {
             legacy: Some(FixedLineage {
                 source: frontier.clone(),
                 frontier,
@@ -236,8 +258,8 @@ impl Session {
             #[cfg(test)]
             fail: None,
             path_permit: None,
-        }));
-        recorder
+        };
+        FixtureRecorder::new(session, attempt, identity, state)
     }
 }
 
@@ -304,10 +326,10 @@ async fn stage_attempt(txn: &Transaction, attempt: &TurnAttempt) -> anyhow::Resu
     Ok(())
 }
 
-impl TurnRecorder {
+impl FixtureRecorder {
     #[cfg(all(test, unix))]
     pub(in crate::session::turn_recorder) async fn refuse_fixture_response(&self) {
-        self.fenced.as_ref().unwrap().lock().await.fail = Some(FailCommit::Response);
+        self.state.lock().await.fail = Some(FailCommit::Response);
     }
 
     async fn staging<'a>(
@@ -326,12 +348,15 @@ impl TurnRecorder {
         }
     }
 
-    pub(super) async fn require_fenced_active(
-        &self,
-        fenced: &Mutex<FencedTurn>,
-    ) -> anyhow::Result<()> {
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
-        fenced
+    async fn write_session(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, Session>> {
+        write_session(&self.session)
+            .await
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub(super) async fn require_fenced_active(&self) -> anyhow::Result<()> {
+        let session = self.write_session().await?;
+        self.state
             .lock()
             .await
             .require_active(&session, &self.attempt)
@@ -350,14 +375,10 @@ impl TurnRecorder {
         }
     }
 
-    pub(super) async fn fenced_prepare(
-        &self,
-        fenced: &Mutex<FencedTurn>,
-        call: CallPreparation<'_>,
-    ) -> anyhow::Result<()> {
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+    async fn fenced_prepare(&self, call: CallPreparation<'_>) -> anyhow::Result<()> {
+        let session = self.write_session().await?;
         let db = session.database();
-        let mut state = fenced.lock().await;
+        let mut state = self.state.lock().await;
         let sequence = call.observation.model_sequence;
         use crate::config::ModelApi;
 
@@ -617,12 +638,8 @@ impl TurnRecorder {
         Ok(())
     }
 
-    pub(super) async fn fenced_observe(
-        &self,
-        fenced: &Mutex<FencedTurn>,
-        call: usage::CallObservation,
-    ) -> anyhow::Result<()> {
-        let mut state = fenced.lock().await;
+    async fn fenced_observe(&self, call: usage::CallObservation) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
         ensure!(
             call.responded
                 && state
@@ -639,20 +656,16 @@ impl TurnRecorder {
         Ok(())
     }
 
-    pub(super) async fn fenced_record(
-        &self,
-        fenced: &Mutex<FencedTurn>,
-        message: RuntimeRecord,
-    ) -> anyhow::Result<()> {
+    async fn fenced_record(&self, message: RuntimeRecord) -> anyhow::Result<()> {
         if matches!(message, RuntimeRecord::Cancelled)
-            && let Some(cancel) = &fenced.lock().await.cancel
+            && let Some(cancel) = &self.state.lock().await.cancel
         {
             ensure!(cancel.is_cancelled(), "unmatched fenced stop");
             return Ok(());
         }
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+        let session = self.write_session().await?;
         let db = session.database();
-        let mut state = fenced.lock().await;
+        let mut state = self.state.lock().await;
         let exec = if let Some(pinned) = &mut state.pinned {
             match &message {
                 RuntimeRecord::ModelResponse { .. } => pinned
@@ -868,9 +881,8 @@ impl TurnRecorder {
         Ok(())
     }
 
-    pub(super) async fn fenced_complete(
+    pub(super) async fn complete(
         &self,
-        fenced: &Mutex<FencedTurn>,
         session: &mut Session,
         final_entry: Option<SessionEntry>,
         outbound: Option<SessionEntry>,
@@ -885,7 +897,7 @@ impl TurnRecorder {
         ensure!(outbound.is_none(), "fenced turn cannot settle an outbox");
         session.refresh_writer().await?;
         let db = session.database();
-        let mut state = fenced.lock().await;
+        let mut state = self.state.lock().await;
         let sender = if state.pinned.is_some() {
             ensure!(
                 !final_entry.sender.trim().is_empty(),
@@ -1012,5 +1024,118 @@ impl FencedTurn {
             ensure!(!cancel.is_cancelled(), "fenced turn cancelled");
         }
         Ok(())
+    }
+}
+
+pub(super) struct PathExecution {
+    pub(super) id: crate::session::ConversationPathId,
+    /// Fixtures admit a known, in-process tool, not a configured tool surface.
+    tool: Option<String>,
+}
+
+impl runtime::RuntimeRecorder for FixtureRecorder {
+    fn context_compaction(&self) -> Option<&dyn crate::session::ContextCompaction> {
+        self.compaction.then_some(self)
+    }
+
+    fn begin_turn(&self, resuming: bool) -> Result<(), String> {
+        if resuming || self.admitted.swap(true, Ordering::AcqRel) {
+            return Err("fenced attempt cannot execute twice or resume".into());
+        }
+        Ok(())
+    }
+
+    fn validate_turn_scope(
+        &self,
+        ctx: &crate::tool::ToolContext,
+        hub: Option<&crate::extension::ExtensionHub>,
+        scope: &runtime::ModelCallScope,
+    ) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if hub.is_some_and(crate::extension::ExtensionHub::has_durable_context)
+            || scope
+                .sources
+                .iter()
+                .any(|source| matches!(source, ContextSource::DurableContribution { .. }))
+        {
+            return Err("durable context is not scoped to a conversation path".into());
+        }
+        if scope.context_strategy.is_some()
+            || hub.is_some_and(crate::extension::ExtensionHub::has_context_projection)
+            || ctx
+                .active_extensions
+                .contains(crate::extensions::autocompact::NAME)
+        {
+            return Err(
+                "context projection and compaction are not supported on conversation paths".into(),
+            );
+        }
+        if !Arc::ptr_eq(&ctx.session, &self.session)
+            || ctx.agent_name != self.identity.agent
+            || ctx.turn_request_id.as_ref() != Some(&self.attempt.request_id)
+            || ctx.allow_no_reply
+            || !ctx.active_extensions.is_empty()
+        {
+            return Err(
+                "path execution requires its local Session, Agent and request without extensions"
+                    .into(),
+            );
+        }
+        if ctx
+            .definitions()
+            .iter()
+            .any(|tool| Some(&tool.name) != path.tool.as_ref())
+        {
+            return Err("tool is not admitted for the conversation path fixture".into());
+        }
+        Ok(())
+    }
+
+    fn prepare_call<'a>(&'a self, call: CallPreparation<'a>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.fenced_prepare(call).map_err(|err| err.to_string()))
+    }
+
+    fn fresh_call_context<'a>(
+        &'a self,
+        messages: &'a [RuntimeMessage],
+        sources: &'a [ContextSource],
+    ) -> BoxFuture<'a, Result<Option<runtime::CallContext>, String>> {
+        Box::pin(
+            self.fresh_pinned_context(messages, sources)
+                .map_err(|err| err.to_string()),
+        )
+    }
+
+    fn begin_tool_execution<'a>(
+        &'a self,
+        model_sequence: u64,
+        call_index: usize,
+        name: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        if self.path.is_some() {
+            return Box::pin(self.require_fenced_active().map_err(|err| err.to_string()));
+        }
+        Box::pin(
+            self.begin_pinned_tool(model_sequence, call_index, name, args)
+                .map_err(|err| err.to_string()),
+        )
+    }
+
+    fn record(&self, message: RuntimeRecord) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.fenced_record(message).map_err(|err| err.to_string()))
+    }
+
+    fn observe_call(&self, call: usage::CallObservation) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.fenced_observe(call).map_err(|err| err.to_string()))
+    }
+
+    fn checkpoint_job_wait(
+        &self,
+        _wait: runtime::JobWaitIntent,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { Err("fenced turn cannot checkpoint a job wait".into()) })
     }
 }

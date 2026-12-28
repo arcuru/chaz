@@ -225,7 +225,7 @@ pub(in crate::session::conversation) async fn stage_rejection(
         timestamp: observed.timestamp,
         input_tokens: observed.input_tokens,
     };
-    staging::atom_in(
+    atom::stage(
         &txn.get_store::<ProvenanceStore>(provenance::STORE).await?,
         &Record {
             version: 2,

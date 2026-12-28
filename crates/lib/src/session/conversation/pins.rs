@@ -181,7 +181,7 @@ pub(in crate::session) async fn stage(
     config: RecordRef,
     update: bool,
 ) -> Result<()> {
-    super::staging::atom_in(
+    atom::stage(
         &txn.get_store::<PinStore>(STORE).await?,
         &Pin {
             version: 1,

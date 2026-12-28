@@ -41,18 +41,17 @@ impl Execution {
     }
 }
 
-impl TurnRecorder {
-    pub(in crate::session::turn_recorder) async fn fresh_pinned_context(
+impl FixtureRecorder {
+    pub(super) async fn fresh_pinned_context(
         &self,
-        fenced: &Mutex<FencedTurn>,
         messages: &[RuntimeMessage],
         sources: &[ContextSource],
     ) -> anyhow::Result<Option<crate::runtime::CallContext>> {
-        if fenced.lock().await.pinned.is_none() {
+        if self.state.lock().await.pinned.is_none() {
             return Ok(None);
         }
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
-        let mut state = fenced.lock().await;
+        let session = self.write_session().await?;
+        let mut state = self.state.lock().await;
         state.require_active(&session, &self.attempt).await?;
         let pin = state.pinned.as_mut().context("missing pinned turn")?;
         ensure!(
@@ -99,19 +98,18 @@ impl TurnRecorder {
         Ok(Some(fresh))
     }
 
-    pub(in crate::session::turn_recorder) async fn begin_pinned_tool(
+    pub(super) async fn begin_pinned_tool(
         &self,
-        fenced: &Mutex<FencedTurn>,
         sequence: u64,
         index: usize,
         name: &str,
         args: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        if fenced.lock().await.pinned.is_none() {
+        if self.state.lock().await.pinned.is_none() {
             return Ok(());
         }
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
-        let mut state = fenced.lock().await;
+        let session = self.write_session().await?;
+        let mut state = self.state.lock().await;
         state.require_active(&session, &self.attempt).await?;
         let pin = state.pinned.as_ref().context("missing pinned turn")?;
         ensure!(
@@ -144,7 +142,7 @@ impl TurnRecorder {
 }
 
 #[cfg(all(test, unix))]
-impl TurnRecorder {
+impl FixtureRecorder {
     // Only the still-running in-memory adapter can supply a positive refusal.
     // Never reconstruct a permit from history or an ambiguous transport error.
     pub(in crate::session::turn_recorder) async fn rejected_fixture(
@@ -152,9 +150,9 @@ impl TurnRecorder {
         authorize: bool,
         refuse_commit: bool,
     ) -> anyhow::Result<()> {
-        let session = self.write_session().await.map_err(anyhow::Error::msg)?;
+        let session = self.write_session().await?;
         let db = session.database();
-        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        let mut state = self.state.lock().await;
         ensure!(
             state.next_model == 1 && state.terminal.is_none(),
             "wrong rejection sequence"
@@ -181,7 +179,7 @@ impl TurnRecorder {
 }
 
 #[cfg(all(unix, any(test, feature = "tui-inference-fixture")))]
-impl TurnRecorder {
+impl FixtureRecorder {
     /// Bind the adapter's actual controls to the retained execution before
     /// releasing the serialized request to the in-memory recorder.
     pub(in crate::session::turn_recorder) async fn bind_adapter_fixture(
@@ -195,7 +193,7 @@ impl TurnRecorder {
             resolved, cache, wire,
         )
         .context("serialized request controls")?;
-        let mut state = self.fenced.as_ref().context("not fenced")?.lock().await;
+        let mut state = self.state.lock().await;
         let pin = state.pinned.as_mut().context("missing pin")?;
         ensure!(
             pin.model.is_some() && pin.applied.is_none() && pin.selection.is_none(),
@@ -263,7 +261,7 @@ impl Session {
         entry: SessionEntry,
         display: String,
         cancel: TurnCancel,
-    ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+    ) -> anyhow::Result<(ID, TurnAttempt, FixtureRecorder)> {
         Box::pin(Self::submit_pinned_fixture(
             session,
             agent,
@@ -284,7 +282,7 @@ impl Session {
         submission: crate::inference::Submission<
             impl Into<crate::session::conversation::intent::Edit>,
         >,
-    ) -> anyhow::Result<(ID, TurnAttempt, TurnRecorder)> {
+    ) -> anyhow::Result<(ID, TurnAttempt, FixtureRecorder)> {
         use crate::{inference::Submission, session::conversation::intent};
         ensure!(
             entry.sender != display,
@@ -354,17 +352,12 @@ impl Session {
         drop(staged);
         let entry = exec.txn.commit().await?;
         drop(guard);
-        let mut recorder = Self::turn_recorder(
-            session,
-            &attempt,
-            TurnCallIdentity {
-                agent: display,
-                requested_model: String::new(),
-                execution_id: Some(accepted.branch.clone()),
-            },
-            Default::default(),
-        );
-        recorder.fenced = Some(Mutex::new(FencedTurn {
+        let identity = TurnCallIdentity {
+            agent: display,
+            requested_model: String::new(),
+            execution_id: Some(accepted.branch.clone()),
+        };
+        let state = FencedTurn {
             legacy: None,
             pinned: Some(PinnedTurn {
                 agent,
@@ -392,7 +385,8 @@ impl Session {
             fail: None,
             #[cfg(any(test, feature = "tui-path-fixture"))]
             path_permit: None,
-        }));
+        };
+        let recorder = FixtureRecorder::new(session, attempt.clone(), identity, state);
         Ok((entry, attempt, recorder))
     }
 }

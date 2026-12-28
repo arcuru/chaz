@@ -90,7 +90,7 @@ async fn start(
     id: Uuid,
     selection: &PathSelection,
     text: &str,
-) -> Arc<TurnRecorder> {
+) -> Arc<FixtureRecorder> {
     match Box::pin(writer.submit(id, selection, message("user", text), TurnCancel::new()))
         .await
         .unwrap()
@@ -151,7 +151,7 @@ async fn setup() -> (PathWriter, Fixture, ConversationPathId) {
     (writer, fx, root)
 }
 
-async fn finish(fx: &Fixture, recorder: &Arc<TurnRecorder>, expected: &str) {
+async fn finish(fx: &Fixture, recorder: &Arc<FixtureRecorder>, expected: &str) {
     let body = Box::pin(fx.run_with(recorder, &fx.input, None))
         .await
         .unwrap()

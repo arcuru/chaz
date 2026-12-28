@@ -289,7 +289,7 @@ pub(super) async fn submit_probe(
     db: &Database,
     agent: &AgentDb,
     x: &Installation,
-) -> anyhow::Result<(ID, TurnRecorder)> {
+) -> anyhow::Result<(ID, FixtureRecorder)> {
     let writer = Box::pin(x.fixture_writer(db)).await?;
     let (input, _, recorder) = Box::pin(Session::submit_pinned_fixture(
         session(&writer).await,
@@ -459,7 +459,7 @@ pub(super) async fn assert_dispatch_refused(
     agent: &AgentDb,
     x: &Installation,
     input: &ID,
-    recorder: &TurnRecorder,
+    recorder: &FixtureRecorder,
     reason: &str,
 ) -> anyhow::Result<()> {
     let session_cut = db.snapshot().await?;

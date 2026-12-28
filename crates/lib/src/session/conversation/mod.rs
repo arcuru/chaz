@@ -13,6 +13,11 @@ pub(super) mod settings;
 mod turn;
 mod view;
 
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(super) mod staging;
 #[cfg(test)]
 mod tests;
@@ -267,6 +272,11 @@ impl ConversationRead {
 
     /// Context for one pinned Agent: other Agents' executions appear only as
     /// their named publications, never as this Agent's own turns.
+    #[cfg(any(
+        test,
+        feature = "tui-path-fixture",
+        all(feature = "tui-inference-fixture", unix)
+    ))]
     pub(super) fn context_for(&self, agent: &str) -> Result<SessionContextView> {
         if !self.pinned_executions {
             return Err(ConversationError::Unsupported(
@@ -281,6 +291,11 @@ impl ConversationRead {
     }
 
     /// Operation ID → Agent DB ID, through each accepted input's own pin.
+    #[cfg(any(
+        test,
+        feature = "tui-path-fixture",
+        all(feature = "tui-inference-fixture", unix)
+    ))]
     fn authors(&self) -> BTreeMap<&str, &str> {
         let branches: BTreeMap<_, _> = self
             .provenance
