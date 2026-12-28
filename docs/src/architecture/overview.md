@@ -265,7 +265,7 @@ crates/lib/src/
     extensions.rs      /extensions list|add|remove (session/agent scope split)
   extension/           Extension framework (declaration + per-scope instance model)
     mod.rs             Extension trait, ExtensionHub, HookKind, install_all, dispatch, activation log
-    instance.rs        ExtensionInstance trait, Scope, ScopeCtx, PeerHandles, CapResolver
+    instance.rs        ExtensionInstance trait, Scope, ScopeCtx, PeerHandles
     caps.rs            CapabilityKind, CapabilityRequest, cap traits (Messenger, MemoryAccess, …)
     agent_state.rs     AgentStateAdmin cap + ScopedAgentStateAdmin
     manifest.rs        ExtensionManifest + validation

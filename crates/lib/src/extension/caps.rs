@@ -5,8 +5,8 @@
 
 //! Extension capability surface.
 //!
-//! Capabilities are the typed contract by which extensions consume host
-//! services and each other's services. Input and output types are plain
+//! Capabilities describe host services and typed extension endpoints.
+//! Input and output types are plain
 //! data, so the same trait shapes are reusable across in-process
 //! extensions (today) and sandboxed extensions (WASM / subprocess, future).
 //!
@@ -26,9 +26,9 @@
 //!   [`PromptAugmentation`], [`ContextTail`], [`StatusSegment`], and the
 //!   operator-granted [`crate::extension::projection::ContextProjector`]. An
 //!   extension publishes an impl from the matching
-//!   [`crate::extension::instance::ExtensionInstance`]
-//!   endpoint; consumers resolve them at turn time through the
-//!   [`crate::extension::instance::CapResolver`].
+//!   [`crate::extension::instance::ExtensionInstance`] endpoint. The host
+//!   calls the live context and status providers through their own dispatch
+//!   paths. It does not dispatch the memory or messaging service endpoints.
 //!
 //! # Output families: presentation vs context
 //!

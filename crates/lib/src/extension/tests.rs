@@ -1752,37 +1752,6 @@ async fn dispatch_routine_handler_error_propagates() {
     assert!(err.to_string().contains("simulated"), "got: {err}");
 }
 
-/// Publishes an undeclared Messenger endpoint to exercise instance-based
-/// resolution independently of operator-granted context capabilities.
-fn instance_messenger_ext() -> Arc<dyn Extension> {
-    struct NoopMessenger;
-    impl caps::Messenger for NoopMessenger {
-        fn send<'a>(
-            &'a self,
-            _target: String,
-            _body: caps::MessageBody,
-        ) -> caps::CapFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-    Arc::new(TestExt::new("inst-messenger").messenger(Arc::new(NoopMessenger)))
-}
-
-#[tokio::test]
-async fn cap_resolver_walks_instance_published_caps() {
-    let mut hub = test_hub().await;
-    hub.install_all(vec![instance_messenger_ext()])
-        .await
-        .unwrap();
-
-    let resolver = hub.cap_resolver_for_turn(None, None).await;
-    use instance::CapResolver as _;
-    assert!(
-        resolver.messenger().is_some(),
-        "HubCapResolver should expose an instance-published Messenger"
-    );
-}
-
 #[tokio::test]
 async fn install_all_validates_manifests_before_instantiation() {
     // Manifest with empty name — should reject before any

@@ -14,13 +14,12 @@
 //! (`ExtensionHub::install_all`): non-empty name, no host-only kinds in
 //! `provides_capabilities`, no duplicate entries, no contradictory
 //! required/requested overlap. The declarations are otherwise
-//! descriptive metadata today — runtime cap resolution happens through
-//! the instance model ([`crate::extension::instance::ExtensionInstance`]
-//! endpoints + [`crate::extension::instance::CapResolver`]), not by
-//! consuming the manifest. The declarations are the contract the WASM
-//! host-import boundary will bind against.
+//! descriptive metadata for required and requested capabilities: they
+//! do not resolve providers or grant access. Live context dispatch uses
+//! typed [`crate::extension::instance::ExtensionInstance`] endpoints;
+//! some of those paths also check the declared provided capability.
 //!
-//! See `chaz/src/extension/caps.rs` for the cap kinds and trait shapes.
+//! See [`super::caps`] for the cap kinds and trait shapes.
 
 use crate::extension::caps::{CapabilityKind, CapabilityRequest};
 use crate::extension::{ExtensionRef, HookKind};

@@ -1,37 +1,11 @@
-//! Extension lifecycle types — scope, instantiation context, instance trait,
-//! turn-time cap resolver.
+//! Extension lifecycle types: scope, instantiation context, and instance trait.
 //!
 //! Extensions are instantiable at a declared [`Scope`]. The host fires
 //! lifecycle events (peer up / session opened / agent loaded), each
-//! event constructs the instances for that scope, and the per-turn
-//! dispatch composes the live set:
-//!
-//!   `instances_for_turn(agent, session) = global ∪ agent ∪ session`
-//!
-//! Each instance publishes its tools / commands / hook handlers / cap
-//! impls through typed endpoints on [`ExtensionInstance`]. A Global
-//! instance is drained at `install_all`; per-session/per-agent
-//! instances are built lazily at their lifecycle event.
-//!
-//! The trait surface is deliberately the shape the WASM component model
-//! will reach for later: a typed instance with typed endpoints, no
-//! ambient global state. Each cap / hook becomes one optional endpoint
-//! the host invokes at a known moment, with a [`TurnCtx`] that carries
-//! the [`CapResolver`] so providers and consumers can find each other
-//! at call time rather than at install time.
-//!
-//! Dispatch resolves extension-providable caps through a per-turn
-//! [`HubCapResolver`](crate::extension::HubCapResolver) that walks the
-//! live instance set (see [`CapResolver`]). The routine-fire path uses
-//! it for [`Messenger`] / [`MemoryAccess`].
-//!
-//! `TurnCtx` still has no production consumer — instance endpoints
-//! today take no args, so the hub never needs to thread a turn
-//! context through them. It stays in the trait surface as the
-//! contract for the next step (endpoints that need to look up other
-//! caps mid-call), gated behind the dead-code allow until then.
-
-#![allow(dead_code)]
+//! event constructs or makes available the instances for that scope.
+//! The hub drains Global tools, commands, hooks, and routine handlers
+//! at install time. Context assembly consults typed endpoints on live
+//! instances, with scope and activation rules specific to each path.
 
 use crate::extension::ExtensionCommand;
 use crate::extension::caps::{
@@ -45,7 +19,6 @@ use crate::extension::manifest::ExtensionManifest;
 use crate::extension::projection::ContextProjector;
 use crate::tool::{Tool, ToolRegistry};
 use eidetica::Database;
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -95,7 +68,7 @@ pub struct PeerHandles {
     /// Operator-configured `agent_state` allowlist, keyed by extension
     /// name. Mirrors the field on the hub — instances that build a
     /// `ScopedAgentStateAdmin` apply this map themselves rather than
-    /// going through hub-side cap resolution.
+    /// using the hub's agent-state accessor.
     pub agent_state_allowlist: HashMap<String, Vec<String>>,
     /// Shared `ToolRegistry` used by extensions (e.g., MCP) that register
     /// tools asynchronously after the critical-path build is complete.
@@ -149,14 +122,9 @@ impl ScopeCtx<'_> {
 /// optional endpoint corresponds to one cap or hook moment; an instance
 /// overrides only the endpoints it actually provides.
 ///
-/// Tools, commands, hook handlers, and cap impls all flow through this
-/// one shape. The host composes the live instance set at turn time and
-/// invokes the relevant endpoint on each one.
-///
 /// The defaults are deliberately empty so an extension that contributes
 /// nothing at a given scope can return a no-op instance from
 /// `instantiate` (see [`LegacyInstance`]).
-#[allow(unused_variables)]
 pub trait ExtensionInstance: Send + Sync + 'static {
     fn manifest(&self) -> &ExtensionManifest;
 
@@ -202,11 +170,12 @@ pub trait ExtensionInstance: Send + Sync + 'static {
         None
     }
 
-    // ── Extension-to-extension service endpoints ───────────────────
-
+    /// Memory service endpoint; no runtime dispatch path calls it.
     fn memory_access(&self) -> Option<Arc<dyn MemoryAccess>> {
         None
     }
+
+    /// Messaging service endpoint; bridge routing does not use it.
     fn messenger(&self) -> Option<Arc<dyn Messenger>> {
         None
     }
@@ -273,55 +242,6 @@ pub trait ExtensionInstance: Send + Sync + 'static {
     fn routine_handler(&self) -> Option<Arc<dyn RoutineHandler>> {
         None
     }
-
-    // ── Extension-defined caps (TypeId-keyed) ──────────────────────
-
-    /// Custom cap published under a `TypeId` key. Returns
-    /// `Some(Arc<dyn Any + Send + Sync>)` that the caller downcasts to
-    /// the concrete trait object. See [`CapResolver::get`].
-    ///
-    /// Use this for extension-defined services that don't fit the
-    /// well-known cap set (e.g. a deployment-internal `BrainQuery` cap
-    /// shared between brain-indexing and skill extensions).
-    fn extension_cap(&self, type_id: std::any::TypeId) -> Option<Arc<dyn Any + Send + Sync>> {
-        let _ = type_id;
-        None
-    }
-}
-
-/// What an endpoint sees when the host calls it. Carries the active
-/// agent / session identifiers plus the resolver that lets the
-/// endpoint look up other extensions' caps without holding references
-/// across the install boundary.
-pub struct TurnCtx<'a> {
-    pub agent_name: &'a str,
-    pub session_db_id: &'a str,
-    pub caps: &'a dyn CapResolver,
-}
-
-/// Cap lookup service available to endpoints at call time. The host
-/// composes the live instance set for the current (agent, session)
-/// pair and answers each accessor by walking it in
-/// `session > agent > global` precedence — per-session overrides
-/// per-agent overrides global.
-///
-/// Named accessors cover the well-known caps. For extension-defined
-/// caps, see [`Self::extension_cap_by_id`] — the dyn-compatible
-/// escape hatch. A typed `get::<T>()` wrapper is deferred until we
-/// have a real consumer that informs the right downcast shape
-/// (handle wrapper vs `Arc<dyn TheirTrait>` vs other).
-pub trait CapResolver: Send + Sync {
-    fn memory(&self) -> Option<Arc<dyn MemoryAccess>>;
-    fn messenger(&self) -> Option<Arc<dyn Messenger>>;
-    fn context_tail(&self) -> Option<Arc<dyn ContextTail>>;
-    fn prompt_augmentation(&self) -> Option<Arc<dyn PromptAugmentation>>;
-
-    /// Walk live instances asking each for an extension-defined cap
-    /// keyed by `TypeId`. The stored value's concrete type is a
-    /// contract between provider and consumer — typically a
-    /// `BrainQueryHandle(Arc<dyn BrainQuery>)` newtype that the
-    /// consumer downcasts.
-    fn extension_cap_by_id(&self, type_id: std::any::TypeId) -> Option<Arc<dyn Any + Send + Sync>>;
 }
 
 /// Boxed-future return type for [`crate::extension::Extension::instantiate`].

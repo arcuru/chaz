@@ -1,6 +1,6 @@
 //! Memory extension — native memory, bank and session excerpt tools,
 //! plus autonomous memory recall ("auto-recall") via [`ContextTail`] and a
-//! [`MemoryAccess`] cap impl for other extensions.
+//! [`MemoryAccess`] service endpoint (not dispatched at runtime).
 //!
 //! The extension manages named memory banks and legacy self memory.
 //! All storage is eidetica.
@@ -161,12 +161,8 @@ impl Extension for MemoryExtension {
     //
     // Memory lives at two scopes:
     // - Global   → memory and session excerpt tools,
-    //              the `/memory` slash command, and the `MemoryAccess`
-    //              cap published to other extensions through the
-    //              `MemoryGlobalInstance::memory_access` endpoint.
-    //              Consumers resolve it through
-    //              `ExtensionHub::cap_resolver_for_turn`; no extension
-    //              consumes it yet (the forward resolution path).
+    //              the `/memory` slash command, and the unwired
+    //              `MemoryAccess` endpoint.
     // - PerSession → `ContextTail` for auto-recall; reads
     //                `extension_settings_v2["memory"]["attached_banks"]`
     //                at instantiate time and caches it on the instance.
@@ -231,10 +227,8 @@ impl Extension for MemoryExtension {
 
 // ── Global instance ──────────────────────────────────────────────────
 //
-// Publishes tools, the `/memory` command, and the `MemoryAccess` cap.
-// The `MemoryAccess` here is the same impl `build_providers()` puts
-// into the cap_registry — kept in both places during the migration
-// window. Task #28's CapResolver will retire the cap_registry path.
+// Publishes tools, the `/memory` command, and the `MemoryAccess` endpoint.
+// The tools and command do not use that endpoint.
 
 struct MemoryGlobalInstance {
     manifest: ExtensionManifest,
