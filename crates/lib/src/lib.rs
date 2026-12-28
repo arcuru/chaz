@@ -53,7 +53,6 @@ pub mod tool_host;
 pub mod tools;
 pub mod types;
 pub mod util;
-pub mod wasm_host;
 
 #[cfg(test)]
 pub mod test_support;
