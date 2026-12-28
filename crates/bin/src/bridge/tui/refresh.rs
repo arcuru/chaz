@@ -48,6 +48,7 @@ pub(super) struct TabLive {
     pub(super) snapshot_overdue: bool,
     pub(super) rebind_needed: bool,
     pub(super) unbound: bool,
+    /// Most recent rebind admission in this binding generation.
     pub(super) rebind_ticket: Option<u64>,
     pub(super) rebind_task: Option<supervised::Task<()>>,
     pub(super) binding_error: Option<String>,
@@ -888,7 +889,7 @@ mod tests {
             extension::{ExtensionOutput, write_extension_outputs},
         };
         use eidetica::service::ServiceServer;
-        use std::collections::BTreeMap;
+        use std::{collections::BTreeMap, time::Duration};
         use tokio::sync::watch;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("fixture.sock");
@@ -932,6 +933,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut peers = Vec::new();
+        for content in ["B", "C"] {
+            let db = user
+                .create_database(eidetica::crdt::Doc::new(), &key)
+                .await
+                .unwrap();
+            let id = chaz_core::types::ConversationId(db.root_id().to_string());
+            let mut session = Session::new(id, db.clone()).await;
+            session.add_entry(message(content)).await.unwrap();
+            peers.push(db.root_id().clone());
+        }
         let service = ServiceServer::bind(owner.clone(), &socket).await.unwrap();
         let (shutdown, receiver) = watch::channel(());
         let task = tokio::spawn(service.run(receiver));
@@ -948,6 +960,10 @@ mod tests {
             .unwrap();
         let remote = client.user.open_database(&id).await.unwrap();
         let mut app = App::new(HashSet::new(), tab(&id.to_string(), remote));
+        for peer in peers {
+            let remote = client.user.open_database(&peer).await.unwrap();
+            app.tabs.push(tab(&peer.to_string(), remote));
+        }
         fixture_reload(&mut app, resolved).await;
         assert_eq!(app.active().entries.len(), 1);
         assert_eq!(app.active().session_name.as_deref(), Some("last-good-name"));
@@ -1019,27 +1035,29 @@ mod tests {
         let backend = BackendManager::new(&None, built.secret_store.clone());
         let (binding_tx, mut binding_rx) = mpsc::channel(8);
         reconnect::connected(&mut app);
-        reconnect::request_tabs(
-            &mut app,
-            &built.server,
-            &backend,
-            &approval_tx,
-            &notify_tx,
-            &binding_tx,
-        );
-        let reconnect::ResultMessage::Tab { ticket, reopened } = binding_rx.recv().await.unwrap()
-        else {
-            panic!("expected active tab binding");
+        let request = |app: &mut App| {
+            reconnect::request_tabs(
+                app,
+                &built.server,
+                &backend,
+                &approval_tx,
+                &notify_tx,
+                &binding_tx,
+            );
         };
-        reconnect::apply_retry(&mut app, ticket, *reopened);
-        assert!(
-            load_active_turns(&app.active().session_db).await.is_ok(),
-            "partial hydration failure retained the dead DB handle"
-        );
-        assert_eq!(app.active().entries[0].content, "last-good-transcript");
-        assert_eq!(app.active().live.status_segments, ["last-good-status"]);
+        let receive = async |rx: &mut mpsc::Receiver<_>| {
+            let reconnect::ResultMessage::Tab { ticket, reopened } =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("tab binding did not complete")
+                    .unwrap()
+            else {
+                panic!("expected tab binding");
+            };
+            (ticket, *reopened)
+        };
         let project = async |app: &mut App| {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
                 while !presentation::apply_latest(app, |app, idx| {
                     derive_fixture(&mut app.tabs[idx], resolved);
                 }) {
@@ -1049,9 +1067,75 @@ mod tests {
             .await
             .expect("reconnected projection");
         };
+        let malformed = chaz_core::session::try_read_meta_from_db(&db)
+            .await
+            .unwrap_err()
+            .to_string();
+        let mut admissions = Vec::new();
+        for _ in 0..3 {
+            request(&mut app);
+            assert_eq!(
+                app.tabs
+                    .iter()
+                    .filter(|t| t.live.rebind_task.is_some())
+                    .count(),
+                1
+            );
+            let (ticket, reopened) = receive(&mut binding_rx).await;
+            let idx = app.tab_index_for(&reopened.id).unwrap();
+            let label = ["A", "B", "C"][idx];
+            admissions.push(label);
+            assert!(reconnect::apply_retry(&mut app, ticket, reopened).is_some());
+            let tab = &app.tabs[idx];
+            assert!(tab.live.observation.is_some() && !tab.live.rebind_needed);
+            assert!(tab.live.binding_error.is_none());
+            assert!(
+                load_active_turns(&tab.session_db).await.is_ok(),
+                "retained the dead DB handle"
+            );
+            // Wait for the real watch to finish and publish before the next tick.
+            project(&mut app).await;
+            let tab = &app.tabs[idx];
+            assert!(!tab.live.pending(), "{label}'s watch is still running");
+            if idx == 0 {
+                assert_eq!(tab.live.error.as_deref(), Some(malformed.as_str()));
+                assert_eq!(tab.entries[0].content, "last-good-transcript");
+                assert_eq!(tab.session_name.as_deref(), Some("last-good-name"));
+                assert_eq!(tab.live.status_segments, ["last-good-status"]);
+                println!("A rebound, then its watch failed and cleared pending: {malformed}");
+            } else {
+                assert!(tab.live.error.is_none(), "{label}: {:?}", tab.live.error);
+                assert_eq!(tab.entries[0].content, label);
+            }
+        }
+        assert_eq!(admissions, ["A", "B", "C"], "first three free admissions");
+        println!("WATCH FAILURE ADMISSIONS: {admissions:?}");
+
+        // A completed failure can retry, but an in-progress read must not
+        // schedule another bind even while the previous error is visible.
+        let held_reads = notify_tx.hold_reads().await;
+        request(&mut app);
+        let (ticket, reopened) = receive(&mut binding_rx).await;
+        assert_eq!(reopened.id, id.to_string());
+        assert!(reconnect::apply_retry(&mut app, ticket, reopened).is_some());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.active().live.snapshot_started().is_none() {
+                wake.notified().await;
+            }
+        })
+        .await
+        .expect("held read did not start");
+        assert_eq!(app.active().live.error.as_deref(), Some(malformed.as_str()));
+        let last_ticket = app.refresh_ticket;
+        request(&mut app);
+        assert_eq!(
+            app.refresh_ticket, last_ticket,
+            "pending watch admitted a duplicate bind"
+        );
+        drop(held_reads);
         project(&mut app).await;
-        assert_eq!(app.active().entries[0].content, "last-good-transcript");
-        assert!(app.active().live.error.is_some());
+        assert_eq!(app.active().live.error.as_deref(), Some(malformed.as_str()));
+
         db.with_transaction(|txn| async move {
             txn.get_store::<eidetica::store::DocStore>("meta")
                 .await?
@@ -1079,26 +1163,9 @@ mod tests {
             !app.operations.is_pending(),
             "unbound tab admitted a write against dead DB"
         );
-        reconnect::request_tabs(
-            &mut app,
-            &built.server,
-            &backend,
-            &approval_tx,
-            &notify_tx,
-            &binding_tx,
-        );
-        reconnect::request_tabs(
-            &mut app,
-            &built.server,
-            &backend,
-            &approval_tx,
-            &notify_tx,
-            &binding_tx,
-        );
-        let reconnect::ResultMessage::Tab { ticket, reopened } = binding_rx.recv().await.unwrap()
-        else {
-            panic!("expected per-tab retry")
-        };
+        request(&mut app);
+        request(&mut app);
+        let (ticket, reopened) = receive(&mut binding_rx).await;
         let stale = reconnect::Reopened {
             id: id.to_string(),
             incarnation: app.active().live.incarnation,
@@ -1109,7 +1176,7 @@ mod tests {
             app.active().live.rebind_task.is_some(),
             "stale completion dropped replacement binding"
         );
-        reconnect::apply_retry(&mut app, ticket, *reopened);
+        reconnect::apply_retry(&mut app, ticket, reopened);
         assert!(!app.active().live.rebind_needed);
         assert!(app.active().live.observation.is_some());
         assert!(
@@ -1136,6 +1203,50 @@ mod tests {
         println!(
             "REFRESH ERROR CONTRACT: PASS; last-good data retained and existing tab recovered"
         );
+        // Control: a real open failure already yields to never-tried tabs.
+        // Leave both good completions queued to exercise the two-slot cap.
+        let missing = "missing-fixture-session";
+        let mut open_failure = App::new(HashSet::new(), tab(missing, db));
+        open_failure.tabs.extend(
+            app.tabs[1..]
+                .iter()
+                .map(|t| tab(&t.session_db_id, t.session_db.clone())),
+        );
+        reconnect::disconnect(&mut open_failure, "fixture reset");
+        reconnect::connected(&mut open_failure);
+        request(&mut open_failure);
+        let (ticket, reopened) = receive(&mut binding_rx).await;
+        assert_eq!(reopened.id, missing);
+        assert!(reopened.result.is_err());
+        assert!(reconnect::apply_retry(&mut open_failure, ticket, reopened).is_none());
+        assert!(open_failure.active().live.binding_error.is_some());
+        assert!(open_failure.active().live.rebind_needed);
+        request(&mut open_failure);
+        assert!(open_failure.tabs[1].live.rebind_task.is_some());
+        request(&mut open_failure);
+        assert!(open_failure.tabs[2].live.rebind_task.is_some());
+        let last_ticket = open_failure.refresh_ticket;
+        request(&mut open_failure);
+        assert_eq!(
+            open_failure.refresh_ticket, last_ticket,
+            "exceeded two bind slots"
+        );
+        let queued = [
+            receive(&mut binding_rx).await,
+            receive(&mut binding_rx).await,
+        ];
+        reconnect::disconnect(&mut open_failure, "fixture generation retired");
+        reconnect::connected(&mut open_failure);
+        for (ticket, reopened) in queued {
+            assert!(reopened.result.is_ok());
+            assert!(reconnect::apply_retry(&mut open_failure, ticket, reopened).is_none());
+        }
+        assert!(open_failure.tabs.iter().all(|t| t.live.unbound
+            && t.live.rebind_ticket.is_none()
+            && t.live.observation.is_none()));
+        drop(open_failure);
+        drop(app);
+        notify_tx.drain().await;
         built.shutdown().await;
         drop(shutdown);
         task.await.unwrap().unwrap();

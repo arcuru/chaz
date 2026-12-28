@@ -369,8 +369,8 @@ pub(super) fn apply_retry(app: &mut App, ticket: u64, reopened: Reopened) -> Opt
     if was_unbound && let Some(id) = &bound {
         tracing::debug!(session = %id, "TUI session tab rebound");
     }
-    if app.tabs[i].live.rebind_needed {
-        app.tabs[i].live.rebind_ticket = Some(ticket);
-    }
+    // Even a successful bind can fail its next watched read. Keep its place
+    // behind never-tried or older tabs; cancel_reads still retires the task.
+    app.tabs[i].live.rebind_ticket = Some(ticket);
     bound
 }
