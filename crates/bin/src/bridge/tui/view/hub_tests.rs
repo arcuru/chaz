@@ -1261,7 +1261,7 @@ async fn worker_parent_observer_rebind_never_installs_an_ordinary_session_watche
 }
 
 #[tokio::test]
-async fn worker_inspector_navigation_errors_and_unavailable_anchor_are_visible() {
+async fn worker_inspector_navigation_errors_are_visible() {
     let (_instance, server, backend, mut app) = fixture().await;
     app.active_mut().live.worker_observer = true;
     app.operations.notice = Some("navigation denied; read failed; cached data retained".into());
@@ -1269,12 +1269,5 @@ async fn worker_inspector_navigation_errors_and_unavailable_anchor_are_visible()
     assert!(
         screen.contains("navigation denied"),
         "operation indicator must show current refusal: {screen}"
-    );
-    app.operations.notice = None;
-    app.active_mut().live.input_feedback = "Parent opened; exact spawning item unavailable".into();
-    let screen = frame(&mut app, &server, &backend, 140, 24);
-    assert!(
-        screen.contains("exact spawning item unavailable"),
-        "fallback navigation feedback is hidden: {screen}"
     );
 }

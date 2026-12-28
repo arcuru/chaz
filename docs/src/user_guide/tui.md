@@ -1042,8 +1042,9 @@ there is no descendant roll-up.
 
 Inspection never invokes a template, registers an executor, attaches an Agent or
 submits a Directive, even in an executor-capable TUI. Returning to an already open
-parent preserves its draft and expansion. A parent opened by navigation is also
-inspection-only; navigation does not acquire execution authority.
+parent keeps its draft and reveals the spawning call in that tab's transcript.
+A parent opened by navigation is inspection-only; navigation does not acquire
+execution authority.
 The inspector accepts only the local `/parent`, `/workers` and `/sessions`
 navigation commands, not messages or execution commands.
 
@@ -1094,7 +1095,9 @@ report unavailable instead.
    The full transcript opens with `Worker transcript · inspection only`.
    Read the submitted Directive and tool activity; normal scrolling and copy work.
    There is no message composer. `/parent` or `Alt+P` returns to the exact parent
-   call, without losing an existing parent's draft.
+   call, without losing an existing parent's draft. If the parent is verified
+   but the call isn't in its displayed transcript, the parent opens without a
+   jump and shows `Parent opened; exact spawning item unavailable`.
 
 3. After the child completes, the parent summary shows `Open child · completed`
    and its result preview. A daemon restart does not remove the transcript or

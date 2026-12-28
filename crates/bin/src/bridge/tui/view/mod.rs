@@ -969,14 +969,27 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
 
     let active_tab = app.active_tab;
     let (debug_mode, expand_all) = (app.debug_mode, app.tabs[active_tab].expand_all);
-    refresh_transcript(
-        &mut app.tabs[active_tab],
-        &app.agent_names,
-        debug_mode,
-        expand_all,
-        inner_width,
-    );
-    let jump_call = app.active_mut().live.jump_call.take();
+    let tab = &mut app.tabs[active_tab];
+    let worker_call = tab.live.jump_worker_call.take();
+    let worker_index = worker_call.as_ref().and_then(|call| {
+        let index = tab
+            .live
+            .tool_activity
+            .items
+            .iter()
+            .position(|item| item.key.matches_worker(call))?;
+        let run = &tab.live.tool_activity.items[index].key.run;
+        let changed = if expand_all {
+            tab.live.expanded_runs.remove(run)
+        } else {
+            tab.live.expanded_runs.insert(run.clone())
+        };
+        if changed {
+            tab.touch_transcript();
+        }
+        Some(index)
+    });
+    refresh_transcript(tab, &app.agent_names, debug_mode, expand_all, inner_width);
     let jump_reply = app.active_mut().live.jump_reply.take();
     let tab = app.active();
     let activity = tab
@@ -1088,21 +1101,15 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     {
         scroll_offset = max_scroll.saturating_sub(*offset).min(u16::MAX as usize) as u16;
     }
-    if let Some(call) = jump_call
-        && let Some(index) = tab
-            .live
-            .tool_activity
-            .items
-            .iter()
-            .position(|i| i.key == call)
-        && let Some((line, _)) = cache
+    let worker_scroll = worker_index.and_then(|index| {
+        let (line, _) = cache
             .clicks
             .iter()
-            .find(|(_, target)| matches!(target, ClickTarget::ToggleToolItem(i) if *i == index))
-    {
-        scroll_offset = max_scroll
-            .saturating_sub(cache.offsets[*line])
-            .min(u16::MAX as usize) as u16;
+            .find(|(_, target)| matches!(target, ClickTarget::ToggleToolItem(i) if *i == index))?;
+        u16::try_from(max_scroll.saturating_sub(cache.offsets[*line])).ok()
+    });
+    if let Some(offset) = worker_scroll {
+        scroll_offset = offset;
     }
     let scroll_offset = (scroll_offset as usize).min(max_scroll) as u16;
     let scroll = max_scroll - scroll_offset as usize;
@@ -1157,8 +1164,13 @@ pub(super) fn ui_chat(f: &mut ratatui::Frame, app: &mut App, ext_segments: &[Str
     } else {
         ""
     };
-    let operation_indicator = app.operations.indicator_with_status(refresh_indicator);
     let _ = tab;
+    if worker_call.is_some() && worker_scroll.is_none() {
+        app.operations
+            .notice
+            .get_or_insert_with(|| "Parent opened; exact spawning item unavailable".into());
+    }
+    let operation_indicator = app.operations.indicator_with_status(refresh_indicator);
     app.tabs[active_tab].scroll_offset = scroll_offset;
     app.click_regions.extend(clicks);
 

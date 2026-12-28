@@ -493,30 +493,12 @@ pub(super) fn navigate(
             .await?;
         if child {
             tab.scroll_offset = u16::MAX; // The staged Directive is the initial child row.
-        } else if let Some(call) = call {
-            tab.live.jump_call = tab
-                .live
-                .tool_activity
-                .items
-                .iter()
-                .find(|i| i.key.matches_worker(&call))
-                .map(|i| i.key.clone());
-            if tab.live.jump_call.is_none() {
-                tab.live.input_feedback = "Parent opened; exact spawning item unavailable".into();
-            }
         }
+        // Keep the verified native identity: an already-open destination
+        // can have a different transcript snapshot from this observer.
+        tab.live.jump_worker_call = call;
         Ok(operations::Effect::WorkerNavigation(Box::new(tab)))
     });
-}
-
-pub(super) fn focus(tab: &mut Tab, call: tool_activity::CallKey) {
-    if tab.expand_all {
-        tab.live.expanded_runs.remove(&call.run);
-    } else {
-        tab.live.expanded_runs.insert(call.run.clone());
-    }
-    tab.live.jump_call = Some(call);
-    tab.touch_transcript();
 }
 
 #[cfg(test)]
