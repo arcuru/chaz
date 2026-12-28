@@ -538,7 +538,7 @@ async fn deferred_startup(server: Arc<Server>) {
         .unwrap(),
         BackendManager::new(&None, secrets),
         false,
-        false,
+        None,
         crate::server::build::McpReadiness::Deferred,
         server.mcp_registry().clone(),
     )

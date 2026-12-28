@@ -153,6 +153,14 @@ for the full rule and an unshare example.
 
 ## Single-shot print mode
 
+`--session` chooses the conversation. The `execution` setting decides who runs
+the prompt. With `execution: executor`, the second command below can run an earlier
+queued prompt in `demo` first. It leaves pending work in `inbox` alone. If the
+Agent in `demo` uses `spawn_agent` to delegate a task, the print process can
+run that job too, subject to the usual checks. Omitting `--session` starts a
+fresh conversation, not a scan for other work.
+See [Who runs a print request?](../architecture/sessions.md#who-runs-a-print-request).
+
 For scripted use or scheduling, run a single prompt and exit with `-p` / `--print`:
 
 ```bash

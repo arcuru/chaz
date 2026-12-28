@@ -472,7 +472,7 @@ mod tests {
                 BuildOptions {
                     config_path: fixture.dir.path().join("config.yaml"),
                     run_routine_engine: false,
-                    run_agent_loop: true,
+                    agent_loop: Some(crate::server::SessionDiscovery::Resident),
                     extra_auto_approved_tools: Vec::new(),
                     mcp_readiness: McpReadiness::AwaitReady,
                     targeted_session: None,

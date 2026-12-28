@@ -27,6 +27,15 @@ use crate::{
     hosted_index, keyed_sync, mcp, routine, security, session, tool, tool_host, tools,
 };
 
+/// Which sessions an agent loop discovers beyond direct registration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionDiscovery {
+    /// Recover eligible catalog and bridge sessions, including after restart.
+    Resident,
+    /// Only follow Agent jobs published by this invocation.
+    LocalJobs,
+}
+
 /// Knobs [`build`] can't infer from [`Config`] — behavior a one-shot CLI run and
 /// a long-lived bridge decide differently.
 pub struct BuildOptions {
@@ -35,13 +44,9 @@ pub struct BuildOptions {
     pub config_path: PathBuf,
     /// Spawn the routine engine (heartbeats + schedulers). Off for one-shot CLI runs.
     pub run_routine_engine: bool,
-    /// Spawn the agent-running `processing_loop`. True for the chaz daemon,
-    /// which runs agents. A standalone (dumb) bridge sets this **false**: it
-    /// proxies inbound messages into session DBs and delivers replies back to
-    /// its transport, but never runs an agent — the daemon watches the
-    /// exposed sessions and runs them. Distinct from `run_routine_engine`,
-    /// which only gates schedulers/heartbeats, not the ReAct message loop.
-    pub run_agent_loop: bool,
+    /// Start the processing loop with this discovery scope. Clients, command
+    /// mode and standalone transport bridges never run agents (`None`).
+    pub agent_loop: Option<SessionDiscovery>,
     /// Tools to add to the auto-approved set on top of `config.security`. The
     /// CLI passes its non-interactive allowlist here so `shell`/`write_file`
     /// work under `--print` where there is no interactive approval.
@@ -69,7 +74,7 @@ impl BuildOptions {
         Self {
             config_path,
             run_routine_engine: executor,
-            run_agent_loop: executor,
+            agent_loop: executor.then_some(SessionDiscovery::Resident),
             extra_auto_approved_tools,
             mcp_readiness,
             targeted_session: (capabilities.ownership()
@@ -92,7 +97,7 @@ impl BuildOptions {
         Self {
             config_path,
             run_routine_engine: false,
-            run_agent_loop: executor && run_agent_loop,
+            agent_loop: (executor && run_agent_loop).then_some(SessionDiscovery::LocalJobs),
             extra_auto_approved_tools,
             mcp_readiness,
             targeted_session: (capabilities.ownership()
@@ -167,7 +172,7 @@ mod build_options_tests {
             Vec::new(),
             McpReadiness::Deferred,
         );
-        assert!(!options.run_agent_loop);
+        assert!(options.agent_loop.is_none());
         assert!(!options.run_routine_engine);
     }
 
@@ -180,7 +185,7 @@ mod build_options_tests {
             Vec::new(),
             McpReadiness::AwaitReady,
         );
-        assert!(!options.run_agent_loop);
+        assert!(options.agent_loop.is_none());
         assert!(!options.run_routine_engine);
     }
 
@@ -198,7 +203,7 @@ mod build_options_tests {
             BuildOptions {
                 config_path: f.dir.path().join("config.yaml"),
                 run_routine_engine: false,
-                run_agent_loop: true,
+                agent_loop: Some(SessionDiscovery::Resident),
                 extra_auto_approved_tools: Vec::new(),
                 mcp_readiness: McpReadiness::Deferred,
                 targeted_session: None,
@@ -278,7 +283,7 @@ eidetica:
             BuildOptions {
                 config_path: PathBuf::from("config.yaml"),
                 run_routine_engine: false,
-                run_agent_loop: true,
+                agent_loop: Some(SessionDiscovery::Resident),
                 extra_auto_approved_tools: Vec::new(),
                 mcp_readiness: McpReadiness::Deferred,
                 targeted_session: None,
@@ -314,7 +319,7 @@ eidetica:
                 config.clone(),
                 backends::BackendManager::new(&None, built.secret_store.clone()),
                 true,
-                false,
+                None,
                 McpReadiness::Deferred,
                 built.server.mcp_registry().clone(),
             )
@@ -332,6 +337,170 @@ eidetica:
             }
         }
         built.shutdown().await;
+    }
+
+    /// `chaz --print --session NAME` targets one session and loads only its
+    /// Agents. A second named session whose latest entry is some other
+    /// Agent's reply is not queued work: adopting it ran a billed turn with
+    /// the default Agent, wrote a stranger's reply into it, and re-armed the
+    /// same misread for the next launch under the other Agent.
+    #[tokio::test]
+    async fn print_discovers_only_its_own_jobs() {
+        use crate::session::{EntryType, Session, SessionEntry};
+        let (instance, mut user) = crate::test_support::fresh_eidetica().await;
+        for name in ["alice", "bob"] {
+            agent_db::ensure_agent_db(&mut user, name).await.unwrap();
+        }
+        let login = || async {
+            instance
+                .login_account("test", "test-password")
+                .await
+                .unwrap()
+        };
+        let oneshot = |print| {
+            BuildOptions::local_oneshot(
+                PathBuf::from("config.yaml"),
+                capabilities(ExecutionRole::Executor),
+                print,
+                Vec::new(),
+                McpReadiness::AwaitReady,
+            )
+        };
+        let mut config: Config = serde_yaml::from_str(
+            r#"
+execution: executor
+default_agents: [bob]
+eidetica:
+  connection: sqlite:///tmp/unused-fixture.db
+  login: { username: test, password: test-password }
+"#,
+        )
+        .unwrap();
+
+        // A previous process left `target` with bob and `done` with alice's
+        // completed reply as its last entry.
+        let seed = build(&mut config, instance.clone(), user, oneshot(false))
+            .await
+            .unwrap();
+        let (target, _) = seed.registry.create_session(Some("cli")).await.unwrap();
+        let bob = seed.server.agent_index().find_by_name("bob").unwrap();
+        seed.registry
+            .set_session_name(&target.0, "target".into())
+            .await
+            .unwrap();
+        seed.registry
+            .attach_agent_to_session(&target.0, &bob)
+            .await
+            .unwrap();
+        let (done, done_db) = seed.registry.create_session(Some("cli")).await.unwrap();
+        let alice = seed.server.agent_index().find_by_name("alice").unwrap();
+        seed.registry
+            .attach_agent_to_session(&done.0, &alice)
+            .await
+            .unwrap();
+        let mut done_session = Session::new(done.clone(), done_db.clone()).await;
+        done_session
+            .add_entry(SessionEntry {
+                sender: "alice".into(),
+                content: "alice's completed reply".into(),
+                timestamp: chrono::Utc::now(),
+                entry_type: EntryType::Message,
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        // Even a pending job of the same parent from an earlier invocation
+        // belongs to resident recovery, not the next print.
+        let pending = seed
+            .server
+            .submit_agent_job(&target.0, "bob", "old")
+            .await
+            .unwrap();
+        let (queued, queued_db) = seed.registry.create_session(Some("cli")).await.unwrap();
+        seed.registry
+            .attach_agent_to_session(&queued.0, &bob)
+            .await
+            .unwrap();
+        Session::new(queued.clone(), queued_db.clone())
+            .await
+            .add_entry(SessionEntry {
+                sender: "user".into(),
+                content: "hello".into(),
+                timestamp: chrono::Utc::now(),
+                entry_type: EntryType::Message,
+                metadata: None,
+                routing: None,
+            })
+            .await
+            .unwrap();
+        let (_, pending_db) = seed.registry.open_session(&pending).await.unwrap();
+        let mut untouched = Vec::new();
+        for db in [done_db, queued_db, pending_db] {
+            untouched.push((db.clone(), db.snapshot().await.unwrap()));
+        }
+        seed.shutdown().await;
+
+        for name in [Some("target"), None] {
+            let mut opts = oneshot(true);
+            opts.targeted_session = name.map(str::to_owned);
+            let print = build(&mut config, instance.clone(), login().await, opts)
+                .await
+                .unwrap();
+            assert!(print.server.agents().get("bob").is_some());
+            assert_eq!(print.server.agents().get("alice").is_some(), name.is_none());
+            let child = print
+                .server
+                .submit_agent_job(&target.0, "bob", "new")
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !print.server.recovery_ready()
+                    || !print.server.is_watching_session(&child).await
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("print did not adopt its own job");
+            for (db, before) in &untouched {
+                let id = db.root_id().to_string();
+                assert!(!print.server.is_watching_session(&id).await);
+                assert!(print.server.runtime_owner_of(&id).is_none());
+                assert_eq!(&db.snapshot().await.unwrap(), before, "changed {id}");
+            }
+            assert_eq!(
+                print.server.job_status(&pending).await.unwrap().state,
+                crate::session::jobs::JobState::Pending
+            );
+            print.shutdown().await;
+        }
+
+        // A resident executor recovers both kinds of queued work.
+        let full = build(
+            &mut config,
+            instance.clone(),
+            login().await,
+            BuildOptions::local(
+                PathBuf::from("config.yaml"),
+                capabilities(ExecutionRole::Executor),
+                Vec::new(),
+                McpReadiness::Deferred,
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !full.server.is_watching_session(&queued.0).await
+                || !full.server.is_watching_session(&pending).await
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("untargeted executor must adopt the queued prompt");
+        assert!(!full.server.is_watching_session(&done.0).await);
+        full.shutdown().await;
     }
 }
 
@@ -428,7 +597,8 @@ pub async fn build(
     let execution = crate::instance::required_settings(config)?.1;
     crate::config::reject_legacy_agents(config)?;
     let executor_components = execution == crate::config::ExecutionRole::Executor;
-    if !executor_components && (opts.run_agent_loop || opts.run_routine_engine) {
+    let run_agent_loop = opts.agent_loop.is_some();
+    if !executor_components && (run_agent_loop || opts.run_routine_engine) {
         anyhow::bail!(
             "execution role and runtime options disagree: clients cannot run agents, tools, routines, or schedules"
         );
@@ -712,14 +882,12 @@ pub async fn build(
     }));
 
     // Collect MCP server configs from inline config + directory scanning.
-    let mut mcp_configs: Vec<config::McpServerConfig> = if opts.run_agent_loop {
+    let mut mcp_configs: Vec<config::McpServerConfig> = if run_agent_loop {
         config.mcp_servers.clone().unwrap_or_default()
     } else {
         Vec::new()
     };
-    if opts.run_agent_loop
-        && let Some(dir) = &config.mcp_server_dir
-    {
+    if run_agent_loop && let Some(dir) = &config.mcp_server_dir {
         let dir_path = std::path::Path::new(dir);
         let dir_configs = mcp::load_server_configs_from_dir(dir_path);
         if !dir_configs.is_empty() {
@@ -748,7 +916,7 @@ pub async fn build(
         security: security_ctx.clone(),
         tool_policies: policies.clone(),
     });
-    if opts.run_agent_loop && !mcp_configs.is_empty() {
+    if run_agent_loop && !mcp_configs.is_empty() {
         for config in &mcp_configs {
             extensions.push(Arc::new(extensions::mcp::McpExtension::new(config.clone())));
         }
@@ -818,7 +986,7 @@ pub async fn build(
     let tool_host = std::sync::Arc::new(tool_host::NativeToolHost::new())
         as std::sync::Arc<dyn tool_host::ToolHost>;
 
-    let executor = if opts.run_agent_loop {
+    let executor = if run_agent_loop {
         Some(crate::instance::executor_for_role(execution)?)
     } else {
         None
@@ -842,7 +1010,7 @@ pub async fn build(
     );
     if let Some(binding) = &config.matrix_history {
         anyhow::ensure!(
-            opts.run_agent_loop
+            run_agent_loop
                 && binding.matrix_session().is_some()
                 && !crate::instance::is_service_connection(
                     &crate::instance::required_settings(config)?.0.connection
@@ -956,7 +1124,6 @@ pub async fn build(
         let default_backend = default_backend.clone();
         let deferred_config = config.clone();
         let run_routine_engine = opts.run_routine_engine;
-        let run_agent_loop = opts.run_agent_loop;
         let mcp_readiness = opts.mcp_readiness;
         let mcp_registry = mcp_registry.clone();
         tasks.push(tokio::spawn(async move {
@@ -966,7 +1133,7 @@ pub async fn build(
                 deferred_config,
                 default_backend,
                 run_routine_engine,
-                run_agent_loop,
+                opts.agent_loop,
                 mcp_readiness,
                 mcp_registry,
             )
@@ -1017,7 +1184,7 @@ pub(super) async fn run_deferred_startup(
     config: Config,
     default_backend: backends::BackendManager,
     run_routine_engine: bool,
-    run_agent_loop: bool,
+    discovery: Option<SessionDiscovery>,
     mcp_readiness: McpReadiness,
     mcp_registry: Arc<mcp::McpRegistry>,
 ) {
@@ -1114,11 +1281,12 @@ pub(super) async fn run_deferred_startup(
         }));
     }
 
-    // 4. Watch each hosted agent DB's session registry so the daemon runs the
-    //    agent on sessions a (dumb) bridge created and exposed. Only the
-    //    agent-running peer does this — a bridge sets `run_agent_loop:false`.
-    if run_agent_loop {
-        server.start_resident_session_watcher();
+    // Print registers its conversation directly. Only residents also follow
+    // bridge exposure and recover work published by other invocations.
+    if let Some(scope) = discovery {
+        server.start_resident_session_watcher(scope);
+    }
+    if discovery == Some(SessionDiscovery::Resident) {
         watch_agent_session_registries(server.clone(), registry.clone(), default_backend.clone())
             .await;
     }

@@ -495,6 +495,28 @@ then atomically completes the command and writes the new target attempt.
 `/interrupted` and `/retry <request_id>` expose this path to TUI and command
 clients without granting those clients model or tool authority.
 
+#### Who runs a print request?
+
+```text
+executor -p  --> named or fresh conversation --> process its queue
+                         |
+                         +--> new delegated jobs --> normal job admission
+
+client -p    --> submit and wait --> configured executor runs the prompt
+
+daemon or executor TUI --> discover and recover eligible work across sessions
+```
+
+A standalone print executor registers its conversation directly. It may load
+only that conversation's Agents, so it cannot safely classify the last message
+in another conversation. Even with a full roster, it leaves other sessions and
+pre-existing jobs to resident executors.
+
+Print mode filters catalog discovery to [Agent jobs](#agent-jobs-and-worker-children)
+published by this invocation, including jobs delegated by its children. The
+catalog notification prompts a lookup; the executor still checks the durable
+job and its parent's authority before running it.
+
 ### Durable session commands
 
 `/compact` and `/retry` are typed client-written requests. Their command IDs

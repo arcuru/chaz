@@ -60,7 +60,7 @@ mod runtime_lease;
 mod schedule;
 mod suspended_wait;
 
-pub use build::{BuildOptions, BuiltServer, McpReadiness, build};
+pub use build::{BuildOptions, BuiltServer, McpReadiness, SessionDiscovery, build};
 pub use runtime_lease::{LeaseError, LocalRuntimeLease, OwnerId, RuntimeLease};
 
 enum ServerWait {
@@ -849,7 +849,7 @@ impl Server {
 
         // The agent-running path. `processing_loop` drains `notify_tx` and
         // runs the ReAct loop for any watched session that gets a write. A
-        // standalone bridge sets `run_agent_loop: false` — it proxies and
+        // standalone bridge sets `agent_loop: None` — it proxies and
         // delivers messages but never runs an agent itself; the chaz daemon
         // (a separate peer) watches the exposed sessions and runs them. With
         // the loop unspawned, `notify_rx` is dropped and the `notify_tx`

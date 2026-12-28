@@ -48,7 +48,7 @@ default_agents: [a, b]
         BuildOptions {
             config_path: dir.join("config.yaml"),
             run_routine_engine: false,
-            run_agent_loop: stub_port.is_some(),
+            agent_loop: stub_port.map(|_| chaz_core::server::SessionDiscovery::Resident),
             extra_auto_approved_tools: Vec::new(),
             mcp_readiness: McpReadiness::Deferred,
             targeted_session: None,

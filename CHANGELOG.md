@@ -53,6 +53,10 @@ All notable changes to this project will be documented in this file.
   `chaz-matrix -c FILE settings init`. Top-level filter changes alone don't
   require reseeding. See the [service settings guide](docs/src/user_guide/bridges.md#matrix-service-settings-initialize-once-restart-by-id)
   for exact-root repair and interrupted creation recovery. #333
+- Fixed standalone `chaz -p` running unrelated sessions, sometimes billing a
+  new turn for another Agent's last reply. With or without `--session`, it
+  now runs only the selected conversation and jobs delegated during that
+  invocation. #430
 
 ## [0.3.0](https://github.com/arcuru/chaz/compare/v0.2.0...v0.3.0) - 2024-10-25
 

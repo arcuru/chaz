@@ -203,7 +203,7 @@ impl SessionRegistry {
         //
         // The attacher is not always a peer that can run anything. A standalone
         // bridge attaches every session it creates for an inbound message, and
-        // it runs `run_agent_loop=false`; naming it home meant a bridge-created
+        // it runs no agent loop; naming it home meant a bridge-created
         // session had a home peer that would never take a turn, and no other
         // peer would either, because `is_home_for_agent_ref` matches on exactly
         // this field. Messages arrived, synced, and were never answered.
