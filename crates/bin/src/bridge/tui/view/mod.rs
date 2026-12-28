@@ -2290,8 +2290,12 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
     let inner_h = list_area.height.saturating_sub(2);
 
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(""));
-    // y offset inside inner area — starts at 1 because of the leading blank.
+    lines.push(if app.picker_activity_pending {
+        Line::from(Span::styled("  Checking activity…", theme::dim()))
+    } else {
+        Line::from("")
+    });
+    // y offset inside inner area — starts at 1 after the status line.
     let mut y_off: u16 = 1;
 
     // Virtual "New session" row — always pinned at the top and visually
@@ -2489,9 +2493,9 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
                 format!(
                     " {}{} ",
                     if app.workers_filter.is_some() {
-                        "Workers (parent-filtered)"
+                        "Workers (parent-filtered)".to_owned()
                     } else {
-                        "Sessions"
+                        format!("Sessions · {} [o]", app.picker_order.label())
                     },
                     scroll_indicator(window.first, window.end, app.session_list.len())
                 ),
@@ -2538,19 +2542,24 @@ pub(super) fn ui_picker(f: &mut ratatui::Frame, app: &mut App) {
         } else {
             " · i inspect"
         };
+        let sort = if app.workers_filter.is_none() {
+            " · o sort"
+        } else {
+            ""
+        };
         let width = (chunks[1].width as usize).saturating_sub(operation.chars().count());
         let hint = [
             format!(
-                " ↑↓ select · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
+                " ↑↓ select · Enter open{inspect} · n new{sort} · r rename · s peer settings{back} · Ctrl+K palette · Ctrl+C quit"
             ),
-            format!(" ↑↓ · Enter open{inspect} · n new · r rename · s peer settings{back} · Ctrl+C quit"),
-            format!(" ↑↓ · Enter open{inspect} · n new · r rename · s settings{back}"),
-            format!(" Enter open{inspect} · n new · s settings{back}"),
-            format!(" Enter open{inspect} · n new{back}"),
+            format!(" ↑↓ · Enter open{inspect} · n new{sort} · r rename · s peer settings{back} · Ctrl+C quit"),
+            format!(" ↑↓ · Enter open{inspect} · n new{sort} · r rename · s settings{back}"),
+            format!(" Enter open{inspect} · n new{sort} · s settings{back}"),
+            format!(" Enter open{inspect} · n new{sort}{back}"),
         ]
         .into_iter()
         .find(|hint| hint.chars().count() <= width)
-        .unwrap_or_else(|| format!(" n new{inspect}{back}"));
+        .unwrap_or_else(|| format!(" n new{sort}{inspect}{back}"));
         Paragraph::new(format!("{hint}{operation}")).style(bar)
     };
     f.render_widget(footer, chunks[1]);

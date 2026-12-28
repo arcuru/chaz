@@ -898,7 +898,7 @@ The `/raw` command provides an even more detailed dump: every entry's index, tim
 The session hub is the TUI's home: the list of this peer's sessions plus a pinned **New session** row.
 
 ```text
-+--[ Sessions ]-------------------------------------------+
++--[ Sessions · Newest created [o] ]----------------------+
 |                                                         |
 | > + New session                                         |
 |                                                         |
@@ -907,7 +907,7 @@ The session hub is the TUI's home: the list of this peer's sessions plus a pinne
 |   …3f9a1c0d [matrix] default • 1d ago                   |
 |                                                         |
 +---------------------------------------------------------+
- ↑↓ select · Enter open · i inspect · n new · r rename · s settings
+ ↑↓ select · Enter open · i inspect · n new · o sort · r rename · s settings
 ```
 
 | Key / action        | In the hub                                                                                      |
@@ -916,6 +916,7 @@ The session hub is the TUI's home: the list of this peer's sessions plus a pinne
 | `Enter`, click      | Open the selected session, or create one on **New session** (click selects, second click opens) |
 | `i`                 | Inspect the highlighted saved session without opening it; `Esc` returns to the highlighted row  |
 | `n`                 | Create a session and open it; repeated requests while creation is pending are not accepted      |
+| `o`                 | Toggle the main hub between **Newest created** (default) and **Recently updated**               |
 | `r`                 | Rename the selected session                                                                     |
 | `s` / `Ctrl+S`      | [Peer Settings](#settings); `Esc` there returns to the hub                                      |
 | `Esc`               | Back to the open conversation; stays in the hub when none is open                               |
@@ -936,7 +937,7 @@ A **session** is stored data: its transcript, roster and name live in the peer's
 - **The list is local.** Rows come from this peer's session catalog: TUI sessions, Matrix-attached ones, `spawn_agent` / `spawn_worker` children, and anything synced so far. It is not an inventory of every remote peer. Agent names load only for visible rows; a row shows `…` until then. `*` marks the focused conversation.
 - **A session named `tui` is ordinary.** Earlier versions opened a session named `tui` on every launch. Existing ones stay as they are and appear in the list like any other session.
 
-The list reads registry metadata only: root ID, name, bridge, agent, age and status. It never scans transcripts for counts, previews or costs, and `/costs` scans usage explicitly. The catalog loads in the background, so navigation, New and Peer Settings work while it loads. Its rows are selectable as soon as it is read; [Worker grouping](#a-transcript-is-not-an-execution) settles afterwards. _Loading sessions…_, _No saved sessions yet_ and _Failed to load sessions: … — Ctrl+P retries._ are distinct states; a failure is never shown as an empty list. A failed open or create stays in the hub with the error in the footer until the next key.
+The catalog provides session IDs, aliases, bridge, creation time and status; canonical names and agents get a separate metadata read for visible rows. The list never scans transcripts for counts, previews or costs, and `/costs` scans usage explicitly. The catalog loads in the background, so navigation, New and Peer Settings work while it loads. Its rows are selectable as soon as it is read; [Worker grouping](#a-transcript-is-not-an-execution) settles afterwards. _Loading sessions…_, _No saved sessions yet_ and _Failed to load sessions: … — Ctrl+P retries._ are distinct states; a failure is never shown as an empty list. A failed open or create stays in the hub with the error in the footer until the next key.
 
 Creating a session cancels the hub's historical catalog and row reads before
 starting the write. Those reads stay paused until creation settles, so a slow
@@ -950,6 +951,52 @@ There is no automatic create retry after an uncertain result.
 A repeated `/new` while creation is pending keeps the command in the composer
 rather than submitting it again.
 Cancelling these presentation reads does not resolve backend-wide storage stalls.
+
+### Choosing what comes first in the hub
+
+**Newest created** uses the catalog and makes no activity checks. Press `o`
+to switch to **Recently updated**. The title shows the selected order, and
+`Checking activity…` appears while the hub checks verified content activity
+that this peer can read, once per ordinary active session in the catalog.
+The hub applies the batch together, not row by row. Pressing `o` again stops
+the check and restores creation order immediately. The highlight follows the
+same session even if it moves. **New session** stays pinned, the age shown is
+still time since creation, and Worker children keep their order within each
+parent. The parent-specific **Workers** picker keeps its own order.
+
+Sessions with a readable activity stamp come first, newest stamp first.
+Equal or unknown stamps fall back to newest creation time first, then session
+ID (missing creation times go last within that group). Old sessions and writers
+that don't stamp activity, sessions not fully synced, and reads that fail or
+time out can all have unknown activity. Messages, replies, and recorded tool
+activity advance the order; opening a conversation, renaming it, or changing
+its settings does not. Older writers may leave the last visible stamp unchanged.
+The stamps come from writers' clocks,
+so clock skew can put one session ahead of another even if it was used earlier.
+The hub checks the current activity tips; it doesn't search old history or
+backfill stamps. This is a sorting hint, not a complete activity log.
+
+The order stays selected when you return to the hub or reconnect in the same
+TUI process. A fresh `chaz` starts in **Newest created**. While **Recently
+updated** is selected, the hub checks again on entry, on a catalog replacement,
+or after reconnecting. It does not poll open conversations for activity; new
+content alone may not move a row while the hub stays open.
+
+#### Walkthrough: find an older conversation you used recently
+
+1. In a fresh TUI, visit an older conversation named `work` with stamped content
+   activity. Press `Ctrl+P` then `Enter` to open the hub. Once the rows appear
+   under `Sessions · Newest created [o]`, highlight a newer session named
+   `release` and press `o`. The title changes to `Sessions · Recently updated [o]`.
+2. If `work` has newer known activity than `release`, it moves above `release`
+   when the check finishes. `release` remains highlighted, and `Enter` still
+   opens `release`.
+3. Press `o` to return to **Newest created**. If a check is still running, the
+   hub stops it without moving the highlight to another session.
+4. If `work` has no readable stamp in **Recently updated**, it stays in the creation-time fallback
+   order with other unknown sessions. There is no separate activity error to
+   dismiss. You can still select it by name. After sync catches up, return to
+   the hub with `Ctrl+P` then `Enter` in **Recently updated** to try again.
 
 ### Inspect before opening
 

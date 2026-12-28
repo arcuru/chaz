@@ -155,6 +155,7 @@ backends: []
                 process.expect_screen("Ship Friday", timeout=5)
                 process.send("\x1b[D" * 6)  # cursor before Friday
                 process.open_session_hub()
+                process.expect_screen("Newest created [o]", timeout=5)
                 process.expect_screen('"planning"', timeout=5)
                 process.expect_screen('"release"', timeout=5)
                 # The launch/creation order should not be part of this check.
@@ -162,6 +163,12 @@ backends: []
                                 if '"planning"' in line or '"release"' in line]
                 steps = next(i for i, line in enumerate(session_rows, 1) if '"release"' in line)
                 process.send("\x1b[B" * steps)
+                process.expect_screen('> "release"', timeout=5)
+                process.send("o")
+                process.expect_screen("Recently updated [o]", timeout=5)
+                process.expect_screen('> "release"', timeout=5)
+                process.send("o")
+                process.expect_screen("Newest created [o]", timeout=5)
                 process.expect_screen('> "release"', timeout=5)
                 capture("highlighted-80x24")
                 process.send("i")

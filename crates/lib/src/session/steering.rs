@@ -164,6 +164,7 @@ impl Session {
             InputRefused("executor closed input acceptance")
         );
         inputs.set(&request.id, request.clone()).await?;
+        super::mark_content_in_txn(&txn).await?;
         txn.commit().await?;
         Ok(JobInput {
             request,

@@ -547,6 +547,10 @@ impl TuiBridge {
                                 TuiMode::SessionPicker => {
                                     if key.code == KeyCode::Char('i') && key.modifiers.is_empty() {
                                         session_preview::open(&mut app, server);
+                                    } else if key.code == KeyCode::Char('o')
+                                        && key.modifiers.is_empty()
+                                    {
+                                        components.toggle_picker_order(&mut app, server);
                                     } else if let Some(selected) =
                                         input::handle_picker_key(&mut app, key)
                                     {
@@ -814,7 +818,7 @@ impl TuiBridge {
                     draining_approval = None;
                 }
 
-                components.retire_picker_if_hidden(&app);
+                components.retire_picker_if_hidden(&mut app);
                 input::sync_files(&mut app, false);
 
                 if app.should_quit {

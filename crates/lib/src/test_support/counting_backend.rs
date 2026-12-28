@@ -34,6 +34,7 @@ pub(crate) struct EntryReads(
     Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
     Arc<std::sync::Mutex<Option<String>>>,
     Arc<std::sync::Mutex<Option<PauseAfterPromotion>>>,
+    Arc<AtomicUsize>,
 );
 
 impl EntryReads {
@@ -72,6 +73,11 @@ impl EntryReads {
 
     pub(crate) fn count(&self) -> usize {
         self.0.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)] // This fixture is also included by binary tests.
+    pub(crate) fn historical_traversals(&self) -> usize {
+        self.5.load(Ordering::SeqCst)
     }
 }
 
@@ -163,12 +169,20 @@ impl BackendImpl for Counting {
     async fn store_snapshot(&self, tree: &ID, store: &str) -> eidetica::Result<Snapshot> {
         self.inner.store_snapshot(tree, store).await
     }
+    async fn try_verified_store_boundary(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> eidetica::Result<Option<(Snapshot, Snapshot)>> {
+        self.inner.try_verified_store_boundary(tree, store).await
+    }
     async fn store_snapshot_at(
         &self,
         tree: &ID,
         store: &str,
         snapshot: &Snapshot,
     ) -> eidetica::Result<Snapshot> {
+        self.reads.5.fetch_add(1, Ordering::SeqCst);
         self.inner.store_snapshot_at(tree, store, snapshot).await
     }
     async fn all_roots(&self) -> eidetica::Result<Vec<ID>> {
@@ -183,12 +197,15 @@ impl BackendImpl for Counting {
         self.inner.find_merge_base(tree, store, entry_ids).await
     }
     async fn get_tree(&self, tree: &ID) -> eidetica::Result<Vec<Entry>> {
+        self.reads.5.fetch_add(1, Ordering::SeqCst);
         self.inner.get_tree(tree).await
     }
     async fn get_store(&self, tree: &ID, store: &str) -> eidetica::Result<Vec<Entry>> {
+        self.reads.5.fetch_add(1, Ordering::SeqCst);
         self.inner.get_store(tree, store).await
     }
     async fn get_tree_from_tips(&self, tree: &ID, tips: &[ID]) -> eidetica::Result<Vec<Entry>> {
+        self.reads.5.fetch_add(1, Ordering::SeqCst);
         self.inner.get_tree_from_tips(tree, tips).await
     }
     async fn check_targets_reachable_from(
@@ -207,6 +224,7 @@ impl BackendImpl for Counting {
         store: &str,
         snapshot: &Snapshot,
     ) -> eidetica::Result<Vec<Entry>> {
+        self.reads.5.fetch_add(1, Ordering::SeqCst);
         self.inner.store_at(tree, store, snapshot).await
     }
     async fn get_sorted_store_parents(

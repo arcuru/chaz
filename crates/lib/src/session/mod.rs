@@ -22,7 +22,7 @@ use crate::types::ConversationId;
 
 use chrono::{DateTime, Utc};
 use eidetica::store::{DocStore, Table};
-use eidetica::{Database, Snapshot};
+use eidetica::{Database, Snapshot, Transaction};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
@@ -710,6 +710,33 @@ pub struct Session {
 }
 
 const META_STORE: &str = "meta";
+pub(crate) const CONTENT_RECENCY_STORE: &str = "content_recency";
+const CONTENT_RECENCY_KEY: &str = "marker";
+
+/// Recency derives from the signed Store tips, not from the marker's value.
+async fn mark_content_in_txn(txn: &Transaction) -> anyhow::Result<()> {
+    txn.get_store::<DocStore>(CONTENT_RECENCY_STORE)
+        .await?
+        .set_string(CONTENT_RECENCY_KEY, uuid::Uuid::new_v4().to_string())
+        .await?;
+    Ok(())
+}
+
+fn entry_contributes_content(entry: &SessionEntry) -> bool {
+    match entry.entry_type {
+        EntryType::Message | EntryType::Directive | EntryType::ToolCall | EntryType::ToolResult => {
+            true
+        }
+        EntryType::MatrixObserved | EntryType::MatrixSend => !entry.content.is_empty(),
+        EntryType::BridgeEvent => entry.bridge_event().is_some_and(|event| {
+            matches!(
+                event.role(),
+                Some(BridgeEventRole::Observation | BridgeEventRole::Outbound)
+            ) && !event.body.is_empty()
+        }),
+        _ => false,
+    }
+}
 const TURN_ATTEMPTS_STORE: &str = "turn_attempts";
 const TURN_ACTIVITY_STORE: &str = "turn_activity";
 /// A lost executor heartbeat expires visible activity even after a crash.
@@ -805,6 +832,18 @@ impl TurnTranscriptRecord {
             } if tool_calls.is_empty() => Some(text),
             _ => None,
         }
+    }
+}
+
+fn transcript_contributes_content(record: &TurnTranscriptRecord) -> bool {
+    match &record.message {
+        TurnTranscriptMessage::ToolResult { .. } => true,
+        TurnTranscriptMessage::ModelResponse {
+            content,
+            tool_calls,
+            ..
+        } => content.as_ref().is_some_and(|text| !text.is_empty()) || !tool_calls.is_empty(),
+        _ => false,
     }
 }
 
@@ -1196,6 +1235,9 @@ impl Session {
             .insert(entry.clone())
             .await
             .map_err(|e| anyhow::anyhow!("failed to persist entry to eidetica: {e}"))?;
+        if entry_contributes_content(&entry) {
+            mark_content_in_txn(&txn).await?;
+        }
         txn.commit()
             .await
             .map_err(|e| anyhow::anyhow!("failed to commit to eidetica: {e}"))?;
@@ -1206,12 +1248,13 @@ impl Session {
         Ok(request_id)
     }
 
-    /// Mark a new session as using durable turn requests.
+    /// Initialize durable turn requests and signed commit timestamps on allocation.
     ///
     /// Creation records this before any request is appended. Older sessions
-    /// have no marker and the first executor records their baseline.
+    /// get a turn baseline separately, without enabling timestamps.
     pub async fn initialize_turn_schema(database: &Database) -> anyhow::Result<()> {
         let txn = database.new_transaction().await?;
+        txn.get_settings()?.set_entry_timestamps(true).await?;
         let meta = txn.get_store::<DocStore>(META_STORE).await?;
         meta.set_string(TURN_SCHEMA_KEY, TURN_SCHEMA_VERSION)
             .await?;
@@ -1791,8 +1834,15 @@ impl Session {
         outbound: Option<SessionEntry>,
         transcript: Option<TurnTranscriptRecord>,
     ) -> anyhow::Result<()> {
-        self.complete_turn_attempt_for_branch(attempt, final_entry, outbound, transcript, None)
-            .await
+        self.complete_turn_attempt_for_branch(
+            attempt,
+            final_entry,
+            outbound,
+            transcript,
+            None,
+            false,
+        )
+        .await
     }
 
     /// A job execution branch commits its delivered outcome, the job receipt
@@ -1806,6 +1856,7 @@ impl Session {
         outbound: Option<SessionEntry>,
         transcript: Option<TurnTranscriptRecord>,
         branch: Option<&str>,
+        transcript_already_recorded: bool,
     ) -> anyhow::Result<()> {
         if let Some(send) = outbound.as_ref() {
             if send.bridge_role() != Some(BridgeEventRole::Outbound) {
@@ -1923,6 +1974,10 @@ impl Session {
         }
         let mut committed_entries = Vec::new();
         let has_final = final_entry.is_some();
+        let mut contributes_content = final_entry
+            .iter()
+            .chain(outbound.iter())
+            .any(entry_contributes_content);
         if final_entry.is_some() || outbound.is_some() {
             let entries = txn
                 .get_store::<Table<SessionEntry>>(&self.store_name)
@@ -1950,10 +2005,29 @@ impl Session {
             .await?;
         if let Some(record) = transcript {
             let key = turn_transcript_key(&record);
-            txn.get_store::<Table<TurnTranscriptRecord>>(TURN_TRANSCRIPT_STORE)
-                .await?
-                .set(key, record)
+            let store = txn
+                .get_store::<Table<TurnTranscriptRecord>>(TURN_TRANSCRIPT_STORE)
                 .await?;
+            if !contributes_content
+                && !transcript_already_recorded
+                && transcript_contributes_content(&record)
+            {
+                // The recorder already knows it persisted its terminal row. Only
+                // other callers with a stable key need to check for an existing row.
+                contributes_content = if record.identity.is_none() {
+                    true // A fresh key is minted for each unidentified record.
+                } else {
+                    match store.get(&key).await {
+                        Ok(_) => false,
+                        Err(error) if error.is_not_found() => true,
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+            }
+            store.set(key, record).await?;
+        }
+        if contributes_content {
+            mark_content_in_txn(&txn).await?;
         }
         txn.commit().await?;
         for (id, entry) in committed_entries {
@@ -1993,6 +2067,8 @@ impl Session {
         }
         let record_sequence = record.sequence;
         let display_attempt = record.attempt_id.clone();
+        let contributes_content = transcript_contributes_content(&record)
+            || display_entries.iter().any(entry_contributes_content);
         let key = turn_transcript_key(&record);
         txn.get_store::<Table<TurnTranscriptRecord>>(TURN_TRANSCRIPT_STORE)
             .await?
@@ -2015,6 +2091,9 @@ impl Session {
                     entry,
                 )
                 .await?;
+        }
+        if contributes_content {
+            mark_content_in_txn(&txn).await?;
         }
         txn.commit().await?;
         Ok(())
@@ -3124,6 +3203,144 @@ mod tests {
         assert_eq!(session.entries().len(), 1);
         let reread = Session::new(ConversationId("c1".to_string()), db).await;
         assert_eq!(reread.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn content_recency_store_tracks_content_without_enrolling_legacy_sessions() {
+        for new in [false, true] {
+            let (_instance, user, db) = test_session_db().await;
+            if new {
+                Session::initialize_turn_schema(&db).await.unwrap();
+            }
+            let tips = || user.try_verified_store_tips(db.root_id(), CONTENT_RECENCY_STORE);
+            let marker = || async {
+                db.new_transaction()
+                    .await
+                    .unwrap()
+                    .get_store::<DocStore>(CONTENT_RECENCY_STORE)
+                    .await
+                    .unwrap()
+                    .get_string(CONTENT_RECENCY_KEY)
+                    .await
+                    .unwrap()
+            };
+            let mut session = Session::new(ConversationId("matrix".into()), db.clone()).await;
+            assert_eq!(tips().await.unwrap(), None);
+            matrix_join::record(&db, "!room", "$join").await.unwrap();
+            assert_eq!(tips().await.unwrap(), None);
+            let message = entry_at("visitor", 1, None);
+            session.add_entry(message.clone()).await.unwrap();
+            let after_message = tips().await.unwrap().unwrap();
+            assert_eq!(after_message.len(), 1);
+            assert!(after_message[0].has_delta);
+            assert_eq!(after_message[0].committed_at_ms.is_some(), new);
+            let first_marker = marker().await;
+            matrix_join::record(&db, "!room", "$rejoin").await.unwrap();
+            session
+                .add_entry(SessionEntry::new_bridge_event(
+                    "bridge",
+                    BridgeEventRole::Receipt,
+                    "receipt",
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(tips().await.unwrap().unwrap(), after_message);
+
+            // The same body in a fresh row still moves the marker, and the
+            // signed tip commits both the transcript and the marker delta.
+            session.add_entry(message).await.unwrap();
+            let live = tips().await.unwrap().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_ne!(live[0].id, after_message[0].id);
+            assert!(live[0].has_delta);
+            assert_eq!(live[0].committed_at_ms.is_some(), new);
+            assert!(
+                db.get_entry(&live[0].id)
+                    .await
+                    .unwrap()
+                    .data("entries")
+                    .is_ok()
+            );
+            assert_ne!(marker().await, first_marker);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_recency_terminal_and_steering_dont_count_repeated_content() {
+        let (_instance, user, db) = test_session_db().await;
+        Session::initialize_turn_schema(&db).await.unwrap();
+        let tips = || async {
+            user.try_verified_store_tips(db.root_id(), CONTENT_RECENCY_STORE)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut session = Session::new(ConversationId("chat".into()), db.clone()).await;
+        let request = session
+            .add_entry(entry_at("visitor", 0, None))
+            .await
+            .unwrap();
+        let after_request = tips().await;
+        let attempt = session.start_turn_attempt(request.clone()).await.unwrap();
+        assert_eq!(tips().await, after_request);
+
+        let input = steering::JobInputRequest::new(attempt.attempt_id.clone(), "steer".into());
+        session.submit_turn_input(input.clone()).await.unwrap();
+        let after_input = tips().await;
+        assert_ne!(after_input, after_request);
+        session.submit_turn_input(input).await.unwrap();
+        assert_eq!(tips().await, after_input);
+
+        let response = |sequence, content: Option<&str>| TurnTranscriptRecord {
+            request_id: request.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            sequence,
+            timestamp: attempt.started_at,
+            identity: Some(TurnCallIdentity {
+                agent: "agent".into(),
+                requested_model: "model".into(),
+                execution_id: None,
+            }),
+            message: TurnTranscriptMessage::ModelResponse {
+                model_sequence: sequence,
+                content: content.map(str::to_owned),
+                tool_calls: Vec::new(),
+                provider_extra: serde_json::Map::new(),
+                metadata: None,
+                terminal: true,
+            },
+        };
+        session
+            .append_turn_transcript(response(0, None), vec![])
+            .await
+            .unwrap();
+        assert_eq!(tips().await, after_input);
+        let terminal = response(1, Some("answer"));
+        session
+            .append_turn_transcript(terminal.clone(), vec![])
+            .await
+            .unwrap();
+        let after_terminal = tips().await;
+        assert_ne!(after_terminal, after_input);
+        session
+            .complete_turn_attempt_with_transcript(&attempt, None, Some(terminal))
+            .await
+            .unwrap();
+        assert_eq!(tips().await, after_terminal);
+
+        // A completion carrying the first copy of a qualifying record counts
+        // even with no final display entry.
+        let second_attempt = session.start_turn_attempt(request.clone()).await.unwrap();
+        let terminal = TurnTranscriptRecord {
+            attempt_id: second_attempt.attempt_id.clone(),
+            ..response(0, Some("first saved during completion"))
+        };
+        session
+            .complete_turn_attempt_with_transcript(&second_attempt, None, Some(terminal))
+            .await
+            .unwrap();
+        assert_ne!(tips().await, after_terminal);
     }
 
     #[tokio::test]
