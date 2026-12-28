@@ -103,7 +103,7 @@ async fn native_empty_output_text_settles_agent_contract_only() {
         .attach_agent_to_session(&parent.0, &agent)
         .await
         .unwrap();
-    server.start_resident_session_watcher();
+    server.start_resident_session_watcher(SessionDiscovery::Resident);
     let contract = crate::output_contract::parse(Some(&serde_json::json!({"type":"object"})))
         .unwrap()
         .unwrap();

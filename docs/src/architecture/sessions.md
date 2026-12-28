@@ -460,11 +460,7 @@ The resident executor uses the local session catalog to discover roots on
 startup and after catalog changes. A local service client's prompt is a write
 to the **session**, not the catalog. The executor binds a native watch with the
 account's existing signing authority; a watch alone does not register a
-runtime, acquire a lease, or edit the transcript. A process built for one named
-session (`--print --session NAME`) adopts nothing: it loads only that session's
-Agents, registers that session itself, and exits after its own reply. Another
-session's latest Agent reply would otherwise read as a queued human turn — its
-author is not in this process's roster — and run under the wrong Agent.
+runtime, acquire a lease, or edit the transcript.
 
 The first watch delivery is the current snapshot, not a replay of writes made
 while the executor was stopped. On first upgrade, the executor checks
@@ -498,6 +494,28 @@ executor accepts it only if its expected interrupted-attempt ID still matches,
 then atomically completes the command and writes the new target attempt.
 `/interrupted` and `/retry <request_id>` expose this path to TUI and command
 clients without granting those clients model or tool authority.
+
+#### Who runs a print request?
+
+```text
+executor -p  --> named or fresh conversation --> process its queue
+                         |
+                         +--> new delegated jobs --> normal job admission
+
+client -p    --> submit and wait --> configured executor runs the prompt
+
+daemon or executor TUI --> discover and recover eligible work across sessions
+```
+
+A standalone print executor registers its conversation directly. It may load
+only that conversation's Agents, so it cannot safely classify the last message
+in another conversation. Even with a full roster, it leaves other sessions and
+pre-existing jobs to resident executors.
+
+Print mode filters catalog discovery to [Agent jobs](#agent-jobs-and-worker-children)
+published by this invocation, including jobs delegated by its children. The
+catalog notification prompts a lookup; the executor still checks the durable
+job and its parent's authority before running it.
 
 ### Durable session commands
 

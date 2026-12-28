@@ -985,7 +985,7 @@ fn schedules_use_agent_storage_across_reload_and_restart() {
                 BuildOptions {
                     config_path: config_path.clone(),
                     run_routine_engine: true,
-                    run_agent_loop: true,
+                    agent_loop: Some(SessionDiscovery::Resident),
                     extra_auto_approved_tools: vec![],
                     mcp_readiness: McpReadiness::Deferred,
                     targeted_session: None,
@@ -5862,7 +5862,7 @@ async fn resident_executor_picks_up_new_input_during_catalog_backfill() {
     // current-thread runtime. It signals before trying to take startup_hold.
     let mut adoption_rx = executor.observe_local_adoption();
     assert!(!executor.recovery_ready(), "catalog has not been scanned");
-    executor.start_resident_session_watcher();
+    executor.start_resident_session_watcher(SessionDiscovery::Resident);
     assert!(matches!(
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, adoption_rx.recv())
             .await
@@ -6836,7 +6836,7 @@ async fn published_executor_using_mock_and_hub(
         Some(crate::instance::ExecutorCapability::for_test()),
     );
     if resident_adoption {
-        server.start_resident_session_watcher();
+        server.start_resident_session_watcher(SessionDiscovery::Resident);
     }
     (server, mock)
 }
@@ -8475,7 +8475,7 @@ async fn chaz_query_reports_persisted_agent_job_tool_ceilings() {
         .attach_agent_to_session(&parent_id.0, &parent)
         .await
         .unwrap();
-    server.start_resident_session_watcher();
+    server.start_resident_session_watcher(SessionDiscovery::Resident);
     let id = server
         .submit_agent_job(&parent_id.0, "child", "inspect your own tools")
         .await

@@ -2,7 +2,7 @@
 //! watch per root discovers work. Neither a catalog row nor a subscription's
 //! initial Snapshot is consent to claim a runtime.
 
-use super::{ProcessingCommand, Server};
+use super::{ProcessingCommand, Server, SessionDiscovery};
 use crate::session::{Session, SessionIndex, SessionStatus};
 use eidetica::store::Table;
 use eidetica::{Database, Snapshot};
@@ -71,16 +71,16 @@ impl ProbeLanes {
 }
 
 impl Server {
-    pub(super) fn start_resident_session_watcher(self: &Arc<Self>) {
+    pub(super) fn start_resident_session_watcher(self: &Arc<Self>, scope: SessionDiscovery) {
         if self.executor_authorized {
             let server = self.clone();
             self.track_task(tokio::spawn(async move {
-                server.watch_resident_catalog().await
+                server.watch_resident_catalog(scope).await
             }));
         }
     }
 
-    async fn watch_resident_catalog(self: Arc<Self>) {
+    async fn watch_resident_catalog(self: Arc<Self>, discovery: SessionDiscovery) {
         let mut catalog = self.registry.catalog_changes();
         let lanes = Arc::new(ProbeLanes::new(self.registry.chaz_peer().clone()));
         let mut watches = JoinSet::new();
@@ -102,9 +102,17 @@ impl Server {
                 if !is_resident_candidate(&row) {
                     continue;
                 }
+                // A print process directly registers its conversation. Follow
+                // only jobs it publishes, including jobs of its children. The
+                // local ID filters discovery; admission still checks the DB.
+                if discovery == SessionDiscovery::LocalJobs
+                    && (!is_job(&row) || !self.registry.created_session_locally(&id).await)
+                {
+                    continue;
+                }
                 eligible.insert(id.clone());
                 if started.contains_key(&id)
-                    || self.registry.created_session_locally(&id).await && !is_job(&row)
+                    || !is_job(&row) && self.registry.created_session_locally(&id).await
                 {
                     continue;
                 }
@@ -157,12 +165,6 @@ impl Server {
             self.initial_resident_attempts
                 .fetch_sub(1, Ordering::Release);
         }
-    }
-
-    /// An executor that adopts no sessions has no initial adoption pass to
-    /// await; recovery is complete as soon as the startup gate opens.
-    pub(super) fn release_initial_resident_attempt(&self) {
-        self.initial_resident_attempts.store(0, Ordering::Release);
     }
 
     async fn watch_resident_session(

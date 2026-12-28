@@ -64,8 +64,8 @@ pub struct SessionRegistry {
     pub(super) local_client_sessions: Mutex<std::collections::HashMap<String, Database>>,
     /// Sessions created through this registry already have an explicit owner
     /// path (frontend watch, schedule, child registration, or test setup).
-    /// The generic resident watcher only adopts sessions created through a
-    /// different service client.
+    /// Agent jobs are the exception: catalog discovery also admits local jobs,
+    /// and a print invocation only follows those jobs.
     locally_created_sessions: Mutex<std::collections::HashSet<String>>,
     /// Per-`(transport, login_id, channel)` locks serializing get-or-create in
     /// [`super::transport`], so two concurrent inbound messages on a brand-new
@@ -526,8 +526,13 @@ impl SessionRegistry {
         &self,
         prepared: PreparedAgentJob,
     ) -> anyhow::Result<ConversationId> {
-        self.publish_prepared_session(&prepared.db, &prepared.source)
-            .await
+        let id = self
+            .publish_prepared_session(&prepared.db, &prepared.source)
+            .await?;
+        // The native catalog callback can run between commit and insertion in
+        // locally_created_sessions. Reconcile again with the local ID visible.
+        self.catalog_changed.send_replace(());
+        Ok(id)
     }
 
     /// Shared catalog publication; preparation in the source DB must finish first.

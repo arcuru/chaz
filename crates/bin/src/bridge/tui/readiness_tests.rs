@@ -267,7 +267,7 @@ async fn runtime(dir: &std::path::Path, probe: Arc<Probe>) -> BuiltServer {
         BuildOptions {
             config_path: dir.join("config.yaml"),
             run_routine_engine: false,
-            run_agent_loop: false,
+            agent_loop: None,
             extra_auto_approved_tools: Vec::new(),
             mcp_readiness: McpReadiness::Deferred,
             targeted_session: None,

@@ -115,7 +115,7 @@ async fn try_boot(
         BuildOptions {
             config_path: disk.config_path.clone(),
             run_routine_engine: false,
-            run_agent_loop: false,
+            agent_loop: None,
             extra_auto_approved_tools: Vec::new(),
             mcp_readiness: McpReadiness::Deferred,
             targeted_session: None,
