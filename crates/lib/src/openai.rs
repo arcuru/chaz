@@ -534,7 +534,10 @@ impl OpenAI {
         model: &str,
         cache: &CacheOptions,
         max_output_tokens: Option<u32>,
-        ChatCallOptions { send_policy, .. }: ChatCallOptions,
+        ChatCallOptions {
+            send_policy,
+            require_final_reply,
+        }: ChatCallOptions,
     ) -> Result<LLMResponse, LlmError> {
         cache
             .validate(messages)
@@ -606,6 +609,11 @@ impl OpenAI {
             extra,
             ..
         } = choice.message;
+        let has_text = match &content {
+            Some(MessageContent::Text(_)) => true,
+            Some(MessageContent::Parts(parts)) => !parts.is_empty(),
+            None => false,
+        };
         // Responses come back as a bare string; flatten to Option<String>
         // so the rest of the pipeline is unchanged.
         let content = content.map(MessageContent::into_text);
@@ -639,6 +647,20 @@ impl OpenAI {
                 tool_calls: requests,
                 provider_extra: extra,
                 metadata,
+            });
+        }
+
+        // Distinguish missing output from an explicit empty reply for a
+        // contract, without changing how refusal-only replies settle.
+        if require_final_reply
+            && !has_text
+            && !extra
+                .get("refusal")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+        {
+            return Err(LlmError::EmptyResponse {
+                message: "Chat Completions returned no text or tool calls".into(),
             });
         }
 

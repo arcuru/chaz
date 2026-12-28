@@ -1,7 +1,9 @@
 //! Model-free Worker submission/observation tests against a disposable executor.
 use super::*;
+use crate::config::ModelApi;
 use crate::test_support::{MockBackend, MockCallGate, tool_context};
 use crate::tool::{ToolPolicy, ToolPolicyRegistry};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 async fn worker_fixture() -> (
@@ -55,30 +57,37 @@ async fn seed_worker_template(server: &Server, registry: &crate::session::Sessio
         .await;
 }
 
-async fn empty_responses_backend(expected_calls: u64) -> (wiremock::MockServer, BackendManager) {
-    use crate::config::{Backend, BackendType, ModelApi};
-    use serde_json::json;
+async fn native_backend(
+    api: ModelApi,
+    body: Value,
+    expected_calls: u64,
+) -> (wiremock::MockServer, BackendManager) {
+    use crate::config::{Backend, BackendType};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
 
     let wire = MockServer::start().await;
+    let endpoint = match api {
+        ModelApi::ChatCompletions => "/chat/completions",
+        ModelApi::Responses => "/responses",
+        ModelApi::AnthropicMessages => "/messages",
+    };
     Mock::given(method("POST"))
-        .and(path("/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "status":"completed", "output":[{
-                "type":"message", "role":"assistant", "status":"completed",
-                "content":[{"type":"output_text", "text":""}]
-            }]
-        })))
+        .and(path(endpoint))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .expect(expected_calls)
         .mount(&wire)
         .await;
-    let mut config = Backend::new(BackendType::OpenAICompatible);
+    let mut config = Backend::new(if api == ModelApi::AnthropicMessages {
+        BackendType::Anthropic
+    } else {
+        BackendType::OpenAICompatible
+    });
     config.api_base = Some(wire.uri());
     config.api_key = Some("test-only-token".into());
-    config.api = Some(ModelApi::Responses);
+    config.api = Some(api);
     let backend = BackendManager::new(
         &Some(vec![config]),
         crate::test_support::empty_secrets().await,
@@ -86,11 +95,22 @@ async fn empty_responses_backend(expected_calls: u64) -> (wiremock::MockServer, 
     (wire, backend)
 }
 
+fn responses_text(part: Value) -> Value {
+    json!({"status":"completed", "output":[{
+        "type":"message", "role":"assistant", "status":"completed", "content":[part]
+    }]})
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_empty_output_text_settles_agent_contract_only() {
     use crate::session::jobs::JobState;
 
-    let (wire, backend) = empty_responses_backend(2).await;
+    let (wire, backend) = native_backend(
+        ModelApi::Responses,
+        responses_text(json!({"type":"output_text", "text":""})),
+        2,
+    )
+    .await;
     let (_owner, server, registry) = server_fixture_backend(
         Arc::new(crate::tool_host::NativeToolHost::new()),
         Arc::new(crate::test_support::context_hub().await),
@@ -134,12 +154,21 @@ async fn native_empty_output_text_settles_agent_contract_only() {
     wire.verify().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_empty_output_text_settles_worker_contract() {
-    use crate::session::worker_links::{WorkerTerminal, latest_worker_outcome, worker_spawns};
-    use serde_json::json;
+enum ExpectedNativeWorker {
+    Empty,
+    Failed(&'static str),
+    Finished,
+}
 
-    let (wire, backend) = empty_responses_backend(1).await;
+async fn assert_native_worker(
+    api: ModelApi,
+    body: Value,
+    contracted: bool,
+    expected: ExpectedNativeWorker,
+) {
+    use crate::session::worker_links::{WorkerTerminal, latest_worker_outcome, worker_spawns};
+
+    let (wire, backend) = native_backend(api, body.clone(), 1).await;
     let (_owner, server, registry) = server_fixture().await;
     seed_worker_template(&server, &registry).await;
     let slot = crate::instance::ServerSlot::default();
@@ -150,15 +179,11 @@ async fn native_empty_output_text_settles_worker_contract() {
         security: crate::test_support::permissive_security(),
     });
     let parent = Arc::new(MockBackend::new());
-    parent.push_tool_calls([(
-        "spawn".into(),
-        "spawn_worker".into(),
-        json!({
-            "name":"helper", "task":"return a verdict", "model":"test-model",
-            "output_schema":{"type":"object"}
-        })
-        .to_string(),
-    )]);
+    let mut args = json!({"name":"helper", "task":"return a verdict", "model":"test-model"});
+    if contracted {
+        args["output_schema"] = json!({"type":"object"});
+    }
+    parent.push_tool_calls([("spawn".into(), "spawn_worker".into(), args.to_string())]);
     parent.push_text("parent finished");
     let (sid, db) = server
         .registry
@@ -191,17 +216,25 @@ async fn native_empty_output_text_settles_worker_contract() {
     await_call_count(&parent, 2).await;
     await_no_processing(&server, &sid.0).await;
 
-    let expected = runtime::wrap_tool_output(
-        "spawn_worker",
-        &json!({
-            "state":"failed", "contract_error":"empty_reply"
-        })
-        .to_string(),
+    let (terminal, result) = match expected {
+        ExpectedNativeWorker::Empty => (
+            WorkerTerminal::NoReply,
+            json!({"state":"failed", "contract_error":"empty_reply"}).to_string(),
+        ),
+        ExpectedNativeWorker::Failed(message) => (
+            WorkerTerminal::Failed,
+            format!("Tool error: Error: {message}"),
+        ),
+        ExpectedNativeWorker::Finished => (
+            WorkerTerminal::Reply,
+            json!({"state":"completed", "artifact":{"ok":true}}).to_string(),
+        ),
+    };
+    assert_eq!(
+        tool_result(&parent, "spawn"),
+        runtime::wrap_tool_output("spawn_worker", &result),
+        "{api:?} contracted={contracted}, response={body}"
     );
-    let calls = parent.recorded_calls();
-    assert!(calls[1].messages.iter().any(|message| matches!(message,
-        runtime::RuntimeMessage::ToolResult {call_id, content} if call_id == "spawn" && content == &expected
-    )), "{:?}", calls[1].messages);
     let links = worker_spawns(&db).await.unwrap();
     let [link] = links.as_slice() else {
         panic!("expected one Worker spawn");
@@ -215,12 +248,138 @@ async fn native_empty_output_text_settles_worker_contract() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(outcome.terminal, WorkerTerminal::NoReply);
-    assert!(reply.is_none());
+    assert_eq!(outcome.terminal, terminal);
+    assert_eq!(reply.is_none(), terminal == WorkerTerminal::NoReply);
     approval_task.abort();
     server.shutdown().await;
     slot.clear();
     wire.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_worker_output_chat_completions() {
+    use ExpectedNativeWorker::*;
+
+    for (message, contracted, expected) in [
+        (json!({"content":""}), true, Empty),
+        (
+            json!({"content":null, "refusal":"Cannot help"}),
+            true,
+            Empty,
+        ),
+        (
+            json!({"tool_calls":[{"type":"function", "id":"finish-call", "function":{
+                "name":"finish", "arguments":r#"{"ok":true}"#
+            }}]}),
+            true,
+            Finished,
+        ),
+        (
+            json!({}),
+            false,
+            Failed("Model returned empty final response"),
+        ),
+        (
+            json!({}),
+            true,
+            Failed("Empty response: Chat Completions returned no text or tool calls"),
+        ),
+        (
+            json!({"content":null}),
+            true,
+            Failed("Empty response: Chat Completions returned no text or tool calls"),
+        ),
+        (
+            json!({"content":[]}),
+            true,
+            Failed("Empty response: Chat Completions returned no text or tool calls"),
+        ),
+    ] {
+        let mut message = message;
+        message["role"] = json!("assistant");
+        let finish_reason = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        assert_native_worker(
+            ModelApi::ChatCompletions,
+            json!({"choices":[{"message":message, "finish_reason":finish_reason}]}),
+            contracted,
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_worker_output_anthropic() {
+    use ExpectedNativeWorker::*;
+
+    for (content, stop_reason, contracted, expected) in [
+        (json!([{"type":"text", "text":""}]), "end_turn", true, Empty),
+        (json!([]), "refusal", true, Empty),
+        (
+            json!([{"type":"tool_use", "id":"finish-call", "name":"finish", "input":{"ok":true}}]),
+            "tool_use",
+            true,
+            Finished,
+        ),
+        (
+            json!([]),
+            "end_turn",
+            false,
+            Failed("Model returned empty final response"),
+        ),
+        (
+            json!([]),
+            "end_turn",
+            true,
+            Failed("Empty response: Anthropic returned no text or tool calls"),
+        ),
+        (
+            json!([{"type":"thinking", "thinking":"synthetic reasoning"}]),
+            "end_turn",
+            true,
+            Failed("Empty response: Anthropic returned no text or tool calls"),
+        ),
+    ] {
+        assert_native_worker(
+            ModelApi::AnthropicMessages,
+            json!({"content":content, "stop_reason":stop_reason}),
+            contracted,
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_worker_output_responses_control() {
+    use ExpectedNativeWorker::*;
+
+    for (body, expected) in [
+        (
+            responses_text(json!({"type":"output_text", "text":""})),
+            Empty,
+        ),
+        (
+            responses_text(json!({"type":"refusal", "refusal":"Cannot help"})),
+            Empty,
+        ),
+        (
+            json!({"status":"completed", "output":[{
+                "type":"function_call", "call_id":"finish-call", "name":"finish", "arguments":r#"{"ok":true}"#
+            }]}),
+            Finished,
+        ),
+        (
+            json!({"status":"completed", "output":[{"type":"reasoning"}]}),
+            Failed("Empty response: Responses returned no text, refusal or function calls"),
+        ),
+    ] {
+        assert_native_worker(ModelApi::Responses, body, true, expected).await;
+    }
 }
 
 struct Parent {

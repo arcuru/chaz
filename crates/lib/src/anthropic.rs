@@ -504,7 +504,7 @@ impl Anthropic {
                 model: response_model,
                 content: blocks,
                 usage,
-                stop_reason: _,
+                stop_reason,
             } = response;
 
             let mut text_parts = Vec::new();
@@ -551,6 +551,17 @@ impl Anthropic {
                     tool_calls,
                     provider_extra: Map::new(),
                     metadata,
+                });
+            }
+
+            // An empty text block is a reply; non-text blocks alone are not.
+            // Keep the existing settlement for an explicit provider refusal.
+            if options.require_final_reply
+                && content.is_none()
+                && stop_reason.as_deref() != Some("refusal")
+            {
+                return Err(LlmError::EmptyResponse {
+                    message: "Anthropic returned no text or tool calls".into(),
                 });
             }
 
