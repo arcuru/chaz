@@ -638,7 +638,14 @@ mod tests {
             !names.contains("workflow"),
             "workflow must not be registered"
         );
-        for name in ["chaz", "spawn_agent", "job_status", "job_wait", "job_reply"] {
+        for name in [
+            "chaz",
+            "spawn_agent",
+            "list_agents",
+            "job_status",
+            "job_wait",
+            "job_reply",
+        ] {
             assert!(names.contains(name), "missing built-in {name}");
         }
         assert_eq!(f.tool_registry.owner_of("chaz"), Some("core"));

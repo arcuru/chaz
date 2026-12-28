@@ -14,6 +14,7 @@ Every built-in is owned by an [extension](extensions.md); disabling an extension
 | `chaz`                    | `core`     | Low    | Never              | Query this runtime's session, identity, callable tools, or usage       |
 | `compact`                 | `core`     | Low    | Never              | Summarize and compact conversation context                             |
 | `spawn_agent`             | `core`     | Medium | UnlessAutoApproved | Submits a durable Agent job and returns its DB handle immediately      |
+| `list_agents`             | `core`     | Low    | Never              | Lists other eligible local Agent job targets and their public roles    |
 | `job_status`              | `core`     | Low    | Never              | Reads the durable state and typed result of an Agent job               |
 | `job_wait`                | `core`     | Low    | Never              | Observes a job with a deadline, yielding the Agent's execution slot    |
 | `job_reply`               | `core`     | Medium | UnlessAutoApproved | Answers a paused Agent job's question from its direct parent           |
@@ -335,6 +336,10 @@ Walkthrough: a request queued behind a compacting turn.
 2. The agent calls `compact` during `REQUEST-1` and then replies `FINAL-1`.
 3. The turn for `REQUEST-2` sees `summary | REQUEST-2 | FINAL-1`. `REQUEST-1` is covered by the summary, but `REQUEST-2` is not, because no turn has answered it yet.
 4. Failure and recovery: if the process stops after `compact` but before `FINAL-1`, `/interrupted` lists `REQUEST-1`. Later turns do not show it. `/retry <request_id>` makes it current again, so the retried turn sees `summary | REQUEST-1` rather than the summary alone.
+
+### list_agents
+
+Call with `{}`. The result is a JSON array sorted by display name and DB ID, subject to the runtime's tool-output truncation limit. Each row contains `display_name`, `db_id`, and a public `description` (`null` if none). It's a read-only preview for callers permitted to use `spawn_agent` on a persisted turn, not a submission or an approval. See [Discovering peer Agents](agents.md#discovering-peer-agents) for eligibility and an example.
 
 ### spawn_agent
 

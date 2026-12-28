@@ -171,14 +171,26 @@ context-build time_, not baked into the agent's stored system prompt:
 - **Always current** — membership changes are reflected on the next turn;
   a stored copy would go stale.
 - **Cache-safe for the common case** — the system prompt is a prompt-cache
-  breakpoint. A _stable_ roster yields a byte-identical note every turn,
-  so the cache still hits. Only an `/agent add`/`remove` perturbs the
-  note, costing a single-turn re-cache of the system segment (the
+  breakpoint. An unchanged roster and unchanged visible descriptions yield
+  a byte-identical note every turn. A roster or visible description change
+  changes the system segment (the
   tool-schema breakpoint before it still hits). Cross-agent cache
   non-sharing already exists in multi-agent sessions (distinct system
   prompt per agent) and is not introduced by the note.
 - **Zero change for single-agent sessions** — `< 2` participants ⇒ no
   note ⇒ system prompt byte-identical to pre-feature behavior.
+
+Ordinary and scheduled turns use the same description lookup. A roster
+entry gets a quoted, untrusted role summary only when its exact DB ID and
+name match a locally hosted Agent with active session Write membership
+(and its home key matches, if set). Unknown, unreadable, and undescribed
+entries keep their bare names. The room note doesn't change mention routing.
+
+`list_agents` is a separate, read-only view for choosing a local job target.
+It uses executor job authority and both sides' spawn-depth ceilings rather
+than the room roster. Both surfaces project only `AgentMeta.description`:
+one line, at most 160 Unicode scalars, with mention delimiters, controls,
+and bidi controls removed. Neither publishes private Agent state.
 
 ## Failure Modes & Mitigations
 

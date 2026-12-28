@@ -16,6 +16,7 @@ use eidetica::auth::types::{
     AuthKey, DelegatedTreeRef, Permission, PermissionBounds, TreeReference,
 };
 use eidetica::store::Table;
+use std::collections::{BTreeMap, HashSet};
 use tracing::{info, warn};
 
 use super::{AgentRef, SessionRegistry, parse_mentions, read_meta_from_db, update_meta_on_db};
@@ -464,6 +465,57 @@ impl SessionRegistry {
             .iter()
             .filter_map(|key| agent_index.find_by_pubkey(key))
             .collect())
+    }
+
+    /// Project only descriptions for the displayed roster entries whose exact
+    /// identities are locally hosted and have active session Write membership.
+    pub(crate) async fn room_descriptions(
+        &self,
+        session_db: &Database,
+        agent_index: &crate::hosted_index::HostedIndex,
+        roster: &[AgentRef],
+        agent_name: &str,
+    ) -> BTreeMap<String, String> {
+        let mut descriptions = BTreeMap::new();
+        if roster.len() < 2 {
+            return descriptions;
+        }
+        let Ok(authorized) = self.authorized_hosted_agents(session_db, agent_index).await else {
+            return descriptions;
+        };
+        let mut seen = HashSet::from([agent_name.to_ascii_lowercase()]);
+        for participant in roster {
+            if !seen.insert(participant.display_name.to_ascii_lowercase()) {
+                continue;
+            }
+            let Some(entry) = authorized.iter().find(|entry| {
+                participant.db_id == entry.db_id.to_string()
+                    && participant.display_name == entry.display_name
+                    && participant
+                        .home_pubkey
+                        .as_ref()
+                        .is_none_or(|key| *key == entry.pubkey.to_string())
+            }) else {
+                continue;
+            };
+            if let Ok(meta) = self.read_peer_agent_meta(entry).await
+                && let Some(description) = meta.public_description()
+            {
+                descriptions.insert(entry.display_name.clone(), description);
+            }
+        }
+        descriptions
+    }
+
+    pub(crate) async fn read_peer_agent_meta(
+        &self,
+        entry: &DbEntry,
+    ) -> anyhow::Result<crate::agent_db::AgentMeta> {
+        self.open_agent_db(&entry.db_id, Some(&entry.pubkey))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Agent database unavailable"))?
+            .read_meta()
+            .await
     }
 
     /// Direct membership at the same frontier as session metadata. For

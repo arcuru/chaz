@@ -549,7 +549,7 @@ so it round-trips through eidetica.
 | `crates/lib/src/extension/hooks.rs`              | Per-kind hook trait definitions + `HookKind`                                                                                                              |
 | `crates/lib/src/extensions/mod.rs`               | `all_builtins` + `BuiltinDeps` — wires the built-in set                                                                                                   |
 | `crates/lib/src/extensions/context_report.rs`    | `/context` report and its one-shot snapshot context tail                                                                                                  |
-| `crates/lib/src/extensions/core.rs`              | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`                                                                               |
+| `crates/lib/src/extensions/core.rs`              | `shell`, `compact`, `spawn_agent`, `list_agents`, `job_status`, `job_wait`, `spawn_worker`                                                                |
 | `crates/lib/src/extensions/fs.rs`                | `read_file`, `write_file`, `edit_file`                                                                                                                    |
 | `crates/lib/src/extensions/system.rs`            | `get_time`, `calculate`, `describe_tool`                                                                                                                  |
 | `crates/lib/src/extensions/web.rs`               | `web_fetch`, `web_search`                                                                                                                                 |

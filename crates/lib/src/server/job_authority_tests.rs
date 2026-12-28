@@ -249,6 +249,156 @@ fn assert_retryable_authority_error(error: anyhow::Error, agent: &str) {
 }
 
 #[tokio::test]
+async fn list_agents_upgrade_adopts_completed_and_unfinished_jobs_without_widening_scope() {
+    Box::pin(async {
+        let fixture = AuthorityFixture::new().await;
+        let mut parent_config = fixture.healthy[0].clone();
+        parent_config.tools = None;
+        fixture.dbs[0].write_config(&parent_config).await.unwrap();
+
+        let (finished_id, finished, pending_id, pending) = Box::pin(async {
+            let (old, mock, permits) = fixture.executor().await;
+            let registry = old.registry();
+            let (parent, _) = registry.create_session(Some("cli")).await.unwrap();
+            registry
+                .attach_agent_to_session(&parent.0, &fixture.entries[0])
+                .await
+                .unwrap();
+            let target_id = fixture.entries[1].db_id.to_string();
+            let finished_id = old
+                .submit_agent_job(&parent.0, &target_id, "complete before upgrade")
+                .await
+                .unwrap();
+            let (_, finished_db) = registry.open_session(&finished_id).await.unwrap();
+            assert!(old.register_accepted_job(&finished_db).await.unwrap());
+            let finished = read_accepted_job(&finished_db).await.unwrap().unwrap();
+            assert_eq!(finished.definition.allowed_tools, ["calculate"]);
+            drop(permits);
+            let result = old
+                .wait_job(&finished_id, std::time::Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_eq!(
+                result.state,
+                JobState::Succeeded {
+                    text: Some("finished".into())
+                }
+            );
+            assert_eq!(mock.recorded_calls().len(), 1);
+            let session =
+                Session::new(ConversationId(finished_id.clone()), finished_db.clone()).await;
+            assert!(
+                session
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.entry_type == EntryType::Message
+                        && entry.sender == "target"
+                        && entry.content == "finished")
+            );
+
+            let _permits = tokio::time::timeout(
+                ASYNC_TEST_TIMEOUT,
+                old.semaphore
+                    .clone()
+                    .acquire_many_owned(MAX_CONCURRENT_LLM_CALLS as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pending_id = old
+                .submit_agent_job(&parent.0, "target", "hold through upgrade")
+                .await
+                .unwrap();
+            let (_, pending_db) = registry.open_session(&pending_id).await.unwrap();
+            assert!(old.register_accepted_job(&pending_db).await.unwrap());
+            let pending = read_accepted_job(&pending_db).await.unwrap().unwrap();
+            assert_eq!(pending.definition.allowed_tools, ["calculate"]);
+            old.shutdown().await;
+            (finished_id, finished, pending_id, pending)
+        })
+        .await;
+
+        Box::pin(async {
+            let (upgraded, mock, _permits) = fixture.executor().await;
+            upgraded.tools.register(crate::tools::ListAgents {
+                server: Default::default(),
+            });
+            let registry = upgraded.registry();
+            let (_, finished_db) = registry.open_session(&finished_id).await.unwrap();
+            let (_, pending_db) = registry.open_session(&pending_id).await.unwrap();
+            for (id, db, accepted) in [
+                (&finished_id, &finished_db, &finished),
+                (&pending_id, &pending_db, &pending),
+            ] {
+                assert!(upgraded.register_accepted_job(db).await.unwrap());
+                assert!(upgraded.is_watching_session(id).await);
+                assert_eq!(
+                    read_accepted_job(db).await.unwrap().as_ref(),
+                    Some(accepted)
+                );
+                let runtimes = upgraded.sessions.lock().await;
+                let scoped_tools = runtimes[id].parent_tools.as_ref().unwrap();
+                assert!(scoped_tools.get("calculate").is_some());
+                assert!(scoped_tools.get("list_agents").is_none());
+            }
+            assert_eq!(
+                upgraded.job_status(&finished_id).await.unwrap().state,
+                JobState::Succeeded {
+                    text: Some("finished".into())
+                }
+            );
+            assert_eq!(
+                upgraded.job_status(&pending_id).await.unwrap().state,
+                JobState::Queued
+            );
+            assert!(mock.recorded_calls().is_empty());
+
+            parent_config.tools = Some(vec!["list_agents".into()]);
+            fixture.dbs[0].write_config(&parent_config).await.unwrap();
+            let error = upgraded
+                .validate_accepted_job(&pending_db)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("accepted job authority differs from parent"),
+                "{error:#}"
+            );
+            parent_config.tools = None;
+            fixture.dbs[0].write_config(&parent_config).await.unwrap();
+
+            let mut damaged = Session::new(ConversationId(finished_id), finished_db.clone()).await;
+            damaged
+                .add_entry(SessionEntry {
+                    sender: fixture.entries[1].db_id.to_string(),
+                    content: "Not the resolved Agent name".into(),
+                    timestamp: Utc::now(),
+                    entry_type: EntryType::Message,
+                    metadata: None,
+                    routing: None,
+                })
+                .await
+                .unwrap();
+            let error = upgraded
+                .validate_accepted_job(&finished_db)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Message sender differs from accepted target"),
+                "{error:#}"
+            );
+            upgraded.shutdown().await;
+        })
+        .await;
+        fixture.finish().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn job_authority_admission_holds_on_unreadable_parent_and_target() {
     use ConfigPayload::*;
     tokio::time::timeout(

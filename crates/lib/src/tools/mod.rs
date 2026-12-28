@@ -16,7 +16,7 @@ mod time;
 mod web;
 mod worker;
 
-pub use agent::SpawnAgent;
+pub use agent::{ListAgents, SpawnAgent};
 pub use calculate::Calculate;
 pub use chaz::ChazTool;
 pub use compact::Compact;
