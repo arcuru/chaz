@@ -11,6 +11,9 @@ mod job_authority_tests;
 #[path = "scoped_schedule_example.rs"]
 mod scoped_schedule_example;
 
+#[path = "pinned_schedule_tests.rs"]
+pub(super) mod pinned_schedule_tests;
+
 #[path = "native_steering_tests.rs"]
 mod native_steering_tests;
 

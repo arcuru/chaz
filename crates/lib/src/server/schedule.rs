@@ -256,6 +256,18 @@ impl Server {
             ScheduleTarget::Pinned { session_db_id }
             | ScheduleTarget::ScopedPinned { session_db_id, .. } => {
                 if !self.is_session_open(session_db_id).await {
+                    #[cfg(test)]
+                    super::tests::pinned_schedule_tests::pause_for_retarget().await;
+                    // Local runtime absence is not authority to retire a shared rule.
+                    if !payload.one_shot {
+                        tracing::info!(
+                            session = %session_db_id,
+                            agent = %agent_name,
+                            schedule = %payload.schedule_id,
+                            "Pinned target session not registered on this peer; skipping schedule fire"
+                        );
+                        return Ok(());
+                    }
                     if let Err(e) = self.disable_schedule(&adb, &payload.schedule_id).await {
                         tracing::error!(
                             agent = %agent_name,
