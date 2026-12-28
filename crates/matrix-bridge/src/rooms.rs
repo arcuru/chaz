@@ -1006,6 +1006,17 @@ logins:
         let code = run_rooms(Path::new("/tmp/bridge.yaml"), &cfg, None, true, true, 1, 0).await;
         assert_eq!(code, 0);
 
+        // Replay the SDK's background recovery probe after logout so this
+        // ordering is covered without depending on when that task runs.
+        const RECOVERY_PROBE: &str =
+            "/_matrix/client/v3/user/@chaz:example/account_data/m.secret_storage.default_key";
+        reqwest::Client::new()
+            .get(format!("{}{RECOVERY_PROBE}", server.uri()))
+            .bearer_auth("disposable")
+            .send()
+            .await
+            .unwrap();
+
         let requests = server.received_requests().await.unwrap();
         let calls: Vec<String> = requests
             .iter()
@@ -1047,9 +1058,16 @@ logins:
                 "POST /_matrix/client/v3/rooms/!joined:example/forget",
             ]
         );
+        // Logout must follow cleanup and be the final request other than the
+        // read-only recovery probe, which the SDK doesn't join before logout.
+        let recovery_read = format!("GET {RECOVERY_PROBE}");
         assert_eq!(
-            calls.last().map(String::as_str),
-            Some("POST /_matrix/client/v3/logout")
+            calls
+                .iter()
+                .rfind(|call| call.as_str() != recovery_read)
+                .map(String::as_str),
+            Some("POST /_matrix/client/v3/logout"),
+            "logout must follow cleanup, with no later writes: {calls:?}"
         );
 
         // The bridge's own state dir is never used for the throwaway device.
