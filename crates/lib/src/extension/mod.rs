@@ -36,8 +36,7 @@ pub use settings::{
 };
 pub(crate) use settings::{agent_layer, overlay, patch_settings, update_settings};
 
-#[allow(unused_imports)]
-pub use instance::{CapResolver, ExtensionInstance, PeerHandles, Scope, ScopeCtx, TurnCtx};
+pub use instance::{ExtensionInstance, PeerHandles, Scope, ScopeCtx};
 
 use crate::hosted_index::HostedIndex;
 use crate::native_doc::{decode_field_key, field_key};
@@ -894,46 +893,6 @@ impl ExtensionHub {
         self.peer_handles = Some(handles);
     }
 
-    /// Compose the live instance set for one turn:
-    /// `global ∪ agent ∪ session`. Per-session overrides per-agent
-    /// overrides global when an extension is present at multiple
-    /// scopes (today this can't happen, but the precedence is part of
-    /// the contract for when it will).
-    ///
-    /// `agent_db_id` is the agent's database ID (for the per-agent
-    /// lookup); `session_db_id` is the session DB's root ID string.
-    /// Either may produce no matches — global-only extensions still
-    /// fire.
-    pub async fn instances_for_turn(
-        &self,
-        agent_db_id: Option<&eidetica::entry::ID>,
-        session_db_id: Option<&str>,
-    ) -> Vec<Arc<dyn instance::ExtensionInstance>> {
-        // Walk global, then agent, then session, deduping by extension
-        // name. Later wins so per-session > per-agent > global.
-        let mut by_name: HashMap<String, Arc<dyn instance::ExtensionInstance>> = HashMap::new();
-        for (name, inst) in &self.global_instances {
-            by_name.insert(name.clone(), inst.clone());
-        }
-        if let Some(agent_id) = agent_db_id {
-            let agents = self.agent_instances.read().await;
-            for ((id, name), inst) in agents.iter() {
-                if id == agent_id {
-                    by_name.insert(name.clone(), inst.clone());
-                }
-            }
-        }
-        if let Some(session_id) = session_db_id {
-            let sessions = self.session_instances.read().await;
-            for ((id, name), inst) in sessions.iter() {
-                if id == session_id {
-                    by_name.insert(name.clone(), inst.clone());
-                }
-            }
-        }
-        by_name.into_values().collect()
-    }
-
     /// Lazily instantiate every `Scope::PerSession` extension for the
     /// given session DB if not already cached. Idempotent — subsequent
     /// calls for the same session are cheap no-ops. Returns the set of
@@ -1323,31 +1282,6 @@ impl ExtensionHub {
         })?;
         tracing::debug!(extension, ?scope, "dispatching routine fire");
         handler.on_fire(payload).await
-    }
-
-    /// Build a turn-scoped [`HubCapResolver`] that walks
-    /// `instances_for_turn(agent_db_id, session_db_id)`.
-    ///
-    /// One per turn — cheap to build (snapshots `Arc`s out of the live
-    /// instance map) and small enough to live on the stack of the
-    /// caller. The resolver is `Send + Sync + 'static` so endpoints
-    /// can shove it across `.await` points without lifetime
-    /// gymnastics.
-    pub async fn cap_resolver_for_turn(
-        &self,
-        agent_db_id: Option<&eidetica::entry::ID>,
-        session_db_id: Option<&str>,
-    ) -> HubCapResolver {
-        // Lazy session-instance population — same trigger as the
-        // augment_system_prompt / context_tails paths.
-        if let Some(session_id) = session_db_id
-            && let Some(reg) = self.session_registry.as_ref()
-            && let Ok((_conv_id, session_db)) = reg.open_session(session_id).await
-        {
-            let _ = self.ensure_session_instances(&session_db).await;
-        }
-        let instances = self.instances_for_turn(agent_db_id, session_db_id).await;
-        HubCapResolver::snapshot(instances)
     }
 
     /// Reserve built-in slash command names so extensions can't shadow them.
@@ -2396,70 +2330,6 @@ impl ExtensionHub {
                 handler,
             },
         );
-    }
-}
-
-/// Turn-scoped cap lookup that walks the live [`ExtensionInstance`]
-/// set composed for the current turn. Built once per turn by
-/// [`ExtensionHub::cap_resolver_for_turn`] and dropped after.
-///
-/// The instance set is already deduped by
-/// [`ExtensionHub::instances_for_turn`] — session > agent > global
-/// precedence is baked in (later wins for same-name extensions). For
-/// caps with multiple providers the first instance reporting `Some`
-/// from its endpoint wins; iteration order matches `HashMap`'s, which
-/// is non-deterministic but irrelevant today since no two extensions
-/// publish the same cap on the instance side. Once that stops being
-/// true the resolver should grow explicit precedence — likely
-/// last-installed-wins to match the `RoutineEngine` schedule rules.
-///
-/// This is the forward resolution surface for extension-to-extension
-/// caps ([`caps::Messenger`] / [`caps::MemoryAccess`]) and the contract
-/// [`instance::TurnCtx`] hands to endpoints. It has no production
-/// consumer yet — context assembly resolves [`caps::PromptAugmentation`]
-/// / [`caps::ContextTail`] by iterating instances directly (see
-/// `context_instances`), and the memory/messenger caps are published
-/// but not yet consumed. Kept (not deleted with the old `ExtensionCaps`
-/// bundle) because it's the instance-based resolver the WASM host
-/// boundary will bind against. `allow(dead_code)` until a consumer
-/// wires it.
-#[allow(dead_code)]
-pub struct HubCapResolver {
-    instances: Vec<Arc<dyn instance::ExtensionInstance>>,
-}
-
-impl HubCapResolver {
-    fn snapshot(instances: Vec<Arc<dyn instance::ExtensionInstance>>) -> Self {
-        Self { instances }
-    }
-}
-
-impl instance::CapResolver for HubCapResolver {
-    fn memory(&self) -> Option<Arc<dyn caps::MemoryAccess>> {
-        self.instances.iter().find_map(|inst| inst.memory_access())
-    }
-
-    fn messenger(&self) -> Option<Arc<dyn caps::Messenger>> {
-        self.instances.iter().find_map(|inst| inst.messenger())
-    }
-
-    fn context_tail(&self) -> Option<Arc<dyn caps::ContextTail>> {
-        self.instances.iter().find_map(|inst| inst.context_tail())
-    }
-
-    fn prompt_augmentation(&self) -> Option<Arc<dyn caps::PromptAugmentation>> {
-        self.instances
-            .iter()
-            .find_map(|inst| inst.prompt_augmentation())
-    }
-
-    fn extension_cap_by_id(
-        &self,
-        type_id: std::any::TypeId,
-    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.instances
-            .iter()
-            .find_map(|inst| inst.extension_cap(type_id))
     }
 }
 

@@ -41,7 +41,6 @@ pub(super) struct TestParts {
     pub(super) context_tail: Option<Arc<dyn caps::ContextTail>>,
     pub(super) context_strategy: Option<Arc<dyn ContextStrategy>>,
     pub(super) durable_context: Option<Arc<dyn DurableContextContributor>>,
-    pub(super) messenger: Option<Arc<dyn caps::Messenger>>,
     pub(super) status_segment: Option<Arc<dyn caps::StatusSegment>>,
     pub(super) tools: Vec<Arc<dyn Tool>>,
     pub(super) commands: Vec<(String, Arc<dyn ExtensionCommand>)>,
@@ -122,10 +121,6 @@ impl TestExt {
         contributor: Arc<dyn DurableContextContributor>,
     ) -> Self {
         self.parts.durable_context = Some(contributor);
-        self
-    }
-    pub(super) fn messenger(mut self, messenger: Arc<dyn caps::Messenger>) -> Self {
-        self.parts.messenger = Some(messenger);
         self
     }
     pub(super) fn status_segment(mut self, s: Arc<dyn caps::StatusSegment>) -> Self {
@@ -296,9 +291,6 @@ impl instance::ExtensionInstance for TestInstance {
     }
     fn durable_context_contributor(&self) -> Option<Arc<dyn DurableContextContributor>> {
         self.parts.durable_context.clone()
-    }
-    fn messenger(&self) -> Option<Arc<dyn caps::Messenger>> {
-        self.parts.messenger.clone()
     }
     fn status_segment(&self) -> Option<Arc<dyn caps::StatusSegment>> {
         self.parts.status_segment.clone()
