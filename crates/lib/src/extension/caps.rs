@@ -57,7 +57,7 @@
 //! # No `async_trait`
 //!
 //! Trait methods return [`CapFuture`] (a manually pinned boxed future),
-//! matching the [`crate::extension::hooks`] convention. This keeps the
+//! matching the [`crate::extension::handler`] convention. This keeps the
 //! surface object-safe without a proc-macro dependency.
 
 use crate::agent_db::AgentDb;
@@ -73,7 +73,7 @@ use std::pin::Pin;
 ///
 /// The `'a` borrow lets implementations hold `&self` across the await
 /// without forcing the trait to be `'static`. Mirrors the
-/// [`crate::tool::Tool`] / [`crate::extension::hooks`] shape so chaz's
+/// [`crate::tool::Tool`] / [`crate::extension::handler`] shape so chaz's
 /// trait conventions stay uniform.
 pub type CapFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 

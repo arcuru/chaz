@@ -8,7 +8,7 @@ The extension framework wires native Rust tools, commands, lifecycle hooks, rout
 
 ### Hooks and registrations
 
-The six drained lifecycle hooks below run inline, in Global registration order, and skip owners outside the hook context's active set. Instance handlers implement `extension::handler::HookHandler*`; the drain adapters consume `HookContext` for dispatch but do not pass it to these handlers. Do not use this API to await UI input. The drain adds no general per-hook timeout or stop polling; notification and result hooks catch panics while polling their futures, not necessarily while constructing them.
+The six drained lifecycle hooks below run inline, in Global registration order, and skip owners outside the hook context's active set. Instance handlers implement `extension::handler::HookHandler*`; the hub consumes `HookContext` to skip inactive owners but does not pass it to these handlers. Do not use this API to await UI input. The drain adds no general per-hook timeout or stop polling; notification and result hooks catch panics while polling their futures, not necessarily while constructing them.
 
 | Endpoint / `HookKind`                          | When and in what order                                                                                                                                    | Input → result                                                                                 | Scope, permission and failure                                                                                                                                                                                                                      |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -159,7 +159,7 @@ instantiate there.
 `install_all` (`mod.rs`) validates every manifest, pushes the extensions
 onto the hub, then for each `Global` extension builds its instance and
 calls `drain_global_instance`. The drain pumps the instance's endpoints
-into the hub's legacy registries:
+into the hub's owner-tagged registries:
 
 - `tools()` → the owner-attributed tool map (and from there into the
   runtime `ToolRegistry`, built in `main.rs` from
@@ -167,15 +167,15 @@ into the hub's legacy registries:
 - `commands()` → the hub command map (first-write-wins; built-in
   reserved names win over extension registrations).
 - the six `*_hook()` handlers → the per-kind `RegisteredHook` vectors,
-  wrapped by thin `hook_bridge::*Adapter`s that forward to the
-  instance-published handler (the handlers take no context argument).
+  which hold the instance-published `Arc<dyn HookHandler*>` directly
+  beside its owner name (the handlers take no context argument).
 - `routine_handler()` → `installed[name].routine_handler`, where
   `dispatch_routine` looks it up.
 
 The runtime's `fire_<kind>` paths then iterate those owner-tagged
-vectors. **Per-agent and per-session instances are not drained** — tools,
-commands, and hooks from non-Global scopes are not wired into dispatch
-through this path. Scoped instances may still publish live endpoints such as context contributors, status, and `TurnComplete`.
+vectors and call the handler trait directly. **Per-agent and per-session
+instances are not drained** — tools, commands, and hooks from non-Global
+scopes are not wired into dispatch through this path. Scoped instances may still publish live endpoints such as context contributors, status, and `TurnComplete`.
 
 ### 2. Live-instance path (per-turn)
 
@@ -538,15 +538,13 @@ so it round-trips through eidetica.
 
 | Path                                             | Purpose                                                                                                                                                   |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/lib/src/extension/mod.rs`                | Framework: `Extension` trait, `ExtensionHub`, `install_all`, dispatch, activation log                                                                     |
+| `crates/lib/src/extension/mod.rs`                | Framework: `Extension` trait, `ExtensionHub`, `HookKind`, `install_all`, dispatch, activation log                                                         |
 | `crates/lib/src/extension/instance.rs`           | `ExtensionInstance`, `Scope`, `ScopeCtx`, `PeerHandles`, `CapResolver`                                                                                    |
 | `crates/lib/src/extension/caps.rs`               | Cap traits (`Messenger`, `MemoryAccess`, `PromptAugmentation`, `ContextTail`, `AgentStateAdmin`) + `CapabilityKind`/`CapabilityRequest` declaration vocab |
 | `crates/lib/src/extension/agent_state.rs`        | `AgentStateAdmin` cap + scoped impl                                                                                                                       |
 | `crates/lib/src/extension/manifest.rs`           | `ExtensionManifest` + per-manifest validation                                                                                                             |
 | `crates/lib/src/extension/projection.rs`         | Per-model-call context projection: grants, `ContextProjector`, chain runner and host validation                                                           |
-| `crates/lib/src/extension/handler.rs`            | Hook-handler traits + `InstalledExtension` (Global drain target)                                                                                          |
-| `crates/lib/src/extension/hook_bridge.rs`        | Adapters bridging instance hook handlers into the fire vecs                                                                                               |
-| `crates/lib/src/extension/hooks.rs`              | Per-kind hook trait definitions + `HookKind`                                                                                                              |
+| `crates/lib/src/extension/handler.rs`            | Per-kind `HookHandler*` traits, `RoutineHandler`, `InstalledExtension` (routine-handler drain target)                                                     |
 | `crates/lib/src/extensions/mod.rs`               | `all_builtins` + `BuiltinDeps` — wires the built-in set                                                                                                   |
 | `crates/lib/src/extensions/context_report.rs`    | `/context` report and its one-shot snapshot context tail                                                                                                  |
 | `crates/lib/src/extensions/core.rs`              | `shell`, `compact`, `spawn_agent`, `job_status`, `job_wait`, `spawn_worker`                                                                               |

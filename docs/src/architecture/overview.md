@@ -264,14 +264,12 @@ crates/lib/src/
     sharing.rs         /sharing queue handlers (bootstrap requests across agents/banks/sessions)
     extensions.rs      /extensions list|add|remove (session/agent scope split)
   extension/           Extension framework (declaration + per-scope instance model)
-    mod.rs             Extension trait, ExtensionHub, install_all, dispatch, activation log
+    mod.rs             Extension trait, ExtensionHub, HookKind, install_all, dispatch, activation log
     instance.rs        ExtensionInstance trait, Scope, ScopeCtx, PeerHandles, CapResolver
     caps.rs            CapabilityKind, CapabilityRequest, cap traits (Messenger, MemoryAccess, …)
     agent_state.rs     AgentStateAdmin cap + ScopedAgentStateAdmin
     manifest.rs        ExtensionManifest + validation
-    handler.rs         Hook handler traits + InstalledExtension (Global drain target)
-    hook_bridge.rs     Adapters bridging instance hook handlers into the fire vecs
-    hooks.rs           Per-kind hook trait definitions + HookKind
+    handler.rs         Per-kind HookHandler* traits + RoutineHandler + InstalledExtension
   extensions/          Built-in extensions (each declares scopes + caps + endpoints)
     mod.rs             all_builtins, BuiltinDeps
     context_report.rs  /context report + one-shot snapshot context tail

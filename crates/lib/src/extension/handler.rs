@@ -78,68 +78,6 @@ pub trait HookHandlerSessionShutdown: Send + Sync {
 }
 
 // =========================================================================
-// Arc-to-Box adapters
-// =========================================================================
-//
-// `ExtensionInstance` endpoints (`tool_call_hook()`, …) return
-// `Option<Arc<dyn HookHandler*>>` so the instance keeps ownership and
-// the hub clones the handle into its dispatch path. The hub's
-// `install_all` drain feeds these handles into Box-shaped adapters in
-// `hook_bridge`, so each handler trait gets a blanket impl over
-// `Arc<dyn HookHandler*>`. Boxing the Arc then satisfies the
-// `Box<dyn HookHandler*>` slot on `InstalledExtension`.
-
-impl HookHandlerBeforeAgentStart for Arc<dyn HookHandlerBeforeAgentStart> {
-    fn on_before_agent_start<'a>(&'a self) -> HandlerFuture<'a, Vec<RuntimeMessage>> {
-        (**self).on_before_agent_start()
-    }
-}
-
-impl HookHandlerToolCall for Arc<dyn HookHandlerToolCall> {
-    fn on_tool_call<'a>(
-        &'a self,
-        tool_name: &'a str,
-        args: &'a mut Value,
-    ) -> HandlerFuture<'a, ToolCallDecision> {
-        (**self).on_tool_call(tool_name, args)
-    }
-}
-
-impl HookHandlerToolResult for Arc<dyn HookHandlerToolResult> {
-    fn on_tool_result<'a>(
-        &'a self,
-        tool_name: &'a str,
-        result: String,
-    ) -> HandlerFuture<'a, String> {
-        (**self).on_tool_result(tool_name, result)
-    }
-}
-
-impl HookHandlerAgentEnd for Arc<dyn HookHandlerAgentEnd> {
-    fn on_agent_end<'a>(&'a self) -> HandlerFuture<'a, ()> {
-        (**self).on_agent_end()
-    }
-}
-
-impl HookHandlerSessionStart for Arc<dyn HookHandlerSessionStart> {
-    fn on_session_start<'a>(&'a self) -> HandlerFuture<'a, ()> {
-        (**self).on_session_start()
-    }
-}
-
-impl HookHandlerSessionShutdown for Arc<dyn HookHandlerSessionShutdown> {
-    fn on_session_shutdown<'a>(&'a self) -> HandlerFuture<'a, ()> {
-        (**self).on_session_shutdown()
-    }
-}
-
-impl RoutineHandler for Arc<dyn RoutineHandler> {
-    fn on_fire<'a>(&'a self, payload: Value) -> HandlerFuture<'a, anyhow::Result<()>> {
-        (**self).on_fire(payload)
-    }
-}
-
-// =========================================================================
 // Routine handler
 // =========================================================================
 
@@ -150,6 +88,15 @@ impl RoutineHandler for Arc<dyn RoutineHandler> {
 /// One handler per extension (extensions handle their own routines).
 pub trait RoutineHandler: Send + Sync {
     fn on_fire<'a>(&'a self, payload: Value) -> HandlerFuture<'a, anyhow::Result<()>>;
+}
+
+/// `ExtensionInstance::routine_handler()` returns `Arc<dyn RoutineHandler>`
+/// so the instance keeps ownership; the hub drains it into the
+/// `Box<dyn RoutineHandler>` slot on [`InstalledExtension`].
+impl RoutineHandler for Arc<dyn RoutineHandler> {
+    fn on_fire<'a>(&'a self, payload: Value) -> HandlerFuture<'a, anyhow::Result<()>> {
+        (**self).on_fire(payload)
+    }
 }
 
 // =========================================================================
