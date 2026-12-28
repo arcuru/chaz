@@ -160,9 +160,18 @@ chaz --config config.yaml -p "Say hello."
 chaz --config config.yaml --session demo -p "Remember that this is the demo session."
 ```
 
-The second command opens or creates a named session. After it exits, `chaz --config config.yaml cmd --session demo '/info'` checks that session without sending another prompt.
+| Options                         | Session                               | Result                                                                               |
+| ------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------ |
+| `--print PROMPT`                | Fresh, unnamed session per invocation | Prints the reply to stdout, or reports the agent error on stderr and exits non-zero. |
+| `--session NAME --print PROMPT` | Opens or creates a named session      | Waits for this prompt's result, not the latest reply in the session.                 |
 
-There is no interactive approval — tools requiring approval are auto-denied unless they're in the print-mode auto-approved list (default: `shell`, `write_file`; override with the `cli:` config block). Pass `--session NAME` to reuse a named session across invocations instead of creating a fresh ephemeral one each time. Logs go to a rolling file in the state directory (`chaz-cli.log`); only the agent's reply goes to stdout so the output is pipe-friendly.
+There is no interactive approval — tools requiring approval are auto-denied unless they're in the print-mode auto-approved list (default: `shell`, `write_file`; override with the `cli:` config block). Logs go to a rolling file in the state directory (`chaz-cli.log`); only the agent's reply goes to stdout so the output is pipe-friendly.
+
+### How named print knows which reply to return
+
+Each invocation submits a distinct request, even if the prompt text is identical. It reads the named session's durable completion for that request. Earlier replies, later replies to other prompts, and standalone legacy rows don't end the wait. A pending request has no print-mode deadline.
+
+An attributable agent error exits non-zero with its actual error on stderr and empty stdout. If the request completed but there is no unique attributable reply or error, print also exits non-zero with empty stdout and includes the request ID on stderr. It never substitutes another turn's reply.
 
 With `execution: client`, print mode submits the stable session entry and waits
 for the configured executor to answer; it never calls the model or tools in the
@@ -181,6 +190,17 @@ chaz --config config.yaml cmd '/retry <request_id>'
 the executor performs the one summarization call, and the client prints the
 persisted result. A disconnect or 30-second wait timeout reports the command ID;
 inspect that durable command rather than submitting a second intent blindly.
+
+### Use a named session in a script
+
+1. Run `chaz --config config.yaml --session demo -p 'Reply with Ready.'`. A successful invocation exits zero and puts just the reply (for example, `Ready.`) on stdout.
+2. If a subsequent invocation completes without a result that print can identify, it exits non-zero. For example, stderr can include:
+
+   ```text
+   Error: Request 258fe836-de9c-4ba2-9170-b213fc18c318 completed without an attributable reply
+   ```
+
+3. Record the request ID and inspect `demo` in the TUI or check its session details with `chaz --config config.yaml cmd --session demo '/info'`. Neither sends another prompt. Completion doesn't mean the turn had no side effects; submit a new prompt only after checking that repeating the work is safe.
 
 ## Aggregated cost / usage
 

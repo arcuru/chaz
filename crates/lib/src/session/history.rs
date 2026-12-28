@@ -12,7 +12,10 @@ use conversation::paths::{
 };
 use eidetica::backend::Reachability;
 use eidetica::store::{DocStore, Table};
-use eidetica::{Database, Snapshot, Transaction, entry::ID};
+use eidetica::{
+    Database, Snapshot, Transaction,
+    entry::{Entry, ID},
+};
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
@@ -287,6 +290,81 @@ pub(super) async fn accepted_frontier(database: &Database) -> anyhow::Result<Sna
         // The ordinary service handle checks the caller's per-DB key.
         Ok(database.snapshot().await?)
     }
+}
+
+pub(super) fn delta_bytes<'a>(entry: &'a Entry, store: &str) -> anyhow::Result<Option<&'a [u8]>> {
+    match entry.data(store) {
+        Ok(data) => Ok(Some(data)),
+        // A commit may participate in a Store without changing its data.
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Raw Store entries at a pinned, accepted main frontier. A regular main
+/// tip (e.g. a reply to a different request) need not contain this Store.
+pub(super) async fn table_history_at(
+    db: &Database,
+    store: &str,
+    accepted: &Snapshot,
+) -> anyhow::Result<Vec<Entry>> {
+    if let Some(engine) = db.backend()?.local_engine() {
+        let tips = engine
+            .store_snapshot_at(db.root_id(), store, accepted)
+            .await?;
+        return Ok(engine.store_at(db.root_id(), store, &tips).await?);
+    }
+    use eidetica::service::protocol::ReadScope;
+    let conn = db
+        .instance()?
+        .remote_connection()
+        .ok_or_else(|| anyhow::anyhow!("Session service connection is unavailable"))?;
+    let identity = db
+        .auth_identity()
+        .cloned()
+        .or_else(|| conn.session_identity())
+        .ok_or_else(|| anyhow::anyhow!("Session service reader has no identity"))?;
+    let tips = conn
+        .store_snapshot_at(
+            db.root_id().clone(),
+            identity,
+            store.into(),
+            accepted.tips().to_vec(),
+        )
+        .await?;
+    Ok(db
+        .get_store_entries(store, tips.tips(), ReadScope::Verified)
+        .await?)
+}
+
+/// Read the flat, non-deleting Table delta used by legacy turn writers.
+pub(super) fn table_delta_rows<T: serde::de::DeserializeOwned>(
+    entry: &Entry,
+    store: &str,
+) -> anyhow::Result<Vec<(String, T)>> {
+    let Some(data) = delta_bytes(entry, store)? else {
+        return Ok(vec![]);
+    };
+    let delta = conversation::atom::decode_doc(data)?;
+    // Doc::iter hides tombstones; the lossless envelope includes them.
+    anyhow::ensure!(
+        !delta.is_atomic()
+            && serde_json::to_value(&delta)?
+                .get("children")
+                .and_then(serde_json::Value::as_object)
+                .map(|children| children.len())
+                == Some(delta.len()),
+        "Replaced or deleted history in {store}"
+    );
+    delta
+        .iter()
+        .map(|(key, raw)| {
+            let text = raw
+                .as_text()
+                .ok_or_else(|| anyhow::anyhow!("Invalid or deleted history row in {store}"))?;
+            Ok((key.clone(), conversation::atom::decode(text)?))
+        })
+        .collect()
 }
 
 // The backend reachability primitive is local-only. Walk the accepted prefix

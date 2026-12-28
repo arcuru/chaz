@@ -2,7 +2,9 @@
 use super::{
     BridgeKind, EntryType, META_STORE, Session, SessionEntry, SessionMeta, SessionRegistry,
     SessionStatus, TURN_ATTEMPTS_STORE, TurnAttempt, TurnAttemptStatus, TurnRequestId,
-    conversation::atom, history::accepted_frontier, transport::STORE_TRANSPORT_BINDINGS,
+    conversation::atom,
+    history::{accepted_frontier, delta_bytes, table_delta_rows as rows},
+    transport::STORE_TRANSPORT_BINDINGS,
     try_read_meta_at, update_meta_on_db,
 };
 use crate::{
@@ -504,46 +506,6 @@ async fn native_prefix(
         graph.insert(id, entry);
     }
     Ok(graph)
-}
-
-fn delta_bytes<'a>(entry: &'a Entry, store: &str) -> anyhow::Result<Option<&'a [u8]>> {
-    match entry.data(store) {
-        Ok(data) => Ok(Some(data)),
-        // Read-only Store participation can record parents without a delta.
-        Err(error) if error.is_not_found() => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-// Table rows are serialized text children. Inspect immutable deltas to prove
-// in-Entry completion, reject rewrites/deletions, and avoid timestamp ordering.
-fn rows<T: serde::de::DeserializeOwned>(
-    entry: &Entry,
-    store: &str,
-) -> anyhow::Result<Vec<(String, T)>> {
-    let Some(data) = delta_bytes(entry, store)? else {
-        return Ok(vec![]);
-    };
-    let delta = atom::decode_doc(data)?;
-    let envelope = serde_json::to_value(&delta)?;
-    ensure!(
-        !delta.is_atomic()
-            && envelope
-                .get("children")
-                .and_then(serde_json::Value::as_object)
-                .map(|v| v.len())
-                == Some(delta.len()),
-        "Fork refuses replaced or deleted history"
-    );
-    delta
-        .iter()
-        .map(|(key, raw)| {
-            Ok((
-                key.clone(),
-                atom::decode(raw.as_text().context("Invalid history row")?)?,
-            ))
-        })
-        .collect()
 }
 
 fn completed_reply(entry: &Entry) -> anyhow::Result<Option<(String, SessionEntry, TurnAttempt)>> {

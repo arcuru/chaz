@@ -56,9 +56,11 @@ pub(crate) use registry::JobRequest;
 pub(crate) use registry::PreparedAgentJob;
 mod transport;
 pub(crate) mod turn_recorder;
+mod turn_result;
 #[cfg(feature = "tui-path-fixture")]
 #[doc(hidden)]
 pub use turn_recorder::PathFixture;
+pub use turn_result::TurnResult;
 pub mod usage;
 pub(crate) mod wait_resume;
 pub(crate) mod wire;
