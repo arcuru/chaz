@@ -1,5 +1,5 @@
-//! Skills extension — manages a catalog of SKILL.md files and injects
-//! matched skill bodies into the agent's system prompt via the
+//! Skills extension — composes a catalog of disk and DB-backed skills and
+//! injects their names and descriptions into the agent's system prompt via the
 //! [`crate::extension::caps::PromptAugmentation`] capability.
 //!
 //! Skill directories (scanned at install time, highest priority first):
@@ -159,10 +159,7 @@ struct SkillFrontmatter {
 // ── Extension implementation ────────────────────────────────────────
 
 pub struct SkillsExtension {
-    /// In-memory catalog scanned from disk at install time. Coexists
-    /// with eidetica-backed skills (per-agent + bank-attached) until
-    /// the PerSession migration unifies all four sources into one
-    /// composed view.
+    /// In-memory disk skills scanned at install time.
     disk_registry: Arc<std::sync::RwLock<SkillRegistry>>,
     /// Session registry for opening agent / bank DBs from the slash
     /// surface.
@@ -259,22 +256,12 @@ impl Extension for SkillsExtension {
                         as Arc<dyn crate::extension::ExtensionInstance>)
                 }
                 crate::extension::ScopeCtx::Session { session_db, .. } => {
-                    let settings = crate::extension::read_settings(session_db, "skills").await;
-                    let session_attached_banks: Vec<String> = settings
-                        .get("attached_banks")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
                     let inputs = Arc::new(SessionSkills {
                         disk,
                         registry,
                         agent_index,
                         skill_bank_index,
-                        session_attached_banks,
+                        session_db: session_db.clone(),
                     });
                     Ok(Arc::new(SkillsInstance { manifest, inputs })
                         as Arc<dyn crate::extension::ExtensionInstance>)
@@ -309,25 +296,16 @@ impl crate::extension::ExtensionInstance for SkillsGlobalInstance {
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let inputs = DiscoveryInputs {
+            disk: self.disk.clone(),
+            registry: self.registry.clone(),
+            agent_index: self.agent_index.clone(),
+            skill_bank_index: self.skill_bank_index.clone(),
+        };
         vec![
-            Arc::new(SkillListTool(DiscoveryInputs {
-                disk: self.disk.clone(),
-                registry: self.registry.clone(),
-                agent_index: self.agent_index.clone(),
-                skill_bank_index: self.skill_bank_index.clone(),
-            })),
-            Arc::new(SkillSearchTool(DiscoveryInputs {
-                disk: self.disk.clone(),
-                registry: self.registry.clone(),
-                agent_index: self.agent_index.clone(),
-                skill_bank_index: self.skill_bank_index.clone(),
-            })),
-            Arc::new(SkillShowTool {
-                disk: self.disk.clone(),
-                registry: self.registry.clone(),
-                agent_index: self.agent_index.clone(),
-                skill_bank_index: self.skill_bank_index.clone(),
-            }),
+            Arc::new(SkillListTool(inputs.clone())),
+            Arc::new(SkillSearchTool(inputs.clone())),
+            Arc::new(SkillShowTool(inputs)),
         ]
     }
 
@@ -640,34 +618,42 @@ fn format_catalog(entries: &[CatalogEntry], available_tool_names: &[String]) -> 
     Some(out)
 }
 
-/// Per-session inputs to catalog composition. Built at session_start
-/// by `SkillsExtension::instantiate(Session)`. The disk registry +
-/// hosted-index handles are immutable across the session; only
-/// `session_attached_banks` reflects per-session state (captured at
-/// instantiate, refreshed at next session_start if the user runs
-/// `/skills attach` mid-session).
-///
-/// The catalog itself is composed at PromptAugmentation call time —
-/// that's when we know the active agent (via the `agent_name`
-/// parameter), and AgentDb.skills depends on it. This mirrors how
-/// `MemoryContextTail` defers per-agent reads to call time.
-pub(crate) struct SessionSkills {
-    pub disk: Arc<std::sync::RwLock<SkillRegistry>>,
-    pub registry: Arc<SessionRegistry>,
-    pub agent_index: HostedIndex,
-    pub skill_bank_index: HostedIndex,
-    pub session_attached_banks: Vec<String>,
+async fn read_attached_banks(session_db: &eidetica::Database) -> Vec<String> {
+    let settings = crate::extension::read_settings(session_db, "skills").await;
+    settings
+        .get("attached_banks")
+        .and_then(Value::as_array)
+        .map(|banks| {
+            banks
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The instance stays resident across turns, so hold the session DB handle
+/// rather than a snapshot of its attachments. Like the discovery tools, read
+/// the current attachments whenever composing a catalog for the active agent.
+struct SessionSkills {
+    disk: Arc<std::sync::RwLock<SkillRegistry>>,
+    registry: Arc<SessionRegistry>,
+    agent_index: HostedIndex,
+    skill_bank_index: HostedIndex,
+    session_db: eidetica::Database,
 }
 
 impl SessionSkills {
-    pub async fn catalog_for(&self, agent_name: &str) -> Vec<CatalogEntry> {
+    async fn catalog_for(&self, agent_name: &str) -> Vec<CatalogEntry> {
+        let session_attached_banks = read_attached_banks(&self.session_db).await;
         compose_catalog(
             &self.disk,
             &self.registry,
             &self.agent_index,
             &self.skill_bank_index,
             agent_name,
-            &self.session_attached_banks,
+            &session_attached_banks,
         )
         .await
     }
@@ -701,9 +687,9 @@ impl PromptAugmentation for SkillsPromptAugmentation {
 /// Shared call-time catalog assembly for the discovery surfaces. Reads
 /// the session's attached banks at call time (the tool instances are
 /// global; per-session state lives on the session DB) and composes the
-/// four-source catalog for the active agent — the same resolution
-/// `skill_show` and prompt augmentation use, so discovery and
-/// activation always agree.
+/// four-source catalog for the active agent, using the same resolution
+/// as prompt augmentation.
+#[derive(Clone)]
 struct DiscoveryInputs {
     disk: Arc<std::sync::RwLock<SkillRegistry>>,
     registry: Arc<SessionRegistry>,
@@ -713,27 +699,16 @@ struct DiscoveryInputs {
 
 impl DiscoveryInputs {
     async fn catalog(&self, ctx: &crate::tool::ToolContext) -> Vec<CatalogEntry> {
-        let agent = ctx.agent_name.clone();
-        let session_attached_banks: Vec<String> = {
+        let session_attached_banks = {
             let session = ctx.session.lock().await;
-            let db = session.database();
-            let settings = crate::extension::read_settings(db, "skills").await;
-            settings
-                .get("attached_banks")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
+            read_attached_banks(session.database()).await
         };
         compose_catalog(
             &self.disk,
             &self.registry,
             &self.agent_index,
             &self.skill_bank_index,
-            &agent,
+            &ctx.agent_name,
             &session_attached_banks,
         )
         .await
@@ -871,12 +846,7 @@ impl Tool for SkillSearchTool {
 /// Resolves a skill name against all four sources (disk + agent's
 /// own + granted banks + session-attached banks) and returns the
 /// full body JSON for the LLM to execute against.
-struct SkillShowTool {
-    disk: Arc<std::sync::RwLock<SkillRegistry>>,
-    registry: Arc<SessionRegistry>,
-    agent_index: HostedIndex,
-    skill_bank_index: HostedIndex,
-}
+struct SkillShowTool(DiscoveryInputs);
 
 impl Tool for SkillShowTool {
     fn descriptor(&self) -> ToolDescriptor {
@@ -904,40 +874,9 @@ impl Tool for SkillShowTool {
         ctx: &'a crate::tool::ToolContext,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         let name = arguments["name"].as_str().unwrap_or("").to_string();
-        let agent = ctx.agent_name.clone();
-        let session = ctx.session.clone();
         let available = available_tool_names(ctx);
         Box::pin(async move {
-            // Session-attached banks aren't held on the tool instance
-            // (the tool is registered globally; the per-session
-            // SkillsInstance is the canonical home for them). Read
-            // them here at call time from the active session DB.
-            let session_attached_banks: Vec<String> = {
-                let session = session.lock().await;
-                let db = session.database();
-                let settings = crate::extension::read_settings(db, "skills").await;
-                settings
-                    .get("attached_banks")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-
-            // Walk the same source order as compose_catalog so
-            // discovery and activation agree on which definition wins.
-            let entries = compose_catalog(
-                &self.disk,
-                &self.registry,
-                &self.agent_index,
-                &self.skill_bank_index,
-                &agent,
-                &session_attached_banks,
-            )
-            .await;
+            let entries = self.0.catalog(ctx).await;
             match entries.iter().find(|e| e.name == name) {
                 Some(entry) => {
                     // Activation honours the same gate as discovery, so a
@@ -2085,13 +2024,7 @@ mod tests {
     }
 
     async fn skill_show_tool(skills: Vec<Skill>) -> SkillShowTool {
-        let (_i, registry) = fresh_session_registry().await;
-        SkillShowTool {
-            disk: shared_registry(skills),
-            registry,
-            agent_index: crate::hosted_index::HostedIndex::empty("agent"),
-            skill_bank_index: crate::hosted_index::HostedIndex::empty("skill_bank"),
-        }
+        SkillShowTool(discovery_inputs(skills).await)
     }
 
     #[tokio::test]
@@ -2290,26 +2223,10 @@ mod tests {
             agent_index,
             skill_bank_index,
         };
-        let show = SkillShowTool {
-            disk: inputs.disk.clone(),
-            registry: inputs.registry.clone(),
-            agent_index: inputs.agent_index.clone(),
-            skill_bank_index: inputs.skill_bank_index.clone(),
-        };
         (
-            SkillListTool(DiscoveryInputs {
-                disk: inputs.disk.clone(),
-                registry: inputs.registry.clone(),
-                agent_index: inputs.agent_index.clone(),
-                skill_bank_index: inputs.skill_bank_index.clone(),
-            }),
-            SkillSearchTool(DiscoveryInputs {
-                disk: inputs.disk.clone(),
-                registry: inputs.registry.clone(),
-                agent_index: inputs.agent_index.clone(),
-                skill_bank_index: inputs.skill_bank_index.clone(),
-            }),
-            show,
+            SkillListTool(inputs.clone()),
+            SkillSearchTool(inputs.clone()),
+            SkillShowTool(inputs),
         )
     }
 
@@ -2412,46 +2329,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_catalog_agrees_with_list_for_db_skills() {
-        let (_i, _session) = fresh_session().await;
-        // Rebuild the same fixture through SessionSkills to compare the
-        // prompt-augmentation surface with skill_list.
-        let (_i2, registry) = fresh_session_registry().await;
-        let (agent_db, agent_pubkey) = registry
-            .create_new_agent_db(
-                "test-agent",
-                &crate::agent_db::AgentDbConfig::default(),
-                &crate::agent_db::AgentMeta::default(),
-            )
+    async fn resident_prompt_catalog_agrees_with_tools_after_session_bank_detach() {
+        let (_i, session) = fresh_session().await;
+        let disk = vec![
+            skill("private-skill", "Disk definition", &[], "disk body"),
+            skill_needing("hidden-skill", "Requires shell", &["shell"]),
+        ];
+        let (list, search, show) = db_backed_tools(disk, &session).await;
+        let tools = registry_offering(&[]);
+        let ctx = tool_context(session.clone(), tools.clone());
+        let ext = SkillsExtension {
+            disk_registry: list.0.disk.clone(),
+            session_registry: list.0.registry.clone(),
+            agent_index: list.0.agent_index.clone(),
+            skill_bank_index: list.0.skill_bank_index.clone(),
+        };
+        let peer = crate::extension::PeerHandles {
+            registry: ext.session_registry.clone(),
+            agent_index: ext.agent_index.clone(),
+            memory_bank_index: HostedIndex::empty("bank"),
+            skill_bank_index: ext.skill_bank_index.clone(),
+            embedder: None,
+            secrets: None,
+            server_slot: Default::default(),
+            mcp_registry: Arc::new(crate::mcp::McpRegistry::new()),
+            agent_state_allowlist: Default::default(),
+            tool_registry: tools,
+        };
+        // Keep the catalog marker in conversation history independently of
+        // the fresh augmentation, which must stop advertising it after detach.
+        let marker = "**session-skill** — Session bank skill";
+        let session_db = {
+            let mut s = session.lock().await;
+            s.add_entry(crate::session::SessionEntry {
+                sender: "user".into(),
+                content: marker.into(),
+                timestamp: chrono::Utc::now(),
+                entry_type: crate::session::EntryType::Message,
+                metadata: None,
+                routing: None,
+            })
             .await
             .unwrap();
-        put_skill_row(
-            agent_db.database(),
-            "private-skill",
-            "Agent-owned skill",
-            "private body",
-        )
-        .await;
-        let agent_index = crate::hosted_index::HostedIndex::empty("agent");
-        agent_index.register(crate::hosted_index::DbEntry {
-            db_id: agent_db.id(),
-            display_name: "test-agent".into(),
-            pubkey: agent_pubkey,
-        });
-        let inputs = Arc::new(SessionSkills {
-            disk: shared_registry(vec![]),
-            registry,
-            agent_index,
-            skill_bank_index: crate::hosted_index::HostedIndex::empty("skill_bank"),
-            session_attached_banks: Vec::new(),
-        });
-        let aug = SkillsPromptAugmentation { inputs };
-        let out = aug
-            .augment_system_prompt("test-agent", &[], &[])
+            s.database().clone()
+        };
+        let instance = ext
+            .instantiate(crate::extension::ScopeCtx::Session {
+                peer: &peer,
+                session_db_id: &session_db.root_id().to_string(),
+                session_db: &session_db,
+            })
             .await
-            .unwrap()
-            .expect("non-empty augmentation");
-        assert!(out.contains("- **private-skill** — Agent-owned skill"));
+            .unwrap();
+        let augmentation = instance.prompt_augmentation().unwrap();
+
+        for attached in [true, false] {
+            if !attached {
+                let hook = HookContext {
+                    agent_name: ctx.agent_name.clone(),
+                    model: None,
+                    call_depth: 0,
+                    session: session.clone(),
+                    active_extensions: Default::default(),
+                    routine_engine: None,
+                };
+                assert!(matches!(
+                    detach_cmd("session-bank", &hook).await,
+                    ExtensionCommandOutcome::Text(t) if t.contains("Detached skill bank")
+                ));
+            }
+
+            let history = session.lock().await.context_entries().await.unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].content, marker);
+            let recent = [history[0].content.clone()];
+            let prompt = augmentation
+                .augment_system_prompt(&ctx.agent_name, &recent, &[])
+                .await
+                .unwrap()
+                .expect("other skill sources remain available");
+            let listed = list.execute(serde_json::json!({}), &ctx).await.unwrap();
+            let searched = search
+                .execute(serde_json::json!({ "query": "Session bank" }), &ctx)
+                .await
+                .unwrap();
+            let shown = show
+                .execute(serde_json::json!({ "name": "session-skill" }), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(listed.contains(marker), attached, "skill_list: {listed}");
+            assert_eq!(
+                searched.contains(marker),
+                attached,
+                "skill_search: {searched}"
+            );
+            if attached {
+                let shown: Value = serde_json::from_str(&shown).unwrap();
+                assert_eq!(shown["text"], "session body");
+            } else {
+                assert_eq!(shown, "No skill named \"session-skill\" found.");
+            }
+            assert_eq!(prompt.contains(marker), attached, "fresh catalog: {prompt}");
+            for catalog in [prompt, listed] {
+                assert!(catalog.contains("**bank-skill** — Shared bank skill"));
+                assert!(catalog.contains("**private-skill** — Disk definition"));
+                assert!(!catalog.contains("Agent-owned skill"));
+                assert!(!catalog.contains("hidden-skill"));
+            }
+        }
     }
 
     // ── PromptAugmentation (2) ───────────────────────────────────────
@@ -2459,20 +2444,27 @@ mod tests {
     fn session_skills_with_disk(
         disk: Arc<std::sync::RwLock<SkillRegistry>>,
         registry: Arc<crate::session::SessionRegistry>,
+        session_db: eidetica::Database,
     ) -> SessionSkills {
         SessionSkills {
             disk,
             registry,
             agent_index: crate::hosted_index::HostedIndex::empty("agent"),
             skill_bank_index: crate::hosted_index::HostedIndex::empty("skill_bank"),
-            session_attached_banks: Vec::new(),
+            session_db,
         }
     }
 
     #[tokio::test]
     async fn prompt_augmentation_empty_catalog_returns_none() {
         let (_i, registry) = fresh_session_registry().await;
-        let inputs = Arc::new(session_skills_with_disk(shared_registry(vec![]), registry));
+        let (_j, session) = fresh_session().await;
+        let db = session.lock().await.database().clone();
+        let inputs = Arc::new(session_skills_with_disk(
+            shared_registry(vec![]),
+            registry,
+            db,
+        ));
         let aug = SkillsPromptAugmentation { inputs };
         let out = aug
             .augment_system_prompt("test-agent", &[], &[])
@@ -2484,11 +2476,13 @@ mod tests {
     #[tokio::test]
     async fn prompt_augmentation_renders_disk_catalog() {
         let (_i, registry) = fresh_session_registry().await;
+        let (_j, session) = fresh_session().await;
+        let db = session.lock().await.database().clone();
         let disk = shared_registry(vec![
             skill("nix", "Nix tips", &[], "body"),
             skill("rust", "Rust building", &[], "body"),
         ]);
-        let inputs = Arc::new(session_skills_with_disk(disk, registry));
+        let inputs = Arc::new(session_skills_with_disk(disk, registry, db));
         let aug = SkillsPromptAugmentation { inputs };
         let out = aug
             .augment_system_prompt("test-agent", &[], &[])
