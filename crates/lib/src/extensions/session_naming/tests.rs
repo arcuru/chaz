@@ -610,6 +610,8 @@ async fn auxiliary_timeout_is_bounded_and_keeps_main_reply() {
     let naming_gate = mock.block_next_call();
     main_gate.release();
     naming_gate.wait_started().await;
+    // Keep the main reply and mock startup on the normal clock.
+    tokio::time::pause();
     let (f, outcome) = tokio::time::timeout(std::time::Duration::from_secs(15), task)
         .await
         .unwrap()
