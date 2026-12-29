@@ -2136,6 +2136,9 @@ async fn turn_complete_failures_do_not_block_later_endpoints() {
             Arc::new(MockBackend::new()),
             empty_secrets().await,
         );
+        if failure == "timeout" {
+            tokio::time::pause();
+        }
         hub.fire_turn_complete(&ctx, Vec::new, &[], &backend, &permissive_security(), None)
             .await;
         tokio::time::timeout(

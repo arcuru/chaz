@@ -433,7 +433,7 @@ impl Tool for FailedCall {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn errors_and_total_timeout_invoke_the_tool_once() {
     for mode in ["network", "execution", "timeout", "hang"] {
         let calls = Arc::new(AtomicUsize::new(0));
