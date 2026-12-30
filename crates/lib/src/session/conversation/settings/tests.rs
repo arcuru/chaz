@@ -168,7 +168,7 @@ async fn check_results(v2: bool) -> Result<()> {
                     assert!(staged.observe(record.observation.clone()).await.is_err());
                 }
                 // Simulate an incompatible writer bypassing the staging gate.
-                staging::atom_in(
+                atom::stage(
                     &txn.get_store::<ProvenanceStore>(provenance::STORE).await?,
                     &record,
                 )

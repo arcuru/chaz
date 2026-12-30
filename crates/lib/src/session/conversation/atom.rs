@@ -17,6 +17,12 @@ pub(in crate::session) fn decode_doc(bytes: &[u8]) -> Result<Doc> {
     Ok(Doc::decode(bytes)?)
 }
 
+pub(super) async fn stage(store: &impl super::ReadAtoms, value: &impl Serialize) -> Result<()> {
+    let text = encode(value)?;
+    store.doc().set(key(&text), text).await?;
+    Ok(())
+}
+
 pub(super) fn key(text: &str) -> String {
     format!("h{}", blake3::hash(text.as_bytes()).to_hex())
 }

@@ -58,7 +58,7 @@ pub(super) fn arguments(call: &ToolCallRequest) -> anyhow::Result<Value> {
 impl Case {
     pub(super) async fn execute(
         self,
-        recorder: &TurnRecorder,
+        recorder: &FixtureRecorder,
         effects: Arc<AtomicUsize>,
         call: ToolCallRequest,
         args: Value,

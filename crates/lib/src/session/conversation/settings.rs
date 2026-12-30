@@ -6,7 +6,7 @@ mod transport;
 mod wire;
 #[cfg(test)]
 use super::record::NativeResponse;
-#[cfg(any(test, all(feature = "tui-inference-fixture", unix)))]
+#[cfg(test)]
 use super::staging;
 use super::{CallId, CallInput};
 pub(super) use transport::Transports;
@@ -546,7 +546,7 @@ pub(super) async fn stage_result(
             prices: measured.prices,
         },
     };
-    staging::atom_in(
+    atom::stage(
         &txn.get_store::<ProvenanceStore>(provenance::STORE).await?,
         &Record {
             version: 2,

@@ -82,7 +82,7 @@ impl PathFixture {
         ))
         .await?
         {
-            PathSubmit::Started(recorder) => Arc::<TurnRecorder>::from(recorder),
+            PathSubmit::Started(recorder) => Arc::<FixtureRecorder>::from(recorder),
             PathSubmit::AlreadyAccepted(id) => {
                 anyhow::bail!("fixture submission already accepted: {}", id.as_str())
             }

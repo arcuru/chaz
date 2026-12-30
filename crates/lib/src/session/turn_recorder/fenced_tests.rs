@@ -1,7 +1,7 @@
 //! Use the public runtime with the real Chat Completions serializer, one
 //! loopback backend, a pure hook and an in-process tool. No external transport
 //! or production writer can be selected by this fixture.
-use super::*;
+use super::{fenced::FixtureRecorder, *};
 
 mod compaction;
 mod paths;
@@ -12,7 +12,10 @@ use crate::{
     config::{Backend, BackendType, ContextConfig},
     context::ContextBuilder,
     extension::{ExtensionHub, counting_ext},
-    runtime::{ModelCallScope, RuntimeOutcome, TurnCancel, execute_cancellable_with_recorder},
+    runtime::{
+        ModelCallScope, RuntimeOutcome, RuntimeRecorder, TurnCancel,
+        execute_cancellable_with_recorder,
+    },
     security::SecretStore,
     test_support::{MockHost, context_hub, permissive_security, tool_context_with_host},
     tool::{
@@ -135,7 +138,7 @@ struct Fixture {
     instance: Instance,
     session: Arc<Mutex<Session>>,
     db: Database,
-    recorder: Arc<TurnRecorder>,
+    recorder: Arc<FixtureRecorder>,
     backend: BackendManager,
     mock: MockServer,
     host: Arc<MockHost>,
@@ -210,7 +213,7 @@ impl Fixture {
     async fn with_recorder(
         instance: Instance,
         session: Arc<Mutex<Session>>,
-        recorder: Arc<TurnRecorder>,
+        recorder: Arc<FixtureRecorder>,
         with_tool: bool,
         disk: Option<tempfile::TempDir>,
         cancel: TurnCancel,
@@ -231,7 +234,7 @@ impl Fixture {
         config.max_retries = Some(0);
         let backend = BackendManager::new(&Some(vec![config]), SecretStore::new(db.clone()).await);
         let tools = Arc::new(ToolRegistry::new());
-        if recorder.fenced_compaction {
+        if recorder.context_compaction().is_some() {
             tools.register(crate::tools::Compact);
         }
         let tool = Arc::new(AtomicUsize::new(0));
@@ -300,7 +303,11 @@ impl Fixture {
     }
 
     async fn run(&self) -> Result<RuntimeOutcome, String> {
-        let cancel = (!self.recorder.fenced_compaction).then_some(&self.cancel);
+        let cancel = self
+            .recorder
+            .context_compaction()
+            .is_none()
+            .then_some(&self.cancel);
         self.run_ctx(&self.recorder, &self.input, cancel, &self.context)
             .await
     }
@@ -308,7 +315,7 @@ impl Fixture {
     /// context carries that turn's request/attempt identity only.
     async fn run_with(
         &self,
-        recorder: &Arc<TurnRecorder>,
+        recorder: &Arc<FixtureRecorder>,
         at: &Snapshot,
         cancel: Option<&TurnCancel>,
     ) -> Result<RuntimeOutcome, String> {
@@ -327,7 +334,7 @@ impl Fixture {
 
     async fn run_ctx(
         &self,
-        recorder: &Arc<TurnRecorder>,
+        recorder: &Arc<FixtureRecorder>,
         at: &Snapshot,
         cancel: Option<&TurnCancel>,
         tool_context: &ToolContext,
@@ -374,7 +381,7 @@ impl Fixture {
         self.settle(&self.recorder, text).await
     }
 
-    async fn settle(&self, recorder: &Arc<TurnRecorder>, text: &str) -> anyhow::Result<()> {
+    async fn settle(&self, recorder: &Arc<FixtureRecorder>, text: &str) -> anyhow::Result<()> {
         let mut session = self.session.lock().await;
         recorder
             .complete(&mut session, Some(message(AGENT, text)), None)

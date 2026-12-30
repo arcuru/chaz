@@ -23,7 +23,7 @@ pub struct InferenceFixture {
     agent: AgentDb,
     writer: Arc<Mutex<Session>>,
     installation: Installation,
-    accepted: Option<(ID, TurnRecorder)>,
+    accepted: Option<(ID, FixtureRecorder)>,
     requests: Vec<Value>,
     disk: tempfile::TempDir,
 }

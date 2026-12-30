@@ -15,6 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 mod fenced;
 #[cfg(all(feature = "tui-inference-fixture", unix))]
 pub use fenced::InferenceFixture;
@@ -42,16 +47,6 @@ pub(crate) struct TurnRecorder {
     matrix_history: Option<fixed_call::FixedCall>,
     #[cfg(test)]
     fail_after: Option<Arc<std::sync::Mutex<Option<usize>>>>,
-    fenced: Option<Mutex<fenced::FencedTurn>>,
-    fenced_admitted: AtomicBool,
-    fenced_compaction: bool,
-    path: Option<PathExecution>,
-}
-
-struct PathExecution {
-    id: super::ConversationPathId,
-    /// Fixtures admit a known, in-process tool, not a configured tool surface.
-    tool: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,10 +79,6 @@ impl Session {
             matrix_history: options.matrix_history,
             #[cfg(test)]
             fail_after: options.fail_after,
-            fenced: None,
-            fenced_admitted: AtomicBool::new(false),
-            fenced_compaction: false,
-            path: None,
         }
     }
 }
@@ -102,8 +93,7 @@ impl TurnRecorder {
             return Ok(runtime::MatrixObservation::Cancelled);
         }
         anyhow::ensure!(
-            self.fenced.is_none()
-                && self.identity.execution_id.is_none()
+            self.identity.execution_id.is_none()
                 && intent.site.execution_id.is_none()
                 && intent.site.attempt_id == self.attempt.attempt_id
                 && intent.site.request_id == self.attempt.request_id
@@ -233,9 +223,6 @@ impl TurnRecorder {
         final_entry: Option<SessionEntry>,
         outbound: Option<SessionEntry>,
     ) -> anyhow::Result<()> {
-        if let Some(fenced) = &self.fenced {
-            return Box::pin(self.fenced_complete(fenced, session, final_entry, outbound)).await;
-        }
         let transcript = self.terminal.lock().unwrap().clone();
         session
             .complete_turn_attempt_for_branch(
@@ -254,7 +241,6 @@ impl TurnRecorder {
         db: &Database,
         terminal: jobs::JobTerminal,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.fenced.is_none(), "fenced turn cannot settle a job");
         let branch =
             self.identity.execution_id.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("undelivered outcome requires an execution branch")
@@ -275,15 +261,17 @@ impl TurnRecorder {
         )
         .await
     }
+}
 
-    async fn write_session(&self) -> Result<tokio::sync::MutexGuard<'_, Session>, String> {
-        let mut session = self.session.lock().await;
-        session
-            .refresh_writer()
-            .await
-            .map_err(|error| format!("runtime persistence failed: writer refresh: {error}"))?;
-        Ok(session)
-    }
+async fn write_session(
+    session: &Mutex<Session>,
+) -> Result<tokio::sync::MutexGuard<'_, Session>, String> {
+    let mut session = session.lock().await;
+    session
+        .refresh_writer()
+        .await
+        .map_err(|error| format!("runtime persistence failed: writer refresh: {error}"))?;
+    Ok(session)
 }
 
 impl runtime::RuntimeRecorder for TurnRecorder {
@@ -301,126 +289,6 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         })
     }
 
-    fn context_compaction(&self) -> Option<&dyn crate::session::ContextCompaction> {
-        self.fenced_compaction.then_some(self)
-    }
-
-    fn begin_turn(&self, resuming: bool) -> Result<(), String> {
-        if self.fenced.is_some() && (resuming || self.fenced_admitted.swap(true, Ordering::AcqRel))
-        {
-            return Err("fenced attempt cannot execute twice or resume".into());
-        }
-        Ok(())
-    }
-
-    fn validate_turn_scope(
-        &self,
-        ctx: &crate::tool::ToolContext,
-        hub: Option<&crate::extension::ExtensionHub>,
-        scope: &runtime::ModelCallScope,
-    ) -> Result<(), String> {
-        use crate::extension::projection::ContextSource;
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if hub.is_some_and(crate::extension::ExtensionHub::has_durable_context)
-            || scope
-                .sources
-                .iter()
-                .any(|source| matches!(source, ContextSource::DurableContribution { .. }))
-        {
-            return Err("durable context is not scoped to a conversation path".into());
-        }
-        if scope.context_strategy.is_some()
-            || hub.is_some_and(crate::extension::ExtensionHub::has_context_projection)
-            || ctx
-                .active_extensions
-                .contains(crate::extensions::autocompact::NAME)
-        {
-            return Err(
-                "context projection and compaction are not supported on conversation paths".into(),
-            );
-        }
-        if !Arc::ptr_eq(&ctx.session, &self.session)
-            || ctx.agent_name != self.identity.agent
-            || ctx.turn_request_id.as_ref() != Some(&self.attempt.request_id)
-            || ctx.allow_no_reply
-            || !ctx.active_extensions.is_empty()
-        {
-            return Err(
-                "path execution requires its local Session, Agent and request without extensions"
-                    .into(),
-            );
-        }
-        if ctx
-            .definitions()
-            .iter()
-            .any(|tool| Some(&tool.name) != path.tool.as_ref())
-        {
-            return Err("tool is not admitted for the conversation path fixture".into());
-        }
-        Ok(())
-    }
-
-    fn prepare_call<'a>(
-        &'a self,
-        call: runtime::CallPreparation<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(fenced) = &self.fenced {
-                return Box::pin(self.fenced_prepare(fenced, call))
-                    .await
-                    .map_err(|err| err.to_string());
-            }
-            self.input_dispatch(
-                call.observation.model_sequence,
-                call.messages,
-                call.baseline,
-            )
-            .await?;
-            self.observe_call(call.observation).await
-        })
-    }
-
-    fn fresh_call_context<'a>(
-        &'a self,
-        messages: &'a [runtime::RuntimeMessage],
-        sources: &'a [crate::extension::projection::ContextSource],
-    ) -> Pin<Box<dyn Future<Output = Result<Option<runtime::CallContext>, String>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            match &self.fenced {
-                Some(fenced) => Box::pin(self.fresh_pinned_context(fenced, messages, sources))
-                    .await
-                    .map_err(|err| err.to_string()),
-                None => Ok(None),
-            }
-        })
-    }
-
-    fn begin_tool_execution<'a>(
-        &'a self,
-        model_sequence: u64,
-        call_index: usize,
-        name: &'a str,
-        args: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(fenced) = &self.fenced {
-                if self.path.is_some() {
-                    return self
-                        .require_fenced_active(fenced)
-                        .await
-                        .map_err(|err| err.to_string());
-                }
-                Box::pin(self.begin_pinned_tool(fenced, model_sequence, call_index, name, args))
-                    .await
-                    .map_err(|err| err.to_string())?;
-            }
-            Ok(())
-        })
-    }
-
     fn can_suspend_job_wait(&self) -> bool {
         self.can_suspend
     }
@@ -432,10 +300,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<runtime::RuntimeMessage>, String>> + Send + 'a>>
     {
         Box::pin(async move {
-            if self.fenced.is_some() {
-                return Ok(Vec::new()); // no steering or job activity on this fixture
-            }
-            let session = self.write_session().await?;
+            let session = write_session(&self.session).await?;
             let mut messages: Vec<runtime::RuntimeMessage> = steering::input_boundary(
                 session.database(),
                 &self.attempt.attempt_id,
@@ -479,7 +344,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let inputs = {
-                let session = self.write_session().await?;
+                let session = write_session(&self.session).await?;
                 steering::dispatch_inputs(
                     session.database(),
                     &self.attempt.attempt_id,
@@ -506,11 +371,6 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         message: runtime::RuntimeRecord,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(fenced) = &self.fenced {
-                return Box::pin(self.fenced_record(fenced, message))
-                    .await
-                    .map_err(|err| err.to_string());
-            }
             #[cfg(test)]
             if let Some(counter) = &self.fail_after {
                 let mut remaining = counter.lock().unwrap();
@@ -522,7 +382,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                 }
             }
             if let runtime::RuntimeRecord::ModelResponse { model_sequence, .. } = &message {
-                let session = self.write_session().await?;
+                let session = write_session(&self.session).await?;
                 steering::input_call_observed(
                     session.database(),
                     &self.attempt.attempt_id,
@@ -554,7 +414,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
             ) {
                 // Usage is observable before response hooks or reply preflight
                 // finish. No final Message, completion or outbox is published.
-                self.write_session()
+                write_session(&self.session)
                     .await?
                     .append_turn_transcript_for_branch(
                         record.clone(),
@@ -567,7 +427,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                 return Ok(());
             }
             let display_entries = display_entries_for_record(&self.identity.agent, &record);
-            self.write_session()
+            write_session(&self.session)
                 .await?
                 .append_turn_transcript_for_branch(
                     record,
@@ -588,13 +448,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         call: usage::CallObservation,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(fenced) = &self.fenced {
-                return self
-                    .fenced_observe(fenced, call)
-                    .await
-                    .map_err(|err| err.to_string());
-            }
-            let session = self.write_session().await?;
+            let session = write_session(&self.session).await?;
             usage::persist_call(
                 session.database(),
                 &self.attempt.attempt_id,
@@ -611,9 +465,6 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         wait: runtime::JobWaitIntent,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            if self.fenced.is_some() {
-                return Err("fenced turn cannot checkpoint a job wait".into());
-            }
             let Some(snapshot) = self.context_snapshot.clone() else {
                 return Err("turn context has no recorded snapshot".into());
             };
@@ -624,7 +475,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
                 snapshot,
                 wait,
             );
-            let session = self.write_session().await?;
+            let session = write_session(&self.session).await?;
             session
                 .record_job_wait_checkpoint(&checkpoint)
                 .await
@@ -655,7 +506,7 @@ impl runtime::RuntimeRecorder for TurnRecorder {
         call_index: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            self.write_session()
+            write_session(&self.session)
                 .await?
                 .finish_job_wait_checkpoint(&self.attempt.attempt_id, model_sequence, call_index)
                 .await

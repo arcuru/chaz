@@ -26,7 +26,7 @@ pub(in crate::session) struct PathSelection {
 }
 
 pub(in crate::session) enum PathSubmit {
-    Started(Box<TurnRecorder>),
+    Started(Box<FixtureRecorder>),
     AlreadyAccepted(TurnRequestId),
 }
 
@@ -237,7 +237,7 @@ impl PathWriter {
             false,
             Some(cancel),
         );
-        let state = recorder.fenced.as_mut().expect("fenced recorder").get_mut();
+        let state = recorder.state.get_mut();
         state
             .legacy
             .as_mut()
@@ -252,7 +252,7 @@ impl PathWriter {
     }
 }
 
-impl TurnRecorder {
+impl FixtureRecorder {
     /// Initial context for the runtime is a path view at acceptance. Later
     /// model calls validate that view plus native attempt-local work, never
     /// take a new, unselected Session transcript.
@@ -260,12 +260,7 @@ impl TurnRecorder {
         &self,
     ) -> anyhow::Result<crate::session::SessionContextView> {
         let session = self.session.lock().await;
-        let state = self
-            .fenced
-            .as_ref()
-            .context("path requires a fenced recorder")?
-            .lock()
-            .await;
+        let state = self.state.lock().await;
         state.require_active(&session, &self.attempt).await?;
         let history = Session::history_at(session.database(), state.frontier()).await?;
         Ok(history

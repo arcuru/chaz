@@ -103,9 +103,14 @@ impl From<Observation> for Record {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 async fn stage(txn: &Transaction, store: &str, record: impl Into<Record>) -> Result<()> {
     let store = txn.get_store::<ConversationStore>(store).await?;
-    super::staging::atom_in(
+    atom::stage(
         &store,
         &Atom {
             version: 1,
@@ -115,10 +120,20 @@ async fn stage(txn: &Transaction, store: &str, record: impl Into<Record>) -> Res
     .await
 }
 
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(super) async fn stage_operation(txn: &Transaction, store: &str, op: Operation) -> Result<()> {
     stage(txn, store, op).await
 }
 
+#[cfg(any(
+    test,
+    feature = "tui-path-fixture",
+    all(feature = "tui-inference-fixture", unix)
+))]
 pub(super) async fn stage_evidence(
     txn: &Transaction,
     store: &str,

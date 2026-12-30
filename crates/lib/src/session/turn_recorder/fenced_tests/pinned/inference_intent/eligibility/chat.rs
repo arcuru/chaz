@@ -121,7 +121,7 @@ async fn execute(
     agent: &AgentDb,
     local: &Installation,
     input: &ID,
-    recorder: &TurnRecorder,
+    recorder: &FixtureRecorder,
     stub: &mut Stub<'_>,
     admission: Admission<'_>,
 ) -> anyhow::Result<Vec<CallMessageBinding>> {
